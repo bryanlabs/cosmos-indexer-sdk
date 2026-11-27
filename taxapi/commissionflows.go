@@ -684,9 +684,6 @@ type flowTransferAttr struct {
 }
 
 // rewardPayoutsFrom sums, by message, the native coins sender paid addr.
-// Older SDK logs merge every transfer of a message into one event holding
-// several recipient, sender, amount triples, so attributes are paired by
-// position: each triple starts at a recipient.
 func rewardPayoutsFrom(rows []flowTransferAttr, addr, sender, denom string) map[uint]flowRewardPayout {
 	out := map[uint]flowRewardPayout{}
 	eachTransfer(rows, func(cur flowTransferAttr, rcpt, from, amount string) {
@@ -697,30 +694,41 @@ func rewardPayoutsFrom(rows []flowTransferAttr, addr, sender, denom string) map[
 	return out
 }
 
-// eachTransfer calls fn with every recipient, sender, amount triple in rows,
-// paired by position, and the last attribute row read for it.
+// eachTransfer calls fn with every recipient, sender, amount triple in rows
+// and the last attribute row read for it. Older SDK logs merge every transfer
+// of a message into one event holding several triples, and contract-executed
+// messages store each event's attributes alphabetically (amount first), so a
+// triple ends at an event boundary or when a key it already holds appears
+// again, whatever order its keys come in.
 func eachTransfer(rows []flowTransferAttr, fn func(cur flowTransferAttr, rcpt, from, amount string)) {
-	var rcpt, from, amount string
+	var vals [3]string
+	var set [3]bool
 	var cur flowTransferAttr
 	flush := func() {
-		if rcpt != "" || from != "" || amount != "" {
-			fn(cur, rcpt, from, amount)
+		if set != [3]bool{} {
+			fn(cur, vals[0], vals[1], vals[2])
 		}
-		rcpt, from, amount = "", "", ""
+		vals, set = [3]string{}, [3]bool{}
 	}
 	for i, r := range rows {
 		if i > 0 && r.EventID != rows[i-1].EventID {
 			flush()
 		}
-		cur = r
+		slot := -1
 		switch r.Key {
 		case "recipient":
-			flush()
-			rcpt = r.Value
+			slot = 0
 		case "sender":
-			from = r.Value
+			slot = 1
 		case "amount":
-			amount = r.Value
+			slot = 2
+		}
+		if slot >= 0 && set[slot] {
+			flush()
+		}
+		cur = r
+		if slot >= 0 {
+			vals[slot], set[slot] = r.Value, true
 		}
 	}
 	flush()
@@ -810,19 +818,33 @@ ORDER BY ev.id, a.index`, chunk).Scan(&part).Error; err != nil {
 func shareRecordPayoutsFrom(transfers []flowTransferAttr, events []flowShareEventAttr, addr, denom string) map[uint]flowRewardPayout {
 	settled := map[uint]decimal.Decimal{}
 	payers := map[uint]map[string]bool{}
-	var payee string
+	// A withdraw_address, amount pair ends like a transfer triple: at an event
+	// boundary or when a key it already holds appears again, so either order
+	// (contract-executed messages store amount first) and merged events pair.
+	var payee, amount string
+	var hasPayee, hasAmount bool
+	var pairMsg uint
+	flush := func() {
+		if hasPayee && hasAmount && payee == addr {
+			settled[pairMsg] = settled[pairMsg].Add(nativeCoinAmount(amount, denom))
+		}
+		payee, amount, hasPayee, hasAmount = "", "", false, false
+	}
 	for i, e := range events {
 		if i > 0 && e.EventID != events[i-1].EventID {
-			payee = ""
+			flush()
 		}
 		switch {
 		case e.Type == flowEventShareReward && e.Key == "withdraw_address":
-			payee = e.Value
-		case e.Type == flowEventShareReward && e.Key == "amount":
-			if payee == addr {
-				settled[e.MessageID] = settled[e.MessageID].Add(nativeCoinAmount(e.Value, denom))
+			if hasPayee {
+				flush()
 			}
-			payee = ""
+			payee, hasPayee, pairMsg = e.Value, true, e.MessageID
+		case e.Type == flowEventShareReward && e.Key == "amount":
+			if hasAmount {
+				flush()
+			}
+			amount, hasAmount, pairMsg = e.Value, true, e.MessageID
 		case e.Type == flowEventWithdrawRewards && e.Key == "delegator" && e.Value != addr:
 			if payers[e.MessageID] == nil {
 				payers[e.MessageID] = map[string]bool{}
@@ -830,6 +852,7 @@ func shareRecordPayoutsFrom(transfers []flowTransferAttr, events []flowShareEven
 			payers[e.MessageID][e.Value] = true
 		}
 	}
+	flush()
 	out := map[uint]flowRewardPayout{}
 	eachTransfer(transfers, func(cur flowTransferAttr, rcpt, from, amount string) {
 		if rcpt == addr && settled[cur.MessageID].IsPositive() && payers[cur.MessageID][from] {
