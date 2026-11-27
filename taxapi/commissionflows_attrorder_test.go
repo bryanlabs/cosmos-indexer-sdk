@@ -136,6 +136,7 @@ func TestFlowTransferPairingMergedEvent(t *testing.T) {
 	// A merged share-reward event of two payees pairs each address with its amount.
 	two := shareTestEvent(8, 4, "withdraw_tokenize_share_reward", "withdraw_address", shareTestRedeemer, "amount", "30uatom", "withdraw_address", shareTestOwner, "amount", "40uatom")
 	two = append(two, shareTestEvent(8, 3, "withdraw_rewards", "amount", "70uatom", "delegator", shareTestRecord)...)
-	transfers := shareTestTransfer(8, 2, shareTestOwner, shareTestRecord, "40uatom")
+	transfers := append(shareTestTransfer(8, 1, shareTestRedeemer, shareTestRecord, "30uatom"), shareTestTransfer(8, 2, shareTestOwner, shareTestRecord, "40uatom")...)
+	require.Equal(t, "30", shareRecordPayoutsFrom(transfers, two, shareTestRedeemer, "uatom")[8].Amount.String())
 	require.Equal(t, "40", shareRecordPayoutsFrom(transfers, two, shareTestOwner, "uatom")[8].Amount.String())
 }
