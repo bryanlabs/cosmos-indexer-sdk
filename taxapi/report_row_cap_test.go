@@ -178,17 +178,16 @@ func TestReportRowCapBoundsMatchExactCount(t *testing.T) {
 				got := s.checkReportRowCap(w, p[0], p[1])
 				var tooLarge reportTooLarge
 				require.Equal(t, n > c, errors.As(got, &tooLarge), "wallets %v period %v cap %d exact %d: %v", w, p, c, n, got)
-				bounds, err := s.reportRowBounds(w, p[0], p[1])
-				require.NoError(t, err)
 				var lower, upper int64
-				for _, b := range bounds {
+				require.NoError(t, reportRowBounds(s.db, c, w, p[0], p[1], func(b reportRowBound) error {
 					lower += b.lower
 					if upper >= 0 && b.upper >= 0 {
 						upper += b.upper
 					} else {
 						upper = -1
 					}
-				}
+					return nil
+				}))
 				require.LessOrEqual(t, min(lower, c+1), n, "lower bound over the exact count")
 				switch {
 				case lower > c:
@@ -291,4 +290,18 @@ func TestReportRowCapBoundsSkipTheExactCount(t *testing.T) {
 	exact, err = check(3, since2024)
 	require.NoError(t, err)
 	require.True(t, exact)
+
+	// A refusal the first wallet's sent rows already prove reads no other
+	// wallet: no received count for b, and no exact count.
+	rec.statements = nil
+	s.SetReportRowCap(2)
+	require.ErrorAs(t, s.checkReportRowCap([]string{"a", "b"}, time.Time{}, all), new(reportTooLarge))
+	reads := 0
+	for _, st := range rec.statements {
+		if strings.Contains(st, "taxable_events WHERE") && strings.Contains(st, "'b'") {
+			reads++
+		}
+	}
+	require.Zero(t, reads, "the second wallet was read after the refusal was proved: %v", rec.statements)
+	require.False(t, rec.ranExactCount())
 }

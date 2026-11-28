@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -98,23 +99,28 @@ func (s *Server) checkReportRowCap(addresses []string, start, end time.Time) err
 	if s.reportRowCap <= 0 {
 		return nil
 	}
-	bounds, err := s.reportRowBounds(addresses, start, end)
+	var lower, upper int64
+	// The bounds are read in one snapshot, so the sent and received counts
+	// of every wallet describe the same committed state.
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		return reportRowBounds(tx, s.reportRowCap, addresses, start, end, func(b reportRowBound) error {
+			lower += b.lower
+			if upper >= 0 && b.upper >= 0 {
+				upper += b.upper
+			} else {
+				upper = -1
+			}
+			// A refusal the counts so far already prove needs no more reads.
+			if lower > s.reportRowCap {
+				return reportTooLarge{Limit: s.reportRowCap}
+			}
+			return nil
+		})
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return err
 	}
-	var lower, upper int64
-	for _, b := range bounds {
-		lower += b.lower
-		if upper >= 0 && b.upper >= 0 {
-			upper += b.upper
-		} else {
-			upper = -1
-		}
-	}
-	switch {
-	case lower > s.reportRowCap:
-		return reportTooLarge{Limit: s.reportRowCap}
-	case upper >= 0 && upper <= s.reportRowCap:
+	if upper >= 0 && upper <= s.reportRowCap {
 		return nil
 	}
 	return s.exactReportRowCap(addresses, start, end)
@@ -126,27 +132,28 @@ type reportRowBound struct {
 	lower, upper int64
 }
 
-func (s *Server) reportRowBounds(addresses []string, start, end time.Time) ([]reportRowBound, error) {
-	limit := s.reportRowCap + 1
+// reportRowBounds passes each wallet's bound to each in turn, stopping at the
+// first error each returns.
+func reportRowBounds(db *gorm.DB, rowCap int64, addresses []string, start, end time.Time, each func(reportRowBound) error) error {
+	limit := rowCap + 1
 	var span struct {
 		First, Last *time.Time
 		Undated     bool
 	}
-	if err := s.db.Raw(reportRowCapSpanSQL).Scan(&span).Error; err != nil {
-		return nil, err
+	if err := db.Raw(reportRowCapSpanSQL).Scan(&span).Error; err != nil {
+		return err
 	}
 	whole := !span.Undated && (span.First == nil || (!start.After(*span.First) && end.After(*span.Last)))
-	out := make([]reportRowBound, len(addresses))
-	for i, addr := range addresses {
+	for _, addr := range addresses {
 		var sent struct {
 			Rows, Self int64
 		}
-		if err := s.db.Raw(reportRowCapFromSQL, addr, addr, start, end, limit).Scan(&sent).Error; err != nil {
-			return nil, err
+		if err := db.Raw(reportRowCapFromSQL, addr, addr, start, end, limit).Scan(&sent).Error; err != nil {
+			return err
 		}
 		var received int64
-		if err := s.db.Raw(reportRowCapToSQL, addr, limit).Scan(&received).Error; err != nil {
-			return nil, err
+		if err := db.Raw(reportRowCapToSQL, addr, limit).Scan(&received).Error; err != nil {
+			return err
 		}
 		b := reportRowBound{lower: sent.Rows, upper: -1}
 		if whole && received > b.lower {
@@ -158,9 +165,11 @@ func (s *Server) reportRowBounds(addresses []string, start, end time.Time) ([]re
 				b.lower = b.upper
 			}
 		}
-		out[i] = b
+		if err := each(b); err != nil {
+			return err
+		}
 	}
-	return out, nil
+	return nil
 }
 
 // exactReportRowCap is the exact count, for a request the bounds cannot

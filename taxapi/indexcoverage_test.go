@@ -644,3 +644,26 @@ func TestIndexCoveragePausesAsLongAsEachRead(t *testing.T) {
 	reading := time.Duration(src.txTotal) * src.delay
 	require.GreaterOrEqual(t, elapsed, 2*reading-src.delay, "reads %d, elapsed %s", src.txTotal, elapsed)
 }
+
+// A deadline that lands while the scanner rests between reads still
+// publishes the buckets already read, and the last bucket is followed by no
+// rest at all.
+func TestIndexCoverageDeadlineInPausePublishes(t *testing.T) {
+	src := gappedSource()
+	src.delay = 20 * time.Millisecond
+	sc := fixtureScanner(src, false)
+	sc.publishEvery = 1000
+	sc.pause = time.Hour
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, sc.Refresh(ctx), context.DeadlineExceeded)
+	require.NotNil(t, sc.Snapshot(), "the bucket read before the deadline is published")
+
+	one := &fakeCoverageSource{tip: 50, rows: []fakeRange{{1, 50}}, tx: []fakeRange{{1, 50}}, ev: []fakeRange{{1, 50}}}
+	sc = fixtureScanner(one, false)
+	sc.pause = time.Hour
+	ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, sc.Refresh(ctx), "a pass with one bucket rested after its last read")
+	require.NotNil(t, sc.Snapshot())
+}

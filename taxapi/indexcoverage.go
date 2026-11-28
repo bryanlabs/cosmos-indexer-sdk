@@ -343,18 +343,21 @@ func (sc *indexCoverageScanner) Refresh(ctx context.Context) error {
 		keys = append(keys[n-1:], keys[:n-1]...)
 	}
 	reads := 0
-	for _, lo := range keys {
+	// giveUp keeps what this pass did read: it publishes it before returning
+	// err, on a context of its own since ctx may be the one that ran out.
+	giveUp := func(err error) error {
+		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		if reads > 0 {
+			_ = sc.publish(pctx, tip, tipTime, now)
+		}
+		return err
+	}
+	for i, lo := range keys {
 		began := time.Now()
 		read, err := sc.refreshBucket(ctx, lo, tip, now)
 		if err != nil {
-			// Keep what this pass did read: publish it before giving up, on a
-			// context of its own since ctx may be the one that ran out.
-			pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-			defer cancel()
-			if reads > 0 {
-				_ = sc.publish(pctx, tip, tipTime, now)
-			}
-			return err
+			return giveUp(err)
 		}
 		if !read {
 			continue
@@ -365,10 +368,12 @@ func (sc *indexCoverageScanner) Refresh(ctx context.Context) error {
 				return err
 			}
 		}
-		if sc.pause > 0 {
+		// Rest at least as long as the read took before the next one. After
+		// the last bucket there is no next read, so publish at once.
+		if sc.pause > 0 && i < len(keys)-1 {
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return giveUp(ctx.Err())
 			case <-time.After(max(sc.pause, time.Since(began))):
 			}
 		}
