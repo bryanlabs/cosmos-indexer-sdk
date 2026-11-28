@@ -6,6 +6,7 @@ import (
 
 	"github.com/DefiantLabs/cosmos-indexer/config"
 	dbTypes "github.com/DefiantLabs/cosmos-indexer/db"
+	"github.com/DefiantLabs/cosmos-indexer/db/models"
 	"github.com/DefiantLabs/cosmos-indexer/rpc"
 	"github.com/DefiantLabs/probe/client"
 	abci "github.com/cometbft/cometbft/abci/types"
@@ -189,4 +190,201 @@ func TestCorruptAuthInfoStillFails(t *testing.T) {
 	require.NoError(t, err)
 	_, err = InAppTxDecoder(cl.Codec)(raw)
 	require.ErrorContains(t, err, "failed to unmarshal auth info")
+}
+
+// runRPCSignerKeyBlock feeds raw transactions to the tx_search path the way
+// the probe client delivers them: a plain wire decode, then a best-effort
+// interface unpack whose error is ignored.
+func runRPCSignerKeyBlock(t *testing.T, cl *client.ChainClient, txs ...[]byte) ([]dbTypes.TxDBWrapper, error) {
+	t.Helper()
+	resp := &tx.GetTxsEventResponse{}
+	logs := sdk.ABCIMessageLogs{{MsgIndex: 0, Events: sdk.StringEvents{{Type: "ops760_probe", Attributes: []sdk.Attribute{{Key: "kept", Value: "1"}}}}}}
+	for i, raw := range txs {
+		var wire tx.TxRaw
+		require.NoError(t, wire.Unmarshal(raw))
+		decoded := &tx.Tx{Body: &tx.TxBody{}, AuthInfo: &tx.AuthInfo{}, Signatures: wire.Signatures}
+		require.NoError(t, decoded.Body.Unmarshal(wire.BodyBytes))
+		require.NoError(t, decoded.AuthInfo.Unmarshal(wire.AuthInfoBytes))
+		_ = decoded.UnpackInterfaces(cl.Codec.InterfaceRegistry)
+		resp.Txs = append(resp.Txs, decoded)
+		resp.TxResponses = append(resp.TxResponses, &sdk.TxResponse{Height: 1, TxHash: string(rune('A' + i)), Timestamp: time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC).Format(time.RFC3339), Logs: logs})
+	}
+	wrappers, _, err := ProcessRPCTXs(&config.IndexConfig{}, nil, cl, nil, nil, resp, nil)
+	return wrappers, err
+}
+
+func TestRPCUnreadableSignerKeyDoesNotFailBlock(t *testing.T) {
+	sender := sdk.AccAddress(secp256k1.GenPrivKey().PubKey().Address())
+	recipient := sdk.AccAddress(secp256k1.GenPrivKey().PubKey().Address())
+	neighbourKey := secp256k1.GenPrivKey().PubKey()
+	neighbour := sdk.AccAddress(neighbourKey.Address())
+
+	for _, keyType := range futureSignerKeyTypes {
+		t.Run(keyType, func(t *testing.T) {
+			cl := signerKeyTestClient()
+			send := msgSendAny(t, sender, recipient)
+			unreadable := rawSignerKeyTx(t, []*codectypes.Any{send}, []*codectypes.Any{futureKey(keyType)}, "")
+			readable := rawSignerKeyTx(t, []*codectypes.Any{msgSendAny(t, neighbour, recipient)}, []*codectypes.Any{knownKey(t, neighbourKey)}, "")
+
+			result, err := runRPCSignerKeyBlock(t, cl, unreadable, readable)
+			require.NoError(t, err)
+			require.Len(t, result, 2)
+
+			kept := result[0]
+			require.Len(t, kept.Messages, 1)
+			m := kept.Messages[0]
+			require.True(t, m.Message.Opaque, "message must be marked unreadable")
+			require.True(t, m.PreserveOpaqueEvidence)
+			require.Equal(t, "/cosmos.bank.v1beta1.MsgSend", m.Message.MessageType.MessageType)
+			require.Equal(t, send.Value, m.Message.MessageBytes, "message bytes kept for a later reindex")
+			require.Len(t, m.MessageEvents, 1)
+			require.Len(t, kept.Tx.SignerAddresses, 1)
+			require.Equal(t, sender.String(), kept.Tx.SignerAddresses[0].Address)
+			require.Len(t, kept.Tx.Fees, 1)
+			require.Equal(t, sender.String(), kept.Tx.Fees[0].PayerAddress.Address)
+
+			other := result[1]
+			require.Len(t, other.Messages, 1)
+			require.False(t, other.Messages[0].Message.Opaque)
+			require.Equal(t, neighbour.String(), other.Tx.SignerAddresses[0].Address)
+		})
+	}
+}
+
+func multisigWithMembers(t *testing.T, members ...*codectypes.Any) *codectypes.Any {
+	t.Helper()
+	// LegacyAminoPubKey{threshold: 1, public_keys: members}, built by hand
+	// because the SDK cannot construct one with an unregistered member.
+	ms := []byte{8, 1}
+	for _, k := range members {
+		b, err := k.Marshal()
+		require.NoError(t, err)
+		require.Less(t, len(b), 128, "one-byte length prefix")
+		ms = append(append(append(ms, 18), byte(len(b))), b...) // #nosec G115 -- checked above
+	}
+	return &codectypes.Any{TypeUrl: "/cosmos.crypto.multisig.LegacyAminoPubKey", Value: ms}
+}
+
+func TestRPCUnreadableMultisigMemberIsOpaque(t *testing.T) {
+	cl := signerKeyTestClient()
+	sender := sdk.AccAddress(secp256k1.GenPrivKey().PubKey().Address())
+	key := multisigWithMembers(t, knownKey(t, secp256k1.GenPrivKey().PubKey()), futureKey(futureSignerKeyTypes[0]))
+	result, err := runRPCSignerKeyBlock(t, cl, rawSignerKeyTx(t, []*codectypes.Any{msgSendAny(t, sender, sender)}, []*codectypes.Any{key}, ""))
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	require.True(t, result[0].Messages[0].Message.Opaque)
+	require.Equal(t, sender.String(), result[0].Tx.Fees[0].PayerAddress.Address)
+}
+
+func TestRPCUnreadableSignerKeyNeverGuessesFeePayer(t *testing.T) {
+	cl := signerKeyTestClient()
+	secondKey := secp256k1.GenPrivKey().PubKey()
+	second := sdk.AccAddress(secondKey.Address())
+	unknown := &codectypes.Any{TypeUrl: testUnknownMessageType, Value: []byte{8, 1}}
+	raw := rawSignerKeyTx(t, []*codectypes.Any{unknown, msgSendAny(t, second, second)}, []*codectypes.Any{futureKey(futureSignerKeyTypes[0]), knownKey(t, secondKey)}, "")
+	_, err := runRPCSignerKeyBlock(t, cl, raw)
+	require.ErrorContains(t, err, "fee payer unresolved")
+
+	// The client's unpack stops at the unknown first message, so the later
+	// MsgSend reaches the path uncached; its own signer must still be found.
+	later := sdk.AccAddress(secp256k1.GenPrivKey().PubKey().Address())
+	raw = rawSignerKeyTx(t, []*codectypes.Any{unknown, msgSendAny(t, later, second)}, []*codectypes.Any{futureKey(futureSignerKeyTypes[0]), knownKey(t, secondKey)}, second.String())
+	result, err := runRPCSignerKeyBlock(t, cl, raw)
+	require.NoError(t, err)
+	require.Len(t, result, 1)
+	require.Len(t, result[0].Messages, 2)
+	for _, m := range result[0].Messages {
+		require.True(t, m.Message.Opaque)
+	}
+	require.Equal(t, second.String(), result[0].Tx.Fees[0].PayerAddress.Address)
+	require.Contains(t, addressStrings(result[0].Tx.SignerAddresses), later.String(), "a message decoded after the unpack stopped still names its signer")
+}
+
+// The first message alone names the fee payer; a later message that does not
+// decode must not defer the block (cross-review of the tx_search change).
+func TestFirstMessageSignerNamesFeePayerDespiteLaterUnknown(t *testing.T) {
+	sender := sdk.AccAddress(secp256k1.GenPrivKey().PubKey().Address())
+	unknown := &codectypes.Any{TypeUrl: testUnknownMessageType, Value: []byte{8, 1}}
+	run := map[string]func(*testing.T, *client.ChainClient, []byte) ([]dbTypes.TxDBWrapper, error){
+		"block": func(_ *testing.T, cl *client.ChainClient, raw []byte) ([]dbTypes.TxDBWrapper, error) {
+			return runSignerKeyBlock(cl, raw)
+		},
+		testRPCPath: func(t *testing.T, cl *client.ChainClient, raw []byte) ([]dbTypes.TxDBWrapper, error) {
+			return runRPCSignerKeyBlock(t, cl, raw)
+		},
+	}
+	for path, fn := range run {
+		t.Run(path, func(t *testing.T) {
+			cl := signerKeyTestClient()
+			raw := rawSignerKeyTx(t, []*codectypes.Any{msgSendAny(t, sender, sender), unknown}, []*codectypes.Any{futureKey(futureSignerKeyTypes[2])}, "")
+			result, err := fn(t, cl, raw)
+			require.NoError(t, err)
+			require.Len(t, result, 1)
+			require.Equal(t, sender.String(), result[0].Tx.Fees[0].PayerAddress.Address)
+			for _, m := range result[0].Messages {
+				require.True(t, m.Message.Opaque)
+			}
+		})
+	}
+}
+
+// noSignerMsg decodes but names no signer.
+type noSignerMsg struct{ bank.MsgSend }
+
+func (noSignerMsg) GetSigners() []sdk.AccAddress { return nil }
+
+// A decoded first message that names no signer must not let a later
+// message's signer become the fee payer.
+func TestFirstMessageWithoutSignerNeverShiftsFeePayer(t *testing.T) {
+	cl := signerKeyTestClient()
+	later := sdk.AccAddress(secp256k1.GenPrivKey().PubKey().Address())
+	auth := &tx.AuthInfo{SignerInfos: []*tx.SignerInfo{{PublicKey: futureKey(futureSignerKeyTypes[0])}}}
+	signers, first := signersWithUnreadableKeys(cl, auth, []sdk.Msg{&noSignerMsg{}, &bank.MsgSend{FromAddress: later.String(), ToAddress: later.String()}})
+	require.Empty(t, first)
+	require.Equal(t, []string{later.String()}, addressStrings(signers))
+}
+
+func TestRPCReadableFirstSignerKeyNamesFeePayer(t *testing.T) {
+	cl := signerKeyTestClient()
+	firstKey := secp256k1.GenPrivKey().PubKey()
+	first := sdk.AccAddress(firstKey.Address())
+	unknown := &codectypes.Any{TypeUrl: testUnknownMessageType, Value: []byte{8, 1}}
+	raw := rawSignerKeyTx(t, []*codectypes.Any{unknown}, []*codectypes.Any{knownKey(t, firstKey), futureKey(futureSignerKeyTypes[1])}, "")
+	result, err := runRPCSignerKeyBlock(t, cl, raw)
+	require.NoError(t, err)
+	require.Equal(t, first.String(), result[0].Tx.Fees[0].PayerAddress.Address)
+	require.True(t, result[0].Messages[0].Message.Opaque)
+}
+
+// A registered key type whose bytes do not decode is corrupt, not
+// unreadable. Both paths still fail it, alone or beside an unreadable key.
+func TestCorruptRegisteredSignerKeyStillFails(t *testing.T) {
+	sender := sdk.AccAddress(secp256k1.GenPrivKey().PubKey().Address())
+	corrupt := &codectypes.Any{TypeUrl: "/cosmos.crypto.secp256k1.PubKey", Value: []byte{0xff, 0xff, 0xff}}
+	corruptMember := multisigWithMembers(t, knownKey(t, secp256k1.GenPrivKey().PubKey()), corrupt)
+	cases := map[string][]*codectypes.Any{
+		"corrupt":                                   {corrupt},
+		"corrupt beside unreadable":                 {futureKey(futureSignerKeyTypes[0]), corrupt},
+		"corrupt multisig member":                   {corruptMember},
+		"corrupt member after unregistered member":  {multisigWithMembers(t, futureKey(futureSignerKeyTypes[0]), corrupt)},
+		"corrupt member before unregistered member": {multisigWithMembers(t, corrupt, futureKey(futureSignerKeyTypes[0]))},
+	}
+	for name, keys := range cases {
+		t.Run(name, func(t *testing.T) {
+			cl := signerKeyTestClient()
+			raw := rawSignerKeyTx(t, []*codectypes.Any{msgSendAny(t, sender, sender)}, keys, "")
+			_, err := runRPCSignerKeyBlock(t, cl, raw)
+			require.Error(t, err, "tx_search path")
+			_, err = InAppTxDecoder(cl.Codec)(raw)
+			require.ErrorContains(t, err, "failed to unmarshal auth info", "block path decoder")
+		})
+	}
+}
+
+func addressStrings(addresses []models.Address) []string {
+	var out []string
+	for _, a := range addresses {
+		out = append(out, a.Address)
+	}
+	return out
 }

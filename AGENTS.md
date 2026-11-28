@@ -210,8 +210,10 @@ an address. A signer public key type this build's SDK cannot read (SDK
 0.54 bls12_381, 0.55 mldsa65 and secp256k1eth; `core/signer_keys.go`) keeps
 the transaction with every message opaque, signers taken from the decoded
 messages, and the fee charged to the first signer only when the message
-order or a readable first key names it. Raw-disabled upserts must not erase
-existing raw bytes.
+order or a readable first key names it. Both the block path and the tx_search
+path (`ProcessRPCTXs`) do this. A registered key type whose bytes do not decode
+is corrupt, not unreadable, and still fails. Raw-disabled upserts must not
+erase existing raw bytes.
 
 Some `ibc.core.client`, `interchain_security` provider and
 `interchain_accounts` controller messages remain opaque. Historical provider

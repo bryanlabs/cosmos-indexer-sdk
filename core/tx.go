@@ -89,9 +89,11 @@ func ProcessRPCBlockByHeightTXs(cfg *config.IndexConfig, db *gorm.DB, cl *client
 		// every message is kept as opaque evidence: stored, unclassified, and
 		// holding back the signers' reports until the key type is registered
 		// and the block is reindexed. The rest of the block indexes as usual.
-		unreadableKeys := UnreadableSignerKeys(cl.Codec.InterfaceRegistry, txFull.AuthInfo)
+		unreadableKeys, err := UnreadableSignerKeys(cl.Codec.InterfaceRegistry, txFull.AuthInfo)
+		if err != nil {
+			return nil, blockTime, err
+		}
 		var decodedMessages []types.Msg
-		allDecoded := true
 		if len(unreadableKeys) > 0 {
 			config.Log.Warnf("[Block: %v] [TX: %v] Signer key type(s) %v cannot be read by this build; preserving every message as opaque evidence.",
 				blockResults.Block.Height, tendermintHashToHex(tendermintTx.Hash()), unreadableKeys)
@@ -99,9 +101,6 @@ func ProcessRPCBlockByHeightTXs(cfg *config.IndexConfig, db *gorm.DB, cl *client
 				decoded, _ := message.GetCachedValue().(types.Msg)
 				if decoded == nil {
 					decoded = decodeKnownEnvelope(wireBody.Messages[i])
-				}
-				if decoded == nil {
-					allDecoded = false
 				}
 				decodedMessages = append(decodedMessages, decoded)
 			}
@@ -246,7 +245,7 @@ func ProcessRPCBlockByHeightTXs(cfg *config.IndexConfig, db *gorm.DB, cl *client
 		feeSigners := []models.Address(nil)
 		if len(unreadableKeys) > 0 {
 			var firstSigner string
-			signers, firstSigner = signersWithUnreadableKeys(cl, txFull.AuthInfo, decodedMessages, allDecoded)
+			signers, firstSigner = signersWithUnreadableKeys(cl, txFull.AuthInfo, decodedMessages)
 			if firstSigner != "" {
 				feeSigners = signers
 			}
@@ -322,6 +321,34 @@ func ProcessRPCTXs(cfg *config.IndexConfig, db *gorm.DB, cl *client.ChainClient,
 			currTxResp.Logs = parsedLogs
 		}
 
+		// As in ProcessRPCBlockByHeightTXs: a signer key this build cannot read
+		// leaves the signer unproven, so every message is kept as opaque
+		// evidence and the signers' reports are held back. The tx_search client
+		// unpacks interfaces best effort and stops at the first failure, so the
+		// messages are decoded here one by one for signer resolution only.
+		unreadableKeys, err := UnreadableSignerKeys(cl.Codec.InterfaceRegistry, currTx.AuthInfo)
+		if err != nil {
+			return currTxDbWrappers, blockTime, err
+		}
+		var decodedMessages []types.Msg
+		if len(unreadableKeys) > 0 {
+			config.Log.Warnf("[Block: %v] [TX: %v] Signer key type(s) %v cannot be read by this build; preserving every message as opaque evidence.",
+				currTxResp.Height, currTxResp.TxHash, unreadableKeys)
+			for _, message := range currTx.Body.Messages {
+				decoded, _ := message.GetCachedValue().(types.Msg)
+				if decoded == nil {
+					decoded = decodeKnownEnvelope(message)
+				}
+				if decoded == nil {
+					var unpacked types.Msg
+					if cl.Codec.InterfaceRegistry.UnpackAny(message, &unpacked) == nil {
+						decoded = unpacked
+					}
+				}
+				decodedMessages = append(decodedMessages, decoded)
+			}
+		}
+
 		// Get the Messages and Message Logs
 		for msgIdx := range currTx.Body.Messages {
 
@@ -339,6 +366,16 @@ func ProcessRPCTXs(cfg *config.IndexConfig, db *gorm.DB, cl *client.ChainClient,
 					MessageIndex: msgIdx,
 				})
 				messagesRaw = append(messagesRaw, nil)
+				continue
+			}
+
+			if len(unreadableKeys) > 0 {
+				currMessages = append(currMessages, &OpaqueMessage{TypeURL: currTx.Body.Messages[msgIdx].TypeUrl, Raw: currTx.Body.Messages[msgIdx].Value})
+				currLogMsgs = append(currLogMsgs, txtypes.LogMessage{
+					MessageIndex: msgIdx,
+					Events:       indexerEvents.StringEventstoNormalizedEvents(messageEvents(currTxResp.Logs, msgIdx)),
+				})
+				messagesRaw = append(messagesRaw, currTx.Body.Messages[msgIdx].Value)
 				continue
 			}
 
@@ -448,18 +485,29 @@ func ProcessRPCTXs(cfg *config.IndexConfig, db *gorm.DB, cl *client.ChainClient,
 			}
 		}
 
-		err = currTx.AuthInfo.UnpackInterfaces(cl.Codec.InterfaceRegistry)
-		if err != nil {
-			return currTxDbWrappers, blockTime, err
-		}
+		var signers []models.Address
+		feeSigners := []models.Address(nil)
+		if len(unreadableKeys) > 0 {
+			var firstSigner string
+			signers, firstSigner = signersWithUnreadableKeys(cl, currTx.AuthInfo, decodedMessages)
+			if firstSigner != "" {
+				feeSigners = signers
+			}
+		} else {
+			err = currTx.AuthInfo.UnpackInterfaces(cl.Codec.InterfaceRegistry)
+			if err != nil {
+				return currTxDbWrappers, blockTime, err
+			}
 
-		signers, err := ProcessSigners(cl, currTx.AuthInfo, filteredSigners)
-		if err != nil {
-			return currTxDbWrappers, blockTime, err
+			signers, err = ProcessSigners(cl, currTx.AuthInfo, filteredSigners)
+			if err != nil {
+				return currTxDbWrappers, blockTime, err
+			}
+			feeSigners = signers
 		}
 		processedTx.Tx.SignerAddresses = signers
 
-		fees, err := ProcessFees(db, indexerTx.AuthInfo, signers)
+		fees, err := ProcessFees(db, indexerTx.AuthInfo, feeSigners)
 		if err != nil {
 			return currTxDbWrappers, blockTime, err
 		}

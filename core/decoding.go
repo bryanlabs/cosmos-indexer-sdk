@@ -48,7 +48,10 @@ func InAppTxDecoder(cdc probeClient.Codec) sdk.TxDecoder {
 			// transaction is kept; the block path stores it as opaque
 			// evidence (UnreadableSignerKeys). Any other failure still fails.
 			authInfo = tx.AuthInfo{}
-			if plainErr := authInfo.Unmarshal(raw.AuthInfoBytes); plainErr != nil || len(UnreadableSignerKeys(cdc.InterfaceRegistry, &authInfo)) == 0 {
+			if plainErr := authInfo.Unmarshal(raw.AuthInfoBytes); plainErr != nil {
+				return nil, errors.New("failed to unmarshal auth info")
+			}
+			if unreadable, keyErr := UnreadableSignerKeys(cdc.InterfaceRegistry, &authInfo); keyErr != nil || len(unreadable) == 0 {
 				return nil, errors.New("failed to unmarshal auth info")
 			}
 		}
