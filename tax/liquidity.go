@@ -430,6 +430,9 @@ func liquidityBlockEvents(events []BlockEvent, owner string, addIn, addOut func(
 // a run came from the n-th debit. A pair whose amounts differ is not counted.
 func liquidityEscrowReturns(events []BlockEvent, owner string) map[string]sdkmath.Int {
 	out := map[string]sdkmath.Int{}
+	if !hasBankEvents(events) {
+		return liquidityEscrowReturnsPreV6(events, owner, out)
+	}
 	type debit struct{ spender, amount string }
 	var queue []debit
 	inDebits := false
@@ -478,4 +481,69 @@ func addInt(a, b sdkmath.Int) sdkmath.Int {
 		return b
 	}
 	return a.Add(b)
+}
+
+func hasBankEvents(events []BlockEvent) bool {
+	for _, e := range events {
+		if e.Type == eventCoinSpent || e.Type == eventCoinReceived {
+			return true
+		}
+	}
+	return false
+}
+
+// liquidityEscrowReturnsPreV6 is liquidityEscrowReturns for blocks before Gaia
+// v6, which carry no coin events. SDK 0.42 InputOutputCoins emits a message
+// event naming each input's sender, then a transfer per output with its
+// recipient and amount but no sender, in matching order. A run is paired only
+// when it has as many senders as outputs. A SendCoins transfer names its
+// sender and is followed by a message naming the same sender, which is not an
+// input, so that message is skipped.
+func liquidityEscrowReturnsPreV6(events []BlockEvent, owner string, out map[string]sdkmath.Int) map[string]sdkmath.Int {
+	var senders []string
+	var outputs []BlockEvent
+	skip := ""
+	flush := func() {
+		if len(senders) == len(outputs) {
+			for i, e := range outputs {
+				a := blockAttrs(e)
+				if senders[i] != liquidityEscrowAddress || a[attributeRecipient] != owner {
+					continue
+				}
+				for _, c := range blockCoins(e, a[attributeAmount]) {
+					out[c.denom] = addInt(out[c.denom], c.amount)
+				}
+			}
+		}
+		senders, outputs = nil, nil
+	}
+	for _, e := range events {
+		a := blockAttrs(e)
+		switch e.Type {
+		case eventMessage:
+			sender := a[attributeSender]
+			if sender == "" {
+				continue
+			}
+			if sender == skip {
+				skip = ""
+				continue
+			}
+			skip = ""
+			if len(outputs) > 0 {
+				flush()
+			}
+			senders = append(senders, sender)
+		case eventTransfer:
+			if a[attributeSender] != "" {
+				flush()
+				skip = a[attributeSender]
+				continue
+			}
+			skip = ""
+			outputs = append(outputs, e)
+		}
+	}
+	flush()
+	return out
 }

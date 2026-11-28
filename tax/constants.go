@@ -37,6 +37,7 @@ const (
 	eventCoinSpent          = "coin_spent"
 	eventBurn               = "burn"
 	eventMessage            = "message"
+	eventTransfer           = "transfer"
 	eventUnbond             = "unbond"
 	eventWithdrawRewards    = "withdraw_rewards"
 	eventWithdrawCommission = "withdraw_commission"

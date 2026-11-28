@@ -372,3 +372,136 @@ func TestLiquidityCreatePoolMainnetShapeUsesInitialMint(t *testing.T) {
 		t.Fatalf("fee %+v", r)
 	}
 }
+
+// Shapes before Gaia v6 are copied from stored EndBlock events (heights
+// 7400001, 7400041 and 7400238, July 2021) with the wallets and pool reserve
+// replaced. SDK 0.42 emits no coin events: InputOutputCoins names each input
+// in a message event and each output in a transfer without a sender.
+const (
+	prev6SwapDemand  = "ibc/2181AAB0218EAC24BC9F86BD1364FBBFA3E6E3FCC25E88E3E68C15DC6E752D86"
+	prev6WithdrawIBC = "ibc/1FBDD58D438B4D04D26CBFB2E722C18984A0F1A52468C4F42F37D102F3D3F399"
+	prev6DepositIBC  = "ibc/5BB694D466CCF099EF73F165F88472AF51D9C4991EAA42BD1168C5304712CC0D"
+	prev6PoolCoin    = "pool4BFAFC499776D30A4FA0D6033135F00CC4EFC770D19A74CAD37433B579F77FC0"
+	prev6DepositPool = "poolB457CE9240C221C0F76952FED6506F74375EDD38B32A6020B7DDDFD5A4867D5C"
+)
+
+func noReview(t *testing.T, rows []TaxableEvent) {
+	t.Helper()
+	for _, r := range rows {
+		if d := blockDetail(t, r); d["review_required"] != "" {
+			t.Fatalf("review %+v %v", r, d)
+		}
+	}
+}
+
+func TestBlockGravityDEXSwapPreV6(t *testing.T) {
+	events := []BlockEvent{
+		blockEvent(1, BlockPhaseEnd, "swap_transacted", "pool_id", "5", "batch_index", "2220", "msg_index", "1524",
+			"swap_requester", blockOwner, "swap_type_id", "1", "offer_coin_denom", fixtureNativeDenom, "offer_coin_amount", "100000",
+			"demand_coin_denom", prev6SwapDemand, "order_price", "6.675318000000000751", "swap_price", "6.682550250948905228",
+			"transacted_coin_amount", "100000", "remaining_offer_coin_amount", "0", "exchanged_offer_coin_amount", "100000",
+			"exchanged_demand_coin_amount", "667252", "offer_coin_fee_amount", "150",
+			"exchanged_coin_fee_amount", "1002.382537642335784200", "reserved_offer_coin_fee_amount", "0",
+			"order_expiry_height", "7400001", "success", "success"),
+		blockEvent(2, BlockPhaseEnd, "message", "sender", liquidityEscrowAddress),
+		blockEvent(3, BlockPhaseEnd, "message", "sender", liqReserve),
+		blockEvent(4, BlockPhaseEnd, "message", "sender", liquidityEscrowAddress),
+		blockEvent(5, BlockPhaseEnd, "transfer", "recipient", liqReserve, "amount", "100000"+fixtureNativeDenom),
+		blockEvent(6, BlockPhaseEnd, "transfer", "recipient", blockOwner, "amount", "667252"+prev6SwapDemand),
+		blockEvent(7, BlockPhaseEnd, "transfer", "recipient", liqReserve, "amount", "150"+fixtureNativeDenom),
+	}
+	rows := ClassifyBlockLifecycle(events, blockOwner, nil)
+	if len(rows) != 2 {
+		t.Fatalf("rows %+v", rows)
+	}
+	noReview(t, rows)
+	out, in := rows[0], rows[1]
+	if out.FromAddr != blockOwner || out.Amount != "100150" || out.Denom != fixtureNativeDenom || out.RewardTrigger != TriggerGravityDEXSwap {
+		t.Fatalf("disposal %+v", out)
+	}
+	if in.ToAddr != blockOwner || in.Amount != "667252" || in.Denom != prev6SwapDemand {
+		t.Fatalf("acquisition %+v", in)
+	}
+}
+
+// One lifecycle settles a withdrawal paid from the pool reserve and returns
+// a failed swap's escrowed offer and fee to another wallet.
+func TestBlockGravityDEXWithdrawAndFailedSwapPreV6(t *testing.T) {
+	withdrawn := "228904248" + prev6WithdrawIBC + ",40596001uatom"
+	events := []BlockEvent{
+		blockEvent(1, BlockPhaseEnd, "message", "sender", liqReserve),
+		blockEvent(2, BlockPhaseEnd, "transfer", "recipient", blockOwner, "amount", withdrawn),
+		blockEvent(3, BlockPhaseEnd, "withdraw_from_pool", "pool_id", "6", "batch_index", "903", "msg_index", "43",
+			"withdrawer", blockOwner, "pool_coin_denom", prev6PoolCoin, "pool_coin_amount", "762",
+			"withdraw_coins", withdrawn, "withdraw_fee_coins", "0"+prev6WithdrawIBC+",0"+fixtureNativeDenom, "success", "success"),
+		blockEvent(4, BlockPhaseEnd, "swap_transacted", "pool_id", "9", "batch_index", "645", "msg_index", "541",
+			"swap_requester", blockOther, "swap_type_id", "1", "offer_coin_denom", fixtureNativeDenom, "offer_coin_amount", "3300000",
+			"remaining_offer_coin_amount", "3300000", "exchanged_offer_coin_amount", "0",
+			"reserved_offer_coin_fee_amount", "4950", "order_expiry_height", "7400238", "success", "failure"),
+		blockEvent(5, BlockPhaseEnd, "message", "sender", liquidityEscrowAddress),
+		blockEvent(6, BlockPhaseEnd, "transfer", "recipient", blockOther, "amount", "3304950"+fixtureNativeDenom),
+	}
+	rows := ClassifyBlockLifecycle(events, blockOwner, nil)
+	if len(rows) != 3 {
+		t.Fatalf("rows %+v", rows)
+	}
+	noReview(t, rows)
+	if rows[0].FromAddr != blockOwner || rows[0].Amount != "762" || rows[0].Denom != prev6PoolCoin || rows[0].RewardTrigger != TriggerGravityDEXWithdraw {
+		t.Fatalf("pool coins %+v", rows[0])
+	}
+	got := map[string]string{rows[1].Denom: rows[1].Amount, rows[2].Denom: rows[2].Amount}
+	if got[prev6WithdrawIBC] != "228904248" || got[fixtureNativeDenom] != "40596001" || rows[1].ToAddr != blockOwner || rows[2].ToAddr != blockOwner {
+		t.Fatalf("withdrawn %+v", rows[1:])
+	}
+	if rows := ClassifyBlockLifecycle(events, blockOther, nil); len(rows) != 0 {
+		t.Fatalf("refund rows %+v", rows)
+	}
+}
+
+// The deposit's pool coins are paid from the escrow, like after v6, so they
+// are the acquisition and not also an escrow return.
+func TestBlockGravityDEXDepositPreV6(t *testing.T) {
+	accepted := "1487" + prev6DepositIBC + ",199611uatom"
+	events := []BlockEvent{
+		blockEvent(1, BlockPhaseEnd, "message", "sender", liquidityEscrowAddress),
+		blockEvent(2, BlockPhaseEnd, "message", "sender", liquidityEscrowAddress),
+		blockEvent(3, BlockPhaseEnd, "transfer", "recipient", liqReserve, "amount", accepted),
+		blockEvent(4, BlockPhaseEnd, "transfer", "recipient", blockOwner, "amount", "1481"+prev6DepositPool),
+		blockEvent(5, BlockPhaseEnd, "deposit_to_pool", "pool_id", "10", "batch_index", "86", "msg_index", "24",
+			"depositor", blockOwner, "accepted_coins", accepted, "refunded_coins", "",
+			"pool_coin_denom", prev6DepositPool, "pool_coin_amount", "1481", "success", "success"),
+	}
+	rows := ClassifyBlockLifecycle(events, blockOwner, nil)
+	if len(rows) != 3 {
+		t.Fatalf("rows %+v", rows)
+	}
+	noReview(t, rows)
+	in := rows[2]
+	if in.ToAddr != blockOwner || in.Amount != "1481" || in.Denom != prev6DepositPool || in.RewardTrigger != TriggerGravityDEXDeposit {
+		t.Fatalf("pool coins %+v", in)
+	}
+}
+
+// An escrow payout is taken as a refund only when the run pairs every sender
+// with an output, and a SendCoins sender is never an input.
+func TestBlockGravityDEXEscrowPairingPreV6(t *testing.T) {
+	unpaired := []BlockEvent{
+		blockEvent(1, BlockPhaseEnd, "message", "sender", liquidityEscrowAddress),
+		blockEvent(2, BlockPhaseEnd, "transfer", "recipient", blockOwner, "amount", "7"+fixtureNativeDenom),
+		blockEvent(3, BlockPhaseEnd, "transfer", "recipient", blockOther, "amount", "5"+fixtureNativeDenom),
+	}
+	row := onlyRow(t, ClassifyBlockLifecycle(unpaired, blockOwner, nil))
+	if blockDetail(t, row)["review_reason"] != ReviewUnclassifiedBlockMovement || row.Amount != "7" {
+		t.Fatalf("unpaired %+v", row)
+	}
+	send := []BlockEvent{
+		blockEvent(1, BlockPhaseEnd, "transfer", "recipient", liqReserve, "sender", liquidityEscrowAddress, "amount", "3"+fixtureNativeDenom),
+		blockEvent(2, BlockPhaseEnd, "message", "sender", liquidityEscrowAddress),
+		blockEvent(3, BlockPhaseEnd, "message", "sender", liqReserve),
+		blockEvent(4, BlockPhaseEnd, "transfer", "recipient", blockOwner, "amount", "9"+fixtureNativeDenom),
+	}
+	row = onlyRow(t, ClassifyBlockLifecycle(send, blockOwner, nil))
+	if blockDetail(t, row)["review_reason"] != ReviewUnclassifiedBlockMovement || row.Amount != "9" {
+		t.Fatalf("send %+v", row)
+	}
+}
