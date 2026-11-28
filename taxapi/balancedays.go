@@ -85,7 +85,13 @@ func (s *Server) deferHeavyWallet(chain, addr string) (bool, error) {
 	if err != nil || n <= ledgerHeavyRows {
 		return false, err
 	}
-	return true, s.db.Transaction(func(tx *gorm.DB) error {
+	return true, s.deferWallet(chain, addr, n)
+}
+
+// deferWallet records addr, naming n attribute rows, as deferred and removes
+// any rows stored for it.
+func (s *Server) deferWallet(chain, addr string, n int64) error {
+	return s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("chain = ? AND address = ?", chain, addr).Delete(&BalanceDay{}).Error; err != nil {
 			return err
 		}
@@ -207,17 +213,51 @@ func NewLedgerNode() (*ledgerNode, error) { return newLedgerNode() }
 // buildWalletDays stores addr's holdings at the end of each day that differ
 // from the day before. Rows already stored in the span are replaced, so a
 // rebuild after a correction leaves no stale row. A wallet too heavy to load
-// is deferred instead.
+// whole is built a segment of blocks at a time once BuildDeferredBalanceDays
+// has stored it, and deferred until then.
 func (s *Server) buildWalletDays(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime) (int, error) {
-	if heavy, err := s.deferHeavyWallet(chain, addr); err != nil || heavy {
+	n, err := s.walletRows(addr, ledgerHeavyRows)
+	if err != nil {
 		return 0, err
 	}
-	rows, err := s.walletDayRows(chain, ids, node, addr, days, ends)
-	if err != nil {
+	var rows []BalanceDay
+	if n > ledgerHeavyRows {
+		built, err := s.heavyWalletBuilt(chain, addr)
+		if err != nil {
+			return 0, err
+		}
+		if !built {
+			return 0, s.deferWallet(chain, addr, n)
+		}
+		got, anchor, failed, err := s.segmentedHoldings(chain, ids, node, []string{addr}, ends, ledgerSegmentBlocks, nil)
+		if err != nil {
+			return 0, err
+		}
+		if failed[addr] != nil {
+			// The wallet cannot be built exactly a segment at a time now,
+			// so it waits for the deferred build again.
+			return 0, s.deferWallet(chain, addr, n)
+		}
+		if rows, err = dayRows(s.db, chain, addr, days, ends, sameAnchor(len(days), anchor), got[addr]); err != nil {
+			return 0, err
+		}
+	} else if rows, err = s.walletDayRows(chain, ids, node, addr, days, ends); err != nil {
 		return 0, err
 	}
 	err = s.db.Transaction(func(tx *gorm.DB) error { return replaceWalletDays(tx, chain, addr, days, rows) })
 	return len(rows), err
+}
+
+// heavyWalletBuilt reports whether a heavy wallet has stored rows and is not
+// deferred: BuildDeferredBalanceDays built it, so later days extend its rows.
+func (s *Server) heavyWalletBuilt(chain, addr string) (bool, error) {
+	var deferred int64
+	if err := s.db.Model(&BalanceDeferred{}).Where("chain = ? AND address = ?", chain, addr).Count(&deferred).Error; err != nil || deferred > 0 {
+		return false, err
+	}
+	var rows int64
+	err := s.db.Raw("SELECT count(*) FROM (SELECT 1 FROM tax_balance_days WHERE chain = ? AND address = ? LIMIT 1) r", chain, addr).Scan(&rows).Error
+	return rows > 0, err
 }
 
 // walletDayRows walks addr back to the end of each day and keeps the days
@@ -227,15 +267,32 @@ func (s *Server) walletDayRows(chain string, ids []int64, node *ledgerNode, addr
 	if err != nil {
 		return nil, err
 	}
+	return dayRows(s.db, chain, addr, days, ends, sameAnchor(len(days), anchor), rebuilt)
+}
+
+// sameAnchor is n copies of anchor.
+func sameAnchor(n int, anchor int64) []int64 {
+	out := make([]int64, n)
+	for i := range out {
+		out[i] = anchor
+	}
+	return out
+}
+
+// dayRows is the rebuilt days as rows, each walked back from its anchor,
+// keeping those that differ from the day before; db reads the latest row
+// stored ahead of the span.
+func dayRows(db *gorm.DB, chain, addr string, days []time.Time, ends []heightTime, anchors []int64, rebuilt []walletDay) ([]BalanceDay, error) {
 	var prev BalanceDay
-	res := s.db.Where("chain = ? AND address = ? AND day < ?", chain, addr, days[0].Format(apiDateLayout)).Order("day DESC").Limit(1).Find(&prev)
+	res := db.Where("chain = ? AND address = ? AND day < ?", chain, addr, days[0].Format(apiDateLayout)).Order("day DESC").Limit(1).Find(&prev)
 	if res.Error != nil {
 		return nil, res.Error
 	}
 	all := make([]BalanceDay, len(rebuilt))
 	for i, r := range rebuilt {
-		all[i] = BalanceDay{Chain: chain, Address: addr, Day: days[i], Height: ends[i].Height, AnchorHeight: anchor, Status: r.Status, Reason: r.Reason, Holdings: "{}"}
+		all[i] = BalanceDay{Chain: chain, Address: addr, Day: days[i], Height: ends[i].Height, AnchorHeight: anchors[i], Status: r.Status, Reason: r.Reason, Holdings: "{}"}
 		if r.Status == "" {
+			var err error
 			if all[i].Holdings, err = encodeHoldings(r.Holdings); err != nil {
 				return nil, err
 			}
@@ -257,6 +314,145 @@ func replaceWalletDays(tx *gorm.DB, chain, addr string, days []time.Time, rows [
 		return nil
 	}
 	return tx.CreateInBatches(rows, 1000).Error
+}
+
+// BuildDeferredBalanceDays stores the deferred wallets' holdings over the
+// built span, walking them back together a segment of blocks at a time, and
+// clears their deferral, so /balance serves them from stored rows and later
+// appends extend them. only, when set, limits the build to those wallets.
+// The rows are written under the build lock; when an append ran meanwhile,
+// the days it added are walked too before anything is written.
+func (s *Server) BuildDeferredBalanceDays(chain string, node *ledgerNode, segment int64, only []string, logf func(string, ...any)) error {
+	build, err := s.balanceBuild(chain)
+	if err != nil {
+		return err
+	}
+	if build == nil {
+		return errors.New("no balance build has finished yet")
+	}
+	if build.BuildingFrom != nil {
+		return fmt.Errorf("a build of %s to %s is unfinished", build.BuildingFrom.Format(apiDateLayout), build.BuildingTo.Format(apiDateLayout))
+	}
+	ids, err := s.chainRowIDs(chain)
+	if err != nil {
+		return err
+	}
+	var deferred []BalanceDeferred
+	if err := s.db.Where("chain = ?", chain).Order("address").Find(&deferred).Error; err != nil {
+		return err
+	}
+	want := map[string]bool{}
+	for _, a := range only {
+		want[a] = true
+	}
+	var addrs []string
+	for _, d := range deferred {
+		if len(want) == 0 || want[d.Address] {
+			addrs = append(addrs, d.Address)
+		}
+	}
+	if len(addrs) == 0 {
+		logf("balance days: no deferred wallet to build")
+		return nil
+	}
+	from, to := *build.FromDay, *build.ToDay
+	var days []time.Time
+	var ends []heightTime
+	var anchors []int64
+	rebuilt := map[string][]walletDay{}
+	// failed holds the wallets the segmented walk could not build exactly;
+	// they stay deferred and nothing is written for them.
+	failed := map[string]error{}
+	walk := func(a, b time.Time) error {
+		var dd []time.Time
+		var de []heightTime
+		for d := a; !d.After(b); d = d.AddDate(0, 0, 1) {
+			ht, err := s.dayEndBlock(ids, d)
+			if err != nil {
+				return fmt.Errorf("end of %s: %w", d.Format(apiDateLayout), err)
+			}
+			dd, de = append(dd, d), append(de, ht)
+		}
+		logf("balance days: walking %d deferred wallets over %s to %s", len(addrs), a.Format(apiDateLayout), b.Format(apiDateLayout))
+		got, anchor, walletErrs, err := s.segmentedHoldings(chain, ids, node, addrs, de, segment, logf)
+		if err != nil {
+			return err
+		}
+		for _, addr := range addrs {
+			if e := walletErrs[addr]; e != nil && failed[addr] == nil {
+				failed[addr] = e
+				logf("balance days: a deferred wallet stays deferred: %v", e)
+			}
+			rebuilt[addr] = append(rebuilt[addr], got[addr]...)
+		}
+		for range dd {
+			anchors = append(anchors, anchor)
+		}
+		days, ends = append(days, dd...), append(ends, de...)
+		return nil
+	}
+	if err := walk(from, to); err != nil {
+		return err
+	}
+	for attempt := 0; ; attempt++ {
+		if attempt == 120 {
+			return errors.New("the build stayed busy with appends; nothing was written")
+		}
+		var busy bool
+		var newTo time.Time
+		stored, written := 0, 0
+		err := s.lockBalanceBuild(chain, func(tx *gorm.DB, b *BalanceBuild) error {
+			switch {
+			case b.BuildingFrom != nil:
+				return fmt.Errorf("a build of %s to %s started meanwhile; nothing was written", b.BuildingFrom.Format(apiDateLayout), b.BuildingTo.Format(apiDateLayout))
+			case b.FromDay == nil || !b.FromDay.Equal(from):
+				return errors.New("the built span's first day changed meanwhile; nothing was written")
+			case b.AppendingTo != nil:
+				busy = true
+				return nil
+			case b.ToDay.After(to):
+				newTo = *b.ToDay
+				return nil
+			}
+			stored, written = 0, 0
+			for _, addr := range addrs {
+				if failed[addr] != nil {
+					continue
+				}
+				rows, err := dayRows(tx, chain, addr, days, ends, anchors, rebuilt[addr])
+				if err == nil {
+					err = replaceWalletDays(tx, chain, addr, days, rows)
+				}
+				if err != nil {
+					return fmt.Errorf("%s: %w", addr, err)
+				}
+				stored, written = stored+len(rows), written+1
+				if err := tx.Where("chain = ? AND address = ?", chain, addr).Delete(&BalanceDeferred{}).Error; err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		switch {
+		case busy:
+			logf("balance days: an append is running; waiting to write")
+			time.Sleep(30 * time.Second)
+		case !newTo.IsZero():
+			if err := walk(to.AddDate(0, 0, 1), newTo); err != nil {
+				return err
+			}
+			to = newTo
+		default:
+			logf("balance days: built %d of %d deferred wallets over %s to %s, %d rows stored", written, len(addrs), from.Format(apiDateLayout), to.Format(apiDateLayout), stored)
+			if len(failed) > 0 {
+				return fmt.Errorf("%d deferred wallets could not be built segment by segment and stay deferred", len(failed))
+			}
+			return nil
+		}
+	}
 }
 
 // changedDays keeps the days whose holdings, status or reason differ from

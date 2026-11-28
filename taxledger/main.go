@@ -20,6 +20,12 @@
 // script to -days-rebuild-out. Without -days-rebuild-write it writes only
 // those files and its session is read only.
 //
+// With -days-deferred it builds the wallets the stored build deferred as too
+// heavy to load whole (module accounts and the busiest wallets) over the
+// built span, reading -days-segment blocks at a time for all of them
+// together, and clears their deferral. -days-only limits it to a
+// comma-separated list of those wallets.
+//
 // With -commission-flows it traces every validator's withdrawn commission
 // from -commission-flows-from to today and stores where it went (OPS-818).
 //
@@ -29,7 +35,7 @@
 // events, so the outcome follows from where the transaction failed.
 //
 // Env: DB_HOST DB_PORT DB_NAME DB_USER DB_PASS, and NODE_REST_API for
-// -days-from, -days-append, -days-rebuild and -commission-flows (which also reads
+// -days-from, -days-append, -days-rebuild, -days-deferred and -commission-flows (which also reads
 // ORACLE_URL for denoms).
 package main
 
@@ -100,6 +106,9 @@ func main() {
 	daysRebuildSHA := flag.String("days-rebuild-sha256", "", "exact digest of -days-rebuild")
 	daysRebuildOut := flag.String("days-rebuild-out", "", "new directory for the rebuild's before.jsonl, after.jsonl and rollback.sql")
 	daysRebuildWrite := flag.Bool("days-rebuild-write", false, "replace the rows; without it the rebuild only writes its files")
+	daysDeferred := flag.Bool("days-deferred", false, "build the deferred heavy wallets over the stored balance build's span")
+	daysSegment := flag.Int64("days-segment", 2000, "blocks read at a time by -days-deferred")
+	daysOnly := flag.String("days-only", "", "comma-separated deferred wallets -days-deferred builds, default all")
 	flows := flag.Bool("commission-flows", false, "trace where each validator's commission went")
 	flowsFrom := flag.String("commission-flows-from", "2023-01-01", "first day of the commission trace")
 	flowsOnly := flag.String("commission-validators", "", "comma-separated valoper addresses to trace, default every validator")
@@ -220,6 +229,10 @@ func main() {
 	}
 	if *daysRebuild != "" {
 		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysWorkers, *daysRebuildWrite)
+		return
+	}
+	if *daysDeferred {
+		deferredDays(db, *chain, *daysSegment, *daysOnly)
 		return
 	}
 	if *daysFrom != "" {
@@ -456,4 +469,24 @@ func heightList(v string) ([]int64, error) {
 		out = append(out, h)
 	}
 	return out, nil
+}
+
+func deferredDays(db *gorm.DB, chain string, segment int64, only string) {
+	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
+		log.Fatalf("migrate: %v", err)
+	}
+	node, err := taxapi.NewLedgerNode()
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	var wallets []string
+	for _, w := range strings.Split(only, ",") {
+		if w = strings.TrimSpace(w); w != "" {
+			wallets = append(wallets, w)
+		}
+	}
+	if err := srv.BuildDeferredBalanceDays(chain, node, segment, wallets, log.Printf); err != nil {
+		log.Fatalf("balance days: %v", err)
+	}
 }

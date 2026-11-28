@@ -130,6 +130,9 @@ type ledgerInput struct {
 	// OnAbsent, when set, hears of each delegation RateAt found no validator
 	// for at a target, and whether it was shown as zero.
 	OnAbsent func(v string, height int64, sp shareSpan, accepted bool)
+	// FetchSamples, when set, reads a validator's recorded rates the first
+	// time the walk needs them, in place of Samples.
+	FetchSamples func(validator string) ([]rateSample, error)
 }
 
 // ledgerHoldings is the rebuilt state at one block, in base units.
@@ -258,6 +261,35 @@ type rateBook struct {
 	// and absent those it answered the validator did not exist for.
 	unread map[rateRead]bool
 	absent map[rateRead]bool
+	// fetch reads a validator's samples on first use; loaded marks those
+	// read, and rates completes them with the anchor's as newRateBook does.
+	fetch  func(string) ([]rateSample, error)
+	loaded map[string]bool
+	rates  map[string]validatorRate
+}
+
+// samplesOf is v's samples, ascending, read on first use when the book
+// fetches them.
+func (b rateBook) samplesOf(v string) ([]rateSample, error) {
+	if b.fetch == nil || b.loaded[v] {
+		return b.samples[v], nil
+	}
+	got, err := b.fetch(v)
+	if err != nil {
+		return nil, err
+	}
+	var ss []rateSample
+	for _, smp := range got {
+		if smp.Height < b.anchor {
+			ss = append(ss, smp)
+		}
+	}
+	if r, ok := b.rates[v]; ok {
+		ss = append(ss, rateSample{b.anchor, r})
+	}
+	sort.SliceStable(ss, func(i, j int) bool { return ss[i].Height < ss[j].Height })
+	b.samples[v], b.loaded[v] = ss, true
+	return ss, nil
 }
 
 type rateRead struct {
@@ -269,6 +301,15 @@ func newRateBook(in ledgerInput) rateBook {
 	b := rateBook{unit: map[string]bool{}, samples: map[string][]rateSample{}, slashes: map[string][]ledgerSlash{}, anchor: in.Anchor.Height, read: in.RateAt, unread: map[rateRead]bool{}, absent: map[rateRead]bool{}}
 	for _, sl := range in.Slashes {
 		b.slashes[sl.Validator] = append(b.slashes[sl.Validator], sl)
+	}
+	if in.FetchSamples != nil {
+		b.fetch, b.loaded, b.rates = in.FetchSamples, map[string]bool{}, in.Anchor.Rates
+		for v, r := range in.Anchor.Rates {
+			if r.unit() && len(b.slashes[v]) == 0 {
+				b.unit[v] = true
+			}
+		}
+		return b
 	}
 	for v, ss := range in.Samples {
 		for _, smp := range ss {
@@ -296,7 +337,10 @@ func (b rateBook) at(v string, lastBefore, firstAfter, cut int64) (decimal.Decim
 	if b.unit[v] {
 		return one, one, nil
 	}
-	ss := b.samples[v]
+	ss, err := b.samplesOf(v)
+	if err != nil {
+		return one, one, err
+	}
 	i := sort.Search(len(ss), func(k int) bool { return ss[k].Height > lastBefore }) - 1
 	j := sort.Search(len(ss), func(k int) bool { return ss[k].Height >= firstAfter })
 	// A side no sample bounds is read, one side at a time, and the bounds
@@ -468,9 +512,83 @@ func (b rateBook) shown(v string, h int64, sp shareSpan) (*big.Int, *big.Int, er
 // returned with the error and the caller refuses only the rest. Any other
 // error returns no holdings.
 func walkBack(in ledgerInput, targets []int64) (map[int64]ledgerHoldings, error) {
-	events := append([]ledgerEvent(nil), in.Events...)
-	sort.SliceStable(events, func(i, j int) bool {
-		a, b := events[i], events[j]
+	w, err := newLedgerWalker(in)
+	if err != nil {
+		return nil, err
+	}
+	w.add(in.Events)
+	order := append([]int64(nil), targets...)
+	sort.Slice(order, func(i, j int) bool { return order[i] > order[j] })
+	out := make(map[int64]ledgerHoldings, len(order))
+	for _, h := range order {
+		if h > in.Anchor.Height {
+			return nil, fmt.Errorf("target height %d is after the anchor %d", h, in.Anchor.Height)
+		}
+		hold, err := w.answer(h)
+		if err != nil {
+			var unk ledgerUnknown
+			if errors.As(err, &unk) {
+				return out, err
+			}
+			return nil, err
+		}
+		out[h] = hold
+	}
+	return out, nil
+}
+
+// ledgerWalker undoes a wallet's events and fees from the anchor down. Its
+// events can be added a height range at a time, highest range first, so a
+// wallet with millions of events is walked without holding them all: each
+// range is undone and dropped before the next is read. Walking the ranges in
+// turn gives exactly what one walk over all of them gives.
+type ledgerWalker struct {
+	in      ledgerInput
+	book    rateBook
+	liquid  map[string]*big.Int
+	shares  map[string]*shareSpan
+	spent   map[uint64]*big.Int
+	pending []ledgerEvent
+	fees    []ledgerFee
+	// unb keeps the wallet's unbonding events already added, which
+	// unbondingAt reads for every target below them.
+	unb []ledgerEvent
+	// What stakeRecordsNamed reads of the events undone so far: whether a
+	// staking record named no validator, and the validators a record
+	// touched without naming its delegator.
+	unnamedValidator bool
+	unnamedDelegator map[string]bool
+	// failedAt is the height of the event whose undo failed, set with the
+	// error undo returns.
+	failedAt int64
+}
+
+// newLedgerWalker starts the walk at the anchor. in.Events is not read; the
+// events are given to add.
+func newLedgerWalker(in ledgerInput) (*ledgerWalker, error) {
+	w := &ledgerWalker{in: in, book: newRateBook(in), liquid: copyInts(in.Anchor.Bank), shares: map[string]*shareSpan{}, spent: map[uint64]*big.Int{}, unnamedDelegator: map[string]bool{}}
+	w.in.Events = nil
+	w.fees = append([]ledgerFee(nil), in.Fees...)
+	sort.SliceStable(w.fees, func(i, j int) bool { return w.fees[i].Height > w.fees[j].Height })
+	for v, d := range in.Anchor.Delegations {
+		sh, ok := in.Anchor.Shares[v]
+		if !ok {
+			if !w.book.unit[v] {
+				return nil, ledgerUnknown{fmt.Sprintf("the delegator shares on %s at the anchor are unknown", v)}
+			}
+			sh = decimal.NewFromBigInt(d, 0)
+		}
+		w.shares[v] = &shareSpan{sh, sh}
+	}
+	return w, nil
+}
+
+// add queues events, all below every event added before. A message's events
+// are at one height, so each batch holds whole messages.
+func (w *ledgerWalker) add(events []ledgerEvent) {
+	batch := append([]ledgerEvent(nil), events...)
+	sort.SliceStable(batch, func(i, j int) bool {
+		a, b := batch[i], batch[j]
 		if a.Height != b.Height {
 			return a.Height > b.Height
 		}
@@ -479,113 +597,140 @@ func walkBack(in ledgerInput, targets []int64) (map[int64]ledgerHoldings, error)
 		}
 		return a.ID > b.ID
 	})
-	fees := append([]ledgerFee(nil), in.Fees...)
-	sort.SliceStable(fees, func(i, j int) bool { return fees[i].Height > fees[j].Height })
-
-	order := append([]int64(nil), targets...)
-	sort.Slice(order, func(i, j int) bool { return order[i] > order[j] })
-
-	book := newRateBook(in)
-	liquid := copyInts(in.Anchor.Bank)
-	shares := map[string]*shareSpan{}
-	for v, d := range in.Anchor.Delegations {
-		sh, ok := in.Anchor.Shares[v]
-		if !ok {
-			if !book.unit[v] {
-				return nil, ledgerUnknown{fmt.Sprintf("the delegator shares on %s at the anchor are unknown", v)}
-			}
-			sh = decimal.NewFromBigInt(d, 0)
-		}
-		shares[v] = &shareSpan{sh, sh}
+	w.pending = append(w.pending, batch...)
+	for m, n := range bondSpentByMessage(ledgerInput{Address: w.in.Address, BondDenom: w.in.BondDenom, Events: batch}) {
+		w.spent[m] = n
 	}
-	spent := bondSpentByMessage(in)
-	ei, fi := 0, 0
-	out := make(map[int64]ledgerHoldings, len(order))
-	stop := func(err error) (map[int64]ledgerHoldings, error) {
-		var unk ledgerUnknown
-		if errors.As(err, &unk) {
-			return out, err
+	for _, ev := range batch {
+		switch ev.Type {
+		case "unbond", "cancel_unbonding_delegation", "complete_unbonding":
+			for _, rec := range ev.records() {
+				if rec["delegator"] == w.in.Address {
+					w.unb = append(w.unb, ev)
+					break
+				}
+			}
 		}
-		return nil, err
 	}
-	for _, h := range order {
-		if h > in.Anchor.Height {
-			return nil, fmt.Errorf("target height %d is after the anchor %d", h, in.Anchor.Height)
+}
+
+// undo reverses the queued events and the fees above h.
+func (w *ledgerWalker) undo(h int64) error {
+	ei := 0
+	for ei < len(w.pending) && w.pending[ei].Height > h {
+		ev := w.pending[ei]
+		if err := undoEvent(w.in, w.book, w.spent, ev, w.liquid, w.shares); err != nil {
+			w.pending, w.failedAt = w.pending[ei:], ev.Height
+			return err
 		}
-		for ei < len(events) && events[ei].Height > h {
-			if err := undoEvent(in, book, spent, events[ei], liquid, shares); err != nil {
-				return stop(err)
+		w.noteNamed(ev)
+		ei++
+	}
+	w.pending = w.pending[ei:]
+	fi := 0
+	for fi < len(w.fees) && w.fees[fi].Height > h {
+		for _, c := range w.fees[fi].Coins {
+			addInt(w.liquid, c.Denom, c.Amount.BigInt())
+		}
+		fi++
+	}
+	w.fees = w.fees[fi:]
+	return nil
+}
+
+// noteNamed records what stakeRecordsNamed reads of an undone event.
+func (w *ledgerWalker) noteNamed(ev ledgerEvent) {
+	switch ev.Type {
+	case "delegate", "unbond", "redelegate", "cancel_unbonding_delegation", "tokenize_shares", "redeem_shares":
+	default:
+		return
+	}
+	for _, rec := range ev.records() {
+		vals := []string{rec["validator"], rec["source_validator"], rec["destination_validator"]}
+		named := false
+		for _, x := range vals {
+			named = named || x != ""
+		}
+		if !named {
+			w.unnamedValidator = true
+		}
+		if rec["delegator"] == "" {
+			for _, x := range vals {
+				if x != "" {
+					w.unnamedDelegator[x] = true
+				}
 			}
-			ei++
 		}
-		for fi < len(fees) && fees[fi].Height > h {
-			for _, c := range fees[fi].Coins {
-				addInt(liquid, c.Denom, c.Amount.BigInt())
-			}
-			fi++
+	}
+}
+
+// answer is the wallet at the end of block h, below every target answered
+// before. Every event above h must have been added.
+func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
+	if err := w.undo(h); err != nil {
+		return ledgerHoldings{}, err
+	}
+	in, book := w.in, w.book
+	unb, unbErr := unbondingAt(ledgerInput{Address: in.Address, BondDenom: in.BondDenom, Anchor: in.Anchor, Events: w.unb, Slashes: in.Slashes}, h)
+	hold := ledgerHoldings{
+		Height:          h,
+		Liquid:          pruneZero(copyInts(w.liquid)),
+		Delegations:     map[string]*big.Int{},
+		Unbonding:       pruneZero(unb),
+		DelegationError: map[string]*big.Int{},
+		UnbondingError:  unbErr,
+	}
+	tiny := shareEpsilon.Mul(decimal.NewFromInt(1000))
+	for v, sp := range w.shares {
+		if sp.hi.LessThanOrEqual(tiny.Neg()) {
+			// Fewer than no shares: the index lacks an event that added
+			// them (an undelegation it never saw, say). Later days were
+			// rebuilt from the same gap and may show 0 for a delegation
+			// that existed, so the whole wallet refuses.
+			log.Printf("balance ledger: negative share span at height %d on validator %s [%s, %s]", h, hashLabel(v), sp.lo, sp.hi)
+			return ledgerHoldings{}, ledgerInconsistent{fmt.Sprintf("rebuilt shares at height %d are below zero (%s to %s), so the index is missing an event", h, sp.lo, sp.hi)}
 		}
-		unb, unbErr := unbondingAt(in, h)
-		hold := ledgerHoldings{
-			Height:          h,
-			Liquid:          pruneZero(copyInts(liquid)),
-			Delegations:     map[string]*big.Int{},
-			Unbonding:       pruneZero(unb),
-			DelegationError: map[string]*big.Int{},
-			UnbondingError:  unbErr,
+		if sp.lo.Sign() <= 0 && sp.hi.LessThan(tiny) {
+			// Emptied: no tokens at any rate, so no rate is needed.
+			continue
 		}
-		tiny := shareEpsilon.Mul(decimal.NewFromInt(1000))
-		for v, sp := range shares {
-			if sp.hi.LessThanOrEqual(tiny.Neg()) {
-				// Fewer than no shares: the index lacks an event that added
-				// them (an undelegation it never saw, say). Later days were
-				// rebuilt from the same gap and may show 0 for a delegation
-				// that existed, so the whole wallet refuses.
-				log.Printf("balance ledger: negative share span at height %d on validator %s [%s, %s]", h, hashLabel(v), sp.lo, sp.hi)
-				return nil, ledgerInconsistent{fmt.Sprintf("rebuilt shares at height %d are below zero (%s to %s), so the index is missing an event", h, sp.lo, sp.hi)}
-			}
-			if sp.lo.Sign() <= 0 && sp.hi.LessThan(tiny) {
-				// Emptied: no tokens at any rate, so no rate is needed.
+		amt, bound, err := book.shown(v, h, *sp)
+		if err != nil && book.absent[rateRead{v, h}] {
+			// The archive answered that v did not exist at h, so no one
+			// held a delegation on it. That is the wallet's figure only
+			// if its own rebuild allows zero and none of its staking
+			// records on v leaves a delegator or validator unnamed.
+			switch {
+			case sp.lo.GreaterThan(tiny) || sp.hi.LessThan(tiny.Neg()):
+				if in.OnAbsent != nil {
+					in.OnAbsent(v, h, *sp, false)
+				}
+				return ledgerHoldings{}, ledgerInconsistent{fmt.Sprintf("the rebuilt delegation on %s at height %d is not zero, but the validator did not exist then", v, h)}
+			case !w.unnamedValidator && !w.unnamedDelegator[v]:
+				if in.OnAbsent != nil {
+					in.OnAbsent(v, h, *sp, true)
+				}
 				continue
 			}
-			amt, bound, err := book.shown(v, h, *sp)
-			if err != nil && book.absent[rateRead{v, h}] {
-				// The archive answered that v did not exist at h, so no one
-				// held a delegation on it. That is the wallet's figure only
-				// if its own rebuild allows zero and none of its staking
-				// records on v leaves a delegator or validator unnamed.
-				switch {
-				case sp.lo.GreaterThan(tiny) || sp.hi.LessThan(tiny.Neg()):
-					if in.OnAbsent != nil {
-						in.OnAbsent(v, h, *sp, false)
-					}
-					return stop(ledgerInconsistent{fmt.Sprintf("the rebuilt delegation on %s at height %d is not zero, but the validator did not exist then", v, h)})
-				case stakeRecordsNamed(events[:ei], v):
-					if in.OnAbsent != nil {
-						in.OnAbsent(v, h, *sp, true)
-					}
-					continue
-				}
-			}
-			if err != nil {
-				return stop(err)
-			}
-			if amt.Sign() != 0 || bound.Sign() != 0 {
-				hold.Delegations[v] = amt
-			}
-			if bound.Sign() != 0 {
-				hold.DelegationError[v] = bound
-			}
 		}
-		for _, m := range []map[string]*big.Int{hold.Liquid, hold.Delegations, hold.Unbonding} {
-			for k, v := range m {
-				if v.Sign() < 0 {
-					return nil, ledgerInconsistent{fmt.Sprintf("rebuilt %s for %s at height %d is negative (%s)", k, in.Address, h, v)}
-				}
-			}
+		if err != nil {
+			return ledgerHoldings{}, err
 		}
-		out[h] = hold
+		if amt.Sign() != 0 || bound.Sign() != 0 {
+			hold.Delegations[v] = amt
+		}
+		if bound.Sign() != 0 {
+			hold.DelegationError[v] = bound
+		}
 	}
-	return out, nil
+	for _, m := range []map[string]*big.Int{hold.Liquid, hold.Delegations, hold.Unbonding} {
+		for k, v := range m {
+			if v.Sign() < 0 {
+				return ledgerHoldings{}, ledgerInconsistent{fmt.Sprintf("rebuilt %s for %s at height %d is negative (%s)", k, in.Address, h, v)}
+			}
+		}
+	}
+	return hold, nil
 }
 
 // stakeRecordsNamed says whether every staking record in events that may

@@ -1511,9 +1511,38 @@ func (s *Server) recordValidators(node *ledgerNode, height int64) error {
 	return s.db.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, 500).Error
 }
 
-// ledgerSlashes loads validator slashes in (lo, hi]. Slash events are found by
-// their reason attribute, which the attribute value index covers.
+// ledgerSlashes loads validator slashes in (lo, hi], refusing the window
+// when a slash there cannot be matched to an operator and might be one of the
+// validators touched.
 func (s *Server) ledgerSlashes(ids []int64, lo, hi int64, node *ledgerNode, anchor int64, touched map[string]bool) ([]ledgerSlash, error) {
+	ws, err := s.windowSlashes(ids, lo, hi, node, anchor)
+	if err != nil {
+		return nil, err
+	}
+	if reason := ws.refusal(lo, touched); reason != "" {
+		return nil, balanceIncomplete{reason}
+	}
+	return ws.above(lo), nil
+}
+
+// unmappedSlash is a slash whose consensus address no known operator has.
+type unmappedSlash struct {
+	Height  int64
+	Address string
+}
+
+// slashWindow is every slash in a window, in event order: those matched to
+// an operator and those that could not be, with the operators that are
+// matched.
+type slashWindow struct {
+	slashes  []ledgerSlash
+	unmapped []unmappedSlash
+	mapped   map[string]bool
+}
+
+// windowSlashes loads validator slashes in (lo, hi]. Slash events are found
+// by their reason attribute, which the attribute value index covers.
+func (s *Server) windowSlashes(ids []int64, lo, hi int64, node *ledgerNode, anchor int64) (slashWindow, error) {
 	reasons := []string{"missing_signature", "double_sign"}
 	var rows []ledgerAttrRow
 	if err := s.db.Raw(`
@@ -1529,50 +1558,72 @@ WHERE be.id IN (
 AND t.type = 'slash' AND b.chain_id IN @ids AND b.height > @lo AND b.height <= @hi
 ORDER BY b.height, be.id, a.index`,
 		map[string]any{"reasons": reasons, qpIDs: ids, "lo": lo, "hi": hi}).Scan(&rows).Error; err != nil {
-		return nil, fmt.Errorf("slashes: %w", err)
+		return slashWindow{}, fmt.Errorf("slashes: %w", err)
 	}
 	if len(rows) == 0 {
-		return nil, nil
+		return slashWindow{}, nil
 	}
 	cons, err := s.consensusOperators(node, anchor)
 	if err != nil {
-		return nil, err
+		return slashWindow{}, err
 	}
-	mapped := map[string]bool{}
+	out := slashWindow{mapped: map[string]bool{}}
 	for _, op := range cons {
-		mapped[op] = true
+		out.mapped[op] = true
 	}
 	downtime, doubleSign, err := node.slashFractions(anchor)
 	if err != nil {
-		return nil, fmt.Errorf("slashing params: %w", err)
+		return slashWindow{}, fmt.Errorf("slashing params: %w", err)
 	}
-	var out []ledgerSlash
 	for _, ev := range groupLedgerRows(rows) {
 		for _, rec := range ev.records() {
 			op, ok := cons[rec["address"]]
 			if !ok {
-				// Consensus addresses map one to one onto operators, so an
-				// unknown one cannot be a validator this wallet touched when
-				// every validator it touched is mapped. A nil touched stands
-				// for every validator.
-				if touched == nil {
-					return nil, balanceIncomplete{fmt.Sprintf("slashed validator %s at height %d cannot be matched to an operator", rec["address"], ev.Height)}
-				}
-				for v := range touched {
-					if !mapped[v] {
-						return nil, balanceIncomplete{fmt.Sprintf("slashed validator %s at height %d cannot be matched to an operator", rec["address"], ev.Height)}
-					}
-				}
+				out.unmapped = append(out.unmapped, unmappedSlash{Height: ev.Height, Address: rec["address"]})
 				continue
 			}
 			sl := ledgerSlash{Height: ev.Height, Validator: op, Fraction: downtime}
 			if rec["reason"] == "double_sign" {
 				sl.Fraction, sl.DoubleSign = doubleSign, true
 			}
-			out = append(out, sl)
+			out.slashes = append(out.slashes, sl)
 		}
 	}
 	return out, nil
+}
+
+// above is the matched slashes above lo.
+func (w slashWindow) above(lo int64) []ledgerSlash {
+	var out []ledgerSlash
+	for _, sl := range w.slashes {
+		if sl.Height > lo {
+			out = append(out, sl)
+		}
+	}
+	return out
+}
+
+// refusal is why a walk down to lo cannot use the window's slashes, or "".
+// Consensus addresses map one to one onto operators, so an unknown one cannot
+// be a validator the wallet touched when every validator it touched is
+// mapped. A nil touched stands for every validator.
+func (w slashWindow) refusal(lo int64, touched map[string]bool) string {
+	for _, u := range w.unmapped {
+		if u.Height <= lo {
+			continue
+		}
+		reason := fmt.Sprintf("slashed validator %s at height %d cannot be matched to an operator", u.Address, u.Height)
+		if touched == nil {
+			return reason
+		}
+		for v := range touched {
+			if !w.mapped[v] {
+				return reason
+			}
+		}
+		return ""
+	}
+	return ""
 }
 
 // --- the rebuilt balance ----------------------------------------------------
@@ -1741,74 +1792,22 @@ type walletDay struct {
 // with one anchor and one event read for all of them. It returns one entry
 // per target, in order, and the anchor height.
 func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, addr string, targets []heightTime) ([]walletDay, int64, error) {
-	out := make([]walletDay, len(targets))
 	operator, _ := AccountOperator(addr)
 	scan, err := s.ledgerScan(chain)
 	if err != nil {
 		return nil, 0, err
 	}
-	grantsFrom := scan.FeeGrantsFrom
 	tip, err := s.ledgerTip(ids, node, scan.FeeGrantsTo)
 	if err != nil {
 		return nil, 0, err
 	}
-	lowest := tip.Height
-	for _, t := range targets {
-		lowest = min(lowest, t.Height)
-	}
-	// Coverage up to the tip is monotone, so when the lowest target's window
-	// is complete every target's is.
-	allIndexed := false
-	if lowest < tip.Height {
-		missing, err := s.windowIndexed(ids, lowest, tip.Height)
-		if err != nil {
-			return nil, 0, err
-		}
-		allIndexed = missing == 0
-	}
-	holes, err := s.holeHeights(chain, addr, lowest, tip.Height)
+	out, usable, lowest, err := s.ledgerTargets(chain, ids, addr, targets, scan, tip)
 	if err != nil {
 		return nil, 0, err
 	}
 	mainnet := chainParam(chain) == apiMainnet
 	transfers := mainnet && s.earlyHub.transfers
 	attribute := mainnet && s.earlyHub.unnamedStaking
-	lowest = tip.Height
-	var usable []int
-	for i, t := range targets {
-		if t.Height > tip.Height {
-			out[i].Status, out[i].Reason = balanceNotReached, "the index has not reached the end of this day yet"
-			continue
-		}
-		if grantsFrom == 0 || t.Height+1 < grantsFrom {
-			out[i].Status = balanceIncompleteS
-			out[i].Reason = fmt.Sprintf("fee grant use before height %d has not been scanned yet, so fees paid through grants after this date cannot be attributed", grantsFrom)
-			continue
-		}
-		if !allIndexed {
-			missing, err := s.windowIndexed(ids, t.Height, tip.Height)
-			if err != nil {
-				return nil, 0, err
-			}
-			if missing > 0 {
-				out[i].Status = balanceIncompleteS
-				out[i].Reason = fmt.Sprintf("%d blocks between this date (height %d) and the index tip (height %d) are not indexed yet, so the balance cannot be rebuilt exactly", missing, t.Height, tip.Height)
-				continue
-			}
-		}
-		// holes is ascending, so the first above the target is the lowest.
-		if k := sort.Search(len(holes), func(k int) bool { return holes[k] > t.Height }); k < len(holes) {
-			out[i].Status = balanceIncompleteS
-			out[i].Reason = fmt.Sprintf("%d blocks between this date and the index tip, the first at height %d, are missing transactions in the index, so the balance cannot be rebuilt exactly", len(holes)-k, holes[k])
-			continue
-		}
-		if reason := preCoinEventsReason(chain, t.Height); reason != "" && !transfers {
-			out[i].Status, out[i].Reason = balanceIncompleteS, reason
-			continue
-		}
-		usable = append(usable, i)
-		lowest = min(lowest, t.Height)
-	}
 	if len(usable) == 0 {
 		return out, tip.Height, nil
 	}
@@ -1982,6 +1981,71 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 		out[i].Holdings = held[targets[i].Height]
 	}
 	return out, tip.Height, nil
+}
+
+// ledgerTargets gives each target the status the index alone decides (not
+// reached, fee grants unscanned, blocks or transactions missing, before coin
+// events) and lists the rest, which a walk from tip can answer, with the
+// lowest of them.
+func (s *Server) ledgerTargets(chain string, ids []int64, addr string, targets []heightTime, scan LedgerScan, tip heightTime) ([]walletDay, []int, int64, error) {
+	out := make([]walletDay, len(targets))
+	grantsFrom := scan.FeeGrantsFrom
+	lowest := tip.Height
+	for _, t := range targets {
+		lowest = min(lowest, t.Height)
+	}
+	// Coverage up to the tip is monotone, so when the lowest target's window
+	// is complete every target's is.
+	allIndexed := false
+	if lowest < tip.Height {
+		missing, err := s.windowIndexed(ids, lowest, tip.Height)
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		allIndexed = missing == 0
+	}
+	holes, err := s.holeHeights(chain, addr, lowest, tip.Height)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	transfers := chainParam(chain) == apiMainnet && s.earlyHub.transfers
+	lowest = tip.Height
+	var usable []int
+	for i, t := range targets {
+		if t.Height > tip.Height {
+			out[i].Status, out[i].Reason = balanceNotReached, "the index has not reached the end of this day yet"
+			continue
+		}
+		if grantsFrom == 0 || t.Height+1 < grantsFrom {
+			out[i].Status = balanceIncompleteS
+			out[i].Reason = fmt.Sprintf("fee grant use before height %d has not been scanned yet, so fees paid through grants after this date cannot be attributed", grantsFrom)
+			continue
+		}
+		if !allIndexed {
+			missing, err := s.windowIndexed(ids, t.Height, tip.Height)
+			if err != nil {
+				return nil, nil, 0, err
+			}
+			if missing > 0 {
+				out[i].Status = balanceIncompleteS
+				out[i].Reason = fmt.Sprintf("%d blocks between this date (height %d) and the index tip (height %d) are not indexed yet, so the balance cannot be rebuilt exactly", missing, t.Height, tip.Height)
+				continue
+			}
+		}
+		// holes is ascending, so the first above the target is the lowest.
+		if k := sort.Search(len(holes), func(k int) bool { return holes[k] > t.Height }); k < len(holes) {
+			out[i].Status = balanceIncompleteS
+			out[i].Reason = fmt.Sprintf("%d blocks between this date and the index tip, the first at height %d, are missing transactions in the index, so the balance cannot be rebuilt exactly", len(holes)-k, holes[k])
+			continue
+		}
+		if reason := preCoinEventsReason(chain, t.Height); reason != "" && !transfers {
+			out[i].Status, out[i].Reason = balanceIncompleteS, reason
+			continue
+		}
+		usable = append(usable, i)
+		lowest = min(lowest, t.Height)
+	}
+	return out, usable, lowest, nil
 }
 
 // touchedValidators is every operator the wallet held stake with at the
