@@ -1,13 +1,16 @@
 package taxapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/shopspring/decimal"
 )
 
@@ -455,8 +458,24 @@ func writeTaxError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errReviewWindowsBusy):
 		code = http.StatusServiceUnavailable
 		w.Header().Set("Retry-After", "60")
+	case isReadDeadline(err):
+		code = http.StatusGatewayTimeout
 	}
 	http.Error(w, err.Error(), code)
+}
+
+// isReadDeadline reports a read that ran out of time: its context deadline
+// passed, or Postgres cancelled it at statement_timeout. That is the request
+// being too large for its time limit, not a server fault, so it answers 504
+// (upstream_timeout). The detail keeps the driver's wording, which the
+// website matches to explain the timeout. A cancel for any other reason (the
+// client went away) stays a 500.
+func isReadDeadline(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == pgQueryCanceled && strings.Contains(pgErr.Message, "statement timeout")
 }
 
 // assetReviewRows reads the rows /asset-review answers with, the report's
