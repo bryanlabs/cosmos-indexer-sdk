@@ -41,6 +41,8 @@ type fakeCoverageSource struct {
 	// failAt makes the failAt-th TxRuns call fail (1-based); 0 never fails.
 	failAt  int
 	txTotal int
+	// delay is how long each TxRuns read takes.
+	delay time.Duration
 }
 
 func (f *fakeCoverageSource) Tip(context.Context) (int64, time.Time, bool, error) {
@@ -77,6 +79,7 @@ func (f *fakeCoverageSource) TxRuns(_ context.Context, lo, hi int64) ([]heightRu
 		f.txCalls = map[int64]int{}
 	}
 	f.txTotal++
+	time.Sleep(f.delay)
 	if f.failAt > 0 && f.txTotal == f.failAt {
 		return nil, context.DeadlineExceeded
 	}
@@ -624,4 +627,20 @@ func TestIndexCoverageSourcePostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, ok)
 	require.Equal(t, int64(29114836), found, "matches the hard-coded 2026 start")
+}
+
+// TestIndexCoveragePausesAsLongAsEachRead checks that a pass waits after each
+// bucket read at least as long as the read took, so the scan keeps one
+// database backend busy at most half the time.
+func TestIndexCoveragePausesAsLongAsEachRead(t *testing.T) {
+	src := gappedSource()
+	src.delay = 40 * time.Millisecond
+	sc := fixtureScanner(src, false)
+	sc.pause = time.Millisecond
+	began := time.Now()
+	require.NoError(t, sc.Refresh(context.Background()))
+	elapsed := time.Since(began)
+	require.GreaterOrEqual(t, src.txTotal, 3)
+	reading := time.Duration(src.txTotal) * src.delay
+	require.GreaterOrEqual(t, elapsed, 2*reading-src.delay, "reads %d, elapsed %s", src.txTotal, elapsed)
 }

@@ -207,3 +207,88 @@ func TestReportRowCapBoundsMatchExactCount(t *testing.T) {
 		require.Positive(t, paths[p], p)
 	}
 }
+
+// sqlRecorder keeps the SQL text of every statement a gorm session runs.
+type sqlRecorder struct {
+	logger.Interface
+	statements []string
+}
+
+func (r *sqlRecorder) LogMode(logger.LogLevel) logger.Interface { return r }
+
+func (r *sqlRecorder) Trace(_ context.Context, _ time.Time, fc func() (string, int64), _ error) {
+	sql, _ := fc()
+	r.statements = append(r.statements, sql)
+}
+
+func (r *sqlRecorder) ranExactCount() bool {
+	for _, s := range r.statements {
+		if strings.Contains(s, "OFFSET 0") {
+			return true
+		}
+	}
+	return false
+}
+
+// TestReportRowCapBoundsSkipTheExactCount checks that a request the
+// index-only bounds decide never runs the full exact count, and that one they
+// cannot decide still does and still answers reportTooLarge.
+func TestReportRowCapBoundsSkipTheExactCount(t *testing.T) {
+	dsn := os.Getenv("COSMOS_TAX_TEST_DSN")
+	if dsn == "" {
+		t.Skip("set COSMOS_TAX_TEST_DSN for the native Postgres report row cap check")
+	}
+	rec := &sqlRecorder{Interface: logger.Default.LogMode(logger.Silent)}
+	database, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: rec})
+	require.NoError(t, err)
+	connection, err := database.DB()
+	require.NoError(t, err)
+	connection.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = connection.Close() })
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	database = database.WithContext(ctx)
+	for _, sql := range []string{
+		tempSearchPath,
+		"CREATE TEMP TABLE taxable_events (id bigserial PRIMARY KEY, from_addr text, to_addr text, denom text, category text, timestamp timestamptz)",
+		"CREATE INDEX ON taxable_events (to_addr)",
+		"CREATE INDEX ON taxable_events (from_addr, denom, timestamp) INCLUDE (category, to_addr)",
+		"CREATE INDEX ON taxable_events (timestamp)",
+		// Wallet a: 3 sent (one to itself) and 2 more received, 2021 and 2024.
+		`INSERT INTO taxable_events (from_addr, to_addr, timestamp) VALUES
+		 ('a', 'x', '2024-03-01'), ('a', 'a', '2024-03-01'), ('a', 'y', '2021-03-01'),
+		 ('x', 'a', '2024-03-01'), ('y', 'a', '2021-03-01')`,
+	} {
+		require.NoError(t, database.Exec(sql).Error, sql)
+	}
+	s := &Server{db: database}
+	all := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	since2024 := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	check := func(cap int64, start time.Time) (bool, error) {
+		rec.statements = nil
+		s.SetReportRowCap(cap)
+		err := s.checkReportRowCap([]string{"a"}, start, all)
+		return rec.ranExactCount(), err
+	}
+
+	// Over the whole history the bounds are exact (5 rows): both verdicts
+	// come from the index-only counts.
+	exact, err := check(5, time.Time{})
+	require.NoError(t, err)
+	require.False(t, exact, "an allowed whole-history request ran the exact count")
+	exact, err = check(4, time.Time{})
+	require.ErrorAs(t, err, new(reportTooLarge))
+	require.False(t, exact, "a refused whole-history request ran the exact count")
+
+	// From 2024: 2 sent (one to itself) and 3 received over all time, so the
+	// bounds are 2 to 4 and the exact count (3 rows) decides caps 2 and 3.
+	exact, err = check(2, since2024)
+	require.ErrorAs(t, err, new(reportTooLarge))
+	require.True(t, exact, "an undecided request skipped the exact count")
+	tooLarge, err := s.overReportRowCap([]string{"a"}, since2024, all)
+	require.NoError(t, err)
+	require.True(t, tooLarge, "the exact count's refusal reaches overReportRowCap")
+	exact, err = check(3, since2024)
+	require.NoError(t, err)
+	require.True(t, exact)
+}
