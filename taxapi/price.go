@@ -4,8 +4,10 @@
 package taxapi
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -15,6 +17,11 @@ import (
 type DenomMeta struct {
 	Symbol   string
 	Decimals int
+	// Verified marks a chain-registry asset; CoingeckoID is its price
+	// mapping. Base is the denom on its origin chain (see lookalike.go).
+	Verified    bool
+	CoingeckoID string
+	Base        string
 }
 
 // Oracle is a thin client for the wasm-indexer price/denom API, with a fallback
@@ -30,6 +37,7 @@ type Oracle struct {
 	bank        map[string]DenomMeta            // denom -> meta from the chain's bank module (cached, no TTL)
 	prices      map[string]priceCacheEntry      // "chain|denom|date" -> price (cached; see PriceAt)
 	denomTraces map[string]denomTraceCacheEntry // ibc hash -> trace (cached; see DenomTrace)
+	official    map[string]officialIndexEntry   // chain -> listed symbols of the cached denoms map
 
 	validatorMu     sync.Mutex
 	validators      map[string]string
@@ -119,10 +127,20 @@ func NewOracle(base, nodeREST string) *Oracle {
 		bank:        map[string]DenomMeta{},
 		prices:      map[string]priceCacheEntry{},
 		denomTraces: map[string]denomTraceCacheEntry{},
+		official:    map[string]officialIndexEntry{},
 	}
 }
 
-// Denoms returns the chain's denom->meta map, cached for 1h.
+// denomsRetryAfterFailure is how soon a failed /denoms refresh is retried while
+// the last good snapshot is served.
+// errEmptyDenoms is an oracle answer with no denoms, treated as a failed
+// refresh so it never replaces a good snapshot.
+var errEmptyDenoms = errors.New("oracle /denoms returned no denoms")
+
+const denomsRetryAfterFailure = 5 * time.Minute
+
+// Denoms returns the chain's denom->meta map, cached for 1h. A failed refresh
+// keeps serving the last good map.
 func (o *Oracle) Denoms(chain string) map[string]DenomMeta {
 	o.mu.Lock()
 	if m, ok := o.denoms[chain]; ok && time.Since(o.at[chain]) < time.Hour {
@@ -134,34 +152,82 @@ func (o *Oracle) Denoms(chain string) map[string]DenomMeta {
 	m := map[string]DenomMeta{}
 	var body struct {
 		Denoms map[string]struct {
-			Symbol   string `json:"symbol"`
-			Decimals int    `json:"decimals"`
+			Symbol      string `json:"symbol"`
+			Decimals    int    `json:"decimals"`
+			Verified    bool   `json:"verified"`
+			CoingeckoID string `json:"coingecko_id"`
+			Base        string `json:"base"`
+			Origin      string `json:"origin"`
 		} `json:"denoms"`
 	}
-	if err := o.get(o.base, "/denoms", url.Values{apiChain: {chain}}, &body); err == nil {
+	err := o.get(o.base, "/denoms", url.Values{apiChain: {chain}}, &body)
+	if err == nil && len(body.Denoms) == 0 {
+		err = errEmptyDenoms
+	}
+	if err != nil {
+		// Keep the last good snapshot through an oracle outage, retrying in
+		// five minutes: an empty map would also empty the listed-symbol
+		// index and let a lookalike export under the ticker it copies.
+		o.mu.Lock()
+		if prev, ok := o.denoms[chain]; ok && len(prev) > 0 {
+			o.at[chain] = nowUTC().Add(-time.Hour + denomsRetryAfterFailure)
+			o.mu.Unlock()
+			return prev
+		}
+		o.mu.Unlock()
+	} else {
 		for d, v := range body.Denoms {
-			m[d] = DenomMeta{Symbol: v.Symbol, Decimals: v.Decimals}
+			base := v.Base
+			if base == "" && !v.Verified {
+				// An oracle without the base field still names a trace
+				// voucher's base first in its origin text.
+				base, _, _ = strings.Cut(v.Origin, " · ")
+			}
+			m[d] = DenomMeta{Symbol: v.Symbol, Decimals: v.Decimals, Verified: v.Verified, CoingeckoID: v.CoingeckoID, Base: strings.TrimSpace(base)}
 		}
 	}
+	index := newOfficialIndex(m)
 
 	o.mu.Lock()
 	o.denoms[chain] = m
+	o.official[chain] = officialIndexEntry{meta: mapIdentity(m), index: index}
 	o.at[chain] = nowUTC()
+	if err != nil {
+		// No good snapshot yet: retry in five minutes, not an hour, so a
+		// cold-start outage does not leave every denom unlabelled.
+		o.at[chain] = o.at[chain].Add(-time.Hour + denomsRetryAfterFailure)
+	}
 	o.mu.Unlock()
 	return m
 }
 
 const cosmosHubNobleUSDCDenom = "ibc/27BCBC098A3AE31C80E18A3EA7A516F2530B7362F83D7992A4D7888DBB586D33"
 
+// cosmosHubNobleDirectUSDCDenom is Noble's native USDC sent straight to the
+// Hub: its trace is transfer/channel-536/uusdc, and Hub channel-536 is Noble's
+// channel-4 on noble-1, where uusdc is Circle's USD Coin.
+const cosmosHubNobleDirectUSDCDenom = "ibc/F663521BF1836B00F5F177680F74BFB9A8B5654A694D0D2BC249E03CF2509013"
+
 // fixedUSDStablecoinPrice is deliberately an exact chain+denom allowlist, not a
-// symbol check. Anyone can create a token called USDC, while this voucher's IBC
-// trace is pinned to transfer/channel-1266/transfer/channel-2/uusdc. The oracle
-// currently knows its symbol and decimals but has no CoinGecko mapping for it.
+// symbol check. Anyone can create a token called USDC, and other bridges carry
+// their own USDC: ibc/FA33D22E... (transfer/channel-569/transfer/channel-2/uusdc)
+// is Axelar's USDC routed through Neutron, a different asset that stays off the
+// list and unpriced without an oracle price. Each listed voucher's IBC trace is
+// pinned to Noble's uusdc: ibc/27BCBC09... through Elys
+// (transfer/channel-1266/transfer/channel-2/uusdc, Elys channel-2 to Noble
+// channel-117) and ibc/F663521B... directly (transfer/channel-536/uusdc). The
+// oracle knows their symbol and decimals but has no CoinGecko mapping for
+// them on every day.
 func fixedUSDStablecoinPrice(chain, denom string) (float64, bool) {
-	if chain == apiMainnet && denom == cosmosHubNobleUSDCDenom {
+	if isPeggedUSDC(chain, denom) {
 		return 1, true
 	}
 	return 0, false
+}
+
+// isPeggedUSDC reports whether a denom is on the exact $1 USDC allowlist.
+func isPeggedUSDC(chain, denom string) bool {
+	return chain == apiMainnet && (denom == cosmosHubNobleUSDCDenom || denom == cosmosHubNobleDirectUSDCDenom)
 }
 
 // PriceAt returns the USD price for a denom on (or most recently before) a date

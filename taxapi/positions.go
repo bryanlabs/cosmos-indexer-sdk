@@ -41,13 +41,13 @@ func BuildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 	lots := map[string][]lot{}
 	denoms := map[string]string{}
 	for _, r := range sorted {
-		if r.Excluded || (r.AssetIdentity != nil && r.AssetDecision == nil) {
+		if r.Excluded || r.FeeOutcomeUnknown || (r.AssetIdentity != nil && r.AssetDecision == nil) {
 			continue
 		}
 		// A reward move takes exactly the reward lot to the withdraw address
 		// at its basis and receipt time, as in Form 8949.
 		if r.isRewardMove() {
-			asset := r.Symbol
+			asset := r.exportSymbol()
 			if asset == "" {
 				asset = r.Denom
 			}
@@ -61,7 +61,7 @@ func BuildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 		if r.Category == apiNFTSale || r.Category == apiNFTMint {
 			continue
 		}
-		asset := r.Symbol
+		asset := r.exportSymbol()
 		if asset == "" {
 			asset = r.Denom
 		}
@@ -145,16 +145,7 @@ func (s *Server) handlePositions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	day := asOf.UTC().Format(apiDateLayout)
-	positions := BuildPositions(rows, asOf.AddDate(0, 0, 1), func(denom string) (decimal.Decimal, bool) {
-		base, _ := s.resolveBaseDenom(denom)
-		if p, ok := s.oracle.PriceAt(chain, base, day); ok {
-			return decimal.NewFromFloat(p), true
-		}
-		if p, ok := s.oracle.PriceAt(chain, denom, day); ok {
-			return decimal.NewFromFloat(p), true
-		}
-		return decimal.Zero, false
-	})
+	positions := BuildPositions(rows, asOf.AddDate(0, 0, 1), s.positionPrice(chain, day))
 	if q.Get(apiFormat) == apiCSV {
 		w.Header().Set(apiContentType, apiCSVContentType)
 		w.Header().Set(apiContentDisposition, "attachment; filename=positions.csv")
@@ -179,3 +170,22 @@ func (s *Server) handlePositions(w http.ResponseWriter, r *http.Request) {
 }
 
 func itoa(n int) string { return decimal.NewFromInt(int64(n)).String() }
+
+// positionPrice is a position's market price: the reference price on day for
+// the denom, through its trace base first, and none for a flagged denom.
+func (s *Server) positionPrice(chain, day string) func(denom string) (decimal.Decimal, bool) {
+	meta := s.oracle.Denoms(chain)
+	return func(denom string) (decimal.Decimal, bool) {
+		if s.labelDenom(chain, meta, denom).flagged() {
+			return decimal.Zero, false
+		}
+		base, _ := s.resolveBaseDenom(denom)
+		if p, ok := s.oracle.PriceAt(chain, base, day); ok {
+			return decimal.NewFromFloat(p), true
+		}
+		if p, ok := s.oracle.PriceAt(chain, denom, day); ok {
+			return decimal.NewFromFloat(p), true
+		}
+		return decimal.Zero, false
+	}
+}

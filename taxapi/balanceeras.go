@@ -12,8 +12,9 @@ import (
 // before it a wallet's liquid movements show only as transfer events, a
 // delegation's bond as the delegate event and nothing at all on a failed
 // transaction's fee. Gaia v15 (SDK 0.47) began naming the delegator on
-// delegate and unbond events at block 19639600; before it those events and
-// the merged message logs of SDK 0.42 to 0.45 do not say whose stake moved.
+// delegate and unbond events at block 19639600; before it the ledger reads
+// whose stake moved from the same message (attributeRedelegations), or, with
+// TAX_BALANCE_UNNAMED_STAKING on, from the wallet's staking rows.
 const (
 	hubCoinEventsFrom       = 8695000
 	hubStakingDelegatorFrom = 19639600
@@ -31,23 +32,4 @@ func preCoinEventsReason(chain string, height int64) string {
 		return ""
 	}
 	return fmt.Sprintf("balances before block %d (Gaia v6, 2021-12-14) cannot be rebuilt yet: the chain emitted no coin_received or coin_spent events before then, and rebuilding from its transfer events is not deployed", hubCoinEventsFrom)
-}
-
-// unnamedStakingHeights is the ascending heights in (lo, the v15 boundary)
-// where the wallet moved its own stake, on chains whose staking events did
-// not name the delegator then.
-func (s *Server) unnamedStakingHeights(chain, addr string, lo int64) ([]int64, error) {
-	if chainParam(chain) != apiMainnet || lo+1 >= hubStakingDelegatorFrom {
-		return nil, nil
-	}
-	var heights []int64
-	err := s.db.Raw(`
-SELECT DISTINCT block_height FROM (
-  SELECT block_height FROM taxable_events WHERE from_addr = @wallet AND category IN @cats AND block_height > @lo AND block_height < @hi
-  UNION ALL
-  SELECT block_height FROM taxable_events WHERE to_addr = @wallet AND category IN @cats AND block_height > @lo AND block_height < @hi
-) s ORDER BY block_height`,
-		map[string]any{"wallet": addr, "cats": stakingCategories, "lo": lo, "hi": int64(hubStakingDelegatorFrom)}).
-		Scan(&heights).Error
-	return heights, err
 }

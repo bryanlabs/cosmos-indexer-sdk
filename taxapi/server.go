@@ -40,7 +40,12 @@ type Server struct {
 	readOnlyLedger bool
 	// reportRowCap is the largest wallet history a report reads on request;
 	// zero reads every row.
-	reportRowCap                int64
+	reportRowCap int64
+	// reviewWindowsTimeoutOverride, when set, replaces
+	// reportReviewWindowsTimeout.
+	reviewWindowsTimeoutOverride time.Duration
+	// reviewWindowsRunning is set while a review over the cap is read.
+	reviewWindowsRunning        atomic.Bool
 	privateReadSnapshotTimeout  time.Duration
 	readSnapshotStarted         time.Time
 	commissionPrivateProfile    *CommissionPrivateProfile
@@ -88,6 +93,21 @@ type Server struct {
 	// earlyHub turns on the balance rebuild across the Hub's earlier event
 	// shapes; off, those dates are refused.
 	earlyHub earlyHubLedger
+
+	// preview, set only on a repair run's own Server, stands in for the
+	// inclusion and clearance tables.
+	preview *inclusionPreview
+	// blockReads, set only on a repair run's own Server, reads a wallet's
+	// events from the blocks of a window a few blocks wide instead of from
+	// the wallet's attribute index, which module accounts fill with millions
+	// of rows.
+	blockReads bool
+	// earlyMessages, when set, is the first early-stop window's message
+	// count in place of earlyStopMessages.
+	earlyMessages int
+	// stakeChunk, when set, is how many messages attributeStakeRows reads at
+	// a time, in place of stakeRowsChunk; tests set it.
+	stakeChunk int
 }
 
 func NewServer(db *gorm.DB, oracle *Oracle, native NativeAsset) *Server {
@@ -97,6 +117,7 @@ func NewServer(db *gorm.DB, oracle *Oracle, native NativeAsset) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) { writeArchiveMetrics(w) })
 	mux.HandleFunc("GET /events", s.withPeriodCoverage(s.handleEvents))
 	mux.HandleFunc("GET /report-job", s.withPeriodCoverage(s.handleReportJob))
 	mux.HandleFunc("GET /asset-review", s.withPeriodCoverage(s.handleAssetReview))
@@ -155,12 +176,21 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeTaxError(w, err)
 		return
 	}
+	preview := q.Get("preview") == "1" && format == apiCryptotaxcalculator
+	// The Generic CSV and the preview carry each row's key, which a price:
+	// decision for one row names; it needs the message index.
+	if (preview || format == apiGeneric) && !messageIndexesLoaded(rows) {
+		if err := s.loadMessageIndexes(rows); err != nil {
+			writeTaxError(w, err)
+			return
+		}
+	}
 	w.Header().Set(apiContentType, apiCSVContentType)
 	w.Header().Set(apiContentDisposition, "attachment; filename=cosmos-tax-"+format+".csv")
 	// preview=1 is the same transport the report job uses: every row kept,
 	// with the category, taxable flag, detail and user tag appended, for the
 	// site's public JSON API rather than a tax-software import.
-	if q.Get("preview") == "1" && format == apiCryptotaxcalculator {
+	if preview {
 		_ = WritePreviewCSV(w, format, rows)
 		return
 	}
@@ -276,7 +306,7 @@ func buildIncomeCSV(rows []Row, address, recognition string, jurisdiction Jurisd
 		}
 		total = total.Add(row.ValueUSD)
 		if row.PriceMissing {
-			missingDenoms[row.Symbol] = true
+			missingDenoms[row.exportSymbol()] = true
 		}
 		jur := ""
 		if row.Category == apiReward || row.Category == apiCommission {
@@ -288,7 +318,7 @@ func buildIncomeCSV(rows []Row, address, recognition string, jurisdiction Jurisd
 			typ = incomeType(row)
 		}
 		_ = cw.Write([]string{
-			address, row.Time.UTC().Format(apiDateLayout), typ, row.Symbol, row.Denom,
+			address, row.Time.UTC().Format(apiDateLayout), typ, row.exportSymbol(), row.Denom,
 			row.Amount.String(), row.PriceUSD.String(), rowValueText(row), row.TxHash, row.ValidatorAddress, spreadsheetLabel(row.ValidatorMoniker), row.RewardTrigger, jur, incomeSource(row),
 		})
 	}
@@ -393,8 +423,11 @@ type feeRec struct {
 	Ts     time.Time
 	Hash   string
 	// ChainID is set on fees read from an earlier Hub chain.
-	ChainID       string
-	commissionKey *flowKey
+	ChainID string
+	// OutcomeUnknown marks a failed transaction's declared fee whose charge
+	// is not recorded (walletFees).
+	OutcomeUnknown bool
+	commissionKey  *flowKey
 }
 
 // rowsFor loads classified taxable events + fees for an address in [start,end),
@@ -516,6 +549,7 @@ func (s *Server) priceWalletRows(chain, addr string, input walletRows) []Row {
 		}
 	}
 	out := make([]Row, 0, len(events)+len(fees))
+	semanticSeen := map[string]int{}
 	for _, e := range events {
 		dir := eventDirection(e, addr)
 		denom, amount := e.Denom, e.Amount
@@ -535,6 +569,7 @@ func (s *Server) priceWalletRows(chain, addr string, input walletRows) []Row {
 		row.MessageID = e.MessageID
 		row.SubIndex = e.SubIndex
 		attachSpamEvidence(&row, e, chain, addr, memos[e.TxHash])
+		assignSemanticRecordID(&row, e, chain, addr, semanticSeen)
 		row.ChainID = rowChainID(input.stampChain, e.ChainID)
 		out = append(out, row)
 	}
@@ -542,6 +577,9 @@ func (s *Server) priceWalletRows(chain, addr string, input walletRows) []Row {
 	for _, f := range fees {
 		row := s.buildRow(chain, meta, f.Ts, f.Hash, apiFee, apiOut, f.Denom, f.Amount, addr, "")
 		row.ChainID = rowChainID(input.stampChain, f.ChainID)
+		if f.OutcomeUnknown {
+			row.markFeeOutcomeUnknown()
+		}
 		out = append(out, row)
 	}
 
@@ -616,35 +654,86 @@ func (s *Server) resolveBaseDenom(denom string) (base string, isIBC bool) {
 	return base, isIBC
 }
 
-func (s *Server) buildRow(chain string, meta map[string]DenomMeta, ts time.Time, hash, category, dir, denom, amountBase, from, to string) Row {
+// denomLabel is how a report reads a denom: its resolved base, label and
+// decimals, and whether that label is an ATOM mismatch or a listed lookalike.
+type denomLabel struct {
+	base, symbol                                    string
+	decimals                                        int
+	isIBC, assumed, unverifiedFactory, atomMismatch bool
+	lookalike                                       string
+	official                                        officialIndex
+	// reported is the label the voucher itself carries when that label, not
+	// the resolved base's, is what flags it. knownSuspect marks the known spam
+	// vouchers, which get no reference price either.
+	reported     string
+	knownSuspect bool
+}
+
+// flagged reports whether a row in this denom carries an asset identity and
+// so gets no reference price.
+func (l denomLabel) flagged() bool { return l.atomMismatch || l.lookalike != "" || l.knownSuspect }
+
+func (s *Server) labelDenom(chain string, meta map[string]DenomMeta, denom string) denomLabel {
 	// IBC voucher denoms arrive as trace paths (e.g. "transfer/channel-0/uatom").
 	// Resolve to the underlying base asset so symbol, decimals and price match the
 	// native token (uatom that round-trips is still ATOM); keep the raw path.
-	base, isIBC := s.resolveBaseDenom(denom)
+	var l denomLabel
+	l.base, l.isIBC = s.resolveBaseDenom(denom)
 
 	// Decimals resolution: the oracle first, then the chain's own bank module,
 	// and only if both miss do we assume 6 (and flag it) rather than silently
 	// corrupting the amount (INF-200).
-	var decimals int
-	var symbol string
-	assumed := false
-	if m, ok := meta[base]; ok {
-		decimals, symbol = m.Decimals, m.Symbol
-	} else if m, ok := s.oracle.BankMetaFallback(base); ok {
-		decimals, symbol = m.Decimals, m.Symbol
+	if m, ok := meta[l.base]; ok {
+		l.decimals, l.symbol = m.Decimals, m.Symbol
+	} else if m, ok := s.oracle.BankMetaFallback(l.base); ok {
+		l.decimals, l.symbol = m.Decimals, m.Symbol
 	} else {
-		decimals, symbol, assumed = 6, base, true
+		l.decimals, l.symbol, l.assumed = 6, l.base, true
 	}
-	if symbol == "" {
-		symbol = base
+	if l.symbol == "" {
+		l.symbol = l.base
 	}
-	unverifiedFactory := isUnverifiedJunoFactoryUatom(chain, denom, base)
-	atomMismatch := chain == apiMainnet && denom != apiUatom && (unverifiedFactory || strings.EqualFold(symbol, apiSymbolATOM) || base == apiUatom)
+	l.unverifiedFactory = isUnverifiedJunoFactoryUatom(chain, denom, l.base)
+	l.atomMismatch = chain == apiMainnet && denom != apiUatom && (l.unverifiedFactory || strings.EqualFold(l.symbol, apiSymbolATOM) || l.base == apiUatom)
+	l.official = s.officialIndexFor(chain, meta)
+	l.lookalike = l.official.lookalikeOf(meta, denom, l.base, l.symbol)
+	// A resolved trace labels the voucher by its base. The voucher's own
+	// listed label is judged too, so a resolved trace never turns a flagged
+	// voucher into an unflagged one.
+	l.reported = l.symbol
+	if exact, ok := meta[denom]; ok && l.base != denom && exact.Symbol != "" && !strings.EqualFold(exact.Symbol, l.symbol) {
+		if !l.atomMismatch && chain == apiMainnet && denom != apiUatom && strings.EqualFold(exact.Symbol, apiSymbolATOM) {
+			l.atomMismatch, l.reported = true, exact.Symbol
+		}
+		if l.lookalike == "" {
+			if l.lookalike = l.official.lookalikeOf(meta, denom, l.base, exact.Symbol); l.lookalike != "" && !l.atomMismatch {
+				l.reported = exact.Symbol
+			}
+		}
+	}
+	l.knownSuspect = chain == apiMainnet && (denom == junoFactoryUatomVoucher || denom == airdrop67Voucher)
+	if l.unverifiedFactory && l.lookalike == "" {
+		l.lookalike = apiSymbolATOM
+	}
+	return l
+}
+
+func (s *Server) buildRow(chain string, meta map[string]DenomMeta, ts time.Time, hash, category, dir, denom, amountBase, from, to string) Row {
+	l := s.labelDenom(chain, meta, denom)
+	base, isIBC := l.base, l.isIBC
+	decimals, symbol, assumed := l.decimals, l.symbol, l.assumed
+	unverifiedFactory, atomMismatch := l.unverifiedFactory, l.atomMismatch
+	official, lookalike := l.official, l.lookalike
 	var identity *AssetIdentity
 	if atomMismatch {
 		identity = &AssetIdentity{
-			ReportedLabel: symbol, RawDenom: denom, RawAmount: amountBase,
+			ReportedLabel: l.reported, RawDenom: denom, RawAmount: amountBase,
 			BaseToken: base, Treatment: apiUnreviewed, Note: "Did not match the official Cosmos Hub ATOM denom. Native ATOM pricing is disabled; user treatment has not been selected.",
+		}
+	} else if lookalike != "" {
+		identity = &AssetIdentity{
+			ReportedLabel: l.reported, RawDenom: denom, RawAmount: amountBase,
+			BaseToken: lookalikeBase(meta, denom, base), Treatment: apiUnreviewed, Note: "Labelled " + lookalike + " but did not match any listed " + lookalike + " denomination or base. Pricing as " + lookalike + " is disabled; user treatment has not been selected.",
 		}
 	}
 	if unverifiedFactory {
@@ -655,6 +744,11 @@ func (s *Server) buildRow(chain string, meta map[string]DenomMeta, ts time.Time,
 		identity.ChannelPath = "transfer/channel-141/transfer/channel-42"
 		identity.BaseToken = junoFactoryUatomBase
 	}
+	if identity != nil && lookalike != "" {
+		identity.ListedLookalike = lookalike
+		identity.ExportLabel = official.lookalikeExportLabel(identity.TokenName, denom)
+	}
+	mismatch := atomMismatch || lookalike != ""
 	amt, err := decimal.NewFromString(amountBase)
 	if err != nil {
 		amt = decimal.Zero
@@ -671,7 +765,7 @@ func (s *Server) buildRow(chain string, meta map[string]DenomMeta, ts time.Time,
 	if !found && base != denom {
 		usdF, found = s.oracle.PriceAt(chain, denom, date)
 	}
-	if found && !atomMismatch {
+	if found && !mismatch {
 		price = decimal.NewFromFloat(usdF)
 	} else {
 		priceMissing = true
