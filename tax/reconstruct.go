@@ -3,6 +3,7 @@ package tax
 import (
 	"encoding/hex"
 	"fmt"
+	"strconv"
 	"strings"
 
 	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
@@ -107,7 +108,20 @@ func ReconstructMsg(typeURL string, log *indexerTxTypes.LogMessage) (sdk.Msg, er
 			if err != nil {
 				return nil, fmt.Errorf("recv_packet packet_data_hex: %w", err)
 			}
+			// The in-SDK IBC module (Cosmos Hub before Gaia v6) wrote only
+			// the packet_data string, never packet_data_hex.
+			if len(data) == 0 {
+				data = []byte(a["packet_data"])
+			}
+			// The sequence ties the packet to its own written ack.
+			var sequence uint64
+			if v := a[attributeIBCPacketSequence]; v != "" {
+				if sequence, err = strconv.ParseUint(v, 10, 64); err != nil {
+					return nil, fmt.Errorf("recv_packet packet_sequence: %w", err)
+				}
+			}
 			return &chantypes.MsgRecvPacket{Packet: chantypes.Packet{
+				Sequence:           sequence,
 				Data:               data,
 				SourcePort:         a["packet_src_port"],
 				SourceChannel:      a["packet_src_channel"],

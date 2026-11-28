@@ -2,6 +2,7 @@ package tax
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -470,5 +471,50 @@ func TestSafetyV1ReceiveInvertedSuccessBeforeIBCGo(t *testing.T) {
 				t.Fatalf("wrong receive: %+v", out)
 			}
 		})
+	}
+}
+
+// A replay without the message body rebuilds a pre-Gaia v6 receive from its
+// stored recv_packet event, which carries packet_data (no packet_data_hex) and
+// the sequence its written ack is matched on. Shaped like cosmoshub-4 block
+// 7,300,017: native ATOM back from channel-141's escrow, success=false and a
+// result ack.
+func TestReplayV1ReceiveBeforeGaiaV6FromStoredEvents(t *testing.T) {
+	escrow := escrowAddress(string(CategoryTransfer), "channel-141")
+	packetData := `{"amount":"2716750","denom":"transfer/channel-0/uatom","receiver":"` + del + `","sender":"` + other + `"}`
+	packetEvent := func(kind string, extra ...[2]string) txlog.LogMessageEvent {
+		attrs := append([][2]string{
+			{"packet_data", packetData}, {"packet_timeout_height", "4-7300156"}, {"packet_timeout_timestamp", "0"},
+			{attributeIBCPacketSequence, "44741"}, {attributeIBCSrcPort, "transfer"}, {attributeIBCSrcChannel, "channel-0"},
+			{attributeIBCDstPort, "transfer"}, {attributeIBCDstChannel, "channel-141"},
+		}, extra...)
+		return ev(kind, attrs...)
+	}
+	log := &txlog.LogMessage{Events: []txlog.LogMessageEvent{
+		ev("message", [2]string{attributeAction, "recv_packet"}),
+		packetEvent("recv_packet"),
+		ev(string(CategoryTransfer), [2]string{attributeRecipient, del}, [2]string{attributeSender, escrow}, [2]string{attributeAmount, "2716750uatom"}),
+		ev(eventFungibleTokenPacket, [2]string{"module", "transfer"}, [2]string{attributeReceiver, del}, [2]string{attributeDenom, "transfer/channel-0/uatom"}, [2]string{attributeAmount, "2716750"}, [2]string{attributeSuccess, attributeFalse}),
+		packetEvent("write_acknowledgement", [2]string{"packet_ack", `{"result":"AQ=="}`}),
+	}}
+	msg, err := ReconstructMsg(typeURLIBCRecvPacket, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recv := msg.(*chantypes.MsgRecvPacket)
+	if recv.Packet.Sequence != 44741 || string(recv.Packet.Data) != packetData {
+		t.Fatalf("packet not rebuilt from packet_data and packet_sequence: %+v", recv.Packet)
+	}
+	out := safetyParseReceive(t, msg, log, false)
+	if len(out) != 1 || out[0].Category != string(CategoryIBCIn) || out[0].Amount != "2716750" || out[0].Denom != "uatom" || out[0].ToAddr != del || out[0].FromAddr != other {
+		t.Fatalf("want one ibc_in of 2716750uatom, got %+v", out)
+	}
+
+	// packet_data_hex, when written, still wins over packet_data.
+	log.Events[1] = packetEvent("recv_packet", [2]string{"packet_data_hex", hex.EncodeToString([]byte(packetData))})
+	log.Events[1].Attributes[0].Value = "not json"
+	msg, err = ReconstructMsg(typeURLIBCRecvPacket, log)
+	if err != nil || string(msg.(*chantypes.MsgRecvPacket).Packet.Data) != packetData {
+		t.Fatalf("packet_data_hex not preferred: %v %v", msg, err)
 	}
 }
