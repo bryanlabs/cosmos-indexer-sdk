@@ -51,6 +51,8 @@ const (
 	flowSharedFanout
 	flowSharedWalletRowsBefore
 	flowSharedSweep
+	flowSharedHotSenders
+	flowSharedStaking
 )
 
 type flowSharedKey struct {

@@ -2,11 +2,13 @@ package taxapi
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -72,6 +74,10 @@ type CommissionFlowBuildOptions struct {
 	// given the same one, in this run or another run of the same process.
 	// Results do not depend on it.
 	SharedHistory *CommissionSharedHistory
+	// DryRunDir, when set, writes each trace's run, rows and evidence to
+	// <DryRunDir>/<validator>.json.gz instead of saving the version, so a
+	// rule change can be measured on a read-only connection first.
+	DryRunDir string
 }
 
 func (o CommissionFlowBuildOptions) profileSHA() string {
@@ -403,4 +409,30 @@ func reusableCommissionFlowVersion(snapshot CommissionFlowVersion, o CommissionF
 
 func CommissionFlowVersionsMigrate(db *gorm.DB) error {
 	return db.AutoMigrate(&CommissionFlowGeneration{}, &CommissionFlowVersion{}, &CommissionFlowPayload{}, &CommissionFlowPayloadChunk{})
+}
+
+// writeCommissionFlowDryRun writes one dry-run trace as gzip JSON, readable
+// only by the run's user. It never touches the database.
+func writeCommissionFlowDryRun(dir string, run CommissionFlowRun, rows []CommissionFlow, evidence CommissionFlowEvidence) error {
+	path := filepath.Join(dir, run.Validator+".json.gz")
+	f, err := os.OpenFile(path+".tmp", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	z := gzip.NewWriter(f)
+	err = json.NewEncoder(z).Encode(struct {
+		Run      CommissionFlowRun
+		Rows     []CommissionFlow
+		Evidence CommissionFlowEvidence
+	}{run, rows, evidence})
+	if cerr := z.Close(); err == nil {
+		err = cerr
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
 }
