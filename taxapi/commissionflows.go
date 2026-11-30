@@ -248,8 +248,10 @@ const (
 	flowDepositForwardMin = "0.999"
 )
 
-// flowStakeCategories are the rows a wallet that stakes writes as sender.
-var flowStakeCategories = []string{apiDelegate, "redelegate", "undelegate", "tokenize_shares"}
+// flowStakeCategories are the staking rows. The parser puts the delegator on
+// from_addr for some and on to_addr for others (undelegate, redeem_shares),
+// so the veto matches either field.
+var flowStakeCategories = []string{apiDelegate, "redelegate", "undelegate", "tokenize_shares", "redeem_shares", "cancel_unbonding"}
 
 var flowMemoShape = regexp.MustCompile(`^[0-9A-Za-z_-]+$`)
 
@@ -369,8 +371,7 @@ SELECT count(*) FROM (
 	return n, err
 }
 
-// staked is whether addr delegated, redelegated, undelegated or tokenized
-// shares before end.
+// staked is whether addr appears on any staking row before end.
 func (s *Server) staked(addr string, end time.Time) (bool, error) {
 	end = end.UTC()
 	if s.flowShared != nil {
@@ -388,7 +389,9 @@ func (s *Server) staked(addr string, end time.Time) (bool, error) {
 
 func (s *Server) readStaked(addr string, end time.Time) (bool, error) {
 	var ok bool
-	err := s.db.Raw(`SELECT EXISTS (SELECT 1 FROM taxable_events WHERE from_addr = ? AND category IN ? AND timestamp < ?)`, addr, flowStakeCategories, end).Scan(&ok).Error
+	err := s.db.Raw(`SELECT EXISTS (SELECT 1 FROM taxable_events WHERE from_addr = @a AND category IN @c AND timestamp < @end)
+	OR EXISTS (SELECT 1 FROM taxable_events WHERE to_addr = @a AND category IN @c AND timestamp < @end)`,
+		map[string]any{"a": addr, "c": flowStakeCategories, "end": end}).Scan(&ok).Error
 	return ok, err
 }
 
@@ -407,24 +410,30 @@ LIMIT 2`, addr, apiTransfer, s.native.Denom, addr, start, end, tax.TriggerWithdr
 	return to[0], nil
 }
 
-// passesThrough is the deposit-sweep test for one sender: every native
-// movement addr made in [start, end) is a transfer to to, and together they
-// carried between flowDepositForwardMin and all of what other wallets sent it.
+// passesThrough is the deposit-address test for one sender: addr received no
+// native coin before start, every native movement it made in [start, end) is
+// a transfer to to, and those transfers (not counting the synthetic
+// withdraw-address moves the trace leaves out) carried between
+// flowDepositForwardMin and all of everything it received, from to included.
+// With nothing held at start, at most 0.1% of anything it received, the
+// commission included, can still be there at end, under FIFO or pro rata.
 func (s *Server) passesThrough(addr, to string, start, end time.Time) (bool, error) {
 	var ok bool
 	err := s.db.Raw(`
 WITH p AS (
 	SELECT NOT EXISTS (
+		SELECT 1 FROM taxable_events b
+		WHERE b.to_addr = @addr AND b.denom = @denom AND b.timestamp < @start) AS fresh, NOT EXISTS (
 		SELECT 1 FROM taxable_events o
 		WHERE o.from_addr = @addr AND o.denom = @denom AND o.timestamp >= @start AND o.timestamp < @end
 			AND NOT (o.category = @transfer AND o.to_addr = @to)) AS sole, (
 		SELECT coalesce(sum(o.amount::numeric), 0) FROM taxable_events o
 		WHERE o.from_addr = @addr AND o.denom = @denom AND o.timestamp >= @start AND o.timestamp < @end
-			AND o.category || '' = @transfer AND o.to_addr || '' = @to) AS swept, (
+			AND o.category || '' = @transfer AND o.to_addr || '' = @to AND coalesce(o.reward_trigger, '') <> @synthetic) AS swept, (
 		SELECT coalesce(sum(i.amount::numeric), 0) FROM taxable_events i
-		WHERE i.to_addr = @addr AND i.denom = @denom AND i.from_addr <> @to AND i.timestamp >= @start AND i.timestamp < @end) AS received)
-SELECT sole AND received > 0 AND swept >= received * CAST(@forward AS numeric) AND swept <= received FROM p`,
-		map[string]any{"addr": addr, "to": to, "transfer": apiTransfer, "denom": s.native.Denom, "start": start, "end": end, "forward": flowDepositForwardMin}).Scan(&ok).Error
+		WHERE i.to_addr = @addr AND i.denom = @denom AND i.timestamp >= @start AND i.timestamp < @end) AS received)
+SELECT fresh AND sole AND received > 0 AND swept >= received * CAST(@forward AS numeric) AND swept <= received FROM p`,
+		map[string]any{"addr": addr, "to": to, "transfer": apiTransfer, "denom": s.native.Denom, "start": start, "end": end, "forward": flowDepositForwardMin, "synthetic": tax.TriggerWithdrawAddress}).Scan(&ok).Error
 	return ok, err
 }
 
@@ -1349,13 +1358,10 @@ func (l *dbFlowLoader) classify(addr string, start, end time.Time, deposit bool)
 }
 
 // inferred records an exchange-like label a rule inferred for addr and
-// returns its stop. Private runs keep it in memory and the trace evidence.
+// returns its stop. It is kept in memory and the trace evidence only: the
+// rule depends on the run's window, so a stored label could carry one
+// window's answer into another run.
 func (l *dbFlowLoader) inferred(lab AddressLabel) (flowStop, error) {
-	if !l.private {
-		if err := l.s.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&lab).Error; err != nil {
-			return flowStop{}, err
-		}
-	}
 	l.mu.Lock()
 	l.labels[lab.Address] = lab
 	l.mu.Unlock()
@@ -1750,6 +1756,9 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 		}
 	}
 	for _, l := range labels {
+		if l.Source == flowHotHeuristic || l.Source == flowDepositHeuristic {
+			continue
+		}
 		loader.labels[l.Address] = l
 	}
 	for _, l := range derived {
