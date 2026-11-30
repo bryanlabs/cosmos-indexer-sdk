@@ -109,10 +109,10 @@ FROM blocks b LEFT JOIN txes x ON x.block_id = b.id
 WHERE b.chain_id IN ? AND b.height = ?`, ids, h).Scan(&index).Error; err != nil {
 				return err
 			}
-			n, accounts := scanHole(txs, index)
+			n, accounts, known := scanHole(txs, index)
 			removed = n == 0
 			if !removed {
-				change.After = &IndexHole{Chain: chain, Height: h, ChainTxs: n, AddressesKnown: true}
+				change.After = &IndexHole{Chain: chain, Height: h, ChainTxs: n, AddressesKnown: known}
 				for _, a := range accounts {
 					change.AfterAddresses = append(change.AfterAddresses, IndexHoleAddress{Chain: chain, Height: h, Address: a})
 				}

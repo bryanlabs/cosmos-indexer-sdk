@@ -3,12 +3,16 @@ package taxapi
 import (
 	"testing"
 
+	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
 	"github.com/stretchr/testify/require"
 )
 
-const testMintAmount = "1000uatom"
+const (
+	testMintAmount = "1000uatom"
+	testFee20      = "20uatom"
+)
 
 func coins(t *testing.T, s string) sdk.Coins {
 	t.Helper()
@@ -80,6 +84,7 @@ func TestSettlePreEventBlock(t *testing.T) {
 			},
 		}
 	}
+	fc := feeCollectorAddress()
 	for _, h := range []int64{9000002, hubCoinEventsFrom - 2} {
 		b := fresh()
 		st := settlePreEventBlock(h, b)
@@ -90,11 +95,11 @@ func TestSettlePreEventBlock(t *testing.T) {
 		require.Equal(t, 2, st.FailedCharged)
 		require.Equal(t, 2, st.FailedUncharged)
 		require.Equal(t, 1, st.FailedUnknown)
-		require.Equal(t, nodeTx{Hash: "BB", Code: 5, Charged: "50uatom", ChargeKnown: true, Granter: backTestGranter}, b.txs[1], "a message failure paid its fee")
+		require.Equal(t, nodeTx{Hash: "BB", Code: 5, Charged: incFeeX, ChargeKnown: true, Granter: backTestGranter, Accounts: addAccounts(nil, backTestGranter, fc)}, b.txs[1], "a message failure paid its fee")
 		require.Equal(t, nodeTx{Hash: "CC", Code: 32, Rejected: true, ChargeKnown: true}, b.txs[2], "a wrong sequence paid nothing")
 		require.Equal(t, nodeTx{Hash: "DD", Code: 5, Rejected: true, ChargeKnown: true}, b.txs[3], "a fee above the balance paid nothing")
-		require.Equal(t, nodeTx{Hash: "EE", Code: 11, Charged: "20uatom", ChargeKnown: true}, b.txs[4], "out of gas past the ante handler paid")
-		require.Equal(t, nodeTx{Hash: "FF", Code: 11}, b.txs[5], "out of gas below the ante limit is unknown")
+		require.Equal(t, nodeTx{Hash: "EE", Code: 11, Charged: testFee20, ChargeKnown: true, Accounts: []string{fc}, PayerUnknown: true}, b.txs[4], "out of gas past the ante handler paid")
+		require.Equal(t, nodeTx{Hash: "FF", Code: 11, Accounts: []string{fc}, PayerUnknown: true}, b.txs[5], "out of gas below the ante limit is unknown")
 
 		index := []backTx{
 			{Height: h, Indexed: true, Hash: "aa", Messages: true, TxID: 1},
@@ -107,6 +112,11 @@ func TestSettlePreEventBlock(t *testing.T) {
 		require.Zero(t, got.chainTxs, "the rejected transactions need not be indexed")
 		got = scanBackBlock(h, b.txs, index[:3])
 		require.Equal(t, 4, got.chainTxs, "a failed transaction the index lacks is a hole while its charge is unknown")
+		require.False(t, got.known, "its payer is not in the bytes, so every wallet is affected")
+		got = scanBackBlock(h, b.txs, []backTx{index[0], index[2], index[3]})
+		require.Equal(t, 4, got.chainTxs)
+		require.True(t, got.known)
+		require.Equal(t, addAccounts(nil, backTestGranter, fc), got.accounts, "the fee's payer and the fee collector are affected")
 	}
 
 	// A block whose failed transactions all settle is resolved.
@@ -119,4 +129,37 @@ func TestSettlePreEventBlock(t *testing.T) {
 	// A block without failed transactions has nothing to settle.
 	st = settlePreEventBlock(9000000, scannedBlock{txs: []nodeTx{{Hash: "AA"}}, raw: []rawTxInfo{{}}})
 	require.Equal(t, preEventStats{Blocks: 1}, st)
+}
+
+// A failed message that names no wallet (a validator's commission withdrawal
+// names only its operator) still paid its fee before Gaia v7. The hole must
+// name the signer who paid it and the fee collector.
+func TestSettlePreEventBlockNamesFeePayer(t *testing.T) {
+	key := secp256k1.GenPrivKeyFromSecret([]byte("commission"))
+	signer, err := sdk.Bech32ifyAddressBytes(sdk.GetConfig().GetBech32AccountAddrPrefix(), key.PubKey().Address())
+	require.NoError(t, err)
+	raw := signedWalletTx(t, key, "withdraw", testFee20)
+	require.Equal(t, signer, txFeePayer(raw))
+	require.Empty(t, txFeePayer(walletTx(t, "nokey", testFee20)), "a signer without a key in the bytes is not named")
+
+	fc := feeCollectorAddress()
+	for _, payer := range []string{signer, ""} {
+		failed := failedResult(12, "distribution", logMsgFailed, 200000, testFee20)
+		failed.Payer = payer
+		b := scannedBlock{
+			txs: []nodeTx{{Hash: "AA", Code: 12, Rejected: true}},
+			raw: []rawTxInfo{{Codespace: "distribution", Failed: failed}},
+		}
+		settlePreEventBlock(9000001, b)
+		require.Equal(t, testFee20, b.txs[0].Charged)
+		n, accounts, known := scanHole(b.txs, nil)
+		require.Equal(t, 1, n)
+		if payer == "" {
+			require.False(t, known, "an unnamed payer leaves every wallet affected")
+			require.Equal(t, []string{fc}, accounts)
+			continue
+		}
+		require.True(t, known)
+		require.Equal(t, addAccounts(nil, signer, fc), accounts)
+	}
 }

@@ -64,8 +64,11 @@ type backBlock struct {
 	height   int64
 	chainTxs int
 	accounts []string
-	fees     []FailedTxFee
-	grants   []FeeGrantUse
+	// known is false when a missing transaction's payer is not named, so
+	// the hole cannot say which wallets it affects.
+	known  bool
+	fees   []FailedTxFee
+	grants []FeeGrantUse
 }
 
 // scanBackBlock compares one block's transactions on chain with the index and
@@ -81,7 +84,7 @@ func scanBackBlock(height int64, chain []nodeTx, index []backTx) backBlock {
 			byHash[strings.ToUpper(x.Hash)] = x.TxID
 		}
 	}
-	b.chainTxs, b.accounts = scanHole(chain, plain)
+	b.chainTxs, b.accounts, b.known = scanHole(chain, plain)
 	seen := map[uint]bool{}
 	for _, t := range chain {
 		id, ok := byHash[t.Hash]
@@ -491,7 +494,7 @@ func (s *Server) recordBackScan(chain string, blocks []backBlock, prev, from int
 				continue
 			}
 			holes++
-			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&IndexHole{Chain: chain, Height: b.height, ChainTxs: b.chainTxs, AddressesKnown: true}).Error; err != nil {
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&IndexHole{Chain: chain, Height: b.height, ChainTxs: b.chainTxs, AddressesKnown: b.known}).Error; err != nil {
 				return err
 			}
 			rows := make([]IndexHoleAddress, 0, len(b.accounts))

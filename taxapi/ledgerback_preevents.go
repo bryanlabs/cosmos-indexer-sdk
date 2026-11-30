@@ -2,6 +2,8 @@ package taxapi
 
 import (
 	"encoding/base64"
+	"slices"
+	"sort"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
@@ -85,6 +87,17 @@ func eventKV(a rpcAttr) (string, string) {
 		}
 	}
 	return a.Key, a.Value
+}
+
+// addAccounts adds each non-empty account not already in the sorted list.
+func addAccounts(list []string, add ...string) []string {
+	for _, a := range add {
+		if a != "" && !slices.Contains(list, a) {
+			list = append(list, a)
+		}
+	}
+	sort.Strings(list)
+	return list
 }
 
 func feeCollectorAddress() string {
@@ -179,6 +192,16 @@ func settlePreEventBlock(height int64, b scannedBlock) preEventStats {
 		default:
 			t.Rejected, t.Charged, t.ChargeKnown = false, charged, true
 			st.FailedCharged++
+		}
+		if !t.Rejected {
+			// A fee that may have been paid moved coins from the granter or
+			// the payer to the fee collector, which no event names here.
+			payer := t.Granter
+			if payer == "" {
+				payer = info.Failed.Payer
+			}
+			t.PayerUnknown = payer == ""
+			t.Accounts = addAccounts(t.Accounts, payer, feeCollectorAddress())
 		}
 	}
 	if failed == 0 {

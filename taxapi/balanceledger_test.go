@@ -243,10 +243,10 @@ func TestScanHole(t *testing.T) {
 		{Hash: "CC", Code: 5, Accounts: []string{"cosmos1c"}},
 	}
 	full := []indexedTx{{Hash: "aa", Messages: true}, {Hash: "BB", Messages: true}, {Hash: "CC", Code: 5}}
-	if n, _ := scanHole(chain, full); n != 0 {
+	if n, _, _ := scanHole(chain, full); n != 0 {
 		t.Fatalf("a block with every transaction and its messages is no hole, got %d", n)
 	}
-	n, accounts := scanHole(chain, []indexedTx{{Hash: "AA"}, {Hash: "BB", Messages: true}})
+	n, accounts, _ := scanHole(chain, []indexedTx{{Hash: "AA"}, {Hash: "BB", Messages: true}})
 	if n != 3 {
 		t.Fatalf("the included-twice copy counts once, got %d chain txs", n)
 	}

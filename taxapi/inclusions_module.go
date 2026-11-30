@@ -195,11 +195,12 @@ ORDER BY tx_id`,
 			continue
 		}
 		if scan == nil {
-			b, err := node.blockScan(h, false)
+			pre := chainParam(chain) == apiMainnet && h < hubFailedTxEventsFrom
+			b, err := node.blockScan(h, pre)
 			if err != nil {
 				return nil, "", err
 			}
-			if chainParam(chain) == apiMainnet && h < hubFailedTxEventsFrom {
+			if pre {
 				settlePreEventBlock(h, b)
 			}
 			scan = &b

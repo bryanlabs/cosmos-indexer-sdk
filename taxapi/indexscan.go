@@ -15,6 +15,9 @@ import (
 	"strconv"
 	"strings"
 
+	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
+	cryptocodec "github.com/cosmos/cosmos-sdk/crypto/codec"
+	cryptotypes "github.com/cosmos/cosmos-sdk/crypto/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
 	"gorm.io/gorm"
@@ -46,6 +49,10 @@ type nodeTx struct {
 	// settlePreEventBlock then decides it from the transaction's result, and
 	// a failed transaction it cannot settle has ChargeKnown unset.
 	Rejected bool
+	// PayerUnknown is a failed transaction that may have paid its fee
+	// (before Gaia v7, with no events) whose bytes do not name the payer, so
+	// the accounts it changed are not all known.
+	PayerUnknown bool
 }
 
 // failedTxResult is what the block results say about one failed
@@ -62,6 +69,9 @@ type failedTxResult struct {
 	// says the transaction's bytes decoded.
 	Fee     string
 	FeeRead bool
+	// Payer is the account the fee was taken from, as the bytes name it:
+	// the fee's payer, else the first signer. "" when they do not say.
+	Payer string
 }
 
 // Before SDK 0.44 a failed transaction's result carries no events at all, so
@@ -152,11 +162,12 @@ func (n *ledgerNode) blockTxs(height int64) ([]nodeTx, error) {
 // unsettled every one of them reads as turned away, and a fee-paying copy
 // missing from the index would never count as a hole.
 func (n *ledgerNode) chainBlockTxs(chain string, height int64) ([]nodeTx, error) {
-	b, err := n.blockScan(height, false)
+	pre := chainParam(chain) == apiMainnet && height < hubFailedTxEventsFrom
+	b, err := n.blockScan(height, pre)
 	if err != nil {
 		return nil, err
 	}
-	if chainParam(chain) == apiMainnet && height < hubFailedTxEventsFrom {
+	if pre {
 		settlePreEventBlock(height, b)
 	}
 	return b.txs, nil
@@ -270,7 +281,7 @@ func (n *ledgerNode) blockScan(height int64, decodeFees bool) (scannedBlock, err
 			fee, signers, read := declaredFee(raw)
 			infos[i].Failed = &failedTxResult{
 				Code: t.Code, Codespace: t.Codespace, Log: t.Log, GasWanted: gw,
-				TxBytes: len(raw), Signers: signers, Fee: fee, FeeRead: read,
+				TxBytes: len(raw), Signers: signers, Fee: fee, FeeRead: read, Payer: txFeePayer(raw),
 			}
 		}
 		switch {
@@ -287,6 +298,43 @@ func (n *ledgerNode) blockScan(height int64, decodeFees bool) (scannedBlock, err
 		out = append(out, tx)
 	}
 	return scannedBlock{txs: out, raw: infos}, nil
+}
+
+// pubKeyRegistry decodes signers' public keys.
+var pubKeyRegistry = func() codectypes.InterfaceRegistry {
+	r := codectypes.NewInterfaceRegistry()
+	cryptocodec.RegisterInterfaces(r)
+	return r
+}()
+
+// txFeePayer names the account a transaction's fee is taken from: the fee's
+// payer when it sets one, else the first signer, read from its public key.
+// It returns "" when the bytes do not say (a signer whose key the chain
+// already held may leave it out).
+func txFeePayer(raw []byte) string {
+	var tx txtypes.TxRaw
+	if err := tx.Unmarshal(raw); err != nil {
+		return ""
+	}
+	var auth txtypes.AuthInfo
+	if err := auth.Unmarshal(tx.AuthInfoBytes); err != nil {
+		return ""
+	}
+	if auth.Fee != nil && auth.Fee.Payer != "" {
+		return auth.Fee.Payer
+	}
+	if len(auth.SignerInfos) == 0 || auth.SignerInfos[0].PublicKey == nil {
+		return ""
+	}
+	var pk cryptotypes.PubKey
+	if err := pubKeyRegistry.UnpackAny(auth.SignerInfos[0].PublicKey, &pk); err != nil || pk == nil {
+		return ""
+	}
+	addr, err := sdk.Bech32ifyAddressBytes(sdk.GetConfig().GetBech32AccountAddrPrefix(), pk.Address())
+	if err != nil {
+		return ""
+	}
+	return addr
 }
 
 // declaredFee reads the fee, without zero coins, and the number of
@@ -327,7 +375,7 @@ type indexedTx struct {
 // without its messages. A rejected transaction needs no index row, since it
 // changed nothing; the index keeps its hash at the block that included it
 // again.
-func scanHole(chain []nodeTx, index []indexedTx) (int, []string) {
+func scanHole(chain []nodeTx, index []indexedTx) (int, []string, bool) {
 	have := map[string]indexedTx{}
 	for _, x := range index {
 		if x.Hash != "" {
@@ -336,7 +384,7 @@ func scanHole(chain []nodeTx, index []indexedTx) (int, []string) {
 	}
 	distinct := map[string]bool{}
 	accounts := map[string]bool{}
-	short := false
+	short, known := false, true
 	for _, t := range chain {
 		if t.Rejected || distinct[t.Hash] {
 			continue
@@ -347,19 +395,20 @@ func scanHole(chain []nodeTx, index []indexedTx) (int, []string) {
 			continue
 		}
 		short = true
+		known = known && !t.PayerUnknown
 		for _, a := range t.Accounts {
 			accounts[a] = true
 		}
 	}
 	if !short {
-		return 0, nil
+		return 0, nil, true
 	}
 	out := make([]string, 0, len(accounts))
 	for a := range accounts {
 		out = append(out, a)
 	}
 	sort.Strings(out)
-	return len(distinct), out
+	return len(distinct), out, known
 }
 
 // SweepIndexScan extends the scanned span over up to limit newly indexed
@@ -409,8 +458,8 @@ ORDER BY b.height`, map[string]any{"ids": ids, "lo": lo, "hi": hi}).Scan(&rows).
 			logf("index scan: block %d: %v", h, err)
 			break
 		}
-		if n, accounts := scanHole(txs, idx); n > 0 {
-			if err := s.recordIndexHole(chain, h, n, accounts); err != nil {
+		if n, accounts, known := scanHole(txs, idx); n > 0 {
+			if err := s.recordIndexHole(chain, h, n, accounts, known); err != nil {
 				logf("index scan: record hole at %d: %v", h, err)
 				break
 			}
@@ -430,9 +479,9 @@ ORDER BY b.height`, map[string]any{"ids": ids, "lo": lo, "hi": hi}).Scan(&rows).
 	}
 }
 
-func (s *Server) recordIndexHole(chain string, height int64, chainTxs int, accounts []string) error {
+func (s *Server) recordIndexHole(chain string, height int64, chainTxs int, accounts []string, known bool) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&IndexHole{Chain: chain, Height: height, ChainTxs: chainTxs, AddressesKnown: true}).Error; err != nil {
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&IndexHole{Chain: chain, Height: height, ChainTxs: chainTxs, AddressesKnown: known}).Error; err != nil {
 			return err
 		}
 		if len(accounts) == 0 {

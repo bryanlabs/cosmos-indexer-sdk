@@ -12,7 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
+	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
 	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 	"github.com/stretchr/testify/require"
 )
@@ -132,11 +135,17 @@ func loadSourceCases(t *testing.T, dir string) []sourceCase {
 				}
 			}
 		}
+		// The first wallet in the bytes signed and paid; its key is in the
+		// transaction, as on chain.
+		key := secp256k1.GenPrivKeyFromSecret([]byte(c.Name))
+		signer, err := sdk.Bech32ifyAddressBytes(sdk.GetConfig().GetBech32AccountAddrPrefix(), key.PubKey().Address())
+		require.NoError(t, err)
+		c.wallets[c.TxWallets[0]] = signer
 		var named []string
 		for _, w := range c.TxWallets {
 			named = append(named, c.fill(w))
 		}
-		c.tx = walletTx(t, c.Name, c.Fee, named...)
+		c.tx = signedWalletTx(t, key, c.Name, c.Fee, named...)
 		c.payer = named[0]
 		require.Len(t, c.Inclusions, 2)
 		for _, inc := range c.Inclusions {
@@ -195,7 +204,7 @@ func TestRepeatedInclusionsSourceScan(t *testing.T) {
 		require.Equal(t, c.heldCode, held.Code, c.Name)
 		require.True(t, held.Rejected, "%s: the copy turned away is rejected", c.Name)
 		require.Empty(t, held.Charged, "%s: the copy turned away paid nothing", c.Name)
-		n, _ := scanHole([]nodeTx{held}, nil)
+		n, _, _ := scanHole([]nodeTx{held}, nil)
 		require.Zero(t, n, "%s: a rejected copy missing from the index is no hole", c.Name)
 
 		eff := scan(c.eff)
@@ -205,10 +214,14 @@ func TestRepeatedInclusionsSourceScan(t *testing.T) {
 			require.True(t, eff.ChargeKnown, c.Name)
 			require.Equal(t, c.Fee, eff.Charged, "%s: the failed copy paid its declared fee", c.Name)
 		}
-		n, accounts := scanHole([]nodeTx{eff}, nil)
+		n, accounts, known := scanHole([]nodeTx{eff}, nil)
 		require.Equal(t, 1, n, "%s: the copy that took effect must be indexed at its block", c.Name)
 		require.Contains(t, accounts, c.payer, c.Name)
-		n, _ = scanHole([]nodeTx{eff}, []indexedTx{{Height: c.eff, Indexed: true, Hash: hash, Code: c.effCode, Messages: true}})
+		require.True(t, known, c.Name)
+		if c.effCode != 0 {
+			require.Contains(t, accounts, feeCollectorAddress(), "%s: the fee went to the fee collector", c.Name)
+		}
+		n, _, _ = scanHole([]nodeTx{eff}, []indexedTx{{Height: c.eff, Indexed: true, Hash: hash, Code: c.effCode, Messages: true}})
 		require.Zero(t, n, c.Name)
 	}
 }
@@ -291,13 +304,15 @@ func TestRepairRepeatedInclusionsSourcePostgres(t *testing.T) {
 			}
 		}
 		// The chain's balances move as the results that took effect say;
-		// before Gaia v6 there are no coin events and the payer pays the fee.
+		// before Gaia v6 there are no coin events and the payer pays the fee
+		// to the fee collector.
 		for _, inc := range c.Inclusions {
 			if inc.Role != sourceEffective {
 				continue
 			}
 			if len(inc.Result.Events) == 0 {
 				move(c.payer, c.eff, -amount(c.Fee))
+				move(feeCollectorAddress(), c.eff, amount(c.Fee))
 			}
 			for _, e := range c.events(inc.Result.Events) {
 				var who string
@@ -323,11 +338,12 @@ func TestRepairRepeatedInclusionsSourcePostgres(t *testing.T) {
 		// transaction's bytes and events, the fee collector included.
 		effTxs, err := (&ledgerNode{cache: dir}).chainBlockTxs(apiMainnet, c.eff)
 		require.NoError(t, err, c.Name)
-		short, named := scanHole(effTxs, nil)
+		short, named, known := scanHole(effTxs, nil)
 		require.Equal(t, 1, short, c.Name)
 		require.Contains(t, named, c.payer, c.Name)
-		if c.feeCollector != "" {
-			require.Contains(t, named, c.feeCollector, c.Name)
+		require.True(t, known, c.Name)
+		if c.feeCollector != "" || c.effCode != 0 {
+			require.Contains(t, named, feeCollectorAddress(), c.Name)
 		}
 		for _, a := range named {
 			sqls = append(sqls, fmt.Sprintf("INSERT INTO tax_index_hole_addresses VALUES ('mainnet',%d,'%s')", c.eff, a))
@@ -495,4 +511,25 @@ func coinEventLine(typ string, attrs []ledgerAttr, addr string) (string, bool) {
 		names = names || a.Value == addr
 	}
 	return strings.Join(parts, " "), names
+}
+
+// signedWalletTx is walletTx signed by key, whose public key the signer info
+// carries as a first-time signer's does.
+func signedWalletTx(t *testing.T, key *secp256k1.PrivKey, memo, fee string, wallets ...string) []byte {
+	t.Helper()
+	body := txtypes.TxBody{Memo: memo + " " + strings.Join(wallets, " ")}
+	bodyBytes, err := body.Marshal()
+	require.NoError(t, err)
+	pk, err := codectypes.NewAnyWithValue(key.PubKey())
+	require.NoError(t, err)
+	auth := txtypes.AuthInfo{
+		SignerInfos: []*txtypes.SignerInfo{{PublicKey: pk, Sequence: 6}},
+		Fee:         &txtypes.Fee{Amount: coins(t, fee), GasLimit: 200000},
+	}
+	authBytes, err := auth.Marshal()
+	require.NoError(t, err)
+	raw := txtypes.TxRaw{BodyBytes: bodyBytes, AuthInfoBytes: authBytes, Signatures: [][]byte{[]byte("sig")}}
+	out, err := raw.Marshal()
+	require.NoError(t, err)
+	return out
 }
