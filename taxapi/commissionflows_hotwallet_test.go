@@ -13,7 +13,8 @@ import (
 // never staked; the deposit addresses that sweep into it stop as
 // exchange-like too. A validator's operator account, a wallet that staked,
 // a service whose senders spend elsewhere and a wallet with few senders stay
-// traced.
+// traced, and so does a wallet that sweeps into an exchange-like wallet
+// another rule labelled.
 func TestCommissionFlowHotWalletAndDepositAddressPostgres(t *testing.T) {
 	s := flowPGServer(t)
 	const hot, staker, service, small, operator = "cosmos1hot", "cosmos1staker", "cosmos1service", "cosmos1small", "cosmos1operator"
@@ -50,6 +51,8 @@ func TestCommissionFlowHotWalletAndDepositAddressPostgres(t *testing.T) {
 		// A wallet that forwards 95%: a pass-through sender for the hot-wallet
 		// rule, but kept traced so the rest is not booked as exchange-like.
 		"INSERT INTO taxable_events (category, amount, denom, from_addr, to_addr, timestamp) VALUES ('transfer', '8000', 'uatom', 'cosmos1funder', 'cosmos1nearly', '2025-02-01T00:00:00Z'), ('transfer', '7600', 'uatom', 'cosmos1nearly', '"+hot+"', '2025-02-02T00:00:00Z')",
+		// A wallet that sweeps all of it into a wallet labelled by another rule.
+		"INSERT INTO taxable_events (category, amount, denom, from_addr, to_addr, timestamp) VALUES ('transfer', '8000', 'uatom', 'cosmos1funder', 'cosmos1tomemo', '2025-02-01T00:00:00Z'), ('transfer', '8000', 'uatom', 'cosmos1tomemo', 'cosmos1memoex', '2025-02-02T00:00:00Z')",
 		// A wallet that sweeps all of it into the service.
 		"INSERT INTO taxable_events (category, amount, denom, from_addr, to_addr, timestamp) VALUES ('transfer', '8000', 'uatom', 'cosmos1funder', 'cosmos1tosvc', '2025-02-01T00:00:00Z'), ('transfer', '8000', 'uatom', 'cosmos1tosvc', '"+service+"', '2025-02-02T00:00:00Z')",
 	)
@@ -64,7 +67,8 @@ func TestCommissionFlowHotWalletAndDepositAddressPostgres(t *testing.T) {
 	require.Equal(t, 187, n)
 
 	l := &dbFlowLoader{s: s, chain: apiMainnet, labels: map[string]AddressLabel{
-		operator: {Chain: apiMainnet, Address: operator, Kind: labelValidatorOperator, Name: "Test Validator", Source: "derived:operator-account"},
+		operator:        {Chain: apiMainnet, Address: operator, Kind: labelValidatorOperator, Name: "Test Validator", Source: "derived:operator-account"},
+		"cosmos1memoex": {Chain: apiMainnet, Address: "cosmos1memoex", Kind: labelExchangeLike, Name: "memo deposits", Source: flowMemoHeuristic},
 	}, mu: &sync.Mutex{}, chans: map[string]string{}, private: true}
 	for addr, want := range map[string]flowStop{
 		hot:                {Class: flowExchangeLike, Detail: flowHotHeuristic},
@@ -80,6 +84,7 @@ func TestCommissionFlowHotWalletAndDepositAddressPostgres(t *testing.T) {
 		"cosmos1partial":   {},
 		"cosmos1split":     {},
 		"cosmos1nearly":    {},
+		"cosmos1tomemo":    {},
 		hot + "-keep3":     {},
 	} {
 		stop, err := l.stop(addr, flowPGWindowStart, flowPGWindowEnd)

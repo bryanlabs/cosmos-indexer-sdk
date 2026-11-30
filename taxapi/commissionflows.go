@@ -232,11 +232,13 @@ const (
 // flowHotMinSenders distinct native senders in the window, passes
 // sweepExchange over all of them, and never staked before the as-of date.
 // Deposit-address rule: a wallet whose every native movement in the window is
-// a transfer to one wallet that a rule or label stops as exchange-like, and
+// a transfer to one wallet the hot-wallet rule stops, and
 // which carried between flowDepositForwardMin and all of what it received
 // there, is that exchange's deposit address and stops as exchange-like too.
 // The stop books the whole amount on it as exchange-like, so the bound is
-// tight: at most 0.1% (a sweep's fee dust) is not traced as held. Of 3,000
+// tight: at most 0.1% (a sweep's fee dust) is not traced as held. Deposits
+// into wallets other rules or labels stop are traced through as before, so
+// only traces that reach a hot wallet change. Of 3,000
 // sampled senders to each measured hot wallet, 1,383 of 1,851 and 1,106 of
 // 1,843 sole-receiver senders met it; the rest are traced through as before.
 const (
@@ -1396,21 +1398,17 @@ func (l *dbFlowLoader) depositAddress(addr string, start, end time.Time) (flowSt
 		return flowStop{}, err
 	}
 	target, err := l.target(to, start, end)
-	if err != nil || target.Class != flowExchangeLike && target.Class != flowExchange {
+	if err != nil || target.Class != flowExchangeLike || target.Detail != flowHotHeuristic {
 		return flowStop{}, err
 	}
 	pass, err := flowRead(func() (bool, error) { return l.s.passesThrough(addr, to, start, end) })
 	if err != nil || !pass {
 		return flowStop{}, err
 	}
-	rule := target.Detail
-	if target.Class == flowExchange {
-		rule = "exchange label"
-	}
 	return l.inferred(AddressLabel{
 		Chain: l.chain, Address: addr, Name: "deposit address", Kind: labelExchangeLike, Source: flowDepositHeuristic,
 		Evidence: fmt.Sprintf("inferred; conditions met: deposit-address; every movement from %s to %s is a transfer to one wallet stopped as exchange-like (%s), carrying at least %s of what it received",
-			start.Format(apiDateLayout), end.Format(apiDateLayout), rule, flowDepositForwardMin),
+			start.Format(apiDateLayout), end.Format(apiDateLayout), flowHotHeuristic, flowDepositForwardMin),
 		CreatedAt: nowUTC(),
 	})
 }
