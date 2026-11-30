@@ -24,8 +24,8 @@ type Methodology struct {
 }
 
 const (
-	MethodologyVersion = "v33"
-	MethodologyDate    = "2026-11-25"
+	MethodologyVersion = "v34"
+	MethodologyDate    = "2026-11-30"
 )
 
 func currentMethodology() Methodology {
