@@ -34,6 +34,39 @@ type indexHoleChange struct {
 	AfterAddresses  []IndexHoleAddress `json:"after_addresses"`
 }
 
+// widened says a recheck's hole affects wallets its recorded hole did not.
+func widened(c indexHoleChange) bool {
+	if c.After == nil {
+		return false
+	}
+	if c.Before.AddressesKnown && !c.After.AddressesKnown {
+		return true
+	}
+	had := map[string]bool{}
+	for _, a := range c.BeforeAddresses {
+		had[a.Address] = true
+	}
+	for _, a := range c.AfterAddresses {
+		if !had[a.Address] {
+			return true
+		}
+	}
+	return false
+}
+
+// holeCleared says a clearance covers the hole.
+func holeCleared(tx *gorm.DB, chain string, height int64) (bool, error) {
+	var exists bool
+	if err := tx.Raw("SELECT to_regclass('tax_index_hole_clearances') IS NOT NULL").Scan(&exists).Error; err != nil || !exists {
+		return false, err
+	}
+	var n int64
+	if err := tx.Model(&IndexHoleClearance{}).Where("chain = ? AND height = ?", chain, height).Count(&n).Error; err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 func openIndexHoleBackup(opts RecheckIndexHolesOptions) (*os.File, error) {
 	if opts.BackupPath == "" {
 		if opts.Apply {
@@ -115,6 +148,18 @@ WHERE b.chain_id IN ? AND b.height = ?`, ids, h).Scan(&index).Error; err != nil 
 				change.After = &IndexHole{Chain: chain, Height: h, ChainTxs: n, AddressesKnown: known}
 				for _, a := range accounts {
 					change.AfterAddresses = append(change.AfterAddresses, IndexHoleAddress{Chain: chain, Height: h, Address: a})
+				}
+				// A clearance proved the hole against the accounts it named
+				// then. One that now names more, or an unnamed payer, needs
+				// that proof again before its wallets can be trusted.
+				if widened(change) {
+					cleared, err := holeCleared(tx, chain, h)
+					if err != nil {
+						return err
+					}
+					if cleared {
+						return fmt.Errorf("cleared hole names accounts its clearance did not check; review it before rechecking")
+					}
 				}
 			}
 			if backup != nil {

@@ -497,7 +497,7 @@ func (s *Server) recordBackScan(chain string, blocks []backBlock, prev, from int
 				continue
 			}
 			holes++
-			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&IndexHole{Chain: chain, Height: b.height, ChainTxs: b.chainTxs, AddressesKnown: b.known}).Error; err != nil {
+			if err := tx.Clauses(holeUpsert()).Create(&IndexHole{Chain: chain, Height: b.height, ChainTxs: b.chainTxs, AddressesKnown: b.known}).Error; err != nil {
 				return err
 			}
 			rows := make([]IndexHoleAddress, 0, len(b.accounts))

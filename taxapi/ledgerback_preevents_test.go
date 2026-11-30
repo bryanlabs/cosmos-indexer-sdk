@@ -1,8 +1,10 @@
 package taxapi
 
 import (
+	"strings"
 	"testing"
 
+	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
 	"github.com/cosmos/cosmos-sdk/crypto/keys/secp256k1"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	txtypes "github.com/cosmos/cosmos-sdk/types/tx"
@@ -162,4 +164,27 @@ func TestSettlePreEventBlockNamesFeePayer(t *testing.T) {
 		require.True(t, known)
 		require.Equal(t, addAccounts(nil, signer, fc), accounts)
 	}
+}
+
+// A payer is named as the wallet reads spell it, and a key the SDK cannot
+// turn into an address leaves the payer unknown instead of stopping the scan.
+func TestFeePayerSpelling(t *testing.T) {
+	bad, err := codectypes.NewAnyWithValue(&secp256k1.PubKey{})
+	require.NoError(t, err)
+	body, err := (&txtypes.TxBody{Memo: "bad key"}).Marshal()
+	require.NoError(t, err)
+	auth, err := (&txtypes.AuthInfo{SignerInfos: []*txtypes.SignerInfo{{PublicKey: bad}}, Fee: &txtypes.Fee{Amount: coins(t, testFee20), GasLimit: 200000}}).Marshal()
+	require.NoError(t, err)
+	raw, err := (&txtypes.TxRaw{BodyBytes: body, AuthInfoBytes: auth, Signatures: [][]byte{[]byte("sig")}}).Marshal()
+	require.NoError(t, err)
+	require.Empty(t, txFeePayer(raw))
+
+	failed := failedResult(5, codespaceSDK, logMsgFailed, 200000, testFee20)
+	b := scannedBlock{
+		txs: []nodeTx{{Hash: "AA", Code: 5, Rejected: true}},
+		raw: []rawTxInfo{{Codespace: codespaceSDK, FeeGranter: strings.ToUpper(backTestGranter), FeeDecoded: true, Failed: failed}},
+	}
+	settlePreEventBlock(9000001, b)
+	require.Equal(t, addAccounts(nil, backTestGranter, feeCollectorAddress()), b.txs[0].Accounts)
+	require.False(t, b.txs[0].PayerUnknown)
 }

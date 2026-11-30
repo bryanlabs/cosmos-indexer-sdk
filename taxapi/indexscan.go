@@ -311,7 +311,13 @@ var pubKeyRegistry = func() codectypes.InterfaceRegistry {
 // payer when it sets one, else the first signer, read from its public key.
 // It returns "" when the bytes do not say (a signer whose key the chain
 // already held may leave it out).
-func txFeePayer(raw []byte) string {
+func txFeePayer(raw []byte) (payer string) {
+	// A malformed key makes the SDK panic when it derives the address.
+	defer func() {
+		if recover() != nil {
+			payer = ""
+		}
+	}()
 	var tx txtypes.TxRaw
 	if err := tx.Unmarshal(raw); err != nil {
 		return ""
@@ -321,7 +327,7 @@ func txFeePayer(raw []byte) string {
 		return ""
 	}
 	if auth.Fee != nil && auth.Fee.Payer != "" {
-		return auth.Fee.Payer
+		return canonicalAccount(auth.Fee.Payer)
 	}
 	if len(auth.SignerInfos) == 0 || auth.SignerInfos[0].PublicKey == nil {
 		return ""
@@ -335,6 +341,16 @@ func txFeePayer(raw []byte) string {
 		return ""
 	}
 	return addr
+}
+
+// canonicalAccount is an account address as the wallet reads spell it, or ""
+// when it does not parse.
+func canonicalAccount(addr string) string {
+	a, err := sdk.AccAddressFromBech32(addr)
+	if err != nil {
+		return ""
+	}
+	return a.String()
 }
 
 // declaredFee reads the fee, without zero coins, and the number of
@@ -479,9 +495,18 @@ ORDER BY b.height`, map[string]any{"ids": ids, "lo": lo, "hi": hi}).Scan(&rows).
 	}
 }
 
+// holeUpsert records a hole again. A retry may learn that a payer is
+// unnamed; it never restores certainty an earlier record lacked.
+func holeUpsert() clause.OnConflict {
+	return clause.OnConflict{
+		Columns:   []clause.Column{{Name: apiChain}, {Name: rpcHeightParam}},
+		DoUpdates: clause.Set{{Column: clause.Column{Name: "addresses_known"}, Value: gorm.Expr("tax_index_holes.addresses_known AND excluded.addresses_known")}},
+	}
+}
+
 func (s *Server) recordIndexHole(chain string, height int64, chainTxs int, accounts []string, known bool) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&IndexHole{Chain: chain, Height: height, ChainTxs: chainTxs, AddressesKnown: known}).Error; err != nil {
+		if err := tx.Clauses(holeUpsert()).Create(&IndexHole{Chain: chain, Height: height, ChainTxs: chainTxs, AddressesKnown: known}).Error; err != nil {
 			return err
 		}
 		if len(accounts) == 0 {

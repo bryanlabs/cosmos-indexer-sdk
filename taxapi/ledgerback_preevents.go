@@ -196,9 +196,9 @@ func settlePreEventBlock(height int64, b scannedBlock) preEventStats {
 		if !t.Rejected {
 			// A fee that may have been paid moved coins from the granter or
 			// the payer to the fee collector, which no event names here.
-			payer := t.Granter
-			if payer == "" {
-				payer = info.Failed.Payer
+			payer := info.Failed.Payer
+			if t.Granter != "" {
+				payer = canonicalAccount(t.Granter)
 			}
 			t.PayerUnknown = payer == ""
 			t.Accounts = addAccounts(t.Accounts, payer, feeCollectorAddress())

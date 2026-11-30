@@ -82,6 +82,28 @@ func TestRecheckIndexHolesUnnamedPayerPostgres(t *testing.T) {
 	n, _, err := s.indexHoles(apiMainnet, backTestGranter, 0, 400)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), n, "a wallet the hole does not name is still affected")
+	// A cleared hole whose recheck would name more refuses and stays as it is.
+	require.NoError(t, database.Exec("UPDATE tax_index_holes SET addresses_known = true").Error)
+	require.NoError(t, database.Exec("DELETE FROM tax_index_hole_addresses WHERE address <> ?", backTestSigner).Error)
+	require.NoError(t, database.Exec("INSERT INTO tax_index_hole_clearances VALUES ('mainnet',300,1,1,1,now())").Error)
+	_, _, err = s.RecheckIndexHoles(apiMainnet, node, RecheckIndexHolesOptions{Apply: true, BackupPath: filepath.Join(t.TempDir(), "cleared.jsonl")}, t.Logf)
+	require.ErrorContains(t, err, "clearance did not check")
+	require.NoError(t, database.Find(&holes).Error)
+	require.Equal(t, []IndexHole{{Chain: apiMainnet, Height: 300, ChainTxs: 1, AddressesKnown: true}}, holes)
+	require.NoError(t, database.Model(&IndexHoleAddress{}).Order("address").Pluck("address", &addrs).Error)
+	require.Equal(t, []string{backTestSigner}, addrs)
+}
+
+// A sweep that records a hole again may lower its certainty, never raise it.
+func TestRecordIndexHoleOnlyLowersCertaintyPostgres(t *testing.T) {
+	database := knownHolesDB(t)
+	s := &Server{db: database, native: DefaultNativeAsset}
+	for _, step := range []struct{ known, want bool }{{true, true}, {false, false}, {true, false}} {
+		require.NoError(t, s.recordIndexHole(apiMainnet, 300, 1, []string{backTestSigner}, step.known))
+		var holes []IndexHole
+		require.NoError(t, database.Find(&holes).Error)
+		require.Equal(t, []IndexHole{{Chain: apiMainnet, Height: 300, ChainTxs: 1, AddressesKnown: step.want}}, holes)
+	}
 }
 
 // A resumed back scan refuses a recorded hole whose address flag differs from
