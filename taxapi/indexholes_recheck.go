@@ -134,7 +134,7 @@ WHERE b.chain_id IN ? AND b.height = ?`, ids, h).Scan(&index).Error; err != nil 
 			if removed {
 				return tx.Where("chain = ? AND height = ?", chain, h).Delete(&IndexHole{}).Error
 			}
-			if err := tx.Model(&IndexHole{}).Where("chain = ? AND height = ?", chain, h).Updates(map[string]any{"chain_txs": n, "addresses_known": true}).Error; err != nil {
+			if err := tx.Model(&IndexHole{}).Where("chain = ? AND height = ?", chain, h).Updates(map[string]any{"chain_txs": n, "addresses_known": change.After.AddressesKnown}).Error; err != nil {
 				return err
 			}
 			if len(change.AfterAddresses) == 0 {

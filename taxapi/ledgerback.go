@@ -134,6 +134,9 @@ type ledgerBackHole struct {
 	Height    int64    `json:"height"`
 	ChainTxs  int      `json:"chain_txs"`
 	Addresses []string `json:"addresses"`
+	// UnknownAddresses is a hole whose missing transactions do not name
+	// every account they changed (a fee payer the bytes leave out).
+	UnknownAddresses bool `json:"unknown_addresses,omitempty"`
 }
 
 // ledgerBackChunk is the durable plan of one chunk. A record is synced before
@@ -275,7 +278,7 @@ ORDER BY b.height`, map[string]any{"ids": ids, "lo": lo, "hi": hi}).Scan(&rows).
 				plan.Fees = append(plan.Fees, b.fees...)
 				plan.Grants = append(plan.Grants, b.grants...)
 				if b.chainTxs > 0 {
-					plan.Holes = append(plan.Holes, ledgerBackHole{Height: b.height, ChainTxs: b.chainTxs, Addresses: b.accounts})
+					plan.Holes = append(plan.Holes, ledgerBackHole{Height: b.height, ChainTxs: b.chainTxs, Addresses: b.accounts, UnknownAddresses: !b.known})
 				}
 			}
 			same, differ, err := s.existingBackRows(chain, plan, next, from-1)
@@ -461,16 +464,16 @@ func (s *Server) existingBackRows(chain string, plan ledgerBackChunk, lo, hi int
 			}
 		}
 	}
-	planned := map[int64]int{}
+	planned := map[int64]ledgerBackHole{}
 	for _, h := range plan.Holes {
-		planned[h.Height] = h.ChainTxs
+		planned[h.Height] = h
 	}
 	var holes []IndexHole
 	if err := s.db.Where("chain = ? AND height BETWEEN ? AND ?", chain, lo, hi).Find(&holes).Error; err != nil {
 		return 0, nil, err
 	}
 	for _, h := range holes {
-		if n, ok := planned[h.Height]; ok && n == h.ChainTxs {
+		if p, ok := planned[h.Height]; ok && p.ChainTxs == h.ChainTxs && p.UnknownAddresses == !h.AddressesKnown {
 			same++
 		} else {
 			differ = append(differ, fmt.Sprintf("index hole at %d", h.Height))

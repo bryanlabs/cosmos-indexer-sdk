@@ -172,7 +172,7 @@ func TestExtendLedgerScanBackPreEventsPostgres(t *testing.T) {
 	require.Equal(t, []FeeGrantUse{{TxID: 2, Granter: backTestGranter}}, grants)
 	var holes []IndexHole
 	require.NoError(t, database.Find(&holes).Error)
-	require.Equal(t, []IndexHole{{Chain: apiMainnet, Height: 9000000, ChainTxs: 2, AddressesKnown: true}}, holes)
+	require.Equal(t, []IndexHole{{Chain: apiMainnet, Height: 9000000, ChainTxs: 2}}, holes)
 
 	f, err := os.Open(backupPath)
 	require.NoError(t, err)
@@ -188,5 +188,5 @@ func TestExtendLedgerScanBackPreEventsPostgres(t *testing.T) {
 	require.Equal(t, int64(9000003), first.FromBefore)
 	require.Equal(t, int64(9000001), first.FromAfter)
 	require.Equal(t, int64(9000000), second.FromAfter)
-	require.Equal(t, []ledgerBackHole{{Height: 9000000, ChainTxs: 2, Addresses: []string{backTestSigner}}}, second.Holes)
+	require.Equal(t, []ledgerBackHole{{Height: 9000000, ChainTxs: 2, Addresses: addAccounts(nil, backTestSigner, feeCollectorAddress()), UnknownAddresses: true}}, second.Holes)
 }

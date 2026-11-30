@@ -470,24 +470,28 @@ func TestRepairRepeatedInclusionsRefusesUnprovenHeldBlockPostgres(t *testing.T) 
 // contradiction and stays unknown; one rejected before its messages paid
 // nothing.
 func TestSettlePreEventReincluded(t *testing.T) {
+	const fee40 = "40uatom"
 	fresh := func(reincluded bool, log string) scannedBlock {
 		return scannedBlock{
 			txs: []nodeTx{{Hash: "RR", Code: 5, Rejected: true}, {Hash: "QQ", Code: 5, Rejected: true}},
 			raw: []rawTxInfo{
-				{Codespace: codespaceSDK, Reincluded: reincluded, Failed: failedResult(5, codespaceSDK, log, 200000, "40uatom")},
-				{Codespace: codespaceSDK, Failed: failedResult(5, codespaceSDK, logMsgFailed, 200000, "40uatom")},
+				{Codespace: codespaceSDK, Reincluded: reincluded, Failed: failedResult(5, codespaceSDK, log, 200000, fee40)},
+				{Codespace: codespaceSDK, Failed: failedResult(5, codespaceSDK, logMsgFailed, 200000, fee40)},
 			},
 		}
 	}
+	// No payer is in these bytes, so each names only the fee collector and
+	// leaves its payer unknown.
+	fc := []string{feeCollectorAddress()}
 	b := fresh(false, logMsgFailed)
 	st := settlePreEventBlock(9000000, b)
-	require.Equal(t, nodeTx{Hash: "RR", Code: 5, Charged: "40uatom", ChargeKnown: true}, b.txs[0], "two equal fees settle one by one")
-	require.Equal(t, nodeTx{Hash: "QQ", Code: 5, Charged: "40uatom", ChargeKnown: true}, b.txs[1])
+	require.Equal(t, nodeTx{Hash: "RR", Code: 5, Charged: fee40, ChargeKnown: true, Accounts: fc, PayerUnknown: true}, b.txs[0], "two equal fees settle one by one")
+	require.Equal(t, nodeTx{Hash: "QQ", Code: 5, Charged: fee40, ChargeKnown: true, Accounts: fc, PayerUnknown: true}, b.txs[1])
 	require.Equal(t, 1, st.ResolvedBlocks)
 
 	b = fresh(true, logMsgFailed)
 	st = settlePreEventBlock(9000000, b)
-	require.Equal(t, nodeTx{Hash: "RR", Code: 5}, b.txs[0], "a reincluded copy read as charged is unknown")
+	require.Equal(t, nodeTx{Hash: "RR", Code: 5, Accounts: fc, PayerUnknown: true}, b.txs[0], "a reincluded copy read as charged is unknown")
 	require.Equal(t, map[string]int{preEventReincluded: 1}, st.UnresolvedReasons)
 
 	b = fresh(true, logWrongSeq)
