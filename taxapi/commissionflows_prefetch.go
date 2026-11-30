@@ -337,7 +337,7 @@ func (p *flowPrefetch) read(j *flowPrefetchJob) {
 		if (ok && lab.Kind != labelValidatorOperator) || len(j.addr) > len("cosmos1")+38+1 {
 			return
 		}
-		n, err := l.s.memoDepositSenders(j.addr)
+		n, err := l.s.memoDepositSenders(j.addr, j.end)
 		if err != nil {
 			return
 		}
@@ -345,7 +345,7 @@ func (p *flowPrefetch) read(j *flowPrefetchJob) {
 		if n >= flowMemoMinSenders || j.dropped.Load() {
 			return
 		}
-		rows, err := l.s.walletRows(j.addr, ledgerHeavyRows)
+		rows, err := l.s.walletRowsBefore(j.addr, ledgerHeavyRows, j.end)
 		if err != nil {
 			return
 		}
@@ -409,7 +409,7 @@ func (p *flowPrefetch) forget(addr string, j *flowPrefetchJob) {
 // are its own, so a read the trace never asks for leaves no receipt; the
 // trace merges them when it takes the events.
 func (s *Server) prefetchReader() *Server {
-	r := &Server{db: s.db, native: s.native, readOnlyLedger: s.readOnlyLedger, privateReadSnapshotTimeout: s.privateReadSnapshotTimeout, commissionPrivateProfile: s.commissionPrivateProfile, commissionSourceCorrections: s.commissionSourceCorrections}
+	r := &Server{db: s.db, native: s.native, readOnlyLedger: s.readOnlyLedger, privateReadSnapshotTimeout: s.privateReadSnapshotTimeout, commissionPrivateProfile: s.commissionPrivateProfile, commissionSourceCorrections: s.commissionSourceCorrections, flowShared: s.flowShared}
 	if s.privateProjectionReceipts != nil {
 		r.privateProjectionReceipts = &commissionProjectionJournal{rows: map[string]CommissionPrivateProjectionReceipt{}}
 	}

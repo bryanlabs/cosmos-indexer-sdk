@@ -108,6 +108,10 @@ type Server struct {
 	// stakeChunk, when set, is how many messages attributeStakeRows reads at
 	// a time, in place of stakeRowsChunk; tests set it.
 	stakeChunk int
+
+	// flowShared, when set, shares commission trace index reads across the
+	// traces of one process.
+	flowShared *CommissionSharedHistory
 }
 
 func NewServer(db *gorm.DB, oracle *Oracle, native NativeAsset) *Server {

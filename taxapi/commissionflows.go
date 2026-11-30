@@ -182,7 +182,6 @@ func (s *Server) seedAddressLabels(chain string, validators []string) error {
 // different senders, each tagging the transfer with a short account code.
 const (
 	flowMemoHeuristic   = "heuristic:memo-deposit/v1"
-	flowMemoSample      = 3000
 	flowMemoMinSenders  = 100
 	flowMemoMinLen      = 4
 	flowMemoMaxLen      = 40
@@ -206,17 +205,14 @@ const (
 
 // Deposit-sweep rule: an exchange's hot wallet collects from deposit
 // addresses, one per customer, each of which forwards what it receives to the
-// hot wallet and does nothing else. A busy wallet whose sampled senders are
-// mostly such pass-through wallets is labelled exchange-like. Measured
+// hot wallet and does nothing else. A busy wallet whose senders are mostly
+// such pass-through wallets is labelled exchange-like. Measured
 // 2026-11-21 on the busiest unlabelled receivers: 160 to 184 of 200 senders
 // pass through for the clearest hot wallets, 7 of 200 for a wallet that is
 // not one. Busy wallets that fail it and the wide distributor rule stay
 // busy_wallet, with what was measured kept in the trace's evidence.
 const (
 	flowSweepHeuristic = "heuristic:deposit-sweep/v2"
-	flowSweepSample    = 3000
-	flowSweepSenders   = 200
-	flowSweepPerSender = 200
 	// A pass-through wallet sent on at least this share of what other
 	// wallets sent it in the window, and never more.
 	flowSweepForwardMin = "0.9"
@@ -227,7 +223,41 @@ const (
 	flowBusyMeasured     = "measured:busy-wallet/v1"
 )
 
+// Hot-wallet rule: the deposit-sweep test without the busy cutoff. Exchange
+// hot wallets that collect from deposit addresses can have far fewer than
+// ledgerHeavyRows rows (measured 2026-11-30: two such wallets with about
+// 24,000 senders each, 15,099 and 13,704 of them pass-through deposit
+// addresses, 112,000 and 127,000 transfers, no staking), so they were traced
+// as ordinary wallets. A wallet is exchange-like when it has at least
+// flowHotMinSenders distinct native senders in the window, passes
+// sweepExchange over all of them, and never staked before the as-of date.
+// Deposit-address rule: a wallet whose every native movement in the window is
+// a transfer to one wallet that a rule or label stops as exchange-like, and
+// which carried between flowDepositForwardMin and all of what it received
+// there, is that exchange's deposit address and stops as exchange-like too.
+// The stop books the whole amount on it as exchange-like, so the bound is
+// tight: at most 0.1% (a sweep's fee dust) is not traced as held. Of 3,000
+// sampled senders to each measured hot wallet, 1,383 of 1,851 and 1,106 of
+// 1,843 sole-receiver senders met it; the rest are traced through as before.
+const (
+	flowHotHeuristic      = "heuristic:hot-wallet/v1"
+	flowHotMinSenders     = 200
+	flowDepositHeuristic  = "heuristic:deposit-address/v1"
+	flowDepositForwardMin = "0.999"
+)
+
+// flowStakeCategories are the rows a wallet that stakes writes as sender.
+var flowStakeCategories = []string{apiDelegate, "redelegate", "undelegate", "tokenize_shares"}
+
 var flowMemoShape = regexp.MustCompile(`^[0-9A-Za-z_-]+$`)
+
+// flowMemoSpace is every character strings.TrimSpace removes, and
+// flowMemoSQL is depositMemo as a Postgres pattern: optional spaces, then 4
+// to 40 shape characters. The shape characters are ASCII, so lengths agree.
+const (
+	flowMemoSpace = `\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000`
+	flowMemoSQL   = `^[` + flowMemoSpace + `]*[0-9A-Za-z_-]{4,40}[` + flowMemoSpace + `]*$`
+)
 
 func depositMemo(memo string) bool {
 	memo = strings.TrimSpace(memo)
@@ -239,6 +269,17 @@ func depositMemo(memo string) bool {
 // category is wrapped so the planner walks idx_tax_from for this one sender
 // instead of intersecting it with the large category index.
 func (s *Server) fanoutReceivers(addr string, start, end time.Time, limit int) (int, error) {
+	if s.flowShared != nil {
+		n, err := s.sharedCount(flowSharedKey{kind: flowSharedFanout, addr: addr, start: start, end: end, n: limit}, func() (int64, error) {
+			n, err := s.readFanoutReceivers(addr, start, end, limit)
+			return int64(n), err
+		})
+		return int(n), err
+	}
+	return s.readFanoutReceivers(addr, start, end, limit)
+}
+
+func (s *Server) readFanoutReceivers(addr string, start, end time.Time, limit int) (int, error) {
 	var n int
 	err := s.db.Raw(`
 SELECT count(*) FROM (
@@ -249,72 +290,173 @@ SELECT count(*) FROM (
 	return n, err
 }
 
-// sweepDepositSenders samples the distinct wallets that sent addr the native
-// coin in [start, end) and counts those that pass through to it: in bounded
-// reads of their window, every movement they made is a transfer to addr, and
-// it carried between flowSweepForwardMin and all of what other wallets sent
-// them.
+// sweepDepositSenders counts every distinct wallet that sent addr the native
+// coin in [start, end) and those of them that pass through to it: every
+// movement they made in the window is a transfer to addr, and together they
+// carried between flowSweepForwardMin and all of what other wallets sent
+// them. No sample: the ratio is over all senders and all their rows, so it
+// does not depend on read order or query plan. funded is materialized so
+// each sum runs once, and the swept sum's filters are wrapped so it reads
+// the sender's rows instead of intersecting them with addr's.
 func (s *Server) sweepDepositSenders(addr string, start, end time.Time) (examined, deposits int, err error) {
+	if s.flowShared != nil {
+		n, err := s.sharedCount(flowSharedKey{kind: flowSharedSweep, addr: addr, start: start, end: end}, func() (int64, error) {
+			examined, deposits, err := s.readSweepDepositSenders(addr, start, end)
+			return int64(examined)<<32 | int64(deposits), err
+		})
+		return int(n >> 32), int(n & 0xffffffff), err
+	}
+	return s.readSweepDepositSenders(addr, start, end)
+}
+
+func (s *Server) readSweepDepositSenders(addr string, start, end time.Time) (examined, deposits int, err error) {
 	var row struct {
 		Examined int
 		Deposits int
 	}
 	err = s.db.Raw(`
-WITH senders AS (
-	SELECT DISTINCT from_addr FROM (
-		SELECT from_addr FROM taxable_events
-		WHERE to_addr = @addr AND category || '' = @transfer AND denom = @denom AND from_addr <> '' AND from_addr <> @addr
-			AND timestamp >= @start AND timestamp < @end AND coalesce(reward_trigger, '') <> @withdraw
-		LIMIT @sample) r
-	LIMIT @senders),
-moves AS (
-	SELECT s.from_addr,
-		coalesce(sum(o.amount::numeric) FILTER (WHERE o.category = @transfer AND o.to_addr = @addr), 0) AS swept,
-		count(*) FILTER (WHERE NOT (o.category = @transfer AND o.to_addr = @addr)) AS other
-	FROM senders s
-	CROSS JOIN LATERAL (
-		SELECT category, to_addr, amount FROM taxable_events
-		WHERE from_addr = s.from_addr AND denom = @denom AND timestamp >= @start AND timestamp < @end
-		LIMIT @per) o
-	GROUP BY s.from_addr),
-funded AS (
-	SELECT m.swept, (
-		SELECT coalesce(sum(i.amount::numeric), 0) FROM (
-			SELECT amount FROM taxable_events
-			WHERE to_addr = m.from_addr AND denom = @denom AND from_addr <> @addr AND timestamp >= @start AND timestamp < @end
-			LIMIT @per) i) AS received
-	FROM moves m WHERE m.other = 0)
+WITH senders AS MATERIALIZED (
+	SELECT DISTINCT from_addr FROM taxable_events
+	WHERE to_addr = @addr AND category || '' = @transfer AND denom = @denom AND from_addr <> '' AND from_addr <> @addr
+		AND timestamp >= @start AND timestamp < @end AND coalesce(reward_trigger, '') <> @withdraw),
+passing AS (
+	SELECT s.from_addr FROM senders s
+	WHERE NOT EXISTS (
+		SELECT 1 FROM taxable_events o
+		WHERE o.from_addr = s.from_addr AND o.denom = @denom AND o.timestamp >= @start AND o.timestamp < @end
+			AND NOT (o.category = @transfer AND o.to_addr = @addr))),
+funded AS MATERIALIZED (
+	SELECT (
+		SELECT coalesce(sum(o.amount::numeric), 0) FROM taxable_events o
+		WHERE o.from_addr = p.from_addr AND o.denom = @denom AND o.timestamp >= @start AND o.timestamp < @end
+			AND o.category || '' = @transfer AND o.to_addr || '' = @addr) AS swept, (
+		SELECT coalesce(sum(i.amount::numeric), 0) FROM taxable_events i
+		WHERE i.to_addr = p.from_addr AND i.denom = @denom AND i.from_addr <> @addr AND i.timestamp >= @start AND i.timestamp < @end) AS received
+	FROM passing p)
 SELECT (SELECT count(*) FROM senders) AS examined,
 	(SELECT count(*) FROM funded WHERE received > 0 AND swept >= received * CAST(@forward AS numeric) AND swept <= received) AS deposits`,
 		map[string]any{
 			"addr": addr, "transfer": apiTransfer, "denom": s.native.Denom, "start": start, "end": end, "withdraw": tax.TriggerWithdrawAddress,
-			"sample": flowSweepSample, "senders": flowSweepSenders, "per": flowSweepPerSender, "forward": flowSweepForwardMin,
+			"forward": flowSweepForwardMin,
 		}).Scan(&row).Error
 	return row.Examined, row.Deposits, err
 }
 
+// hotSenders counts the distinct wallets that sent addr the native coin in
+// [start, end), as sweepDepositSenders selects them, stopping at limit.
+func (s *Server) hotSenders(addr string, start, end time.Time, limit int) (int, error) {
+	if s.flowShared != nil {
+		n, err := s.sharedCount(flowSharedKey{kind: flowSharedHotSenders, addr: addr, start: start, end: end, n: limit}, func() (int64, error) {
+			n, err := s.readHotSenders(addr, start, end, limit)
+			return int64(n), err
+		})
+		return int(n), err
+	}
+	return s.readHotSenders(addr, start, end, limit)
+}
+
+func (s *Server) readHotSenders(addr string, start, end time.Time, limit int) (int, error) {
+	var n int
+	err := s.db.Raw(`
+SELECT count(*) FROM (
+	SELECT DISTINCT from_addr FROM taxable_events
+	WHERE to_addr = @addr AND category || '' = @transfer AND denom = @denom AND from_addr <> '' AND from_addr <> @addr
+		AND timestamp >= @start AND timestamp < @end AND coalesce(reward_trigger, '') <> @withdraw
+	LIMIT @lim) senders`,
+		map[string]any{"addr": addr, "transfer": apiTransfer, "denom": s.native.Denom, "start": start, "end": end, "withdraw": tax.TriggerWithdrawAddress, "lim": limit}).Scan(&n).Error
+	return n, err
+}
+
+// staked is whether addr delegated, redelegated, undelegated or tokenized
+// shares before end.
+func (s *Server) staked(addr string, end time.Time) (bool, error) {
+	end = end.UTC()
+	if s.flowShared != nil {
+		n, err := s.sharedCount(flowSharedKey{kind: flowSharedStaking, addr: addr, end: end}, func() (int64, error) {
+			ok, err := s.readStaked(addr, end)
+			if ok {
+				return 1, err
+			}
+			return 0, err
+		})
+		return n == 1, err
+	}
+	return s.readStaked(addr, end)
+}
+
+func (s *Server) readStaked(addr string, end time.Time) (bool, error) {
+	var ok bool
+	err := s.db.Raw(`SELECT EXISTS (SELECT 1 FROM taxable_events WHERE from_addr = ? AND category IN ? AND timestamp < ?)`, addr, flowStakeCategories, end).Scan(&ok).Error
+	return ok, err
+}
+
+// soleReceiver is the one wallet addr sent the native coin to in
+// [start, end), or "" when it sent to none or to more than one.
+func (s *Server) soleReceiver(addr string, start, end time.Time) (string, error) {
+	var to []string
+	err := s.db.Raw(`
+SELECT DISTINCT to_addr FROM taxable_events
+WHERE from_addr = ? AND category || '' = ? AND denom = ? AND to_addr <> '' AND to_addr <> ?
+	AND timestamp >= ? AND timestamp < ? AND coalesce(reward_trigger, '') <> ?
+LIMIT 2`, addr, apiTransfer, s.native.Denom, addr, start, end, tax.TriggerWithdrawAddress).Scan(&to).Error
+	if err != nil || len(to) != 1 {
+		return "", err
+	}
+	return to[0], nil
+}
+
+// passesThrough is the deposit-sweep test for one sender: every native
+// movement addr made in [start, end) is a transfer to to, and together they
+// carried between flowDepositForwardMin and all of what other wallets sent it.
+func (s *Server) passesThrough(addr, to string, start, end time.Time) (bool, error) {
+	var ok bool
+	err := s.db.Raw(`
+WITH p AS (
+	SELECT NOT EXISTS (
+		SELECT 1 FROM taxable_events o
+		WHERE o.from_addr = @addr AND o.denom = @denom AND o.timestamp >= @start AND o.timestamp < @end
+			AND NOT (o.category = @transfer AND o.to_addr = @to)) AS sole, (
+		SELECT coalesce(sum(o.amount::numeric), 0) FROM taxable_events o
+		WHERE o.from_addr = @addr AND o.denom = @denom AND o.timestamp >= @start AND o.timestamp < @end
+			AND o.category || '' = @transfer AND o.to_addr || '' = @to) AS swept, (
+		SELECT coalesce(sum(i.amount::numeric), 0) FROM taxable_events i
+		WHERE i.to_addr = @addr AND i.denom = @denom AND i.from_addr <> @to AND i.timestamp >= @start AND i.timestamp < @end) AS received)
+SELECT sole AND received > 0 AND swept >= received * CAST(@forward AS numeric) AND swept <= received FROM p`,
+		map[string]any{"addr": addr, "to": to, "transfer": apiTransfer, "denom": s.native.Denom, "start": start, "end": end, "forward": flowDepositForwardMin}).Scan(&ok).Error
+	return ok, err
+}
+
 // memoDepositSenders counts the distinct senders that paid addr with a
-// deposit-style memo, in a sample of its receipts.
-func (s *Server) memoDepositSenders(addr string) (int, error) {
-	var rows []struct {
-		FromAddr string
-		Memo     string
+// deposit-style memo over all its memo receipts before end, stopping at
+// flowMemoMinSenders: the rule needs only that many, and a count capped there
+// does not depend on read order, query plan or anything after the as-of date.
+func (s *Server) memoDepositSenders(addr string, end time.Time) (int, error) {
+	end = end.UTC()
+	if s.flowShared != nil {
+		n, err := s.sharedCount(flowSharedKey{kind: flowSharedMemo, addr: addr, end: end}, func() (int64, error) {
+			n, err := s.readMemoDepositSenders(addr, end)
+			return int64(n), err
+		})
+		return int(n), err
 	}
-	if err := s.db.Raw(`
-SELECT te.from_addr, t.memo FROM taxable_events te
-JOIN messages m ON m.id = te.message_id
-JOIN txes t ON t.id = m.tx_id
-WHERE te.to_addr = ? AND te.category IN ('transfer', 'ibc_in') AND t.memo <> '' AND coalesce(te.reward_trigger, '') <> ?
-LIMIT ?`, addr, tax.TriggerWithdrawAddress, flowMemoSample).Scan(&rows).Error; err != nil {
-		return 0, err
-	}
-	senders := map[string]bool{}
-	for _, r := range rows {
-		if r.FromAddr != "" && depositMemo(r.Memo) {
-			senders[r.FromAddr] = true
-		}
-	}
-	return len(senders), nil
+	return s.readMemoDepositSenders(addr, end)
+}
+
+func (s *Server) readMemoDepositSenders(addr string, end time.Time) (int, error) {
+	var n int
+	// OFFSET 0 keeps the receipt read on the to_addr index.
+	err := s.db.Raw(`
+SELECT count(*) FROM (
+  SELECT DISTINCT te.from_addr FROM (
+    SELECT message_id, from_addr FROM taxable_events
+    WHERE to_addr = @addr AND category IN ('transfer', 'ibc_in') AND coalesce(reward_trigger, '') <> @withdraw
+      AND timestamp < @end AND from_addr <> ''
+    OFFSET 0) te
+  JOIN messages m ON m.id = te.message_id
+  JOIN txes t ON t.id = m.tx_id
+  WHERE t.memo ~ @shape AND t.memo ~ '[0-9]'
+  LIMIT @min) senders`, map[string]any{"addr": addr, "withdraw": tax.TriggerWithdrawAddress, "end": end, "shape": flowMemoSQL, "min": flowMemoMinSenders}).Scan(&n).Error
+	return n, err
 }
 
 // flowSkipSwap is the trigger on an IBC send whose memo asks Skip Go to swap.
@@ -352,6 +494,8 @@ type dbFlowLoader struct {
 	// only when asked. pre is the trace's own read-ahead.
 	prefetchN int
 	pre       *flowPrefetch
+	// targets caches the stops of deposit addresses' receivers.
+	targets map[string]flowStop
 }
 
 func (l *dbFlowLoader) opening(addr string, day time.Time) (flowHoldings, bool, error) {
@@ -399,6 +543,13 @@ func (l *dbFlowLoader) holdingsWith(addr string, day time.Time, db *flowHoldingR
 }
 
 func (s *Server) flowHoldingsAt(chain, addr string, day time.Time, strict bool) (flowHoldings, CommissionFlowHoldingSource, error) {
+	if s.flowShared != nil {
+		return s.sharedFlowHoldingsAt(chain, addr, day, strict)
+	}
+	return s.readFlowHoldingsAt(chain, addr, day, strict)
+}
+
+func (s *Server) readFlowHoldingsAt(chain, addr string, day time.Time, strict bool) (flowHoldings, CommissionFlowHoldingSource, error) {
 	bals, err := s.HistoricalBalances(chain, addr, []time.Time{day})
 	if err != nil {
 		return flowHoldings{}, CommissionFlowHoldingSource{}, err
@@ -485,6 +636,13 @@ func (l *dbFlowLoader) flowHoldingsAt(addr string, day time.Time) (flowHoldings,
 // flowEvents is addr's native coin movements in [start,end), as the report
 // sees them: classified events, block events and fees.
 func (s *Server) flowEvents(chain, addr string, start, end time.Time) ([]flowEvent, error) {
+	if s.flowShared != nil {
+		return s.sharedFlowEvents(chain, addr, start, end)
+	}
+	return s.readFlowEvents(chain, addr, start, end)
+}
+
+func (s *Server) readFlowEvents(chain, addr string, start, end time.Time) ([]flowEvent, error) {
 	input, err := s.readCurrentChainInput(chain, []string{addr}, start, end)
 	if err != nil {
 		return nil, err
@@ -501,6 +659,9 @@ func (s *Server) flowEvents(chain, addr string, start, end time.Time) ([]flowEve
 		return nil, err
 	}
 	out = reconcileRewardPayouts(addr, out, paid)
+	if err := indexedRewardCorrectionsKept(addr, out, rows.IndexedRewardCorrections); err != nil {
+		return nil, err
+	}
 	proceeds, err := s.flowSaleProceeds(addr, rows.Events)
 	if err != nil {
 		return nil, err
@@ -635,9 +796,6 @@ type flowTransferAttr struct {
 }
 
 // rewardPayoutsFrom sums, by message, the native coins sender paid addr.
-// Older SDK logs merge every transfer of a message into one event holding
-// several recipient, sender, amount triples, so attributes are paired by
-// position: each triple starts at a recipient.
 func rewardPayoutsFrom(rows []flowTransferAttr, addr, sender, denom string) map[uint]flowRewardPayout {
 	out := map[uint]flowRewardPayout{}
 	eachTransfer(rows, func(cur flowTransferAttr, rcpt, from, amount string) {
@@ -648,30 +806,41 @@ func rewardPayoutsFrom(rows []flowTransferAttr, addr, sender, denom string) map[
 	return out
 }
 
-// eachTransfer calls fn with every recipient, sender, amount triple in rows,
-// paired by position, and the last attribute row read for it.
+// eachTransfer calls fn with every recipient, sender, amount triple in rows
+// and the last attribute row read for it. Older SDK logs merge every transfer
+// of a message into one event holding several triples, and contract-executed
+// messages store each event's attributes alphabetically (amount first), so a
+// triple ends at an event boundary or when a key it already holds appears
+// again, whatever order its keys come in.
 func eachTransfer(rows []flowTransferAttr, fn func(cur flowTransferAttr, rcpt, from, amount string)) {
-	var rcpt, from, amount string
+	var vals [3]string
+	var set [3]bool
 	var cur flowTransferAttr
 	flush := func() {
-		if rcpt != "" || from != "" || amount != "" {
-			fn(cur, rcpt, from, amount)
+		if set != [3]bool{} {
+			fn(cur, vals[0], vals[1], vals[2])
 		}
-		rcpt, from, amount = "", "", ""
+		vals, set = [3]string{}, [3]bool{}
 	}
 	for i, r := range rows {
 		if i > 0 && r.EventID != rows[i-1].EventID {
 			flush()
 		}
-		cur = r
+		slot := -1
 		switch r.Key {
 		case "recipient":
-			flush()
-			rcpt = r.Value
+			slot = 0
 		case "sender":
-			from = r.Value
+			slot = 1
 		case "amount":
-			amount = r.Value
+			slot = 2
+		}
+		if slot >= 0 && set[slot] {
+			flush()
+		}
+		cur = r
+		if slot >= 0 {
+			vals[slot], set[slot] = r.Value, true
 		}
 	}
 	flush()
@@ -761,19 +930,33 @@ ORDER BY ev.id, a.index`, chunk).Scan(&part).Error; err != nil {
 func shareRecordPayoutsFrom(transfers []flowTransferAttr, events []flowShareEventAttr, addr, denom string) map[uint]flowRewardPayout {
 	settled := map[uint]decimal.Decimal{}
 	payers := map[uint]map[string]bool{}
-	var payee string
+	// A withdraw_address, amount pair ends like a transfer triple: at an event
+	// boundary or when a key it already holds appears again, so either order
+	// (contract-executed messages store amount first) and merged events pair.
+	var payee, amount string
+	var hasPayee, hasAmount bool
+	var pairMsg uint
+	flush := func() {
+		if hasPayee && hasAmount && payee == addr {
+			settled[pairMsg] = settled[pairMsg].Add(nativeCoinAmount(amount, denom))
+		}
+		payee, amount, hasPayee, hasAmount = "", "", false, false
+	}
 	for i, e := range events {
 		if i > 0 && e.EventID != events[i-1].EventID {
-			payee = ""
+			flush()
 		}
 		switch {
 		case e.Type == flowEventShareReward && e.Key == "withdraw_address":
-			payee = e.Value
-		case e.Type == flowEventShareReward && e.Key == "amount":
-			if payee == addr {
-				settled[e.MessageID] = settled[e.MessageID].Add(nativeCoinAmount(e.Value, denom))
+			if hasPayee {
+				flush()
 			}
-			payee = ""
+			payee, hasPayee, pairMsg = e.Value, true, e.MessageID
+		case e.Type == flowEventShareReward && e.Key == "amount":
+			if hasAmount {
+				flush()
+			}
+			amount, hasAmount, pairMsg = e.Value, true, e.MessageID
 		case e.Type == flowEventWithdrawRewards && e.Key == "delegator" && e.Value != addr:
 			if payers[e.MessageID] == nil {
 				payers[e.MessageID] = map[string]bool{}
@@ -781,6 +964,7 @@ func shareRecordPayoutsFrom(transfers []flowTransferAttr, events []flowShareEven
 			payers[e.MessageID][e.Value] = true
 		}
 	}
+	flush()
 	out := map[uint]flowRewardPayout{}
 	eachTransfer(transfers, func(cur flowTransferAttr, rcpt, from, amount string) {
 		if rcpt == addr && settled[cur.MessageID].IsPositive() && payers[cur.MessageID][from] {
@@ -1097,27 +1281,34 @@ func (l *dbFlowLoader) known(addr string) flowStop {
 }
 
 func (l *dbFlowLoader) stop(addr string, start, end time.Time) (flowStop, error) {
+	return l.classify(addr, start, end, true)
+}
+
+// classify is stop's rule order. deposit is false when classifying the one
+// receiver of a candidate deposit address, so the rule does not chain.
+func (l *dbFlowLoader) classify(addr string, start, end time.Time, deposit bool) (flowStop, error) {
 	l.mu.Lock()
 	lab, ok := l.labels[addr]
 	l.mu.Unlock()
 	if ok && lab.Kind != labelValidatorOperator {
 		return labelStop(lab), nil
 	}
+	operator := ok
 	if contractAddress(addr) {
 		return flowStop{Class: flowContract}, nil
 	}
 	j := l.pre.wait(addr)
 	var n int
 	var err error
-	if j != nil && j.memoOK {
+	if j != nil && j.memoOK && j.end.Equal(end) {
 		n = j.memo
-	} else if n, err = flowRead(func() (int, error) { return l.s.memoDepositSenders(addr) }); err != nil {
+	} else if n, err = flowRead(func() (int, error) { return l.s.memoDepositSenders(addr, end) }); err != nil {
 		return flowStop{}, err
 	}
 	if n >= flowMemoMinSenders {
 		lab := AddressLabel{
 			Chain: l.chain, Address: addr, Name: "deposit-style address", Kind: labelExchangeLike, Source: flowMemoHeuristic,
-			Evidence: fmt.Sprintf("inferred; conditions met: memo-deposit; %d distinct senders with deposit-style memos in a sample of %d receipts", n, flowMemoSample), CreatedAt: nowUTC(),
+			Evidence: fmt.Sprintf("inferred; conditions met: memo-deposit; at least %d distinct senders with deposit-style memos before the as-of date", n), CreatedAt: nowUTC(),
 		}
 		if !l.private {
 			if err := l.s.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&lab).Error; err != nil {
@@ -1130,17 +1321,121 @@ func (l *dbFlowLoader) stop(addr string, start, end time.Time) (flowStop, error)
 		return flowStop{Class: flowExchangeLike, Detail: flowMemoHeuristic}, nil
 	}
 	var rows int64
-	if j != nil && j.rowsOK {
+	if j != nil && j.rowsOK && j.end.Equal(end) {
 		rows = j.rows
-	} else if rows, err = flowRead(func() (int64, error) { return l.s.walletRows(addr, ledgerHeavyRows) }); err != nil {
+	} else if rows, err = flowRead(func() (int64, error) { return l.s.walletRowsBefore(addr, ledgerHeavyRows, end) }); err != nil {
 		return flowStop{}, err
 	}
 	if rows > ledgerHeavyRows {
 		return l.busy(addr, rows, start, end)
 	}
+	// A validator's own operator account is never exchange-like.
+	if !operator {
+		stop, err := l.hotWallet(addr, rows, start, end)
+		if err != nil || stop.Class != "" {
+			return stop, err
+		}
+		if deposit {
+			if stop, err = l.depositAddress(addr, start, end); err != nil || stop.Class != "" {
+				return stop, err
+			}
+		}
+	}
 	// Last, so labels and the busy cutoff keep their fates; it also applies
 	// to validator operator accounts.
 	return l.distributor(addr, start, end)
+}
+
+// inferred records an exchange-like label a rule inferred for addr and
+// returns its stop. Private runs keep it in memory and the trace evidence.
+func (l *dbFlowLoader) inferred(lab AddressLabel) (flowStop, error) {
+	if !l.private {
+		if err := l.s.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&lab).Error; err != nil {
+			return flowStop{}, err
+		}
+	}
+	l.mu.Lock()
+	l.labels[lab.Address] = lab
+	l.mu.Unlock()
+	return flowStop{Class: flowExchangeLike, Detail: lab.Source}, nil
+}
+
+// hotWallet is the hot-wallet rule for a wallet under the busy cutoff with
+// rows ledger rows. rows bounds its senders, so small wallets cost no read.
+func (l *dbFlowLoader) hotWallet(addr string, rows int64, start, end time.Time) (flowStop, error) {
+	if rows < flowHotMinSenders {
+		return flowStop{}, nil
+	}
+	n, err := flowRead(func() (int, error) { return l.s.hotSenders(addr, start, end, flowHotMinSenders) })
+	if err != nil || n < flowHotMinSenders {
+		return flowStop{}, err
+	}
+	read, err := flowRead(func() ([2]int, error) {
+		examined, deposits, err := l.s.sweepDepositSenders(addr, start, end)
+		return [2]int{examined, deposits}, err
+	})
+	if err != nil || !sweepExchange(read[0], read[1]) {
+		return flowStop{}, err
+	}
+	staked, err := flowRead(func() (bool, error) { return l.s.staked(addr, end) })
+	if err != nil || staked {
+		return flowStop{}, err
+	}
+	return l.inferred(AddressLabel{
+		Chain: l.chain, Address: addr, Name: "hot wallet", Kind: labelExchangeLike, Source: flowHotHeuristic,
+		Evidence: fmt.Sprintf("inferred; conditions met: hot-wallet; at most %d ledger rows; %d of %d senders from %s to %s pass through to it; never staked before the as-of date",
+			ledgerHeavyRows, read[1], read[0], start.Format(apiDateLayout), end.Format(apiDateLayout)),
+		CreatedAt: nowUTC(),
+	})
+}
+
+// depositAddress is the deposit-address rule.
+func (l *dbFlowLoader) depositAddress(addr string, start, end time.Time) (flowStop, error) {
+	to, err := flowRead(func() (string, error) { return l.s.soleReceiver(addr, start, end) })
+	if err != nil || to == "" {
+		return flowStop{}, err
+	}
+	target, err := l.target(to, start, end)
+	if err != nil || target.Class != flowExchangeLike && target.Class != flowExchange {
+		return flowStop{}, err
+	}
+	pass, err := flowRead(func() (bool, error) { return l.s.passesThrough(addr, to, start, end) })
+	if err != nil || !pass {
+		return flowStop{}, err
+	}
+	rule := target.Detail
+	if target.Class == flowExchange {
+		rule = "exchange label"
+	}
+	return l.inferred(AddressLabel{
+		Chain: l.chain, Address: addr, Name: "deposit address", Kind: labelExchangeLike, Source: flowDepositHeuristic,
+		Evidence: fmt.Sprintf("inferred; conditions met: deposit-address; every movement from %s to %s is a transfer to one wallet stopped as exchange-like (%s), carrying at least %s of what it received",
+			start.Format(apiDateLayout), end.Format(apiDateLayout), rule, flowDepositForwardMin),
+		CreatedAt: nowUTC(),
+	})
+}
+
+// target is the stop of a deposit address's one receiver, without the
+// deposit-address rule, cached for the run.
+func (l *dbFlowLoader) target(addr string, start, end time.Time) (flowStop, error) {
+	key := addr + "|" + start.Format(time.RFC3339) + "|" + end.Format(time.RFC3339)
+	l.mu.Lock()
+	s, ok := l.targets[key]
+	l.mu.Unlock()
+	if ok {
+		return s, nil
+	}
+	s, err := l.classify(addr, start, end, false)
+	if err != nil {
+		return s, err
+	}
+	l.mu.Lock()
+	if l.targets == nil {
+		l.targets = map[string]flowStop{}
+	}
+	l.targets[key] = s
+	l.mu.Unlock()
+	return s, nil
 }
 
 // busy is the stop for a wallet too active to trace: exchange-like when its
@@ -1155,7 +1450,7 @@ func (l *dbFlowLoader) busy(addr string, rows int64, start, end time.Time) (flow
 	if err != nil {
 		return flowStop{}, err
 	}
-	sweep := fmt.Sprintf("%d of %d sampled senders from %s to %s pass through to it", deposits, examined, start.Format(apiDateLayout), end.Format(apiDateLayout))
+	sweep := fmt.Sprintf("%d of %d senders from %s to %s pass through to it", deposits, examined, start.Format(apiDateLayout), end.Format(apiDateLayout))
 	if sweepExchange(examined, deposits) {
 		lab := AddressLabel{
 			Chain: l.chain, Address: addr, Name: "deposit-sweep wallet", Kind: labelExchangeLike, Source: flowSweepHeuristic,
@@ -1396,12 +1691,18 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 		if !from.Before(o.AsOf) || o.AsOf.After(asOf) {
 			return fmt.Errorf("invalid commission trace date range")
 		}
-		if err := CommissionFlowVersionsMigrate(s.db); err != nil {
-			return err
-		}
 		asOf = o.AsOf
-		save = func(run CommissionFlowRun, rows []CommissionFlow, evidence CommissionFlowEvidence) error {
-			return s.saveCommissionFlowVersion(o, run, rows, evidence)
+		if o.DryRunDir != "" {
+			save = func(run CommissionFlowRun, rows []CommissionFlow, evidence CommissionFlowEvidence) error {
+				return writeCommissionFlowDryRun(o.DryRunDir, run, rows, evidence)
+			}
+		} else {
+			if err := CommissionFlowVersionsMigrate(s.db); err != nil {
+				return err
+			}
+			save = func(run CommissionFlowRun, rows []CommissionFlow, evidence CommissionFlowEvidence) error {
+				return s.saveCommissionFlowVersion(o, run, rows, evidence)
+			}
 		}
 	} else if err := CommissionFlowsMigrate(s.db); err != nil {
 		return err
@@ -1430,6 +1731,7 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 		reader.privateReadSnapshotTimeout = options[0].ReadSnapshotTimeout
 		reader.commissionPrivateProfile = options[0].PrivateProfile
 		reader.commissionSourceCorrections = options[0].SourceCorrections
+		reader.flowShared = options[0].SharedHistory
 		if reader.commissionSourceCorrections != nil {
 			reader.sourceCorrectionReceipts = newCorrectionJournal()
 		}
@@ -1437,7 +1739,7 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 			reader.privateProjectionReceipts = &commissionProjectionJournal{rows: map[string]CommissionPrivateProjectionReceipt{}}
 		}
 	}
-	loader = &dbFlowLoader{s: reader, chain: chain, node: node, labels: map[string]AddressLabel{}, mu: &sync.Mutex{}, chans: map[string]string{}, private: len(options) == 1}
+	loader = &dbFlowLoader{s: reader, chain: chain, node: node, labels: map[string]AddressLabel{}, mu: &sync.Mutex{}, chans: map[string]string{}, private: len(options) == 1, targets: map[string]flowStop{}}
 	if len(options) == 1 {
 		loader.maxHops = options[0].MaxHops
 		loader.prefetchN = options[0].WalletPrefetch
@@ -1502,7 +1804,7 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 		go func() {
 			defer wg.Done()
 			for v := range jobs {
-				if len(options) == 1 {
+				if len(options) == 1 && options[0].DryRunDir == "" {
 					exists, err := s.reuseCommissionFlowVersion(options[0], chain, v, from)
 					if err != nil {
 						failMu.Lock()

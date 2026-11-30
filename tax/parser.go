@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -720,21 +721,40 @@ func coinsSpentBy(log *indexerTxTypes.LogMessage, target string) sdk.Coins {
 		if ev.Type != "coin_spent" {
 			continue
 		}
-		cur := ""
-		for _, a := range ev.Attributes {
-			switch a.Key {
-			case "spender":
-				cur = a.Value
-			case attributeAmount:
-				if cur == target {
-					if coins, err := sdk.ParseCoinsNormalized(a.Value); err == nil {
-						total = total.Add(coins...)
-					}
-				}
+		for _, r := range attrRecords(ev, "spender", attributeAmount) {
+			if _, ok := r[attributeAmount]; !ok || r["spender"] != target {
+				continue
+			}
+			if coins, err := sdk.ParseCoinsNormalized(r[attributeAmount]); err == nil {
+				total = total.Add(coins...)
 			}
 		}
 	}
 	return total
+}
+
+// attrRecords splits an event's keys attributes into records. A record ends
+// when one of its keys appears again, so merged legacy events (repeated
+// records) and contract-executed messages (attributes in alphabetical
+// order, amount first) both pair each address with its own amount. Other
+// keys are ignored.
+func attrRecords(ev indexerTxTypes.LogMessageEvent, keys ...string) []map[string]string {
+	var out []map[string]string
+	cur := map[string]string{}
+	for _, a := range ev.Attributes {
+		if !slices.Contains(keys, a.Key) {
+			continue
+		}
+		if _, dup := cur[a.Key]; dup {
+			out = append(out, cur)
+			cur = map[string]string{}
+		}
+		cur[a.Key] = a.Value
+	}
+	if len(cur) > 0 {
+		out = append(out, cur)
+	}
+	return out
 }
 
 // delegatorRewardEvents reads only distribution's authoritative withdraw_rewards
@@ -1172,17 +1192,13 @@ func receivedCoinsByReceiver(log *indexerTxTypes.LogMessage) map[string]sdk.Coin
 		if ev.Type != eventCoinReceived {
 			continue
 		}
-		cur := ""
-		for _, a := range ev.Attributes {
-			switch a.Key {
-			case attributeReceiver:
-				cur = a.Value
-			case attributeAmount:
-				if cur != "" {
-					if coins, err := sdk.ParseCoinsNormalized(a.Value); err == nil {
-						out[cur] = out[cur].Add(coins...)
-					}
-				}
+		for _, r := range attrRecords(ev, attributeReceiver, attributeAmount) {
+			who := r[attributeReceiver]
+			if _, ok := r[attributeAmount]; !ok || who == "" {
+				continue
+			}
+			if coins, err := sdk.ParseCoinsNormalized(r[attributeAmount]); err == nil {
+				out[who] = out[who].Add(coins...)
 			}
 		}
 	}
@@ -1228,28 +1244,21 @@ type transferRun struct {
 }
 
 // transferRuns lists each transfer paid by sender. Older logs merge repeated
-// transfers into one event, so attributes are read as recipient, sender,
-// amount runs.
+// transfers into one event and contract-executed messages store attributes
+// alphabetically, so each recipient, sender, amount record is read by
+// attrRecords whatever its key order.
 func transferRuns(log *indexerTxTypes.LogMessage, sender string) []transferRun {
 	var out []transferRun
 	for _, ev := range log.Events {
 		if ev.Type != string(CategoryTransfer) {
 			continue
 		}
-		recipient, from := "", ""
-		for _, a := range ev.Attributes {
-			switch a.Key {
-			case attributeRecipient:
-				recipient, from = a.Value, ""
-			case attributeSender:
-				from = a.Value
-			case attributeAmount:
-				if recipient != "" && from == sender {
-					if coins, err := sdk.ParseCoinsNormalized(a.Value); err == nil {
-						out = append(out, transferRun{recipient: recipient, coins: coins})
-					}
-				}
-				recipient, from = "", ""
+		for _, r := range attrRecords(ev, attributeRecipient, attributeSender, attributeAmount) {
+			if _, ok := r[attributeAmount]; !ok || r[attributeRecipient] == "" || r[attributeSender] != sender {
+				continue
+			}
+			if coins, err := sdk.ParseCoinsNormalized(r[attributeAmount]); err == nil {
+				out = append(out, transferRun{recipient: r[attributeRecipient], coins: coins})
 			}
 		}
 	}
