@@ -96,7 +96,7 @@ func TestRecheckIndexHolesUnnamedPayerPostgres(t *testing.T) {
 
 // A sweep that records a hole again may lower its certainty, never raise it.
 func TestRecordIndexHoleOnlyLowersCertaintyPostgres(t *testing.T) {
-	database := knownHolesDB(t)
+	database := knownHolesDB(t, tempClearancesTable)
 	s := &Server{db: database, native: DefaultNativeAsset}
 	for _, step := range []struct{ known, want bool }{{true, true}, {false, false}, {true, false}} {
 		require.NoError(t, s.recordIndexHole(apiMainnet, 300, 1, []string{backTestSigner}, step.known))
@@ -104,6 +104,15 @@ func TestRecordIndexHoleOnlyLowersCertaintyPostgres(t *testing.T) {
 		require.NoError(t, database.Find(&holes).Error)
 		require.Equal(t, []IndexHole{{Chain: apiMainnet, Height: 300, ChainTxs: 1, AddressesKnown: step.want}}, holes)
 	}
+	// Once cleared, a retry that would widen the hole is refused.
+	require.NoError(t, database.Exec("UPDATE tax_index_holes SET addresses_known = true").Error)
+	require.NoError(t, database.Exec("INSERT INTO tax_index_hole_clearances VALUES ('mainnet',300,1,1,1,now())").Error)
+	require.NoError(t, s.recordIndexHole(apiMainnet, 300, 1, []string{backTestSigner, feeCollectorAddress()}, true), "naming the fee collector widens nothing")
+	require.ErrorContains(t, s.recordIndexHole(apiMainnet, 300, 1, []string{backTestSigner}, false), "clearance did not check")
+	require.ErrorContains(t, s.recordIndexHole(apiMainnet, 300, 1, []string{backTestSigner, backTestGranter}, true), "clearance did not check")
+	var holes []IndexHole
+	require.NoError(t, database.Find(&holes).Error)
+	require.Equal(t, []IndexHole{{Chain: apiMainnet, Height: 300, ChainTxs: 1, AddressesKnown: true}}, holes)
 }
 
 // A resumed back scan refuses a recorded hole whose address flag differs from

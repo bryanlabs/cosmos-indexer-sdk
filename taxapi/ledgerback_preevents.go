@@ -68,7 +68,11 @@ func decodeTxFee(raw []byte) (sdk.Coins, string, bool) {
 		}
 		fee = fee.Add(c)
 	}
-	return fee, auth.Fee.Granter, true
+	granter := auth.Fee.Granter
+	if c := canonicalAccount(granter); c != "" {
+		granter = c
+	}
+	return fee, granter, true
 }
 
 // eventKV decodes one attribute, undoing the base64 encoding of older

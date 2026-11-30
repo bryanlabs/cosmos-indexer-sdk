@@ -187,6 +187,9 @@ func TestFeePayerSpelling(t *testing.T) {
 	settlePreEventBlock(9000001, b)
 	require.Equal(t, addAccounts(nil, backTestGranter, feeCollectorAddress()), b.txs[0].Accounts)
 	require.False(t, b.txs[0].PayerUnknown)
+	_, granter, ok := decodeTxFee(protoTx(t, "upper", testFee20, strings.ToUpper(backTestGranter)))
+	require.True(t, ok)
+	require.Equal(t, backTestGranter, granter, "a granter is stored as the wallet reads spell it")
 }
 
 func TestRecheckWidened(t *testing.T) {

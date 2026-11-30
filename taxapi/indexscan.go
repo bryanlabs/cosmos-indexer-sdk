@@ -506,6 +506,30 @@ func holeUpsert() clause.OnConflict {
 
 func (s *Server) recordIndexHole(chain string, height int64, chainTxs int, accounts []string, known bool) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
+		// A retry over a hole a repair has since cleared may not widen it:
+		// the clearance checked only the accounts recorded then.
+		var prev []IndexHole
+		if err := tx.Where("chain = ? AND height = ?", chain, height).Find(&prev).Error; err != nil {
+			return err
+		}
+		if len(prev) > 0 {
+			change := indexHoleChange{Before: prev[0], After: &IndexHole{AddressesKnown: known}}
+			if err := tx.Where("chain = ? AND height = ?", chain, height).Find(&change.BeforeAddresses).Error; err != nil {
+				return err
+			}
+			for _, a := range accounts {
+				change.AfterAddresses = append(change.AfterAddresses, IndexHoleAddress{Address: a})
+			}
+			if widened(change) {
+				cleared, err := holeCleared(tx, chain, height)
+				if err != nil {
+					return err
+				}
+				if cleared {
+					return fmt.Errorf("index hole at %d: cleared hole names accounts its clearance did not check; review it", height)
+				}
+			}
+		}
 		if err := tx.Clauses(holeUpsert()).Create(&IndexHole{Chain: chain, Height: height, ChainTxs: chainTxs, AddressesKnown: known}).Error; err != nil {
 			return err
 		}
