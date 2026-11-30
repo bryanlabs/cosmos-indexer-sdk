@@ -415,6 +415,9 @@ func CommissionFlowVersionsMigrate(db *gorm.DB) error {
 // only by the run's user. It never touches the database.
 func writeCommissionFlowDryRun(dir string, run CommissionFlowRun, rows []CommissionFlow, evidence CommissionFlowEvidence) error {
 	path := filepath.Join(dir, run.Validator+".json.gz")
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("dry-run output %s already exists; use a new directory", path)
+	}
 	f, err := os.OpenFile(path+".tmp", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return err
