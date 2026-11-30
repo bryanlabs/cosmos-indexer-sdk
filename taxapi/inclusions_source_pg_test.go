@@ -7,16 +7,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
 
+	sdk "github.com/cosmos/cosmos-sdk/types"
+	authtypes "github.com/cosmos/cosmos-sdk/x/auth/types"
 	"github.com/stretchr/testify/require"
 )
 
 const (
 	sourceHeld      = "held"
 	sourceEffective = "effective"
+	sourceRecipient = "recipient"
 )
 
 // sourceInclusionCase is one transaction the cosmoshub-4 archive holds twice,
@@ -64,6 +68,8 @@ type sourceCase struct {
 	payer    string
 	heldCode uint32
 	effCode  uint32
+	// feeCollector is set when the effective copy's events credit the fee.
+	feeCollector string
 }
 
 func (c sourceCase) fill(s string) string {
@@ -104,6 +110,27 @@ func loadSourceCases(t *testing.T, dir string) []sourceCase {
 		for i := 1; i <= 9; i++ {
 			c.wallets[fmt.Sprintf("{W%d}", i)] = testAddress(t, next)
 			next++
+		}
+		// The fee went to the fee collector: the account the fee-sized
+		// transfer of the effective copy credits. It is the real module
+		// account here, so the block checks treat it as the chain does.
+		for _, inc := range c.Inclusions {
+			for _, e := range inc.Result.Events {
+				var to, amt string
+				for _, a := range e.Attributes {
+					switch a.Key {
+					case sourceRecipient:
+						to = a.Value
+					case apiAmount:
+						amt = a.Value
+					}
+				}
+				if inc.Role == sourceEffective && e.Type == apiTransfer && amt == c.Fee && to != "" {
+					fc, err := sdk.Bech32ifyAddressBytes(sdk.GetConfig().GetBech32AccountAddrPrefix(), authtypes.NewModuleAddress(moduleFeeCollector))
+					require.NoError(t, err)
+					c.wallets[to], c.feeCollector = fc, fc
+				}
+			}
 		}
 		var named []string
 		for _, w := range c.TxWallets {
@@ -156,16 +183,13 @@ func TestRepeatedInclusionsSourceScan(t *testing.T) {
 	node := &ledgerNode{cache: dir}
 	for _, c := range loadSourceCases(t, dir) {
 		hash := txHash(string(c.tx))
+		// The sweep and the hole recheck read blocks this way.
 		scan := func(h int64) nodeTx {
-			pre := h < hubFailedTxEventsFrom
-			b, err := node.blockScan(h, pre)
+			txs, err := node.chainBlockTxs(apiMainnet, h)
 			require.NoError(t, err, c.Name)
-			require.Len(t, b.txs, 1, c.Name)
-			if pre {
-				settlePreEventBlock(h, b)
-			}
-			require.Equal(t, hash, b.txs[0].Hash, c.Name)
-			return b.txs[0]
+			require.Len(t, txs, 1, c.Name)
+			require.Equal(t, hash, txs[0].Hash, c.Name)
+			return txs[0]
 		}
 		held := scan(c.held)
 		require.Equal(t, c.heldCode, held.Code, c.Name)
@@ -295,11 +319,17 @@ func TestRepairRepeatedInclusionsSourcePostgres(t *testing.T) {
 			}
 		}
 		sqls = append(sqls, fmt.Sprintf("INSERT INTO tax_index_holes VALUES ('mainnet',%d,1,true)", c.eff))
-		named := map[string]bool{c.payer: true}
-		for _, w := range c.TxWallets {
-			named[c.fill(w)] = true
+		// The hole names what the scanner names: every account in the
+		// transaction's bytes and events, the fee collector included.
+		effTxs, err := (&ledgerNode{cache: dir}).chainBlockTxs(apiMainnet, c.eff)
+		require.NoError(t, err, c.Name)
+		short, named := scanHole(effTxs, nil)
+		require.Equal(t, 1, short, c.Name)
+		require.Contains(t, named, c.payer, c.Name)
+		if c.feeCollector != "" {
+			require.Contains(t, named, c.feeCollector, c.Name)
 		}
-		for a := range named {
+		for _, a := range named {
 			sqls = append(sqls, fmt.Sprintf("INSERT INTO tax_index_hole_addresses VALUES ('mainnet',%d,'%s')", c.eff, a))
 		}
 		wallets[c.Name] = c.payer
@@ -320,6 +350,13 @@ func TestRepairRepeatedInclusionsSourcePostgres(t *testing.T) {
 
 	var logs []string
 	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+	// Rechecking the holes keeps every one: the copy that took effect, or
+	// paid its fee, is not in the index at its block.
+	dropped, kept, err := s.RecheckIndexHoles(apiMainnet, f.node, RecheckIndexHolesOptions{}, logf)
+	require.NoError(t, err)
+	require.Zero(t, dropped)
+	require.Equal(t, len(cases), kept)
 	dry := filepath.Join(t.TempDir(), "dry.jsonl")
 	sum, err := s.RepairRepeatedInclusions("mainnet", f.node, RepeatedInclusionsOptions{BackupPath: dry, Workers: 2}, logf)
 	require.NoError(t, err, strings.Join(logs, "\n"))
@@ -354,6 +391,21 @@ func TestRepairRepeatedInclusionsSourcePostgres(t *testing.T) {
 	require.Equal(t, int64(2*len(cases)), n, "both copies of each are kept")
 	require.NoError(t, f.db.Model(&TxInclusion{}).Where("effective").Count(&n).Error)
 	require.Equal(t, int64(len(cases)), n)
+	for i, c := range cases {
+		var rows []TxInclusion
+		require.NoError(t, f.db.Where("hash = ?", txHash(string(c.tx))).Order("height").Find(&rows).Error)
+		require.Len(t, rows, 2, c.Name)
+		byRole := map[bool]TxInclusion{}
+		for _, r := range rows {
+			require.Equal(t, uint(i+1), r.TxID, "%s: both copies point at the one stored row", c.Name)
+			byRole[r.Effective] = r
+		}
+		require.Equal(t, c.held, byRole[false].Height, c.Name)
+		require.Equal(t, int64(c.heldCode), byRole[false].Code, c.Name)
+		require.Empty(t, byRole[false].Charged, c.Name)
+		require.Equal(t, c.eff, byRole[true].Height, c.Name)
+		require.Equal(t, int64(c.effCode), byRole[true].Code, c.Name)
+	}
 	require.NoError(t, f.db.Model(&IndexHoleClearance{}).Count(&n).Error)
 	require.Equal(t, int64(len(cases)), n)
 
@@ -369,9 +421,9 @@ func TestRepairRepeatedInclusionsSourcePostgres(t *testing.T) {
 		for _, e := range events {
 			require.Equal(t, c.eff, e.Height, "%s: a movement is read at the block it ran", c.Name)
 		}
-		if c.effCode == 0 {
-			require.NotEmpty(t, events, c.Name)
-		} else {
+		// Each coin movement of the copy that ran is read exactly once.
+		require.Equal(t, sourceCoinEvents(t, c, c.payer), readCoinEvents(events), c.Name)
+		if c.effCode != 0 {
 			require.Empty(t, events, "%s: a failed copy moves nothing but its fee", c.Name)
 		}
 		reason, err := s.checkAccountAcross("mainnet", ids, f.node, c.payer, c.eff, &rateCache{})
@@ -390,4 +442,57 @@ func TestRepairRepeatedInclusionsSourcePostgres(t *testing.T) {
 	require.Zero(t, sum.Holes)
 	require.NoError(t, f.db.Model(&TxInclusion{}).Count(&n).Error)
 	require.Equal(t, int64(2*len(cases)), n)
+}
+
+// sourceCoinEvents is each coin event of the effective copy's message log
+// that names addr, as "type key=value ...", sorted.
+func sourceCoinEvents(t *testing.T, c sourceCase, addr string) []string {
+	t.Helper()
+	var out []string
+	for _, inc := range c.Inclusions {
+		if inc.Role != sourceEffective || inc.Result.Code != 0 {
+			continue
+		}
+		var msgs []struct {
+			Events []event `json:"events"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(c.fill(inc.Result.Log)), &msgs), c.Name)
+		for _, m := range msgs {
+			for _, e := range m.Events {
+				var attrs []ledgerAttr
+				for _, a := range e.Attributes {
+					attrs = append(attrs, ledgerAttr(a))
+				}
+				if line, ok := coinEventLine(e.Type, attrs, addr); ok {
+					out = append(out, line)
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// readCoinEvents is each coin event the ledger read, in the same form.
+func readCoinEvents(events []ledgerEvent) []string {
+	var out []string
+	for _, e := range events {
+		if line, ok := coinEventLine(e.Type, e.Attrs, ""); ok {
+			out = append(out, line)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func coinEventLine(typ string, attrs []ledgerAttr, addr string) (string, bool) {
+	if typ != ledgerCoinSpent && typ != ledgerCoinReceived {
+		return "", false
+	}
+	parts, names := []string{typ}, addr == ""
+	for _, a := range attrs {
+		parts = append(parts, a.Key+"="+a.Value)
+		names = names || a.Value == addr
+	}
+	return strings.Join(parts, " "), names
 }

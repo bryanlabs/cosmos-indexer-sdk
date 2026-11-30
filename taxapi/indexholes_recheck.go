@@ -84,7 +84,7 @@ func (s *Server) RecheckIndexHoles(chain string, node *ledgerNode, opts RecheckI
 	}
 	dropped := 0
 	for _, h := range heights {
-		txs, err := node.blockTxs(h)
+		txs, err := node.chainBlockTxs(chain, h)
 		if err != nil {
 			return dropped, len(heights) - dropped, fmt.Errorf("block %d: %w", h, err)
 		}

@@ -146,6 +146,22 @@ func (n *ledgerNode) blockTxs(height int64) ([]nodeTx, error) {
 	return b.txs, nil
 }
 
+// chainBlockTxs is blockTxs with each failed transaction of a cosmoshub-4
+// block before Gaia v7 settled from its result (settlePreEventBlock). Those
+// blocks carry no events on a failed transaction whether or not it paid, so
+// unsettled every one of them reads as turned away, and a fee-paying copy
+// missing from the index would never count as a hole.
+func (n *ledgerNode) chainBlockTxs(chain string, height int64) ([]nodeTx, error) {
+	b, err := n.blockScan(height, false)
+	if err != nil {
+		return nil, err
+	}
+	if chainParam(chain) == apiMainnet && height < hubFailedTxEventsFrom {
+		settlePreEventBlock(height, b)
+	}
+	return b.txs, nil
+}
+
 // scannedBlock is one block as blockScan read it.
 type scannedBlock struct {
 	txs []nodeTx
@@ -388,7 +404,7 @@ ORDER BY b.height`, map[string]any{"ids": ids, "lo": lo, "hi": hi}).Scan(&rows).
 		if !ok || !idx[0].Indexed {
 			break
 		}
-		txs, err := node.blockTxs(h)
+		txs, err := node.chainBlockTxs(chain, h)
 		if err != nil {
 			logf("index scan: block %d: %v", h, err)
 			break
