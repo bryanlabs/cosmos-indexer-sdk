@@ -188,3 +188,23 @@ func TestFeePayerSpelling(t *testing.T) {
 	require.Equal(t, addAccounts(nil, backTestGranter, feeCollectorAddress()), b.txs[0].Accounts)
 	require.False(t, b.txs[0].PayerUnknown)
 }
+
+func TestRecheckWidened(t *testing.T) {
+	before := IndexHole{AddressesKnown: true}
+	addr := func(a ...string) []IndexHoleAddress {
+		var out []IndexHoleAddress
+		for _, x := range a {
+			out = append(out, IndexHoleAddress{Address: x})
+		}
+		return out
+	}
+	same := indexHoleChange{Before: before, BeforeAddresses: addr(backTestSigner), After: &IndexHole{AddressesKnown: true}, AfterAddresses: addr(backTestSigner, feeCollectorAddress())}
+	require.False(t, widened(same), "naming the fee collector changes no wallet")
+	more := same
+	more.AfterAddresses = addr(backTestSigner, backTestGranter)
+	require.True(t, widened(more))
+	unknown := same
+	unknown.After = &IndexHole{}
+	require.True(t, widened(unknown))
+	require.False(t, widened(indexHoleChange{Before: before}), "a dropped hole widens nothing")
+}

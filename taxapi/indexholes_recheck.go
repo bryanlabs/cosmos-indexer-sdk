@@ -35,6 +35,8 @@ type indexHoleChange struct {
 }
 
 // widened says a recheck's hole affects wallets its recorded hole did not.
+// The fee collector is not a wallet: holes recorded before pre-v7 fees were
+// settled left it out, and naming it now changes no one's balance.
 func widened(c indexHoleChange) bool {
 	if c.After == nil {
 		return false
@@ -46,8 +48,9 @@ func widened(c indexHoleChange) bool {
 	for _, a := range c.BeforeAddresses {
 		had[a.Address] = true
 	}
+	fc := feeCollectorAddress()
 	for _, a := range c.AfterAddresses {
-		if !had[a.Address] {
+		if !had[a.Address] && a.Address != fc {
 			return true
 		}
 	}
