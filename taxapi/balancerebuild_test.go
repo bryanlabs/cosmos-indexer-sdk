@@ -29,19 +29,43 @@ func TestRebuildAddressesPostgres(t *testing.T) {
 	require.NoError(t, database.Exec("CREATE TEMP TABLE addresses (id bigint PRIMARY KEY, address text)").Error)
 	require.NoError(t, database.Exec("INSERT INTO addresses VALUES (10, ?), (11, ?), (12, ?)", a, b, valoper).Error)
 
-	got, err := s.rebuildAddresses("cosmos", []int64{10, 11})
+	got, err := s.rebuildAddresses(apiCosmoshub, "cosmos", []int64{10, 11}, nil)
 	require.NoError(t, err)
 	want := []string{a, b}
 	sort.Strings(want)
 	require.Equal(t, want, got, "addresses come back sorted")
-	_, err = s.rebuildAddresses("cosmos", []int64{10, 13})
+	_, err = s.rebuildAddresses(apiCosmoshub, "cosmos", []int64{10, 13}, nil)
 	require.ErrorContains(t, err, "1 of 2 address ids exist")
-	_, err = s.rebuildAddresses("cosmos", []int64{10, 10})
+	_, err = s.rebuildAddresses(apiCosmoshub, "cosmos", []int64{10, 10}, nil)
 	require.ErrorContains(t, err, "listed twice")
-	_, err = s.rebuildAddresses("cosmos", []int64{12})
+	_, err = s.rebuildAddresses(apiCosmoshub, "cosmos", []int64{12}, nil)
 	require.ErrorContains(t, err, "not an account")
-	_, err = s.rebuildAddresses("cosmos", nil)
+	_, err = s.rebuildAddresses(apiCosmoshub, "cosmos", nil, nil)
 	require.Error(t, err)
+
+	// A contract that never signed has no address id; it is listed by
+	// address, and only when the build stored days for it.
+	contract, err := bech32.ConvertAndEncode("cosmos", bytes.Repeat([]byte{7}, 32))
+	require.NoError(t, err)
+	_, err = s.rebuildAddresses(apiCosmoshub, "cosmos", []int64{10}, []string{contract})
+	require.ErrorContains(t, err, "0 of 1 listed addresses have stored days")
+	require.NoError(t, database.Create(&BalanceDay{Chain: apiCosmoshub, Address: contract, Day: time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC), Height: 1, Holdings: "{}"}).Error)
+	got, err = s.rebuildAddresses(apiCosmoshub, "cosmos", []int64{10}, []string{contract})
+	require.NoError(t, err)
+	want = []string{a, contract}
+	sort.Strings(want)
+	require.Equal(t, want, got)
+	got, err = s.rebuildAddresses(apiCosmoshub, "cosmos", nil, []string{contract})
+	require.NoError(t, err)
+	require.Equal(t, []string{contract}, got)
+	_, err = s.rebuildAddresses(apiCosmoshub, "cosmos", []int64{10}, []string{a})
+	require.ErrorContains(t, err, "listed twice", "an id and its address together")
+	_, err = s.rebuildAddresses(apiCosmoshub, "cosmos", nil, []string{contract, contract})
+	require.ErrorContains(t, err, "listed twice")
+	_, err = s.rebuildAddresses(apiCosmoshub, "cosmos", nil, []string{valoper})
+	require.ErrorContains(t, err, "not an account")
+	_, err = s.rebuildAddresses("osmosis-1", "cosmos", nil, []string{contract})
+	require.ErrorContains(t, err, "0 of 1 listed addresses have stored days", "days of another chain do not count")
 }
 
 // The rollback script puts back exactly the span's rows the rebuild
