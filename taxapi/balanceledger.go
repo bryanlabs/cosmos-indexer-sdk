@@ -159,11 +159,17 @@ func (e ledgerInconsistent) Error() string { return e.msg }
 
 // records splits an event's attributes into one map per emitted record. A new
 // record starts when a key repeats, which keeps merged logs and either
-// attribute order (LSM emits amount before the address) apart.
+// attribute order (LSM emits amount before the address) apart. The execution
+// index attributes (msg_index, and authz_msg_index once per authz nesting
+// level) describe where the event ran, not a record, so they are left out:
+// a nested call repeats authz_msg_index inside one record.
 func (e ledgerEvent) records() []map[string]string {
 	var out []map[string]string
 	cur := map[string]string{}
 	for _, a := range e.Attrs {
+		if a.Key == "msg_index" || a.Key == "authz_msg_index" {
+			continue
+		}
 		if _, dup := cur[a.Key]; dup {
 			out = append(out, cur)
 			cur = map[string]string{}
@@ -547,7 +553,7 @@ type ledgerWalker struct {
 	book    rateBook
 	liquid  map[string]*big.Int
 	shares  map[string]*shareSpan
-	spent   map[uint64]*big.Int
+	paid    map[uint64]*big.Int
 	pending []ledgerEvent
 	fees    []ledgerFee
 	// unb keeps the wallet's unbonding events already added, which
@@ -566,7 +572,7 @@ type ledgerWalker struct {
 // newLedgerWalker starts the walk at the anchor. in.Events is not read; the
 // events are given to add.
 func newLedgerWalker(in ledgerInput) (*ledgerWalker, error) {
-	w := &ledgerWalker{in: in, book: newRateBook(in), liquid: copyInts(in.Anchor.Bank), shares: map[string]*shareSpan{}, spent: map[uint64]*big.Int{}, unnamedDelegator: map[string]bool{}}
+	w := &ledgerWalker{in: in, book: newRateBook(in), liquid: copyInts(in.Anchor.Bank), shares: map[string]*shareSpan{}, paid: map[uint64]*big.Int{}, unnamedDelegator: map[string]bool{}}
 	w.in.Events = nil
 	w.fees = append([]ledgerFee(nil), in.Fees...)
 	sort.SliceStable(w.fees, func(i, j int) bool { return w.fees[i].Height > w.fees[j].Height })
@@ -598,8 +604,8 @@ func (w *ledgerWalker) add(events []ledgerEvent) {
 		return a.ID > b.ID
 	})
 	w.pending = append(w.pending, batch...)
-	for m, n := range bondSpentByMessage(ledgerInput{Address: w.in.Address, BondDenom: w.in.BondDenom, Events: batch}) {
-		w.spent[m] = n
+	for id, n := range redeemedTokensByEvent(ledgerInput{Address: w.in.Address, BondDenom: w.in.BondDenom, Events: batch}) {
+		w.paid[id] = n
 	}
 	for _, ev := range batch {
 		switch ev.Type {
@@ -619,7 +625,7 @@ func (w *ledgerWalker) undo(h int64) error {
 	ei := 0
 	for ei < len(w.pending) && w.pending[ei].Height > h {
 		ev := w.pending[ei]
-		if err := undoEvent(w.in, w.book, w.spent, ev, w.liquid, w.shares); err != nil {
+		if err := undoEvent(w.in, w.book, w.paid, ev, w.liquid, w.shares); err != nil {
 			w.pending, w.failedAt = w.pending[ei:], ev.Height
 			return err
 		}
@@ -760,7 +766,7 @@ func stakeRecordsNamed(events []ledgerEvent, v string) bool {
 
 // undoEvent reverses one event's effect on the wallet's liquid balance and
 // delegator shares.
-func undoEvent(in ledgerInput, book rateBook, spent map[uint64]*big.Int, ev ledgerEvent, liquid map[string]*big.Int, shares map[string]*shareSpan) error {
+func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledgerEvent, liquid map[string]*big.Int, shares map[string]*shareSpan) error {
 	span := func(v string) *shareSpan {
 		if sp, ok := shares[v]; ok {
 			return sp
@@ -891,9 +897,9 @@ func undoEvent(in ledgerInput, book rateBook, spent map[uint64]*big.Int, ev ledg
 				// the validator's rate, rounded down, and the tokens are
 				// delegated back to the wallet.
 				tlo, thi := amt, amt
-				if r, ok := spent[ev.Msg]; ok && amt.Sign() == 0 {
+				if r, ok := paid[ev.ID]; ok && amt.Sign() == 0 {
 					// The wallet is paid the record's tokens and delegates
-					// them back in the same message, so its spend names them.
+					// them back, so its spend for this redemption names them.
 					tlo = decimal.NewFromBigInt(r, 0)
 					thi = tlo
 				} else if amt.Sign() == 0 {
@@ -948,39 +954,125 @@ func undoEvent(in ledgerInput, book rateBook, spent map[uint64]*big.Int, ev ledg
 	return nil
 }
 
-// bondSpentByMessage totals the bond tokens the wallet spent in each message
-// that redeemed liquid staking shares. A redemption pays the record's tokens
-// out to the wallet and delegates them back from it, and the wallet spends
-// nothing else in bond tokens within that message.
-func bondSpentByMessage(in ledgerInput) map[uint64]*big.Int {
-	redeems := map[uint64]bool{}
+// redeemedTokensByEvent is the bond tokens each of the wallet's share
+// redemptions delegated back, by redeem_shares event id, where the index
+// names them. A redemption pays the tokens the redeemed shares are worth out
+// to the wallet and delegates them back from it just before its event, so
+// the wallet receives them and then spends them.
+//
+// A message can hold more than one redemption, and other bond movements of
+// the wallet, when a contract, an authz grant or an interchain account
+// redeems for it: one call can redeem a record on each of many validators
+// and delegate more besides. So a redemption takes only its own spend, never
+// the message's total. When the message's events are recorded one by one,
+// its spend is the wallet's last event before the redemption, after any
+// earlier redemption in the message, with the payout of the same tokens
+// before it. A message with one redemption and one bond spend by the wallet
+// names that spend when it comes before the redemption, or when the message
+// is a merged log, which keeps no order between event types. Only a message
+// whose events carry no msg_index (chains before SDK 0.50 tagged none) and
+// repeat no event type is taken as merged; unique types alone could be single
+// events. Any other redemption is valued from its share tokens at the
+// validator's rate.
+func redeemedTokensByEvent(in ledgerInput) map[uint64]*big.Int {
+	byMsg := map[uint64][]ledgerEvent{}
 	for _, ev := range in.Events {
-		if ev.Type == "redeem_shares" && ev.Msg != 0 {
-			redeems[ev.Msg] = true
+		if ev.Phase == phaseTx && ev.Msg != 0 {
+			byMsg[ev.Msg] = append(byMsg[ev.Msg], ev)
 		}
 	}
+	// lone is the bond tokens a single-record coin event moves for the
+	// wallet, as spender or receiver by its type, or nil.
+	lone := func(ev ledgerEvent, typ, who string) *big.Int {
+		if ev.Type != typ {
+			return nil
+		}
+		recs := ev.records()
+		if len(recs) != 1 || recs[0][who] != in.Address {
+			return nil
+		}
+		coins, err := ledgerCoins(recs[0]["amount"], in.BondDenom)
+		if err != nil {
+			return nil
+		}
+		if n := bondAmount(coins, in.BondDenom); n.Sign() > 0 {
+			return n
+		}
+		return nil
+	}
 	out := map[uint64]*big.Int{}
-	for _, ev := range in.Events {
-		if ev.Type != "coin_spent" || !redeems[ev.Msg] {
+	for _, evs := range byMsg {
+		if !hasRedeem(evs) {
 			continue
 		}
-		for _, rec := range ev.records() {
-			if rec["spender"] != in.Address {
-				continue
+		sort.SliceStable(evs, func(i, j int) bool { return evs[i].ID < evs[j].ID })
+		redeems, spends := 0, []*big.Int{}
+		var only, spentAt uint64
+		merged, types := true, map[string]bool{}
+		for _, ev := range evs {
+			if types[ev.Type] {
+				merged = false
 			}
-			coins, err := ledgerCoins(rec["amount"], in.BondDenom)
-			if err != nil {
-				continue
-			}
-			if n := bondAmount(coins, in.BondDenom); n.Sign() > 0 {
-				if out[ev.Msg] == nil {
-					out[ev.Msg] = new(big.Int)
+			types[ev.Type] = true
+			for _, a := range ev.Attrs {
+				if a.Key == "msg_index" {
+					merged = false
 				}
-				out[ev.Msg].Add(out[ev.Msg], n)
+			}
+			for _, rec := range ev.records() {
+				switch {
+				case ev.Type == "redeem_shares" && rec["delegator"] == in.Address:
+					redeems++
+					only = ev.ID
+				case ev.Type == "coin_spent" && rec["spender"] == in.Address:
+					coins, err := ledgerCoins(rec["amount"], in.BondDenom)
+					if err != nil {
+						continue
+					}
+					if n := bondAmount(coins, in.BondDenom); n.Sign() > 0 {
+						spends = append(spends, n)
+						spentAt = ev.ID
+					}
+				}
+			}
+		}
+		if redeems == 1 && len(spends) == 1 && (merged || spentAt < only) {
+			out[only] = new(big.Int).Set(spends[0])
+			continue
+		}
+		start := 0
+		for k, ev := range evs {
+			if ev.Type != "redeem_shares" {
+				continue
+			}
+			span := evs[start:k]
+			start = k + 1
+			recs := ev.records()
+			if len(recs) != 1 || recs[0]["delegator"] != in.Address || len(span) < 2 {
+				continue
+			}
+			spend := lone(span[len(span)-1], "coin_spent", "spender")
+			if spend == nil {
+				continue
+			}
+			for _, before := range span[:len(span)-1] {
+				if got := lone(before, "coin_received", "receiver"); got != nil && got.Cmp(spend) == 0 {
+					out[ev.ID] = new(big.Int).Set(spend)
+					break
+				}
 			}
 		}
 	}
 	return out
+}
+
+func hasRedeem(evs []ledgerEvent) bool {
+	for _, ev := range evs {
+		if ev.Type == "redeem_shares" {
+			return true
+		}
+	}
+	return false
 }
 
 // redeemedShares totals the tokenized shares of validator in coins.
