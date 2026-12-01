@@ -732,3 +732,111 @@ func TestWalkBackNegativeSharesRefuseTheWallet(t *testing.T) {
 		t.Fatalf("a span within the epsilon of zero shows nothing, got %v ± %v", got[20].Delegations, got[20].DelegationError)
 	}
 }
+
+// A liquid staking contract redeems share records on several validators in
+// one call, and delegates more in the same call. The events follow the shape
+// Gaia records for such a call (an authz exec of a contract): for each
+// record the contract sends the share tokens, is paid their tokens, has its
+// rewards withdrawn, and delegates the payout back just before the
+// redeem_shares event, which names the share tokens.
+func TestWalkBackRedeemSharesManyInOneMessage(t *testing.T) {
+	const msg = 7
+	nest := []string{"authz_msg_index", "0", "msg_index", "0"}
+	tx := func(id uint64, typ string, kv ...string) ledgerEvent {
+		e := ev(id, 50, phaseTx, typ, append(kv, nest...)...)
+		e.Msg = msg
+		return e
+	}
+	redeem := func(id uint64, val, shares, payout, rewards string) []ledgerEvent {
+		return []ledgerEvent{
+			tx(id, "coin_spent", "spender", ledgerTestAddr, "amount", shares+val+"/101"),
+			tx(id+1, "coin_received", "receiver", ledgerTestAddr, "amount", payout+"uatom"),
+			tx(id+2, "coin_received", "receiver", ledgerTestAddr, "amount", rewards+"uatom"),
+			tx(id+3, "coin_spent", "spender", ledgerTestAddr, "amount", payout+"uatom"),
+			tx(id+4, "redeem_shares", "delegator", ledgerTestAddr, "validator", val, "amount", shares+val+"/101"),
+		}
+	}
+	// The call first hands the contract the share tokens it redeems.
+	events := []ledgerEvent{tx(5, "coin_received", "receiver", ledgerTestAddr, "amount", "400"+ledgerTestVal+"/101,400"+ledgerTestVal2+"/101")}
+	// The first payout differs from its share tokens at the recorded rate
+	// (200), so the rebuild shows which of the two decided it.
+	events = append(events, redeem(10, ledgerTestVal, "400", "210", "3")...)
+	events = append(events, redeem(20, ledgerTestVal2, "400", "300", "4")...)
+	events = append(events,
+		tx(30, "coin_spent", "spender", ledgerTestAddr, "amount", "5uatom"),
+		tx(31, "coin_spent", "spender", ledgerTestAddr, "amount", "30uatom"),
+		tx(32, "delegate", "validator", ledgerTestVal2, "delegator", ledgerTestAddr, "amount", "30uatom", "new_shares", "40.000000000000000000"))
+	in := ledgerInput{
+		Address:   ledgerTestAddr,
+		BondDenom: "uatom",
+		Anchor: ledgerAnchor{
+			Height:      100,
+			Bank:        map[string]*big.Int{"uatom": bi(1000)},
+			Delegations: map[string]*big.Int{ledgerTestVal: bi(700), ledgerTestVal2: bi(330)},
+			Shares:      map[string]decimal.Decimal{ledgerTestVal: decimal.NewFromInt(1400), ledgerTestVal2: decimal.NewFromInt(440)},
+			Rates:       map[string]validatorRate{ledgerTestVal: rate(1000, 2000), ledgerTestVal2: rate(3000, 4000)},
+		},
+		Events:  events,
+		Samples: map[string][]rateSample{ledgerTestVal: {{40, rate(1000, 2000)}}, ledgerTestVal2: {{40, rate(3000, 4000)}}},
+	}
+	paid := redeemedTokensByEvent(in)
+	if len(paid) != 2 || paid[14].Int64() != 210 || paid[24].Int64() != 300 {
+		t.Fatalf("each redemption takes its own spend, got %v", paid)
+	}
+	got, err := walkBack(in, []int64{40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Each redemption is undone by its own payout, not the message's 545
+	// bond tokens spent: that left 155 on the first validator and a negative
+	// rebuild on the second.
+	intsEqual(t, "h40", got[40].Delegations, map[string]int64{ledgerTestVal: 490})
+	if len(got[40].DelegationError) > 0 {
+		t.Fatalf("paired redemptions rebuild exactly, got bounds %v", got[40].DelegationError)
+	}
+	intsEqual(t, "h40 liquid", got[40].Liquid, map[string]int64{"uatom": 1000 - 3 - 4 + 5 + 30})
+
+	// A redemption whose spend has no payout of the same tokens before it is
+	// not paired; its share tokens at the recorded rate decide it.
+	in.Events = append([]ledgerEvent(nil), events...)
+	in.Events[2] = tx(11, "coin_received", "receiver", ledgerTestAddr, "amount", "209uatom")
+	in.Anchor.Bank = map[string]*big.Int{"uatom": bi(1001)}
+	if p := redeemedTokensByEvent(in); p[14] != nil || p[24].Int64() != 300 {
+		t.Fatalf("an unmatched payout leaves only that redemption unpaired, got %v", p)
+	}
+	got, err = walkBack(in, []int64{40})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intsEqual(t, "h40 unpaired", got[40].Delegations, map[string]int64{ledgerTestVal: 500})
+	in.Samples = map[string][]rateSample{ledgerTestVal2: {{40, rate(3000, 4000)}}}
+	var unk ledgerUnknown
+	if _, err = walkBack(in, []int64{40}); !errors.As(err, &unk) {
+		t.Fatalf("an unpaired redemption without recorded rates must be unknown, got %v", err)
+	}
+
+	// A nested authz call adds an execution index per level; the records
+	// still pair.
+	nest = []string{"authz_msg_index", "0", "authz_msg_index", "0", "msg_index", "0"}
+	var nested []ledgerEvent
+	nested = append(nested, tx(5, "coin_received", "receiver", ledgerTestAddr, "amount", "400"+ledgerTestVal+"/101,400"+ledgerTestVal2+"/101"))
+	nested = append(nested, redeem(10, ledgerTestVal, "400", "210", "3")...)
+	nested = append(nested, redeem(20, ledgerTestVal2, "400", "300", "4")...)
+	in.Events = nested
+	if p := redeemedTokensByEvent(in); len(p) != 2 || p[14].Int64() != 210 || p[24].Int64() != 300 {
+		t.Fatalf("nested authz records pair, got %v", p)
+	}
+
+	// With one redemption and one bond spend, a spend after the redemption
+	// is not its payout in a log of single events.
+	nest = []string{"msg_index", "0"}
+	in.Events = []ledgerEvent{
+		tx(1, "coin_spent", "spender", ledgerTestAddr, "amount", "400"+ledgerTestVal+"/101"),
+		tx(2, "coin_received", "receiver", ledgerTestAddr, "amount", "200uatom"),
+		tx(3, "redeem_shares", "delegator", ledgerTestAddr, "validator", ledgerTestVal, "amount", "400"+ledgerTestVal+"/101"),
+		tx(4, "coin_spent", "spender", ledgerTestAddr, "amount", "5uatom"),
+	}
+	if p := redeemedTokensByEvent(in); len(p) != 0 {
+		t.Fatalf("a later spend is not a payout, got %v", p)
+	}
+}
