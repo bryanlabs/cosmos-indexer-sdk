@@ -156,11 +156,17 @@ func (e ledgerInconsistent) Error() string { return e.msg }
 
 // records splits an event's attributes into one map per emitted record. A new
 // record starts when a key repeats, which keeps merged logs and either
-// attribute order (LSM emits amount before the address) apart.
+// attribute order (LSM emits amount before the address) apart. The execution
+// index attributes (msg_index, and authz_msg_index once per authz nesting
+// level) describe where the event ran, not a record, so they are left out:
+// a nested call repeats authz_msg_index inside one record.
 func (e ledgerEvent) records() []map[string]string {
 	var out []map[string]string
 	cur := map[string]string{}
 	for _, a := range e.Attrs {
+		if a.Key == "msg_index" || a.Key == "authz_msg_index" {
+			continue
+		}
 		if _, dup := cur[a.Key]; dup {
 			out = append(out, cur)
 			cur = map[string]string{}
@@ -734,12 +740,13 @@ func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledge
 // the message's total. When the message's events are recorded one by one,
 // its spend is the wallet's last event before the redemption, after any
 // earlier redemption in the message, with the payout of the same tokens
-// before it. In a log that merges each event type of a message, a message
-// with one redemption and one bond spend by the wallet names that spend; so
-// does a log of single events when that spend comes before the redemption.
-// Any other redemption is valued from its share tokens at the validator's
-// rate. The execution index attributes authz adds, once per nesting level,
-// are left out when an event is split into records.
+// before it. A message with one redemption and one bond spend by the wallet
+// names that spend when it comes before the redemption, or when the message
+// is a merged log, which keeps no order between event types. Only a message
+// whose events carry no msg_index (chains before SDK 0.50 tagged none) and
+// repeat no event type is taken as merged; unique types alone could be single
+// events. Any other redemption is valued from its share tokens at the
+// validator's rate.
 func redeemedTokensByEvent(in ledgerInput) map[uint64]*big.Int {
 	byMsg := map[uint64][]ledgerEvent{}
 	for _, ev := range in.Events {
@@ -753,7 +760,7 @@ func redeemedTokensByEvent(in ledgerInput) map[uint64]*big.Int {
 		if ev.Type != typ {
 			return nil
 		}
-		recs := payRecords(ev)
+		recs := ev.records()
 		if len(recs) != 1 || recs[0][who] != in.Address {
 			return nil
 		}
@@ -780,7 +787,12 @@ func redeemedTokensByEvent(in ledgerInput) map[uint64]*big.Int {
 				merged = false
 			}
 			types[ev.Type] = true
-			for _, rec := range payRecords(ev) {
+			for _, a := range ev.Attrs {
+				if a.Key == "msg_index" {
+					merged = false
+				}
+			}
+			for _, rec := range ev.records() {
 				switch {
 				case ev.Type == "redeem_shares" && rec["delegator"] == in.Address:
 					redeems++
@@ -797,8 +809,6 @@ func redeemedTokensByEvent(in ledgerInput) map[uint64]*big.Int {
 				}
 			}
 		}
-		// A merged log keeps no order between event types, so its one spend
-		// stands; single events must show the spend before the redemption.
 		if redeems == 1 && len(spends) == 1 && (merged || spentAt < only) {
 			out[only] = new(big.Int).Set(spends[0])
 			continue
@@ -810,7 +820,7 @@ func redeemedTokensByEvent(in ledgerInput) map[uint64]*big.Int {
 			}
 			span := evs[start:k]
 			start = k + 1
-			recs := payRecords(ev)
+			recs := ev.records()
 			if len(recs) != 1 || recs[0]["delegator"] != in.Address || len(span) < 2 {
 				continue
 			}
@@ -827,19 +837,6 @@ func redeemedTokensByEvent(in ledgerInput) map[uint64]*big.Int {
 		}
 	}
 	return out
-}
-
-// payRecords splits ev into records without the msg_index and
-// authz_msg_index attributes, which nested authz repeats in one record.
-func payRecords(ev ledgerEvent) []map[string]string {
-	kept := ev
-	kept.Attrs = nil
-	for _, a := range ev.Attrs {
-		if a.Key != "msg_index" && a.Key != "authz_msg_index" {
-			kept.Attrs = append(kept.Attrs, a)
-		}
-	}
-	return kept.records()
 }
 
 func hasRedeem(evs []ledgerEvent) bool {

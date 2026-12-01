@@ -839,4 +839,41 @@ func TestWalkBackRedeemSharesManyInOneMessage(t *testing.T) {
 	if p := redeemedTokensByEvent(in); len(p) != 0 {
 		t.Fatalf("a later spend is not a payout, got %v", p)
 	}
+	// Nor when each event type occurs once: events tagged with msg_index
+	// are single events, so their order holds.
+	in.Events = in.Events[1:]
+	if p := redeemedTokensByEvent(in); len(p) != 0 {
+		t.Fatalf("a later spend is not a payout with one event of each type, got %v", p)
+	}
+	// Untagged events with one of each type are a merged log, which keeps
+	// no order between types, so the one spend is the payout.
+	nest = nil
+	in.Events = []ledgerEvent{
+		tx(2, "coin_received", "receiver", ledgerTestAddr, "amount", "200uatom"),
+		tx(3, "redeem_shares", "delegator", ledgerTestAddr, "validator", ledgerTestVal, "amount", "400"+ledgerTestVal+"/101"),
+		tx(4, "coin_spent", "spender", ledgerTestAddr, "amount", "200uatom"),
+	}
+	if p := redeemedTokensByEvent(in); len(p) != 1 || p[3].Int64() != 200 {
+		t.Fatalf("a merged log's one spend is the payout, got %v", p)
+	}
+}
+
+// A nested authz call repeats authz_msg_index in every event. The records
+// keep it out, so a delegate is one record that names its delegator, not a
+// second record without one.
+func TestRecordsIgnoreExecutionIndexes(t *testing.T) {
+	e := ev(2, 50, phaseTx, "delegate", "validator", ledgerTestVal, "delegator", ledgerTestAddr, "amount", "30uatom",
+		"authz_msg_index", "0", "authz_msg_index", "0", "msg_index", "0")
+	recs := e.records()
+	if len(recs) != 1 || recs[0]["delegator"] != ledgerTestAddr || recs[0]["validator"] != ledgerTestVal || len(recs[0]) != 3 {
+		t.Fatalf("one delegate record, got %v", recs)
+	}
+	rows := []ledgerAttrRow{redelRow(7, 1, 50, "withdraw_rewards", "delegator", ledgerTestAddr)}
+	for _, a := range e.Attrs {
+		rows = append(rows, redelRow(7, 2, 50, "delegate", a.Key, a.Value))
+	}
+	extra, unattributed := attributeRedelegations(rows, ledgerTestAddr)
+	if len(extra) != 0 || unattributed != 0 {
+		t.Fatalf("a named nested delegate adds nothing, got %v (unattributed %d)", extra, unattributed)
+	}
 }
