@@ -37,7 +37,7 @@ type balanceDayLine struct {
 }
 
 // RebuildBalanceDaysFor rebuilds the stored days of the addresses with the
-// given address ids over the whole built span, after a correction to their
+// given address ids, and of the listed addresses, over the whole built span, after a correction to their
 // history, through the same walk-back BuildBalanceDays runs. Every wallet is
 // walked back first, writing nothing, fee outcomes included. With write set
 // the rows are then replaced in one transaction that holds the build row's
@@ -47,9 +47,9 @@ type balanceDayLine struct {
 // a SQL script that puts the before rows back; all three are written ahead of
 // the commit. A wallet too heavy to rebuild stops it before anything is
 // written.
-func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, addressIDs []int64, workers int, write bool, before, after, rollback io.Writer, logf func(string, ...any)) (BalanceRebuild, error) {
+func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, addressIDs []int64, listed []string, workers int, write bool, before, after, rollback io.Writer, logf func(string, ...any)) (BalanceRebuild, error) {
 	var out BalanceRebuild
-	addrs, err := s.rebuildAddresses(prefix, addressIDs)
+	addrs, err := s.rebuildAddresses(chain, prefix, addressIDs, listed)
 	if err != nil {
 		return out, err
 	}
@@ -199,35 +199,62 @@ func rebuildableBuild(b BalanceBuild) error {
 	return nil
 }
 
-// rebuildAddresses resolves address ids to account addresses, refusing ids
-// that are missing, repeated or not accounts of the prefix.
-func (s *Server) rebuildAddresses(prefix string, ids []int64) ([]string, error) {
-	if len(ids) == 0 {
-		return nil, errors.New("no address ids")
+// rebuildAddresses resolves address ids to account addresses and adds the
+// listed addresses, refusing ids that are missing, any address that is
+// repeated or not an account of the prefix, and a listed address with no
+// stored day on chain. An address named only by the chain's events (a
+// contract that never signed) has no id, so it is listed by address; its
+// stored days show it is a wallet of the build.
+func (s *Server) rebuildAddresses(chain, prefix string, ids []int64, listed []string) ([]string, error) {
+	if len(ids) == 0 && len(listed) == 0 {
+		return nil, errors.New("no address ids or addresses")
 	}
-	seen := map[int64]bool{}
+	seenID := map[int64]bool{}
 	for _, id := range ids {
-		if seen[id] {
+		if seenID[id] {
 			return nil, fmt.Errorf("address id %d is listed twice", id)
 		}
-		seen[id] = true
+		seenID[id] = true
 	}
-	var found []struct {
-		ID      int64
-		Address string
-	}
-	if err := s.db.Table("addresses").Select("id, address").Where("id IN ?", ids).Find(&found).Error; err != nil {
-		return nil, err
-	}
-	if len(found) != len(ids) {
-		return nil, fmt.Errorf("%d of %d address ids exist", len(found), len(ids))
-	}
-	addrs := make([]string, 0, len(found))
-	for _, f := range found {
-		if hrp, _, err := bech32.DecodeAndConvert(f.Address); err != nil || hrp != prefix {
-			return nil, fmt.Errorf("address id %d is not an account", f.ID)
+	seen := map[string]bool{}
+	addrs := make([]string, 0, len(ids)+len(listed))
+	if len(ids) > 0 {
+		var found []struct {
+			ID      int64
+			Address string
 		}
-		addrs = append(addrs, f.Address)
+		if err := s.db.Table("addresses").Select("id, address").Where("id IN ?", ids).Find(&found).Error; err != nil {
+			return nil, err
+		}
+		if len(found) != len(ids) {
+			return nil, fmt.Errorf("%d of %d address ids exist", len(found), len(ids))
+		}
+		for _, f := range found {
+			if hrp, _, err := bech32.DecodeAndConvert(f.Address); err != nil || hrp != prefix {
+				return nil, fmt.Errorf("address id %d is not an account", f.ID)
+			}
+			seen[f.Address] = true
+			addrs = append(addrs, f.Address)
+		}
+	}
+	for i, a := range listed {
+		if hrp, _, err := bech32.DecodeAndConvert(a); err != nil || hrp != prefix {
+			return nil, fmt.Errorf("listed address %d is not an account", i+1)
+		}
+		if seen[a] {
+			return nil, fmt.Errorf("listed address %d is listed twice", i+1)
+		}
+		seen[a] = true
+		addrs = append(addrs, a)
+	}
+	if len(listed) > 0 {
+		var stored []string
+		if err := s.db.Model(&BalanceDay{}).Distinct("address").Where("chain = ? AND address IN ?", chain, listed).Pluck("address", &stored).Error; err != nil {
+			return nil, err
+		}
+		if len(stored) != len(listed) {
+			return nil, fmt.Errorf("%d of %d listed addresses have stored days", len(stored), len(listed))
+		}
 	}
 	sort.Strings(addrs)
 	return addrs, nil

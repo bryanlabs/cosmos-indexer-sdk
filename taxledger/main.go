@@ -14,8 +14,8 @@
 // the index, the ledger scan and the validator rates cover, up to yesterday,
 // rebuilding only the wallets those days can have changed.
 //
-// With -days-rebuild it rebuilds the stored days of the addresses whose ids
-// the file lists over the whole built span, after a correction to their
+// With -days-rebuild it rebuilds the stored days of the addresses the file
+// lists, by address id or by address, over the whole built span, after a correction to their
 // history, writing the rows it replaces, the rows it stores and a rollback
 // script to -days-rebuild-out. Without -days-rebuild-write it writes only
 // those files and its session is read only.
@@ -96,7 +96,7 @@ func main() {
 	daysBatch := flag.Int("days-batch", 2000, "addresses read per batch of the build")
 	daysWorkers := flag.Int("days-workers", 8, "addresses built in parallel")
 	daysAppend := flag.Bool("days-append", false, "append the finished days after the stored balance build")
-	daysRebuild := flag.String("days-rebuild", "", "file of address ids, one per line, whose stored balance days are rebuilt over the built span")
+	daysRebuild := flag.String("days-rebuild", "", "file of address ids or account addresses, one per line, whose stored balance days are rebuilt over the built span")
 	daysRebuildSHA := flag.String("days-rebuild-sha256", "", "exact digest of -days-rebuild")
 	flag.StringVar(&absentPath, "absent-proofs", "", "file of operator|height lines at which archive reads proved the validator absent (NotFound for the validator while the validator set was served)")
 	flag.StringVar(&absentSHA, "absent-proofs-sha256", "", "exact digest of -absent-proofs")
@@ -346,10 +346,15 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers in
 		log.Fatalf("-days-rebuild digest %s does not match -days-rebuild-sha256", sum)
 	}
 	var ids []int64
-	for _, line := range strings.Fields(string(raw)) {
+	var listed []string
+	for n, line := range strings.Fields(string(raw)) {
+		if strings.HasPrefix(line, "cosmos1") {
+			listed = append(listed, line)
+			continue
+		}
 		id, err := strconv.ParseInt(line, 10, 64)
 		if err != nil || id <= 0 {
-			log.Fatalf("-days-rebuild: bad address id %q", line)
+			log.Fatalf("-days-rebuild: line %d is neither an address id nor an account address", n+1)
 		}
 		ids = append(ids, id)
 	}
@@ -373,7 +378,7 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers in
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
-	r, err := srv.RebuildBalanceDaysFor(chain, "cosmos", node, ids, workers, write, before, after, rollback, log.Printf)
+	r, err := srv.RebuildBalanceDaysFor(chain, "cosmos", node, ids, listed, workers, write, before, after, rollback, log.Printf)
 	for _, f := range []*os.File{before, after, rollback} {
 		if cerr := f.Close(); cerr != nil && err == nil {
 			err = cerr
