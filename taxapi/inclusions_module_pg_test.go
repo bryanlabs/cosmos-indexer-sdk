@@ -159,3 +159,93 @@ func TestModuleAccountCheckPostgres(t *testing.T) {
 	require.False(t, plans[modHoleMissing].Proven)
 	require.Contains(t, plans[modHoleMissing].Blockers, "a transaction the chain ran is not in the index")
 }
+
+// The feemarket collector takes each fee in the ante handler and pays the base
+// fee and tip out inside the same transaction, in events with no msg_index
+// that the index does not keep; a failed transaction that paid leaves its
+// charge there. Its block balances from the recorded charges of failed
+// transactions plus the archive's ante movements of the transactions that ran.
+func TestFeeMarketCollectorCheckPostgres(t *testing.T) {
+	const (
+		fmOK      = 34125004
+		fmUnknown = 34125008
+	)
+	f := newInclusionFixture(t)
+	fmAddr, err := sdk.Bech32ifyAddressBytes(sdk.GetConfig().GetBech32AccountAddrPrefix(), authtypes.NewModuleAddress(moduleFeeMarketCollector))
+	require.NoError(t, err)
+	require.Equal(t, moduleFeeMarketCollector, checkedModule(fmAddr))
+	fc := feeCollectorAddress()
+
+	tx := map[string][]byte{
+		"R": walletTx(t, "r", "10uatom", f.w["A"]),
+		"F": walletTx(t, "f", "7uatom", f.w["B"]),
+		"U": walletTx(t, "u", "7uatom", f.w["C"]),
+	}
+	hash := func(k string) string { return txHash(string(tx[k])) }
+	dir := f.node.cache
+	block := func(height int64, keys []string, results []pgTxResult) {
+		raw := make([]string, len(keys))
+		for i, k := range keys {
+			raw[i] = base64enc.StdEncoding.EncodeToString(tx[k])
+		}
+		var blk cachedBlockBody
+		blk.Block.Header.Height, blk.Block.Data.Txs = strconv.FormatInt(height, 10), raw
+		writeCached(t, dir, height, cachedBlock, blk)
+		writeCached(t, dir, height, "block_results", map[string]any{pgHeightKey: strconv.FormatInt(height, 10), pgResultsKey: results, "finalize_block_events": []event{}})
+	}
+	coinEv := func(typ, key, who, amount string, msg bool) event {
+		e := event{Type: typ, Attributes: []attr{{key, who}, {apiAmount, amount}}}
+		if msg {
+			e.Attributes = append(e.Attributes, attr{"msg_index", "0"})
+		}
+		return e
+	}
+	// R ran: 10 in, 6 base fee to the fee collector and 3 tip out, so the
+	// collector keeps 1. Its message moves 2 from A to the collector.
+	ran := pgTxResult{Events: []event{
+		coinEv(eventCoinSpent, attrSpender, f.w["A"], "10uatom", false),
+		coinEv(eventCoinReceived, attrReceiver, fmAddr, "10uatom", false),
+		coinEv(eventCoinSpent, attrSpender, fmAddr, "6uatom", false),
+		coinEv(eventCoinReceived, attrReceiver, fc, "6uatom", false),
+		coinEv(eventCoinSpent, attrSpender, fmAddr, "3uatom", false),
+		coinEv(eventCoinReceived, attrReceiver, f.w["X"], "3uatom", false),
+		coinEv(eventCoinSpent, attrSpender, f.w["A"], "2uatom", true),
+		coinEv(eventCoinReceived, attrReceiver, fmAddr, "2uatom", true),
+	}}
+	failedPaid := func(who string) pgTxResult {
+		return pgTxResult{Code: 5, Codespace: codespaceSDK, Events: []event{
+			coinEv(eventCoinSpent, attrSpender, who, "7uatom", false),
+			coinEv(eventCoinReceived, attrReceiver, fmAddr, "7uatom", false),
+		}}
+	}
+	block(fmOK, []string{"R", "F"}, []pgTxResult{ran, failedPaid(f.w["B"])})
+	block(fmUnknown, []string{"U"}, []pgTxResult{failedPaid(f.w["C"])})
+
+	for _, sql := range []string{
+		fmt.Sprintf("INSERT INTO blocks VALUES (%[1]d,1,%[1]d,timestamptz '2026-11-30',true,true),(%[2]d,1,%[2]d,timestamptz '2026-11-30',true,true)", fmOK, fmUnknown),
+		fmt.Sprintf("INSERT INTO txes VALUES (21,%d,'%s',0),(22,%d,'%s',5),(23,%d,'%s',5)", fmOK, hash("R"), fmOK, hash("F"), fmUnknown, hash("U")),
+		"INSERT INTO messages VALUES (21,21)",
+		"INSERT INTO message_events VALUES (21,21,1,0),(22,21,2,1)",
+		fmt.Sprintf("INSERT INTO message_event_attributes VALUES (21,1,'%s',0),(21,3,'2uatom',1),(22,2,'%s',0),(22,3,'2uatom',1)", f.w["A"], fmAddr),
+		"INSERT INTO fees VALUES (21,1,10,1),(22,1,7,2),(23,1,7,3)",
+		"INSERT INTO tax_failed_tx_fees VALUES (22,'7uatom')",
+	} {
+		require.NoError(t, f.db.Exec(sql).Error, sql)
+	}
+	s := &Server{db: f.db, native: DefaultNativeAsset}
+	ids := []int64{1}
+	check := func(addr string, h int64) string {
+		var rates rateCache
+		reason, err := s.checkAccountAcross("mainnet", ids, f.node, addr, h, &rates)
+		require.NoError(t, err)
+		return reason
+	}
+	// 1 kept from R, 2 from its message, 7 charged to F.
+	f.node = inclusionTestNode{deltas: map[string]map[int64]int64{fmAddr: {fmOK: 10, fmUnknown: 7}}}.serve(t, dir)
+	require.Empty(t, check(fmAddr, fmOK))
+	require.Equal(t, "a failed transaction has no recorded fee outcome", check(fmAddr, fmUnknown))
+
+	// A charge the index does not hold shows as a shortfall.
+	f.node = inclusionTestNode{deltas: map[string]map[int64]int64{fmAddr: {fmOK: 11}}}.serve(t, dir)
+	require.Equal(t, "the module account's balance change differs from the block's fees, messages and block events", check(fmAddr, fmOK))
+}

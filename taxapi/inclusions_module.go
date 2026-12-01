@@ -16,15 +16,24 @@ import (
 // account back through the ledger can never meet the chain. They are checked
 // instead by balancing the block: what the index holds for the block plus the
 // archive's own block events must equal the chain's change in balance.
+//
+// The feemarket module (Gaia v22 on) takes each fee into its own collector in
+// the ante handler and pays the base fee and tip out of it inside the same
+// transaction, in events that carry no msg_index and that the index does not
+// keep. A failed transaction that paid leaves its charge there. Its block is
+// balanced from the index's recorded charges of failed transactions, the
+// archive's ante movements of the transactions that ran, the index's message
+// movements and the block events.
 const (
-	moduleFeeCollector = authtypes.FeeCollectorName
-	moduleDistribution = "distribution"
+	moduleFeeCollector       = authtypes.FeeCollectorName
+	moduleDistribution       = "distribution"
+	moduleFeeMarketCollector = "feemarket-fee-collector"
 )
 
 // checkedModule names the module account addr is, when it is one the block
 // balance checks, or returns "".
 func checkedModule(addr string) string {
-	for _, name := range []string{moduleFeeCollector, moduleDistribution} {
+	for _, name := range []string{moduleFeeCollector, moduleDistribution, moduleFeeMarketCollector} {
 		a, err := sdk.Bech32ifyAddressBytes(sdk.GetConfig().GetBech32AccountAddrPrefix(), authtypes.NewModuleAddress(name))
 		if err == nil && a == addr {
 			return name
@@ -50,6 +59,15 @@ func (f coinFlow) add(c sdk.Coins, sign int) {
 }
 
 // equal compares two flows, a missing denom counting as zero.
+func (f coinFlow) addFlow(o coinFlow) {
+	for d, v := range o {
+		if f[d] == nil {
+			f[d] = new(big.Int)
+		}
+		f[d].Add(f[d], v)
+	}
+}
+
 func (f coinFlow) equal(o coinFlow) bool {
 	for _, pair := range [][2]coinFlow{{f, o}, {o, f}} {
 		for d, v := range pair[0] {
@@ -135,6 +153,56 @@ func (n *ledgerNode) moduleBlockFlows(addr string, h int64) (coinFlow, error) {
 }
 
 // moduleFeeRow is one fee denom of a transaction the ledger dates at a block.
+// ranAnteFlows is addr's movements in the archive's results for block h of
+// the transactions that ran (code 0), outside their messages: the events
+// with no msg_index, which the ante and post handlers emit.
+func (n *ledgerNode) ranAnteFlows(addr string, h int64) (coinFlow, error) {
+	var res struct {
+		Result struct {
+			Height     string `json:"height"`
+			TxsResults []struct {
+				Code   uint32     `json:"code"`
+				Events []rpcEvent `json:"events"`
+			} `json:"txs_results"`
+		} `json:"result"`
+	}
+	if err := n.rpcResult("block_results", h, &res); err != nil {
+		return nil, err
+	}
+	if got := res.Result.Height; got != strconv.FormatInt(h, 10) {
+		return nil, fmt.Errorf("block results %d: response is for height %q", h, got)
+	}
+	out := coinFlow{}
+	for _, t := range res.Result.TxsResults {
+		if t.Code != 0 {
+			continue
+		}
+		for _, e := range t.Events {
+			attrs := make([][2]string, len(e.Attributes))
+			inMsg := false
+			for i, a := range e.Attributes {
+				k, v := eventKV(a)
+				if k == attrMsgIndex || a.Key == msgIndexB64 {
+					inMsg = true
+				}
+				attrs[i] = [2]string{k, v}
+			}
+			if inMsg {
+				continue
+			}
+			if err := out.addCoinEvent(e.Type, attrs, addr); err != nil {
+				return nil, fmt.Errorf("block results %d: %w", h, err)
+			}
+		}
+	}
+	return out, nil
+}
+
+const (
+	attrMsgIndex = "msg_index"
+	msgIndexB64  = "bXNnX2luZGV4"
+)
+
 type moduleFeeRow struct {
 	TxID     uint
 	Hash     string
@@ -151,6 +219,17 @@ type moduleFeeRow struct {
 // chain shows the ante handler turned it away at h (before Gaia v7, when its
 // result settles it as charged nothing); otherwise the reason is returned.
 func (s *Server) blockFees(chain string, ids []int64, node *ledgerNode, h int64) (coinFlow, string, error) {
+	ran, failed, reason, err := s.blockFeesSplit(chain, ids, node, h)
+	if err != nil || reason != "" {
+		return nil, reason, err
+	}
+	ran.addFlow(failed)
+	return ran, "", nil
+}
+
+// blockFeesSplit is blockFees with the fees of transactions that ran and the
+// recorded charges of failed ones kept apart.
+func (s *Server) blockFeesSplit(chain string, ids []int64, node *ledgerNode, h int64) (coinFlow, coinFlow, string, error) {
 	rel, rp := s.effectiveRel()
 	var rows []moduleFeeRow
 	if err := s.db.Raw(`SELECT * FROM (`+datedBranches(`
@@ -166,9 +245,9 @@ LEFT JOIN tax_failed_tx_fees o ON o.tx_id = x.id
 WHERE b.chain_id IN @ids AND b.height = @h {{OWN}}`, rel)+`) u
 ORDER BY tx_id`,
 		withParams(rp, map[string]any{qpIDs: ids, "h": h})).Scan(&rows).Error; err != nil {
-		return nil, "", fmt.Errorf("block fees: %w", err)
+		return nil, nil, "", fmt.Errorf("block fees: %w", err)
 	}
-	out := coinFlow{}
+	out, charged := coinFlow{}, coinFlow{}
 	failed := map[uint]moduleFeeRow{}
 	for _, r := range rows {
 		if r.Code != 0 {
@@ -180,7 +259,7 @@ ORDER BY tx_id`,
 		}
 		c, err := sdk.ParseCoinsNormalized(r.Amount + r.Denom)
 		if err != nil {
-			return nil, "", fmt.Errorf("fee %q%s: %w", r.Amount, r.Denom, err)
+			return nil, nil, "", fmt.Errorf("fee %q%s: %w", r.Amount, r.Denom, err)
 		}
 		out.add(c, 1)
 	}
@@ -189,16 +268,16 @@ ORDER BY tx_id`,
 		if r.Resolved {
 			c, err := sdk.ParseCoinsNormalized(r.Charged)
 			if err != nil {
-				return nil, "", fmt.Errorf("failed transaction charge %q: %w", r.Charged, err)
+				return nil, nil, "", fmt.Errorf("failed transaction charge %q: %w", r.Charged, err)
 			}
-			out.add(c, 1)
+			charged.add(c, 1)
 			continue
 		}
 		if scan == nil {
 			pre := chainParam(chain) == apiMainnet && h < hubFailedTxEventsFrom
 			b, err := node.blockScan(h, pre)
 			if err != nil {
-				return nil, "", err
+				return nil, nil, "", err
 			}
 			if pre {
 				settlePreEventBlock(h, b)
@@ -214,15 +293,17 @@ ORDER BY tx_id`,
 			break
 		}
 		if !turnedAway {
-			return nil, "a failed transaction has no recorded fee outcome", nil
+			return nil, nil, "a failed transaction has no recorded fee outcome", nil
 		}
 	}
-	return out, "", nil
+	return out, charged, "", nil
 }
 
 // checkModuleAcross balances block h for a module account: the index's
 // message movements of the account, plus for the fee collector the fees of
-// every transaction the ledger dates at h, plus the account's movements in
+// every transaction the ledger dates at h, for the feemarket collector the
+// recorded charges of failed transactions and the ante movements of those
+// that ran, plus the account's movements in
 // the block's own events, must equal exactly the chain's change in the
 // account's balance from h-1 to h. A transaction missing from the index shows
 // as a shortfall in the fee collector's fees.
@@ -281,6 +362,18 @@ func (s *Server) checkModuleAcross(chain string, ids []int64, node *ledgerNode, 
 			}
 			model[d].Add(model[d], v)
 		}
+	}
+	if module == moduleFeeMarketCollector {
+		_, charged, reason, err := s.blockFeesSplit(chain, ids, node, h)
+		if err != nil || reason != "" {
+			return reason, err
+		}
+		model.addFlow(charged)
+		ante, err := node.ranAnteFlows(addr, h)
+		if err != nil {
+			return "", err
+		}
+		model.addFlow(ante)
 	}
 	block, err := node.moduleBlockFlows(addr, h)
 	if err != nil {
