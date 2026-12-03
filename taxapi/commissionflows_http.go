@@ -21,14 +21,17 @@ import (
 const flowServedHops = 10
 
 // flowTraceRules is what a served trace applied: how far it followed the
-// money, and whether it ran the hot wallet and deposit address rules.
+// money, whether it ran the OPS-847 exchange tests (deposit follow labels and
+// the busy wallet sweep test), and whether it also ran the hot wallet and
+// deposit address rules.
 type flowTraceRules struct {
 	Hops      int
+	Ops847    bool
 	HotWallet bool
 }
 
 // flowServedRules are the rules of the current OPS-847 traces.
-var flowServedRules = flowTraceRules{Hops: flowServedHops, HotWallet: true}
+var flowServedRules = flowTraceRules{Hops: flowServedHops, Ops847: true, HotWallet: true}
 
 // hopWord writes a hop limit as the page does.
 func hopWord(n int) string {
@@ -73,7 +76,7 @@ func flowClassNotesFor(rules flowTraceRules) map[string]string {
 		flowBridge:            "Sent to a bridge escrow or bridge contract; the detail names the bridge. Derived from chain data or the bridge's own published addresses.",
 		flowDexPool:           "Sent to a decentralized exchange pool; the detail names the pool. Derived from chain data.",
 		flowBeyondHops:        "Moved more than " + h + " wallets away from the receiving wallets.",
-		flowBusyWallet:        "Sent to a wallet with more than " + flowBusyText + " ledger rows that the exchange and wide distributor tests did not match, too busy to trace (an exchange, a bridge or a service, most likely).",
+		flowBusyWallet:        flowBusyWalletNote(rules),
 		flowWideDistributor:   "Sent to, or paid out by, a wallet that sent ATOM to more than " + flowFanoutText + " different wallets during the trace window, such as an exchange hot wallet or a reward or airdrop distributor. The trace stops there, so value reaching it is shown as one amount rather than followed to each recipient. Inferred, not confirmed.",
 		flowUnresolved:        "The trace could not read the receiving wallet's history.",
 		flowIndexGap:          "Sent to a wallet whose indexed history the report will not read yet; the detail names the gap, such as an IBC refund with no matching send. The trace stops there.",
@@ -108,7 +111,10 @@ func flowOtherRulesNote(served map[string]servedCommissionFlow, include map[stri
 			subject = "1 validator is"
 		}
 		note += " " + subject + " served from an earlier trace that follows up to " + hopWord(r.Hops) + " wallets"
-		if !r.HotWallet {
+		switch {
+		case !r.Ops847:
+			note += " and applies only the deposit-style memo exchange test"
+		case !r.HotWallet:
 			note += " and ran before the hot wallet and deposit address rules"
 		}
 		note += "."
@@ -119,14 +125,67 @@ func flowOtherRulesNote(served map[string]servedCommissionFlow, include map[stri
 	return note
 }
 
-// flowExchangeLikeNote describes the exchange_like rules a trace ran under
-// rules.
-func flowExchangeLikeNote(rules flowTraceRules) string {
-	note := "Sent to an address that looks like an exchange's from chain data alone: one that receives deposit-style memos from at least " + strconv.Itoa(flowMemoMinSenders) + " different senders, the wallet such a memo address sends at least half of its ATOM to, or a busy wallet whose senders are mostly deposit addresses that pass coins straight through"
-	if rules.HotWallet {
-		note += "; also an exchange hot wallet (at least " + strconv.Itoa(flowHotMinSenders) + " senders, at least " + strconv.Itoa(flowSweepMinDeposits) + " and at least half of those examined passing coins straight through, and no staking), and a fresh deposit address that sent 99.9% to 100% of what it received to that one hot wallet"
+// flowHubClassNotes is FlowClassNotes for the Hub totals. When some included
+// validators were traced to another hop limit, the hop-limit notes say so.
+func flowHubClassNotes(served map[string]servedCommissionFlow, include map[string]bool) map[string]string {
+	other := map[int]int{}
+	for v, sv := range served {
+		if h := sv.rules().Hops; include[v] && h != flowServedHops {
+			other[h]++
+		}
 	}
-	return note + ". Inferred, not confirmed."
+	if len(other) == 0 {
+		return FlowClassNotes
+	}
+	hops := make([]int, 0, len(other))
+	for h := range other {
+		hops = append(hops, h)
+	}
+	slices.Sort(hops)
+	parts := make([]string, 0, len(hops))
+	for _, h := range hops {
+		who := strconv.Itoa(other[h]) + " validators"
+		if other[h] == 1 {
+			who = "1 validator"
+		}
+		parts = append(parts, "more than "+hopWord(h)+" for "+who+" served from an earlier trace")
+	}
+	within := "(up to " + hopWord(flowServedHops) + " hops)"
+	notes := make(map[string]string, len(FlowClassNotes))
+	for class, note := range FlowClassNotes {
+		notes[class] = strings.ReplaceAll(note, within, "(within the trace's hop limit)")
+	}
+	notes[flowBeyondHops] = "Moved past the trace's hop limit: more than " + hopWord(flowServedHops) + " wallets away from the receiving wallets, or " + strings.Join(parts, ", ") + "."
+	return notes
+}
+
+// flowExchangeLikeNote describes the exchange_like rules a trace ran under
+// rules, in the order the engine tries them.
+func flowExchangeLikeNote(rules flowTraceRules) string {
+	if !rules.Ops847 {
+		return "Sent to an address that receives deposit-style memos from many different senders, which is how exchange deposit addresses look. Inferred, not confirmed."
+	}
+	return "Sent to an address that looks like an exchange's from chain data alone: " + flowExchangeTests(rules) + ". Inferred, not confirmed."
+}
+
+// flowExchangeTests lists the exchange_like tests of an OPS-847 trace.
+func flowExchangeTests(rules flowTraceRules) string {
+	tests := "an address paid with deposit-style memos by at least " + strconv.Itoa(flowMemoMinSenders) + " different senders; " +
+		"a wallet that received at least half of the ATOM in such an address's latest " + groupThousands(flowFollowSample) + " outgoing transfers (a dated label worked out once from chain data); " +
+		"or a wallet with more than " + flowBusyText + " ledger rows where at least " + strconv.Itoa(flowSweepMinDeposits) + " of its senders, and at least half of those examined, pass coins straight through to it"
+	if rules.HotWallet {
+		tests += "; also a hot wallet under that size that is not a validator's own account, with at least " + strconv.Itoa(flowHotMinSenders) + " senders, at least " + strconv.Itoa(flowSweepMinDeposits) + " and at least half of those examined passing coins straight through, and no staking; " +
+			"and a deposit address whose every movement was a transfer to one such hot wallet carrying at least 99.9% of what it received"
+	}
+	return tests
+}
+
+// flowBusyWalletNote describes busy_wallet for a trace run under rules.
+func flowBusyWalletNote(rules flowTraceRules) string {
+	if !rules.Ops847 {
+		return "Sent to a wallet with too much activity to trace (an exchange, a bridge or a service, most likely)."
+	}
+	return "Sent to a wallet with more than " + flowBusyText + " ledger rows that no label, contract check, exchange test or wide distributor test stopped first, too busy to trace (an exchange, a bridge or a service, most likely)."
 }
 
 // flowFanoutText is the wide distributor threshold as the page writes it,
@@ -150,17 +209,22 @@ var FlowMethod = flowMethodFor(flowServedRules)
 
 // flowMethodFor is FlowMethod for a trace run under rules.
 func flowMethodFor(rules flowTraceRules) string {
-	exchangeLike := "Addresses inferred from chain data are reported separately as exchange_like: addresses paid with deposit-style memos by at least " + strconv.Itoa(flowMemoMinSenders) + " senders, the wallet such an address sends at least half of its ATOM to, and busy wallets whose senders are mostly deposit addresses that pass coins straight through. "
-	if rules.HotWallet {
-		exchangeLike += "Exchange hot wallets are exchange_like too: at least " + strconv.Itoa(flowHotMinSenders) + " senders, at least " + strconv.Itoa(flowSweepMinDeposits) + " and at least half of those examined passing coins straight through, and no staking. So is a fresh deposit address that sent 99.9% to 100% of what it received to one such hot wallet. Hot wallets and deposit addresses are worked out again for each trace window and never stored as labels. "
+	exchangeLike := "Exchange labels come only from the label table, each with its source; addresses inferred from deposit-style memos are reported separately as exchange_like. "
+	busy := ""
+	if rules.Ops847 {
+		exchangeLike = "Exchange labels come only from the label table, each with its source. Addresses inferred from chain data are reported separately as exchange_like: " + flowExchangeTests(rules) + ". "
+		if rules.HotWallet {
+			exchangeLike += "Hot wallets and deposit addresses are worked out again for each trace window and never stored as labels. "
+		}
+		busy = "A wallet with more than " + flowBusyText + " ledger rows that no label, contract check, exchange test or wide distributor test stopped first is a busy wallet: the trace stops there. "
 	}
 	return "Commission is followed from each withdrawal to the wallet that received it, then through every transfer, delegation, unbonding and IBC send of that wallet, and up to " + hopWord(rules.Hops) + " wallets further. " +
 		"Each receiving wallet starts from its rebuilt holdings on the day before tracing starts, so coins it already held count as other coins. " +
 		"Mixed coins need a rule: first in first out spends a wallet's oldest coins first, pro-rata spends every origin in proportion. Both are stored; neither is the truth, and the gap between them is the uncertainty. " +
 		"Selling commission is normal: it is taxable income when withdrawn and pays for servers, staff and that tax. The figures describe on-chain movements, not intent, and are never ranked. " +
-		"Exchange labels come only from the label table, each with its source. " + exchangeLike +
+		exchangeLike +
 		"A wallet that sent ATOM to more than " + flowFanoutText + " different wallets during the trace window (an exchange hot wallet or a reward or airdrop distributor, for example) is a wide distributor: the trace stops there, and commission sent to it, or paid out by it when it received the commission, is reported as wide_distributor instead of being split across every recipient. " +
-		"A wallet with more than " + flowBusyText + " ledger rows that the exchange and wide distributor tests do not match is a busy wallet: the trace stops there. " +
+		busy +
 		"Amounts are in ATOM. USD is the amount times that month's average ATOM price on the days commission was withdrawn, so it is the value when earned, not the sale price. " +
 		"Commission paid in other denoms is listed as untracked."
 }
@@ -657,6 +721,7 @@ func (s *Server) handleCommissionFlowsHub(w http.ResponseWriter, r *http.Request
 	}
 	out := CommissionFlowsHub{Chain: chain, Rule: rule, Rules: flowRuleNames[:], Statuses: map[string]int{}, Classes: FlowClassNotes, Method: FlowMethod, Symbol: s.native.Symbol}
 	out.Method += flowOtherRulesNote(served, include)
+	out.Classes = flowHubClassNotes(served, include)
 	withdrawn := map[string]decimal.Decimal{}
 	unreconciled := decimal.Zero
 	var asOf time.Time

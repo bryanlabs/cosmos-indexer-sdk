@@ -289,6 +289,7 @@ func TestCommissionServingOps847First(t *testing.T) {
 		require.Empty(t, srcs[i].Root, w.version)
 		require.Equal(t, flowServedHops, srcs[i].Hops, w.version)
 		require.Equal(t, w.build == flowOps847HotWalletBuild, srcs[i].HotWallet, w.version)
+		require.True(t, srcs[i].Ops847, w.version)
 	}
 	require.Zero(t, srcs[len(want)].Hops, "earlier collections traced the default limit")
 	require.NotContains(t, srcs[len(want)].Version, "ops847-", "every OPS-847 collection is listed above the earlier ones")
@@ -708,20 +709,20 @@ func TestCommissionFlowsServeChunkedPayloadsPostgres(t *testing.T) {
 // its trace ran (hop limit, hot wallet rules), and the Hub says how many such
 // validators its totals hold.
 func TestCommissionFlowTextFollowsServedRules(t *testing.T) {
-	cur := servedCommissionFlow{Hops: flowServedHops, HotWallet: true}
-	ten := servedCommissionFlow{Hops: flowServedHops}
+	cur := servedCommissionFlow{Hops: flowServedHops, Ops847: true, HotWallet: true}
+	ten := servedCommissionFlow{Hops: flowServedHops, Ops847: true}
 	three := servedCommissionFlow{}
 	require.Equal(t, flowServedRules, cur.rules())
 	require.Equal(t, flowTraceRules{Hops: flowMaxHops}, three.rules())
 	require.Equal(t, FlowMethod, flowMethodFor(cur.rules()))
-	const hot = "Exchange hot wallets are exchange_like"
+	const hot = "also a hot wallet under that size"
 	require.Contains(t, FlowMethod, "up to ten wallets further")
 	require.Contains(t, FlowMethod, hot)
 	require.Contains(t, flowMethodFor(ten.rules()), "up to ten wallets further")
 	require.NotContains(t, flowMethodFor(ten.rules()), hot)
 	require.Contains(t, flowMethodFor(three.rules()), "up to three wallets further")
 	require.NotContains(t, flowMethodFor(three.rules()), hot)
-	for _, m := range []string{flowMethodFor(three.rules()), FlowMethod} {
+	for _, m := range []string{flowMethodFor(ten.rules()), FlowMethod} {
 		require.Contains(t, m, "more than 500,000 ledger rows")
 		require.Less(t, strings.Index(m, "is a wide distributor"), strings.Index(m, "is a busy wallet"), "busy wallet follows the wide distributor test")
 	}
@@ -729,17 +730,28 @@ func TestCommissionFlowTextFollowsServedRules(t *testing.T) {
 	require.Equal(t, "Moved more than three wallets away from the receiving wallets.", notes[flowBeyondHops])
 	require.Contains(t, notes[flowHeldDownstream], "(up to three hops)")
 	require.NotContains(t, notes[flowExchangeLike], "hot wallet")
+	require.NotContains(t, notes[flowExchangeLike], "pass coins straight through", "the earlier trace ran only the memo test")
+	require.NotContains(t, flowMethodFor(three.rules()), "is a busy wallet")
+	require.Contains(t, flowClassNotesFor(ten.rules())[flowExchangeLike], "latest 2,000 outgoing transfers")
+	require.Contains(t, FlowClassNotes[flowExchangeLike], "not a validator's own account")
+	require.Contains(t, FlowClassNotes[flowBusyWallet], "no label, contract check, exchange test or wide distributor test stopped first")
 	require.NotContains(t, flowClassNotesFor(ten.rules())[flowExchangeLike], "hot wallet")
-	require.Contains(t, FlowClassNotes[flowExchangeLike], "99.9% to 100%")
+	require.Contains(t, FlowClassNotes[flowExchangeLike], "every movement was a transfer to one such hot wallet carrying at least 99.9%")
 	require.Contains(t, FlowClassNotes[flowHeldDownstream], "(up to ten hops)")
 	require.Equal(t, len(FlowClassNotes), len(notes))
 
 	served := map[string]servedCommissionFlow{"a": cur, "b": three, "c": ten, "d": ten}
 	require.Equal(t, "", flowOtherRulesNote(served, map[string]bool{"a": true}))
 	require.Equal(t, " 2 validators are served from an earlier trace that follows up to ten wallets and ran before the hot wallet and deposit address rules."+
-		" 1 validator is served from an earlier trace that follows up to three wallets and ran before the hot wallet and deposit address rules."+
+		" 1 validator is served from an earlier trace that follows up to three wallets and applies only the deposit-style memo exchange test."+
 		" Each validator's own page states the rules its trace ran.",
 		flowOtherRulesNote(served, map[string]bool{"a": true, "b": true, "c": true, "d": true}))
 	require.Equal(t, " 1 validator is served from an earlier trace that follows up to ten wallets and ran before the hot wallet and deposit address rules. Each validator's own page states the rules its trace ran.",
 		flowOtherRulesNote(served, map[string]bool{"a": true, "c": true}))
+
+	require.Equal(t, FlowClassNotes, flowHubClassNotes(served, map[string]bool{"a": true, "c": true}))
+	hub := flowHubClassNotes(served, map[string]bool{"a": true, "b": true})
+	require.Equal(t, "Moved past the trace's hop limit: more than ten wallets away from the receiving wallets, or more than three for 1 validator served from an earlier trace.", hub[flowBeyondHops])
+	require.Contains(t, hub[flowHeldDownstream], "(within the trace's hop limit)")
+	require.Contains(t, FlowClassNotes[flowHeldDownstream], "(up to ten hops)", "the shared notes are not modified")
 }

@@ -44,8 +44,9 @@ type commissionServingSource struct {
 	Except  []string
 	// Hops is how far the collection traced; zero means flowMaxHops.
 	Hops int
-	// HotWallet says the collection ran the hot wallet and deposit address
-	// rules.
+	// Ops847 and HotWallet say which exchange tests the collection ran (see
+	// flowTraceRules).
+	Ops847    bool
 	HotWallet bool
 }
 
@@ -204,7 +205,7 @@ const (
 )
 
 func flowOps847(kind, build string, except ...string) commissionServingSource {
-	return commissionServingSource{Version: flowOps847Prefix + kind + flowOps847Suffix, Build: build, Profile: flowCorrectedProfile, FromDay: flowCorrectedFrom, AsOf: flowCorrectedAsOf, Except: except, Hops: flowServedHops, HotWallet: build == flowOps847HotWalletBuild}
+	return commissionServingSource{Version: flowOps847Prefix + kind + flowOps847Suffix, Build: build, Profile: flowCorrectedProfile, FromDay: flowCorrectedFrom, AsOf: flowCorrectedAsOf, Except: except, Hops: flowServedHops, Ops847: true, HotWallet: build == flowOps847HotWalletBuild}
 }
 
 // defaultCommissionServingSources is in priority order: registered retries
@@ -545,11 +546,12 @@ type servedCommissionFlow struct {
 	Versioned bool
 	// Hops is how far the served result traced; zero means flowMaxHops.
 	Hops      int
+	Ops847    bool
 	HotWallet bool
 }
 
 func (f servedCommissionFlow) rules() flowTraceRules {
-	r := flowTraceRules{Hops: f.Hops, HotWallet: f.HotWallet}
+	r := flowTraceRules{Hops: f.Hops, Ops847: f.Ops847, HotWallet: f.HotWallet}
 	if r.Hops == 0 {
 		r.Hops = flowMaxHops
 	}
@@ -605,7 +607,7 @@ func acceptFlowVersion(src commissionServingSource, row flowVersionRow, chain st
 			return servedCommissionFlow{}, false
 		}
 	}
-	return servedCommissionFlow{Run: run, Rows: rows, Versioned: true, Hops: src.Hops, HotWallet: src.HotWallet}, true
+	return servedCommissionFlow{Run: run, Rows: rows, Versioned: true, Hops: src.Hops, Ops847: src.Ops847, HotWallet: src.HotWallet}, true
 }
 
 // isFlowPayloadMarker matches the collector's chunked-payload placeholder,
