@@ -57,7 +57,14 @@ type CommissionPrivateProfile struct {
 	From                time.Time `json:"from"`
 	AsOf                time.Time `json:"as_of"`
 	digest              string
+	// daily is set only by DeriveCommissionDailyInputs.
+	daily bool
 }
+
+// privateProfileFirstAsOf is the as-of the profile was proven to; a later
+// as-of extends the same projection to the days after it, which readiness
+// checks like any other days.
+var privateProfileFirstAsOf = time.Date(2026, 11, 13, 0, 0, 0, 0, time.UTC)
 
 func privateSHA(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
 
@@ -79,7 +86,7 @@ func LoadCommissionPrivateProfile(path, expectedSHA string) (*CommissionPrivateP
 	if err = d.Decode(&p); err != nil {
 		return nil, fmt.Errorf("private profile decode failed")
 	}
-	if p.Schema != "commission-readonly-authz-projection-v1" || p.SourceSHA256 != privateSourceSealSHA || p.ParserSHA256 != privateParserSourceSHA || p.EconomicProofSHA256 != privateEconomicProofSHA || p.From.Format(time.DateOnly) != "2024-03-21" || p.AsOf.Format(time.DateOnly) != "2026-11-13" || !p.From.Equal(flowDay(p.From)) || !p.AsOf.Equal(flowDay(p.AsOf)) {
+	if p.Schema != "commission-readonly-authz-projection-v1" || p.SourceSHA256 != privateSourceSealSHA || p.ParserSHA256 != privateParserSourceSHA || p.EconomicProofSHA256 != privateEconomicProofSHA || p.From.Format(time.DateOnly) != "2024-03-21" || p.AsOf.Before(privateProfileFirstAsOf) || !p.From.Equal(flowDay(p.From)) || !p.AsOf.Equal(flowDay(p.AsOf)) {
 		return nil, fmt.Errorf("private profile source, parser, economics or window mismatch")
 	}
 	p.digest = expectedSHA
@@ -171,7 +178,7 @@ func (s *Server) privateProjectionTrace(base *dbFlowLoader) (*Server, *dbFlowLoa
 		r.sourceCorrectionReceipts = newCorrectionJournal()
 	}
 	r.flowShared = s.flowShared
-	l := &dbFlowLoader{s: r, chain: base.chain, node: base.node, private: base.private, maxHops: base.maxHops, archive: base.archive, progress: base.progress, prefetchN: base.prefetchN, mu: &sync.Mutex{}, labels: map[string]AddressLabel{}, chans: map[string]string{}}
+	l := &dbFlowLoader{s: r, chain: base.chain, node: base.node, private: base.private, maxHops: base.maxHops, archive: base.archive, progress: base.progress, prefetchN: base.prefetchN, state: base.state, mu: &sync.Mutex{}, labels: map[string]AddressLabel{}, chans: map[string]string{}}
 	base.mu.Lock()
 	for k, v := range base.labels {
 		l.labels[k] = v

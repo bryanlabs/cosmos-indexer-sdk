@@ -130,6 +130,9 @@ func main() {
 	flowsSharedMiB := flag.Int("commission-shared-history-mib", 0, "opt-in private versioned: share index reads across this process's traces, keeping up to this many MiB (0 shares nothing; results do not depend on it)")
 	flowsHopPlan := flag.String("commission-hop-plan", "", "private versioned runs only: a file of '<hop limit> <validator>' lines, run hop limit by hop limit in file order in this process; --commission-output-version names each run with {hops}")
 	flowsDryRun := flag.String("commission-dry-run-dir", "", "read only: write each versioned trace's run, rows and evidence here as <validator>.json.gz instead of saving it")
+	flowsStateDir := flag.String("commission-state-dir", "", "private versioned runs only: keep each passing trace in this private directory and resume from the latest earlier one (results do not depend on it)")
+	flowsStateAccept := flag.String("commission-state-accept-builds", "", "comma-separated earlier builds whose saved traces this build may resume (their rules must match this build's)")
+	flowsDaily := flag.String("commission-daily-inputs-dir", "", "daily generation: derive the --commission-as-of profile and source corrections from the served base files into this private directory and name the version from them (needs --commission-state-dir, no --commission-output-version)")
 	flowsReadTimeout := flag.Duration("commission-read-snapshot-timeout", 0, "opt-in private versioned read snapshot deadline (0 keeps 30s; does not change public API reads)")
 	failedTo := flag.Int64("failed-fees-to", 0, "record failed-tx fee outcomes from -floor below this height, then stop")
 	failedWrite := flag.Bool("failed-fees-write", false, "write the outcomes -failed-fees-to settles; without it the run only counts them")
@@ -141,6 +144,26 @@ func main() {
 	compareHeights := flag.String("compare-heights", "", "comma-separated hole heights whose accounts --repeated-inclusions also rebuilds the way the API answers and compares with chain state")
 	compareAccounts := flag.Int("compare-accounts", 1, "accounts compared per --compare-heights hole")
 	flag.Parse()
+	var daily *taxapi.CommissionDailyInputs
+	if *flowsDaily != "" {
+		if !*flows || *flowsVersion != "" || *flowsStateDir == "" || *flowsHopPlan != "" || *flowsLabels != "" || *flowsMaxHops != 10 {
+			log.Fatal("a daily generation names its own version, keeps its trace state and traces 10 hops with the served rules")
+		}
+		asOf, err := time.Parse(time.DateOnly, *flowsAsOf)
+		if err != nil {
+			log.Fatalf("-commission-as-of: %v", err)
+		}
+		if *flowsProfileSHA != taxapi.CommissionDailyBaseProfile || *flowsCorrectionsSHA != taxapi.CommissionDailyBaseCorrections {
+			log.Fatal("a daily generation derives only from the served profile and source corrections")
+		}
+		d, err := taxapi.DeriveCommissionDailyInputs(*flowsProfile, *flowsCorrections, asOf, *flowsDaily)
+		if err != nil {
+			log.Fatal(err)
+		}
+		daily = &d
+		*flowsVersion = d.Version
+		log.Printf("commission daily generation %s", d.Version)
+	}
 	if (*flowsProfile != "" || *flowsProfileSHA != "") && (!*flows || strings.TrimSpace(*flowsVersion) == "" || *flowsProfile == "" || *flowsProfileSHA == "") {
 		log.Fatal("private profile requires versioned commission collection and exact digest")
 	}
@@ -212,14 +235,18 @@ func main() {
 	}
 	if *flows {
 		var profile *taxapi.CommissionPrivateProfile
-		if *flowsProfile != "" || *flowsProfileSHA != "" {
+		if daily != nil {
+			profile = daily.Profile
+		} else if *flowsProfile != "" || *flowsProfileSHA != "" {
 			profile, err = taxapi.LoadCommissionPrivateProfile(*flowsProfile, *flowsProfileSHA)
 			if err != nil {
 				log.Fatal(err)
 			}
 		}
 		var corrections *taxapi.CommissionSourceCorrections
-		if *flowsCorrections != "" {
+		if daily != nil {
+			corrections = daily.Corrections
+		} else if *flowsCorrections != "" {
 			corrections, err = taxapi.LoadCommissionSourceCorrections(*flowsCorrections, *flowsCorrectionsSHA)
 			if err != nil {
 				log.Fatal(err)
@@ -245,9 +272,18 @@ func main() {
 				log.Fatal(err)
 			}
 		}
+		state := commissionState{dir: *flowsStateDir}
+		if *flowsStateDir != "" && (profile == nil || *flowsDryRun != "") {
+			log.Fatal("commission trace state requires private versioned commission collection")
+		}
+		for _, b := range strings.Split(*flowsStateAccept, ",") {
+			if b = strings.TrimSpace(b); b != "" {
+				state.accept = append(state.accept, b)
+			}
+		}
 		var failed []string
 		for _, r := range runs {
-			if err := commissionFlows(db, *chain, *flowsFrom, r.only, *flowsWorkers, r.version, *flowsBuild, *flowsAsOf, *flowsArchive, *flowsReadTimeout, profile, corrections, labels, r.hops, *flowsPrefetch, shared, *flowsDryRun); err != nil {
+			if err := commissionFlows(db, *chain, *flowsFrom, r.only, *flowsWorkers, r.version, *flowsBuild, *flowsAsOf, *flowsArchive, *flowsReadTimeout, profile, corrections, labels, r.hops, *flowsPrefetch, shared, *flowsDryRun, state); err != nil {
 				log.Printf("commission flows: %s: %v", r.version, err)
 				failed = append(failed, r.version)
 			}
@@ -437,7 +473,7 @@ func appendDays(db *gorm.DB, chain string, workers int) {
 	}
 }
 
-func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, version, build, asOfText, archiveConfig string, readTimeout time.Duration, profile *taxapi.CommissionPrivateProfile, corrections *taxapi.CommissionSourceCorrections, labels *taxapi.CommissionLabelFile, maxHops, prefetch int, shared *taxapi.CommissionSharedHistory, dryRun string) error {
+func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, version, build, asOfText, archiveConfig string, readTimeout time.Duration, profile *taxapi.CommissionPrivateProfile, corrections *taxapi.CommissionSourceCorrections, labels *taxapi.CommissionLabelFile, maxHops, prefetch int, shared *taxapi.CommissionSharedHistory, dryRun string, state commissionState) error {
 	if strings.TrimSpace(version) == "" || strings.TrimSpace(build) == "" || asOfText == "" {
 		log.Fatal("commission flows require --commission-output-version, --commission-build and --commission-as-of; replacement of prior output is disabled")
 	}
@@ -473,10 +509,17 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, ver
 			log.Fatal("commission archive configuration has no RPC endpoint")
 		}
 	}
-	if err := srv.BuildCommissionFlows(chain, node, from, validators, workers, log.Printf, taxapi.CommissionFlowBuildOptions{Version: version, Build: build, AsOf: asOf, ArchiveRPC: archiveRPC, ReadSnapshotTimeout: readTimeout, WalletPrefetch: prefetch, PrivateProfile: profile, SourceCorrections: corrections, Labels: labels, MaxHops: maxHops, SharedHistory: shared, DryRunDir: dryRun}); err != nil {
+	if err := srv.BuildCommissionFlows(chain, node, from, validators, workers, log.Printf, taxapi.CommissionFlowBuildOptions{Version: version, Build: build, AsOf: asOf, ArchiveRPC: archiveRPC, ReadSnapshotTimeout: readTimeout, WalletPrefetch: prefetch, PrivateProfile: profile, SourceCorrections: corrections, Labels: labels, MaxHops: maxHops, SharedHistory: shared, DryRunDir: dryRun, StateDir: state.dir, StateAcceptBuilds: state.accept}); err != nil {
 		return err
 	}
 	return nil
+}
+
+// commissionState is where passing traces are kept for the next run, and
+// the earlier builds whose kept traces this one may resume.
+type commissionState struct {
+	dir    string
+	accept []string
 }
 
 // commissionHopRun is one versioned run of a hop plan.

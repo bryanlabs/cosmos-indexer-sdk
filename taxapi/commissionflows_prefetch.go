@@ -490,3 +490,20 @@ func (c *flowClosingReads) close() {
 	}
 	close(c.quit)
 }
+
+// closingHoldings reads order's holdings at day with the closing read-ahead,
+// handing each to read in order.
+func (l *dbFlowLoader) closingHoldings(order []*flowWallet, day time.Time, read func(i int, h flowHoldings, known bool) error) error {
+	c := l.closingReads(order, day)
+	defer c.close()
+	for i, w := range order {
+		h, known, err := c.holdingsAt(l, i, w.Addr, day)
+		if err != nil {
+			return err
+		}
+		if err := read(i, h, known); err != nil {
+			return err
+		}
+	}
+	return nil
+}

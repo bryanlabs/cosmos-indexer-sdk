@@ -406,6 +406,14 @@ type flowWallet struct {
 	// entries are the unbondings and redelegations w began, which a later
 	// slash of their source validator can reach.
 	entries []flowEntry
+	// eventsSHA is the digest of the events the trace loaded for w, which a
+	// resumed trace checks before it carries w further (flowEventsDigest).
+	eventsSHA string
+	// closing is w's holdings total at the saved trace's closing read, and
+	// closed the read a resumed trace already made at its own as-of.
+	closing      decimal.Decimal
+	closingKnown bool
+	closed       *flowHoldings
 }
 
 // flowEntry is an unbonding (Dst empty) or a redelegation from Src.
@@ -487,6 +495,17 @@ type flowTrace struct {
 	Stops map[FlowStopKey]decimal.Decimal
 	// slashList is every validator slash in [From, AsOf).
 	slashList []flowEvent
+	// group is the receiving wallets run started from, and openFates the
+	// fates before settle, kept when keepOpen asks for a resumable state.
+	group    []string
+	keepOpen bool
+	stateTag flowStateTag
+	// marks is where the index stood when this run began, kept with its
+	// saved state.
+	marks flowHistoryMarks
+	// savedSlashes is a restored trace's slash digest over [From, AsOf).
+	savedSlashes string
+	openFates    map[FlowFateKey]decimal.Decimal
 }
 
 func newFlowTrace(validator string, from, asOf time.Time, load flowLoader) *flowTrace {
@@ -537,11 +556,17 @@ func (t *flowTrace) run(group []string) error {
 		return err
 	}
 	t.slashList = slashes
+	t.group = append([]string(nil), group...)
 	for _, addr := range group {
 		if err := t.discover(addr, 0, t.From, nil); err != nil {
 			return err
 		}
 	}
+	return t.drain()
+}
+
+// drain applies the queued events in order, then settles at the as-of.
+func (t *flowTrace) drain() error {
 	defer t.ahead.stop()
 	for t.queue.Len() > 0 {
 		q := heap.Pop(&t.queue).(flowQueued)
@@ -553,6 +578,12 @@ func (t *flowTrace) run(group []string) error {
 		t.appliedQueuedEvents++
 		if t.appliedQueuedEvents%1000 == 0 {
 			t.reportProgress("events_applied", "", -1)
+		}
+	}
+	if t.keepOpen {
+		t.openFates = make(map[FlowFateKey]decimal.Decimal, len(t.Fates))
+		for k, v := range t.Fates {
+			t.openFates[k] = v
 		}
 	}
 	t.settle()
@@ -606,6 +637,7 @@ func (t *flowTrace) discover(addr string, hop int, at time.Time, cursor *flowKey
 	if err != nil {
 		return err
 	}
+	w.eventsSHA = flowEventsDigest(events)
 	events = t.withSlashes(events, h, start)
 	t.Wallets[addr] = w
 	t.order = append(t.order, w)

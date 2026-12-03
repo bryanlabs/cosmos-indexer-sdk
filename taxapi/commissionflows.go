@@ -510,6 +510,8 @@ type dbFlowLoader struct {
 	pre       *flowPrefetch
 	// targets caches the stops of deposit addresses' receivers.
 	targets map[string]flowStop
+	// state keeps resumable traces between runs; nil traces in full.
+	state *flowStateStore
 }
 
 func (l *dbFlowLoader) opening(addr string, day time.Time) (flowHoldings, bool, error) {
@@ -1768,6 +1770,15 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 			progressSink.update(p)
 		}
 	}
+	if len(options) == 1 && options[0].StateDir != "" {
+		if options[0].DryRunDir != "" {
+			return fmt.Errorf("commission trace state is kept only for stored versions")
+		}
+		loader.state, err = newFlowStateStore(reader, chain, options[0].StateDir, options[0].Build, commissionStateRules(options[0], from), options[0].StateAcceptBuilds)
+		if err != nil {
+			return err
+		}
+	}
 	if len(options) == 1 && options[0].ArchiveRPC != "" {
 		var err error
 		loader.archive, err = newFlowArchive(options[0].ArchiveRPC)
@@ -1801,6 +1812,9 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 				loader.labels[l.Address] = l
 			}
 		}
+	}
+	if loader.state != nil {
+		loader.state.setLabels(loader.labels)
 	}
 	if workers < 1 {
 		workers = 1
@@ -1927,8 +1941,24 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 		group = append(group, op)
 	}
 	run.Receivers = len(receivers)
-	if err := tr.run(group); err != nil {
-		return fail(err)
+	var resumeEvidence *CommissionFlowResumeEvidence
+	if loader.state != nil {
+		resumeEvidence = &CommissionFlowResumeEvidence{}
+		resumed, err := loader.state.resumeTrace(tr, group, resumeEvidence)
+		if err != nil {
+			return fail(err)
+		}
+		if resumed != nil {
+			tr = resumed
+		} else {
+			tr.keepOpen = true
+			tr.stateTag, tr.marks = loader.state.tag, loader.state.marks
+		}
+	}
+	if resumeEvidence == nil || resumeEvidence.PriorSHA256 == "" || resumeEvidence.Refused != "" {
+		if err := tr.run(group); err != nil {
+			return fail(err)
+		}
 	}
 	if loader.private && len(tr.Unresolved) > 0 {
 		return fail(fmt.Errorf("commission destinations remain unresolved"))
@@ -1937,7 +1967,17 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	var total [flowRules]decimal.Decimal
 	drift := decimal.Zero
 	asOfDay := asOf.AddDate(0, 0, -1)
-	closing := loader.closingReads(tr.order, asOfDay)
+	// A resumed trace already read some closings; only the rest are read
+	// ahead, so their read-ahead slots are all taken back.
+	var unread []*flowWallet
+	unreadAt := make([]int, len(tr.order))
+	for i, w := range tr.order {
+		unreadAt[i] = len(unread)
+		if w.closed == nil {
+			unread = append(unread, w)
+		}
+	}
+	closing := loader.closingReads(unread, asOfDay)
 	defer closing.close()
 	for i, w := range tr.order {
 		run.Wallets++
@@ -1951,7 +1991,12 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 			total[r] = total[r].Add(w.Overdraw[r])
 		}
 		tr.reportProgress("closing_started", w.Addr, len(tr.order)-i)
-		actual, known, err := closing.holdingsAt(loader, i, w.Addr, asOfDay)
+		actual, known, err := w.closed, true, error(nil)
+		if actual == nil {
+			var h flowHoldings
+			h, known, err = closing.holdingsAt(loader, unreadAt[i], w.Addr, asOfDay)
+			actual = &h
+		}
 		if err != nil || !known {
 			if loader.private {
 				return fail(fmt.Errorf("commission closing requires exact archive state"))
@@ -1960,9 +2005,10 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 		}
 		tr.closingReadCompletedWallets++
 		tr.reportProgress("closing_complete", w.Addr, len(tr.order)-i-1)
+		w.closing, w.closingKnown = actual.total(), true
 		drift = drift.Add(w.simulated().Sub(actual.total()).Abs())
 		if loader.private {
-			e := commissionFlowWalletEvidence(w, actual, asOfDay)
+			e := commissionFlowWalletEvidence(w, *actual, asOfDay)
 			e.OpeningSource = w.OpeningSource
 			e.ClosingSource = actual.Source
 			walletEvidence = append(walletEvidence, e)
@@ -1988,6 +2034,14 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	}
 	b, _ = json.Marshal(commission)
 	run.Commission = string(b)
+	// A run that keeps its trace for the next day is served on release
+	// acceptance alone, so it checks here the one rule that needs the index:
+	// the commission it traced each month is exactly what was withdrawn.
+	if loader.state != nil {
+		if err := s.commissionMatchesWithdrawals(validator, from, asOf, tr.Commission); err != nil {
+			return fail(err)
+		}
+	}
 	untracked, err := s.commissionUntracked(chain, validator, from, asOf)
 	if err != nil {
 		return fail(err)
@@ -2012,12 +2066,32 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	if loader.archive != nil {
 		evidence.Archive = loader.archiveEvidence(tr.attempted)
 	}
+	// A passing run keeps its trace for the next day's run to resume. The
+	// file is written first, so the stored result names its digest, and
+	// takes its final name only once the result is stored.
+	stateTmp := ""
+	if resumeEvidence != nil {
+		evidence.Resume = resumeEvidence
+		if run.Status == flowStatusReconciled || run.Status == flowStatusOK {
+			tmp, sum, err := loader.state.stage(tr)
+			if err != nil {
+				return fail(fmt.Errorf("commission trace state: %w", err))
+			}
+			stateTmp, resumeEvidence.StateSHA256 = tmp, sum
+			defer os.Remove(stateTmp)
+		}
+	}
 	tr.reportProgress("saving_started", "", 0)
 	if err := save(run, rows, evidence); err != nil {
 		tr.reportProgress("save_failed", "", 0)
 		return run, err
 	}
 	tr.reportProgress("saved", "", 0)
+	if stateTmp != "" {
+		if err := loader.state.commit(tr, stateTmp); err != nil {
+			return run, fmt.Errorf("commission trace state: %w", err)
+		}
+	}
 	return run, nil
 }
 

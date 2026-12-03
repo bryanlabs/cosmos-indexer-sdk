@@ -48,6 +48,9 @@ type commissionServingSource struct {
 	// flowTraceRules).
 	Ops847    bool
 	HotWallet bool
+	// Daily marks a daily generation: served only for a row that passes
+	// release acceptance on its own run and rows (flowReleaseAccepted).
+	Daily bool
 }
 
 const (
@@ -520,11 +523,15 @@ var defaultCommissionServingSources = map[string][]commissionServingSource{
 	},
 }
 
-func (s *Server) commissionServingSources(chain string) []commissionServingSource {
+func (s *Server) commissionServingSources(chain string) ([]commissionServingSource, error) {
 	if s.flowSources != nil {
-		return s.flowSources[chain]
+		return s.flowSources[chain], nil
 	}
-	return defaultCommissionServingSources[chain]
+	daily, err := s.dailyServingSources(chain)
+	if err != nil {
+		return nil, err
+	}
+	return append(daily, defaultCommissionServingSources[chain]...), nil
 }
 
 // flowVersionColumns are the only versioned columns the API reads.
@@ -594,6 +601,9 @@ func acceptFlowVersion(src commissionServingSource, row flowVersionRow, chain st
 	if run.Chain != chain || run.Validator != row.Validator || flowDateText(run.FromDay) != src.FromDay || flowDateText(run.AsOf) != src.AsOf {
 		return servedCommissionFlow{}, false
 	}
+	if src.Daily && run.Status != flowStatusOK && run.Status != flowStatusReconciled {
+		return servedCommissionFlow{}, false
+	}
 	switch run.Status {
 	case flowStatusOK, flowStatusReconciled, flowStatusDrift:
 	default:
@@ -610,6 +620,9 @@ func acceptFlowVersion(src commissionServingSource, row flowVersionRow, chain st
 		if _, err := decimal.NewFromString(f.AmountBase); err != nil {
 			return servedCommissionFlow{}, false
 		}
+	}
+	if src.Daily && !flowReleaseAccepted(run, rows) {
+		return servedCommissionFlow{}, false
 	}
 	return servedCommissionFlow{Run: run, Rows: rows, Versioned: true, Hops: src.Hops, Ops847: src.Ops847, HotWallet: src.HotWallet}, true
 }
@@ -723,8 +736,12 @@ func (s *Server) readFlowPayload(row flowVersionRow, field, marker string) (stri
 // acceptedFlowVersions returns, per validator, the accepted versioned result
 // from the highest-priority collection. validator limits the read to one.
 func (s *Server) acceptedFlowVersions(chain, validator string) (map[string]servedCommissionFlow, error) {
-	sources := s.commissionServingSources(chain)
 	out := map[string]servedCommissionFlow{}
+	sources, err := s.commissionServingSources(chain)
+	if err != nil {
+		return s.flowVersionsUnreadable(out, err)
+	}
+	sources, older := splitOlderDaily(sources)
 	if len(sources) == 0 {
 		return out, nil
 	}
@@ -772,7 +789,7 @@ func (s *Server) acceptedFlowVersions(chain, validator string) (map[string]serve
 	for _, r := range rows {
 		byVersion[r.Version] = append(byVersion[r.Version], r)
 	}
-	for _, src := range sources {
+	for i, src := range sources {
 		list := byVersion[src.Version]
 		sort.Slice(list, func(i, j int) bool { return list[i].Validator < list[j].Validator })
 		for _, r := range list {
@@ -781,6 +798,14 @@ func (s *Server) acceptedFlowVersions(chain, validator string) (map[string]serve
 			}
 			if served, ok := acceptFlowVersion(src, r, chain); ok {
 				out[r.Validator] = served
+			}
+		}
+		// Past the recent daily generations, a validator none of them
+		// serves keeps its newest accepted older one before any standing
+		// collection.
+		if src.Daily && (i+1 == len(sources) || !sources[i+1].Daily) {
+			if err := s.acceptOlderDaily(chain, validator, older, out); err != nil {
+				return s.flowVersionsUnreadable(map[string]servedCommissionFlow{}, err)
 			}
 		}
 	}

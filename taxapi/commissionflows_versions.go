@@ -78,6 +78,13 @@ type CommissionFlowBuildOptions struct {
 	// <DryRunDir>/<validator>.json.gz instead of saving the version, so a
 	// rule change can be measured on a read-only connection first.
 	DryRunDir string
+	// StateDir, when set, keeps each passing trace on this private
+	// directory and resumes the next run from the latest earlier one, so a
+	// daily run reads only the new days. Results do not depend on it.
+	StateDir string
+	// StateAcceptBuilds are earlier builds whose saved traces this build may
+	// resume: builds whose rules are the same as this one's.
+	StateAcceptBuilds []string
 }
 
 func (o CommissionFlowBuildOptions) profileSHA() string {
@@ -119,6 +126,16 @@ func (o CommissionFlowBuildOptions) validate() error {
 	}
 	if !o.AsOf.Equal(flowDay(o.AsOf)) {
 		return fmt.Errorf("commission as-of must be midnight UTC")
+	}
+	// The daily prefix is the API's to serve on release acceptance, so only a
+	// run on inputs derived from the served ones, keeping its trace and so
+	// checking its commission against the withdrawals, may write it.
+	if strings.HasPrefix(o.Version, flowDailyPrefix) {
+		day, ok := dailyVersionDay(o.Version)
+		if !ok || !day.Equal(o.AsOf) || o.StateDir == "" || o.DryRunDir != "" || o.Labels != nil || o.MaxHops != flowDailyHops ||
+			o.PrivateProfile == nil || !o.PrivateProfile.daily || o.SourceCorrections == nil || !o.SourceCorrections.daily {
+			return fmt.Errorf("a daily commission generation is written only from derived daily inputs with its trace kept")
+		}
 	}
 	if o.MaxHops < 0 || o.MaxHops > flowMaxHopsCeiling {
 		return fmt.Errorf("commission hop limit must be between 1 and %d", flowMaxHopsCeiling)
@@ -207,6 +224,9 @@ type CommissionFlowEvidence struct {
 	MaxHops int `json:",omitempty"`
 	// LabelFile is the digest of the private label file the run added.
 	LabelFile string `json:",omitempty"`
+	// Resume says whether the trace resumed a saved one, and the digest of
+	// the trace it saved for the next run.
+	Resume *CommissionFlowResumeEvidence `json:",omitempty"`
 	// Stops names, for every amount that left the traced wallets to a stop,
 	// the wallet it stopped at, its class and the hop it left from.
 	Stops []CommissionFlowStopEvidence `json:",omitempty"`

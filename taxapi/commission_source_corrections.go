@@ -48,8 +48,10 @@ type CommissionSourceCorrections struct {
 	Fees                 []CommissionNativeFeeCorrection    `json:"fees"`
 	Rewards              []CommissionNativeRewardCorrection `json:"rewards"`
 	digest               string
-	feesByWallet         map[string][]int
-	rewardsByWallet      map[string][]int
+	// daily is set only by DeriveCommissionDailyInputs.
+	daily           bool
+	feesByWallet    map[string][]int
+	rewardsByWallet map[string][]int
 }
 
 type CommissionCorrectionWindow struct {

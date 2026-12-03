@@ -1,0 +1,434 @@
+package taxapi
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/shopspring/decimal"
+)
+
+// flowStateStore keeps each validator's resumable trace on a private volume,
+// one file per as-of: <dir>/<validator root>/<as-of>.state. A trace resumes
+// from the latest earlier file whose build this run accepts and whose rule
+// inputs match; with none it traces in full. A file is written only for a
+// run that passed, after its result is stored.
+type flowStateStore struct {
+	dir    string
+	tag    flowStateTag
+	accept map[string]bool
+	s      *Server
+	chain  string
+
+	// marks is where the index stood when this run began; every trace it
+	// saves carries them.
+	marks flowHistoryMarks
+
+	// history says why the index's history before a saved as-of changed
+	// since the saved run began; with no index it refuses every resume.
+	history func(saved flowHistoryMarks, from, prior time.Time) (string, error)
+
+	mu      sync.Mutex
+	active  map[[2]time.Time]*flowActiveSet
+	changed map[flowMarksCheck]*flowMarksResult
+}
+
+// flowHistoryMarks is where the index stood when a run began: the highest
+// row id of each table a trace reads history from, and the digest of the
+// labels it classified with. A later row with an earlier timestamp means
+// history the saved trace did not see.
+type flowHistoryMarks struct {
+	TaxableID     int64
+	FeeID         int64
+	ParserErrorID int64
+	Labels        string
+}
+
+type flowMarksCheck struct {
+	marks       flowHistoryMarks
+	from, prior time.Time
+}
+
+type flowMarksResult struct {
+	once   sync.Once
+	reason string
+	err    error
+}
+
+// flowSelfBondReader reads every self-bond on the chain by operator account.
+type flowSelfBondReader interface {
+	selfBonds() (map[string][]flowEvent, error)
+}
+
+// flowActiveSet is every address named by a taxable row or a fee in one
+// window, read once per process.
+type flowActiveSet struct {
+	once  sync.Once
+	addrs map[string]bool
+	err   error
+}
+
+// CommissionFlowResumeEvidence says how a stored result was reached: in full
+// or from a saved trace, and the digest of the trace it saved in turn.
+type CommissionFlowResumeEvidence struct {
+	PriorAsOf     string `json:",omitempty"`
+	PriorSHA256   string `json:",omitempty"`
+	Refused       string `json:",omitempty"`
+	LoadedWallets int
+	SlashedOnly   int
+	Moved         int
+	Rechecked     int
+	StateSHA256   string `json:",omitempty"`
+}
+
+func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept []string) (*flowStateStore, error) {
+	if dir == "" {
+		return nil, nil
+	}
+	st, err := os.Stat(dir)
+	if err != nil || !st.IsDir() || st.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("commission state directory must exist and be private")
+	}
+	ok := map[string]bool{build: true}
+	for _, b := range accept {
+		ok[b] = true
+	}
+	store := &flowStateStore{dir: dir, tag: flowStateTag{Build: build, Rules: rules}, accept: ok, s: s, chain: chain, active: map[[2]time.Time]*flowActiveSet{}, changed: map[flowMarksCheck]*flowMarksResult{}}
+	if s == nil {
+		return store, nil
+	}
+	store.history = func(saved flowHistoryMarks, from, prior time.Time) (string, error) {
+		return s.flowHistoryChanged(chain, saved, store.marks, from, prior)
+	}
+	if err := s.db.Raw(`SELECT (SELECT coalesce(max(id), 0) FROM taxable_events) AS taxable_id,
+  (SELECT coalesce(max(id), 0) FROM fees) AS fee_id,
+  (SELECT coalesce(max(id), 0) FROM message_parser_errors) AS parser_error_id`).Scan(&store.marks).Error; err != nil {
+		return nil, fmt.Errorf("commission history marks: %w", err)
+	}
+	return store, nil
+}
+
+// setLabels records the digest of the labels this run classifies with.
+func (st *flowStateStore) setLabels(labels map[string]AddressLabel) {
+	type entry struct{ Address, Kind, Name, Source string }
+	list := make([]entry, 0, len(labels))
+	for _, l := range labels {
+		list = append(list, entry{l.Address, l.Kind, l.Name, l.Source})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Address < list[j].Address })
+	b, _ := json.Marshal(list)
+	st.marks.Labels = privateSHA(b)
+}
+
+// historyChanged says why the index's history in [from, prior) is not what
+// a run that began at saved saw, or "" when it is: a row added since with
+// an earlier timestamp, any new parser error, or other labels. It is read
+// once per saved marks and window.
+func (st *flowStateStore) historyChanged(saved flowHistoryMarks, from, prior time.Time) (string, error) {
+	k := flowMarksCheck{saved, from, prior}
+	st.mu.Lock()
+	if st.changed == nil {
+		st.changed = map[flowMarksCheck]*flowMarksResult{}
+	}
+	r := st.changed[k]
+	if r == nil {
+		r = &flowMarksResult{}
+		st.changed[k] = r
+	}
+	st.mu.Unlock()
+	r.once.Do(func() {
+		if st.history == nil {
+			r.reason = "no index to check the saved history against"
+			return
+		}
+		r.reason, r.err = st.history(saved, from, prior)
+	})
+	return r.reason, r.err
+}
+
+func (s *Server) flowHistoryChanged(chain string, saved, now flowHistoryMarks, from, prior time.Time) (string, error) {
+	if saved.Labels != now.Labels {
+		return "labels changed", nil
+	}
+	if saved.TaxableID == 0 || saved.FeeID == 0 {
+		return "saved trace has no history marks", nil
+	}
+	ids, err := s.chainRowIDs(chain)
+	if err != nil {
+		return "", err
+	}
+	var found struct{ Taxable, Fee, ParserError bool }
+	if err := s.db.Raw(`SELECT
+  EXISTS (SELECT 1 FROM taxable_events WHERE id > @taxable AND timestamp >= @from AND timestamp < @prior) AS taxable,
+  EXISTS (SELECT 1 FROM fees f JOIN txes x ON x.id = f.tx_id JOIN blocks b ON b.id = x.block_id
+    WHERE f.id > @fee AND b.chain_id IN @ids AND b.time_stamp >= @from AND b.time_stamp < @prior) AS fee,
+  EXISTS (SELECT 1 FROM message_parser_errors WHERE id > @parser) AS parser_error`,
+		map[string]any{"taxable": saved.TaxableID, "fee": saved.FeeID, "parser": saved.ParserErrorID, "ids": ids, "from": from, "prior": prior}).Scan(&found).Error; err != nil {
+		return "", fmt.Errorf("commission history marks: %w", err)
+	}
+	switch {
+	case found.Taxable:
+		return "taxable rows were added before the saved as-of", nil
+	case found.Fee:
+		return "fees were added before the saved as-of", nil
+	case found.ParserError:
+		return "the index recorded a new parser error", nil
+	}
+	return "", nil
+}
+
+func (st *flowStateStore) validatorDir(validator string) string {
+	return filepath.Join(st.dir, flowValidatorRoot(validator)[:24])
+}
+
+// latest returns the newest saved file for validator before asOf.
+func (st *flowStateStore) latest(validator string, asOf time.Time) (string, time.Time, error) {
+	entries, err := os.ReadDir(st.validatorDir(validator))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", time.Time{}, nil
+	}
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	var days []time.Time
+	for _, e := range entries {
+		name, ok := strings.CutSuffix(e.Name(), ".state")
+		if !ok || !e.Type().IsRegular() {
+			continue
+		}
+		d, err := time.Parse(time.DateOnly, name)
+		if err == nil && d.Before(asOf) {
+			days = append(days, d)
+		}
+	}
+	if len(days) == 0 {
+		return "", time.Time{}, nil
+	}
+	sort.Slice(days, func(i, j int) bool { return days[i].Before(days[j]) })
+	d := days[len(days)-1]
+	return filepath.Join(st.validatorDir(validator), d.Format(time.DateOnly)+".state"), d, nil
+}
+
+// activeIn reports the addresses a taxable row or a fee names in
+// [start, end).
+func (st *flowStateStore) activeIn(start, end time.Time) (func(string) bool, error) {
+	st.mu.Lock()
+	a := st.active[[2]time.Time{start, end}]
+	if a == nil {
+		a = &flowActiveSet{}
+		st.active[[2]time.Time{start, end}] = a
+	}
+	st.mu.Unlock()
+	a.once.Do(func() { a.addrs, a.err = st.s.flowActiveAddresses(st.chain, start, end) })
+	if a.err != nil {
+		return nil, a.err
+	}
+	return func(addr string) bool { return a.addrs[addr] }, nil
+}
+
+func (s *Server) flowActiveAddresses(chain string, start, end time.Time) (map[string]bool, error) {
+	ids, err := s.chainRowIDs(chain)
+	if err != nil {
+		return nil, err
+	}
+	var addrs []string
+	if err := s.db.Raw(`
+SELECT from_addr FROM taxable_events WHERE timestamp >= @start AND timestamp < @end AND from_addr <> ''
+UNION SELECT to_addr FROM taxable_events WHERE timestamp >= @start AND timestamp < @end AND to_addr <> ''
+UNION SELECT a.address FROM blocks b
+  JOIN txes x ON x.block_id = b.id
+  JOIN fees f ON f.tx_id = x.id
+  JOIN addresses a ON a.id = f.payer_address_id
+  WHERE b.chain_id IN @ids AND b.time_stamp >= @start AND b.time_stamp < @end`,
+		map[string]any{"ids": ids, "start": start, "end": end}).Scan(&addrs).Error; err != nil {
+		return nil, fmt.Errorf("commission active addresses: %w", err)
+	}
+	out := make(map[string]bool, len(addrs))
+	for _, a := range addrs {
+		out[a] = true
+	}
+	return out, nil
+}
+
+// resumeTrace loads validator's latest saved trace before asOf and resumes it
+// to asOf. It returns nil when there is none or the saved trace may not be
+// resumed, saying why in the evidence; the caller then traces in full.
+// fresh is the full trace the caller would run; the resumed trace takes its
+// loader and settings.
+func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *CommissionFlowResumeEvidence) (*flowTrace, error) {
+	load, validator, from, asOf, maxHops := fresh.load, fresh.Validator, fresh.From, fresh.AsOf, fresh.maxHops
+	path, prior, err := st.latest(validator, asOf)
+	if err != nil || path == "" {
+		return nil, err
+	}
+	ev.PriorAsOf = prior.Format(time.DateOnly)
+	tr, sum, err := loadFlowState(path, load)
+	if err != nil {
+		ev.Refused = "saved trace unreadable"
+		return nil, nil
+	}
+	ev.PriorSHA256 = sum
+	switch {
+	case tr.Validator != validator || !tr.From.Equal(from) || !tr.AsOf.Equal(prior):
+		ev.Refused = "saved trace window mismatch"
+	case tr.maxHops != maxHops:
+		ev.Refused = "saved trace hop limit mismatch"
+	case !st.accept[tr.stateTag.Build]:
+		ev.Refused = "saved trace build not accepted"
+	case tr.stateTag.Rules != st.tag.Rules:
+		ev.Refused = "saved trace rule inputs changed"
+	}
+	if ev.Refused != "" {
+		return nil, nil
+	}
+	// The saved trace decided [From, prior) from the index as it then
+	// stood; any change to that history is a full trace's to decide.
+	if ev.Refused, err = st.historyChanged(tr.marks, from, prior); err != nil || ev.Refused != "" {
+		return nil, err
+	}
+	slashes, err := load.slashes(from, prior)
+	if err != nil {
+		return nil, err
+	}
+	if flowEventsDigest(slashes) != tr.savedSlashes {
+		ev.Refused = "slashes before the saved as-of changed"
+		return nil, nil
+	}
+	for _, addr := range sortedStopKeys(tr.stops) {
+		if tr.stops[addr].Class != flowIndexGap {
+			continue
+		}
+		if _, err := load.events(addr, from, asOf); err == nil {
+			ev.Refused = "an index gap the saved trace stopped at is now readable"
+			return nil, nil
+		} else if _, gap := flowIndexGapStop(err); !gap {
+			return nil, err
+		}
+	}
+	active, err := st.activeIn(prior, asOf)
+	if err != nil {
+		return nil, err
+	}
+	// A self-bond is read from its MsgCreateValidator, not a taxable row.
+	if b, ok := load.(flowSelfBondReader); ok {
+		bonds, err := b.selfBonds()
+		if err != nil {
+			return nil, err
+		}
+		rowActive := active
+		active = func(addr string) bool {
+			if rowActive(addr) {
+				return true
+			}
+			for _, e := range bonds[addr] {
+				if !e.Key.Time.Before(prior) && e.Key.Time.Before(asOf) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	tr.stateTag, tr.marks = st.tag, st.marks
+	tr.keepOpen = true
+	tr.strict, tr.progress = fresh.strict, fresh.progress
+	stats, err := tr.resume(asOf, group, active)
+	if errors.Is(err, errFlowResumeRefused) {
+		ev.Refused = strings.TrimPrefix(err.Error(), errFlowResumeRefused.Error()+": ")
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	ev.LoadedWallets, ev.SlashedOnly, ev.Moved, ev.Rechecked = stats.LoadedWallets, stats.SlashedOnly, stats.Moved, stats.Rechecked
+	return tr, nil
+}
+
+// stage writes tr's state beside its final name and returns the temporary
+// path and digest; commit renames it into place once the result is stored.
+func (st *flowStateStore) stage(tr *flowTrace) (string, string, error) {
+	dir := st.validatorDir(tr.Validator)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", err
+	}
+	return tr.stageState(dir)
+}
+
+func (st *flowStateStore) commit(tr *flowTrace, tmp string) error {
+	return os.Rename(tmp, filepath.Join(st.validatorDir(tr.Validator), tr.AsOf.Format(time.DateOnly)+".state"))
+}
+
+// commissionStateRules is the digest of a run's rule inputs that do not move
+// with its as-of: the start, the hop limit, the label file, and the source
+// corrections with their window end and profile link cleared.
+func commissionStateRules(o CommissionFlowBuildOptions, from time.Time) string {
+	in := struct {
+		From        string
+		MaxHops     int
+		Labels      string
+		Corrections json.RawMessage
+		Profile     json.RawMessage
+	}{From: from.Format(time.DateOnly), MaxHops: o.MaxHops}
+	if o.Labels != nil {
+		in.Labels = o.Labels.digest
+	}
+	if c := o.SourceCorrections; c != nil {
+		cc := *c
+		cc.AsOf, cc.BaseProfileSHA256 = time.Time{}, ""
+		in.Corrections, _ = json.Marshal(cc)
+	}
+	if p := o.PrivateProfile; p != nil {
+		pc := *p
+		pc.AsOf = time.Time{}
+		in.Profile, _ = json.Marshal(pc)
+	}
+	b, _ := json.Marshal(in)
+	return privateSHA(b)
+}
+
+// commissionMatchesWithdrawals compares a trace's commission per month with
+// the indexed commission withdrawals in [from, asOf).
+func (s *Server) commissionMatchesWithdrawals(validator string, from, asOf time.Time, traced map[string]decimal.Decimal) error {
+	var rows []struct {
+		Month  string
+		Amount decimal.Decimal
+	}
+	if err := s.db.Raw(`
+SELECT to_char(timestamp AT TIME ZONE 'UTC', 'YYYY-MM') AS month, sum(amount::numeric) AS amount
+FROM taxable_events
+WHERE validator_address = ? AND category = 'commission' AND denom = ? AND timestamp >= ? AND timestamp < ?
+GROUP BY 1`, validator, apiUatom, from, asOf).Scan(&rows).Error; err != nil {
+		return fmt.Errorf("commission withdrawals: %w", err)
+	}
+	return compareCommissionMonths(traced, rows)
+}
+
+func compareCommissionMonths(traced map[string]decimal.Decimal, indexed []struct {
+	Month  string
+	Amount decimal.Decimal
+}) error {
+	want := map[string]decimal.Decimal{}
+	for _, r := range indexed {
+		want[r.Month] = r.Amount
+	}
+	months := 0
+	for m, v := range traced {
+		if !v.Equal(want[m]) {
+			months++
+		}
+	}
+	for m, v := range want {
+		if _, ok := traced[m]; !ok && !v.IsZero() {
+			months++
+		}
+	}
+	if months > 0 {
+		return fmt.Errorf("traced commission differs from indexed withdrawals in %d months", months)
+	}
+	return nil
+}

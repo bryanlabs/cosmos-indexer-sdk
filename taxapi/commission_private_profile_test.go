@@ -226,3 +226,20 @@ func TestCommissionPrivateProfileNativeSnapshot(t *testing.T) {
 	require.NoError(t, e)
 	require.NoError(t, file.Close())
 }
+
+// The projection extends to any later day boundary, never to an earlier one.
+func TestCommissionPrivateProfileLaterAsOf(t *testing.T) {
+	for asOf, ok := range map[string]bool{"2026-11-13T00:00:00Z": true, "2026-12-03T00:00:00Z": true, "2026-11-12T00:00:00Z": false, "2026-12-03T05:00:00Z": false} {
+		b, err := json.Marshal(map[string]any{"schema": "commission-readonly-authz-projection-v1", "source_sha256": privateSourceSealSHA, "parser_sha256": privateParserSourceSHA, "economic_proof_sha256": privateEconomicProofSHA, "from": "2024-03-21T00:00:00Z", "as_of": asOf})
+		require.NoError(t, err)
+		path := filepath.Join(t.TempDir(), "profile.json")
+		require.NoError(t, os.WriteFile(path, b, 0600))
+		p, err := LoadCommissionPrivateProfile(path, privateSHA(b))
+		if !ok {
+			require.Error(t, err, asOf)
+			continue
+		}
+		require.NoError(t, err, asOf)
+		require.Equal(t, asOf[:10], p.AsOf.Format(time.DateOnly))
+	}
+}
