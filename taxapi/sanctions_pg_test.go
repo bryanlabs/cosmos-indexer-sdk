@@ -138,6 +138,7 @@ func TestSanctionsScreenPostgres(t *testing.T) {
 
 	A, B, C, D := hubWallet(1), hubWallet(2), hubWallet(3), hubWallet(4)
 	E, F, G, H, L, X := hubWallet(5), hubWallet(6), hubWallet(7), hubWallet(8), hubWallet(9), hubWallet(10)
+	E2, E3 := hubWallet(25), hubWallet(26)
 	Y, Z, N, N2, P1, P2 := hubWallet(11), hubWallet(12), hubWallet(13), hubWallet(14), hubWallet(15), hubWallet(16)
 	Q, S, O, R, G2, G3 := hubWallet(17), hubWallet(18), hubWallet(19), hubWallet(20), hubWallet(21), hubWallet(22)
 	F2, F3 := hubWallet(23), hubWallet(24)
@@ -159,8 +160,14 @@ func TestSanctionsScreenPostgres(t *testing.T) {
 	ev("transfer", A, B, ts(11), "T2")
 	ev("transfer", B, C, ts(12), "T3")
 	ev("transfer", C, D, ts(13), "T4") // a fourth transfer: out of range
-	// The same account under a prefix only this data uses.
-	ev("ibc_in", sanctions.Bech32Encode("zzchain", evmBytes), E, ts(20), "T5")
+	// The same account on a chain with Ethereum-style keys.
+	ev("ibc_in", sanctions.Bech32Encode("inj", evmBytes), E, ts(20), "T5")
+	// The same 20 bytes on a Cosmos-key chain are another account; a listed
+	// Cosmos key is the same account under another Cosmos prefix. Free text
+	// in a party column is not a prefix.
+	ev("ibc_in", sanctions.Bech32Encode("osmo", evmBytes), E2, ts(20), "T5b")
+	ev("ibc_in", sanctions.Bech32Encode("osmo", sanctionsTestBytes(70)), E3, ts(20), "T5c")
+	ev("ibc_in", "free text 1 not an address", E2, ts(20), "T5d")
 	// F sent to the listed address on cosmoshub-3; F2 past its export
 	// height and F3 on an unpublished era are left out.
 	lev("cosmoshub-3", 5, F, strings.ToLower(evm), "T6")
@@ -220,7 +227,7 @@ func TestSanctionsScreenPostgres(t *testing.T) {
 	require.Equal(t, 2, res.NotFollowed)
 	require.False(t, res.Capped)
 
-	all := []string{A, B, C, D, E, F, F2, F3, G, G2, G3, H, L, X, Y, Z, N, N2, P1, P2, Q, S, O, R, hubListed, hubWallet(50), hubWallet(40)}
+	all := []string{A, B, C, D, E, E2, E3, F, F2, F3, G, G2, G3, H, L, X, Y, Z, N, N2, P1, P2, Q, S, O, R, hubListed, hubWallet(50), hubWallet(40)}
 	screen, err := LoadSanctionsScreen(ctx, db, all)
 	require.NoError(t, err)
 	require.Equal(t, "screened", screen.Status)
@@ -231,11 +238,11 @@ func TestSanctionsScreenPostgres(t *testing.T) {
 	for _, m := range screen.Matches {
 		got[m.Wallet] = m
 	}
-	for _, w := range []string{A, B, C, E, F, G, G2, H, L, N, P1, P2, Q, S, O, R, hubListed} {
+	for _, w := range []string{A, B, C, E, E3, F, G, G2, H, L, N, P1, P2, Q, S, O, R, hubListed} {
 		_, found := got[w]
 		require.True(t, found, w)
 	}
-	for _, w := range []string{D, X, Y, Z, N2, F2, F3, G3, hubWallet(50), hubWallet(40)} {
+	for _, w := range []string{D, E2, X, Y, Z, N2, F2, F3, G3, hubWallet(50), hubWallet(40)} {
 		_, found := got[w]
 		require.False(t, found, w)
 	}

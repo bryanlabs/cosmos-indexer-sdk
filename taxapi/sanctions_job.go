@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -516,14 +517,11 @@ func eip55(key string) string {
 	return "0x" + string(out)
 }
 
-// sanctionsHRPs lists the bech32 prefixes that appear as transfer parties,
-// one index probe per prefix, plus known chains whose accounts use
-// Ethereum-style keys.
+// sanctionsHRPs lists the bech32 prefixes of the 20-byte accounts that
+// appear as transfer parties, one index probe per prefix. Strings that are
+// not valid bech32 accounts (free text in IBC receiver fields) are skipped.
 func sanctionsHRPs(ctx context.Context, db *gorm.DB) ([]string, error) {
 	set := map[string]bool{}
-	for h := range evmKeyHRPs {
-		set[h] = true
-	}
 	for _, col := range []string{"from_addr", "to_addr"} {
 		cur, prev := "", ""
 		for i := 0; i < 20000; i++ {
@@ -541,7 +539,9 @@ func sanctionsHRPs(ctx context.Context, db *gorm.DB) ([]string, error) {
 			default:
 				pos := strings.LastIndexByte(val, '1')
 				if pos > 0 {
-					set[strings.ToLower(val[:pos])] = true
+					if hrp, p, ok := sanctions.Bech32Payload(val); ok && len(p) == 20 && hrpRe.MatchString(hrp) {
+						set[hrp] = true
+					}
 					cur = val[:pos+1] + strings.Repeat("z", 120)
 				} else {
 					cur = val
@@ -563,23 +563,35 @@ func sanctionsHRPs(ctx context.Context, db *gorm.DB) ([]string, error) {
 	return out, nil
 }
 
+var hrpRe = regexp.MustCompile(`^[a-z][a-z0-9]{0,19}$`)
+
 // spellings are the exact strings a listed address can appear as in a
-// transfer party column.
+// transfer party column. An Ethereum-style key is the same account under
+// the prefix of each chain that uses such keys; a listed Cosmos-style key is
+// the same account under each Cosmos prefix seen.
 func spellings(l listedKey, hrps []string) []string {
 	set := map[string]bool{l.Address: true, l.Key: true}
 	var payload []byte
+	evmKey := false
 	if strings.HasPrefix(l.Key, "0x") && len(l.Key) == 42 {
 		payload, _ = hex.DecodeString(l.Key[2:])
-	} else if _, p, ok := sanctions.Bech32Payload(l.Key); ok && len(p) == 20 {
-		payload = p
+		evmKey = true
+	} else if hrp, p, ok := sanctions.Bech32Payload(l.Key); ok && len(p) == 20 {
+		payload, evmKey = p, evmKeyHRPs[hrp]
 	}
-	if len(payload) == 20 {
+	if len(payload) == 20 && evmKey {
 		evm := sanctions.EVMKey(payload)
 		set[evm] = true
 		set[eip55(evm)] = true
 		set["0x"+strings.ToUpper(evm[2:])] = true
-		for _, h := range hrps {
+		for h := range evmKeyHRPs {
 			set[sanctions.Bech32Encode(h, payload)] = true
+		}
+	} else if len(payload) == 20 {
+		for _, h := range hrps {
+			if !evmKeyHRPs[h] {
+				set[sanctions.Bech32Encode(h, payload)] = true
+			}
 		}
 	}
 	out := make([]string, 0, len(set))
@@ -707,11 +719,19 @@ func ComputeSanctionsExposure(ctx context.Context, db *gorm.DB, opts SanctionsEx
 	sort.Strings(all)
 	var seeds []*sanctionsNode
 	for _, src := range sources {
-		for i := 0; i < len(all); i += 2000 {
-			chunk := all[i:min(i+2000, len(all))]
+		for i := 0; i < len(all); i += 500 {
+			chunk := all[i:min(i+500, len(all))]
 			for _, side := range []string{"from_addr", "to_addr"} {
 				var rows []partyRow
-				if err := db.WithContext(ctx).Raw(src.query(sanctionsPartyCols, `e.`+side+` IN ?`), append([]any{chunk}, src.args...)...).Scan(&rows).Error; err != nil {
+				// Common party values make a long IN list look cheaper as a
+				// full scan of the event table; these are index lookups.
+				err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+					if err := tx.Exec(`SET LOCAL enable_seqscan = off`).Error; err != nil {
+						return err
+					}
+					return tx.Raw(src.query(sanctionsPartyCols, `e.`+side+` IN ?`), append([]any{chunk}, src.args...)...).Scan(&rows).Error
+				})
+				if err != nil {
 					return res, fmt.Errorf("%s %s: %w", src.from, side, err)
 				}
 				for _, r := range rows {
