@@ -1,4 +1,8 @@
 name: go-test
+
+permissions:
+  contents: read
+
 on:
   pull_request:
     types:

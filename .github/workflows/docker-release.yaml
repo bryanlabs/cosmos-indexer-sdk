@@ -1,5 +1,8 @@
 name: Docker multi-arch Package
 
+permissions:
+  contents: read
+
 on:
   workflow_dispatch:
     inputs:
