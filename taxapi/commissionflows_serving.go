@@ -44,6 +44,9 @@ type commissionServingSource struct {
 	Except  []string
 	// Hops is how far the collection traced; zero means flowMaxHops.
 	Hops int
+	// HotWallet says the collection ran the hot wallet and deposit address
+	// rules.
+	HotWallet bool
 }
 
 const (
@@ -201,7 +204,7 @@ const (
 )
 
 func flowOps847(kind, build string, except ...string) commissionServingSource {
-	return commissionServingSource{Version: flowOps847Prefix + kind + flowOps847Suffix, Build: build, Profile: flowCorrectedProfile, FromDay: flowCorrectedFrom, AsOf: flowCorrectedAsOf, Except: except, Hops: flowServedHops}
+	return commissionServingSource{Version: flowOps847Prefix + kind + flowOps847Suffix, Build: build, Profile: flowCorrectedProfile, FromDay: flowCorrectedFrom, AsOf: flowCorrectedAsOf, Except: except, Hops: flowServedHops, HotWallet: build == flowOps847HotWalletBuild}
 }
 
 // defaultCommissionServingSources is in priority order: registered retries
@@ -541,14 +544,16 @@ type servedCommissionFlow struct {
 	Rows      []CommissionFlow
 	Versioned bool
 	// Hops is how far the served result traced; zero means flowMaxHops.
-	Hops int
+	Hops      int
+	HotWallet bool
 }
 
-func (f servedCommissionFlow) hops() int {
-	if f.Hops > 0 {
-		return f.Hops
+func (f servedCommissionFlow) rules() flowTraceRules {
+	r := flowTraceRules{Hops: f.Hops, HotWallet: f.HotWallet}
+	if r.Hops == 0 {
+		r.Hops = flowMaxHops
 	}
-	return flowMaxHops
+	return r
 }
 
 func flowValidatorRoot(validator string) string {
@@ -600,7 +605,7 @@ func acceptFlowVersion(src commissionServingSource, row flowVersionRow, chain st
 			return servedCommissionFlow{}, false
 		}
 	}
-	return servedCommissionFlow{Run: run, Rows: rows, Versioned: true, Hops: src.Hops}, true
+	return servedCommissionFlow{Run: run, Rows: rows, Versioned: true, Hops: src.Hops, HotWallet: src.HotWallet}, true
 }
 
 // isFlowPayloadMarker matches the collector's chunked-payload placeholder,

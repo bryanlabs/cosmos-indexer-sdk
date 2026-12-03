@@ -287,7 +287,10 @@ func TestCommissionServingOps847First(t *testing.T) {
 		require.Equal(t, w.build, srcs[i].Build, w.version)
 		require.Equal(t, flowCorrectedProfile, srcs[i].Profile, w.version)
 		require.Empty(t, srcs[i].Root, w.version)
+		require.Equal(t, flowServedHops, srcs[i].Hops, w.version)
+		require.Equal(t, w.build == flowOps847HotWalletBuild, srcs[i].HotWallet, w.version)
 	}
+	require.Zero(t, srcs[len(want)].Hops, "earlier collections traced the default limit")
 	require.NotContains(t, srcs[len(want)].Version, "ops847-", "every OPS-847 collection is listed above the earlier ones")
 	const failed = "f1afab0130fb05642a485af36968c826238e912292f4616ac0658957fcfb28d1"
 	require.Equal(t, []string{failed}, srcs[2].Except)
@@ -701,33 +704,42 @@ func TestCommissionFlowsServeChunkedPayloadsPostgres(t *testing.T) {
 	require.Empty(t, served)
 }
 
-// A validator served from an earlier three-hop collection is described with
-// its own limit and without the hot wallet rules, and the Hub says how many
-// such validators its totals hold.
-func TestCommissionFlowTextFollowsServedHops(t *testing.T) {
-	ten, three := servedCommissionFlow{Hops: flowServedHops}, servedCommissionFlow{}
-	require.Equal(t, flowServedHops, ten.hops())
-	require.Equal(t, flowMaxHops, three.hops())
-	require.Equal(t, FlowMethod, flowMethodFor(ten.hops()))
-	require.Contains(t, flowMethodFor(ten.hops()), "up to ten wallets further")
-	require.Contains(t, flowMethodFor(ten.hops()), "Exchange hot wallets are exchange_like")
-	require.Contains(t, flowMethodFor(three.hops()), "up to three wallets further")
-	require.NotContains(t, flowMethodFor(three.hops()), "Exchange hot wallets are exchange_like")
-	for _, m := range []string{flowMethodFor(3), flowMethodFor(10)} {
+// A validator served from an earlier collection is described with the rules
+// its trace ran (hop limit, hot wallet rules), and the Hub says how many such
+// validators its totals hold.
+func TestCommissionFlowTextFollowsServedRules(t *testing.T) {
+	cur := servedCommissionFlow{Hops: flowServedHops, HotWallet: true}
+	ten := servedCommissionFlow{Hops: flowServedHops}
+	three := servedCommissionFlow{}
+	require.Equal(t, flowServedRules, cur.rules())
+	require.Equal(t, flowTraceRules{Hops: flowMaxHops}, three.rules())
+	require.Equal(t, FlowMethod, flowMethodFor(cur.rules()))
+	const hot = "Exchange hot wallets are exchange_like"
+	require.Contains(t, FlowMethod, "up to ten wallets further")
+	require.Contains(t, FlowMethod, hot)
+	require.Contains(t, flowMethodFor(ten.rules()), "up to ten wallets further")
+	require.NotContains(t, flowMethodFor(ten.rules()), hot)
+	require.Contains(t, flowMethodFor(three.rules()), "up to three wallets further")
+	require.NotContains(t, flowMethodFor(three.rules()), hot)
+	for _, m := range []string{flowMethodFor(three.rules()), FlowMethod} {
 		require.Contains(t, m, "more than 500,000 ledger rows")
 		require.Less(t, strings.Index(m, "is a wide distributor"), strings.Index(m, "is a busy wallet"), "busy wallet follows the wide distributor test")
 	}
-	notes := flowClassNotesFor(three.hops())
+	notes := flowClassNotesFor(three.rules())
 	require.Equal(t, "Moved more than three wallets away from the receiving wallets.", notes[flowBeyondHops])
 	require.Contains(t, notes[flowHeldDownstream], "(up to three hops)")
 	require.NotContains(t, notes[flowExchangeLike], "hot wallet")
+	require.NotContains(t, flowClassNotesFor(ten.rules())[flowExchangeLike], "hot wallet")
 	require.Contains(t, FlowClassNotes[flowExchangeLike], "99.9% to 100%")
 	require.Contains(t, FlowClassNotes[flowHeldDownstream], "(up to ten hops)")
 	require.Equal(t, len(FlowClassNotes), len(notes))
 
-	served := map[string]servedCommissionFlow{"a": ten, "b": three, "c": three, "d": three}
-	require.Equal(t, "", flowShorterTracesNote(served, map[string]bool{"a": true}))
-	require.Equal(t, " 1 validator is still served from an earlier trace that follows up to three wallets and does not apply the hot wallet and deposit address rules; each validator's own page states its limit.",
-		flowShorterTracesNote(served, map[string]bool{"a": true, "b": true}))
-	require.Contains(t, flowShorterTracesNote(served, map[string]bool{"b": true, "c": true}), " 2 validators are still served")
+	served := map[string]servedCommissionFlow{"a": cur, "b": three, "c": ten, "d": ten}
+	require.Equal(t, "", flowOtherRulesNote(served, map[string]bool{"a": true}))
+	require.Equal(t, " 2 validators are served from an earlier trace that follows up to ten wallets and ran before the hot wallet and deposit address rules."+
+		" 1 validator is served from an earlier trace that follows up to three wallets and ran before the hot wallet and deposit address rules."+
+		" Each validator's own page states the rules its trace ran.",
+		flowOtherRulesNote(served, map[string]bool{"a": true, "b": true, "c": true, "d": true}))
+	require.Equal(t, " 1 validator is served from an earlier trace that follows up to ten wallets and ran before the hot wallet and deposit address rules. Each validator's own page states the rules its trace ran.",
+		flowOtherRulesNote(served, map[string]bool{"a": true, "c": true}))
 }

@@ -20,6 +20,16 @@ import (
 // was traced flowMaxHops, and its page says so.
 const flowServedHops = 10
 
+// flowTraceRules is what a served trace applied: how far it followed the
+// money, and whether it ran the hot wallet and deposit address rules.
+type flowTraceRules struct {
+	Hops      int
+	HotWallet bool
+}
+
+// flowServedRules are the rules of the current OPS-847 traces.
+var flowServedRules = flowTraceRules{Hops: flowServedHops, HotWallet: true}
+
 // hopWord writes a hop limit as the page does.
 func hopWord(n int) string {
 	switch n {
@@ -32,11 +42,11 @@ func hopWord(n int) string {
 }
 
 // FlowClassNotes explains each fate class on the page and in the API.
-var FlowClassNotes = flowClassNotesFor(flowServedHops)
+var FlowClassNotes = flowClassNotesFor(flowServedRules)
 
-// flowClassNotesFor is FlowClassNotes for a trace that follows hops wallets.
-func flowClassNotesFor(hops int) map[string]string {
-	h := hopWord(hops)
+// flowClassNotesFor is FlowClassNotes for a trace run under rules.
+func flowClassNotesFor(rules flowTraceRules) map[string]string {
+	h := hopWord(rules.Hops)
 	return map[string]string{ //nolint:gosec // class descriptions, not credentials
 		flowHeld:              "Still in a wallet the commission was paid to, unstaked.",
 		flowRestakedOwn:       "Delegated back to this validator by a receiving wallet and still bonded.",
@@ -48,7 +58,7 @@ func flowClassNotesFor(hops int) map[string]string {
 		flowUnbondDownstream:  "Sent on to another wallet (up to " + h + " hops) and unbonding there.",
 		flowLockedDownstream:  "Sent on to another wallet (up to " + h + " hops) and locked in a protocol there.",
 		flowExchange:          "Sent to an address a named source labels as an exchange.",
-		flowExchangeLike:      flowExchangeLikeNote(hops),
+		flowExchangeLike:      flowExchangeLikeNote(rules),
 		flowIBCOut:            "Sent over IBC; the detail names the chain on the other end. Marked (swap) when the memo asked Skip Go to swap there.",
 		flowFees:              "Paid as transaction fees.",
 		flowSwapped:           "Swapped for another asset on the Hub.",
@@ -71,39 +81,49 @@ func flowClassNotesFor(hops int) map[string]string {
 	}
 }
 
-// flowShorterTracesNote names how many validators in the Hub totals are
-// still served from a trace shorter than flowServedHops, whose pages state
-// their own limit.
-func flowShorterTracesNote(served map[string]servedCommissionFlow, include map[string]bool) string {
-	byHops := map[int]int{}
+// flowOtherRulesNote names how many validators in the Hub totals are still
+// served from a trace run under other rules than flowServedRules, whose pages
+// state their own.
+func flowOtherRulesNote(served map[string]servedCommissionFlow, include map[string]bool) string {
+	count := map[flowTraceRules]int{}
 	for v, sv := range served {
-		if include[v] && sv.hops() != flowServedHops {
-			byHops[sv.hops()]++
+		if r := sv.rules(); include[v] && r != flowServedRules {
+			count[r]++
 		}
 	}
-	hops := make([]int, 0, len(byHops))
-	for h := range byHops {
-		hops = append(hops, h)
+	groups := make([]flowTraceRules, 0, len(count))
+	for r := range count {
+		groups = append(groups, r)
 	}
-	slices.Sort(hops)
+	slices.SortFunc(groups, func(a, b flowTraceRules) int {
+		if a.Hops != b.Hops {
+			return b.Hops - a.Hops
+		}
+		return count[b] - count[a]
+	})
 	note := ""
-	for _, h := range hops {
-		n := byHops[h]
-		subject := strconv.Itoa(n) + " validators are"
-		if n == 1 {
+	for _, r := range groups {
+		subject := strconv.Itoa(count[r]) + " validators are"
+		if count[r] == 1 {
 			subject = "1 validator is"
 		}
-		note += " " + subject + " still served from an earlier trace that follows up to " + hopWord(h) + " wallets and does not apply the hot wallet and deposit address rules; each validator's own page states its limit."
+		note += " " + subject + " served from an earlier trace that follows up to " + hopWord(r.Hops) + " wallets"
+		if !r.HotWallet {
+			note += " and ran before the hot wallet and deposit address rules"
+		}
+		note += "."
+	}
+	if note != "" {
+		note += " Each validator's own page states the rules its trace ran."
 	}
 	return note
 }
 
-// flowExchangeLikeNote describes the exchange_like rules a trace that
-// follows hops wallets ran. The hot wallet and deposit address rules came
-// with the ten-hop traces.
-func flowExchangeLikeNote(hops int) string {
+// flowExchangeLikeNote describes the exchange_like rules a trace ran under
+// rules.
+func flowExchangeLikeNote(rules flowTraceRules) string {
 	note := "Sent to an address that looks like an exchange's from chain data alone: one that receives deposit-style memos from at least " + strconv.Itoa(flowMemoMinSenders) + " different senders, the wallet such a memo address sends at least half of its ATOM to, or a busy wallet whose senders are mostly deposit addresses that pass coins straight through"
-	if hops >= flowServedHops {
+	if rules.HotWallet {
 		note += "; also an exchange hot wallet (at least " + strconv.Itoa(flowHotMinSenders) + " senders, at least " + strconv.Itoa(flowSweepMinDeposits) + " and at least half of those examined passing coins straight through, and no staking), and a fresh deposit address that sent 99.9% to 100% of what it received to that one hot wallet"
 	}
 	return note + ". Inferred, not confirmed."
@@ -126,15 +146,15 @@ func groupThousands(n int) string {
 }
 
 // FlowMethod is the method note served with every result.
-var FlowMethod = flowMethodFor(flowServedHops)
+var FlowMethod = flowMethodFor(flowServedRules)
 
-// flowMethodFor is FlowMethod for a trace that follows hops wallets.
-func flowMethodFor(hops int) string {
+// flowMethodFor is FlowMethod for a trace run under rules.
+func flowMethodFor(rules flowTraceRules) string {
 	exchangeLike := "Addresses inferred from chain data are reported separately as exchange_like: addresses paid with deposit-style memos by at least " + strconv.Itoa(flowMemoMinSenders) + " senders, the wallet such an address sends at least half of its ATOM to, and busy wallets whose senders are mostly deposit addresses that pass coins straight through. "
-	if hops >= flowServedHops {
+	if rules.HotWallet {
 		exchangeLike += "Exchange hot wallets are exchange_like too: at least " + strconv.Itoa(flowHotMinSenders) + " senders, at least " + strconv.Itoa(flowSweepMinDeposits) + " and at least half of those examined passing coins straight through, and no staking. So is a fresh deposit address that sent 99.9% to 100% of what it received to one such hot wallet. Hot wallets and deposit addresses are worked out again for each trace window and never stored as labels. "
 	}
-	return "Commission is followed from each withdrawal to the wallet that received it, then through every transfer, delegation, unbonding and IBC send of that wallet, and up to " + hopWord(hops) + " wallets further. " +
+	return "Commission is followed from each withdrawal to the wallet that received it, then through every transfer, delegation, unbonding and IBC send of that wallet, and up to " + hopWord(rules.Hops) + " wallets further. " +
 		"Each receiving wallet starts from its rebuilt holdings on the day before tracing starts, so coins it already held count as other coins. " +
 		"Mixed coins need a rule: first in first out spends a wallet's oldest coins first, pro-rata spends every origin in proportion. Both are stored; neither is the truth, and the gap between them is the uncertainty. " +
 		"Selling commission is normal: it is taxable income when withdrawn and pays for servers, staff and that tax. The figures describe on-chain movements, not intent, and are never ranked. " +
@@ -466,7 +486,7 @@ func (s *Server) handleValidatorCommissionFlows(w http.ResponseWriter, r *http.R
 			"receivers": run.Receivers, "wallets": run.Wallets, "opening_unknown": run.OpeningUnknown, "unresolved": run.Unresolved,
 			"overdraw": overdraw, "drift": s.displayAmount(drift),
 		},
-		Receivers: receivers, Months: months, Total: flowTotals(months), Classes: flowClassNotesFor(sv.hops()), Method: flowMethodFor(sv.hops()), Symbol: s.native.Symbol,
+		Receivers: receivers, Months: months, Total: flowTotals(months), Classes: flowClassNotesFor(sv.rules()), Method: flowMethodFor(sv.rules()), Symbol: s.native.Symbol,
 	}
 	if out.Receivers == nil {
 		out.Receivers = []CommissionReceiver{}
@@ -636,7 +656,7 @@ func (s *Server) handleCommissionFlowsHub(w http.ResponseWriter, r *http.Request
 		return
 	}
 	out := CommissionFlowsHub{Chain: chain, Rule: rule, Rules: flowRuleNames[:], Statuses: map[string]int{}, Classes: FlowClassNotes, Method: FlowMethod, Symbol: s.native.Symbol}
-	out.Method += flowShorterTracesNote(served, include)
+	out.Method += flowOtherRulesNote(served, include)
 	withdrawn := map[string]decimal.Decimal{}
 	unreconciled := decimal.Zero
 	var asOf time.Time
