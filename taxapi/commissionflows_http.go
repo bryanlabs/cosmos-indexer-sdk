@@ -22,12 +22,12 @@ var FlowClassNotes = map[string]string{ //nolint:gosec // class descriptions, no
 	flowRestakedOther:     "Delegated to another validator by a receiving wallet and still bonded.",
 	flowUnbonding:         "In the unbonding queue of a receiving wallet at the as-of date.",
 	flowLocked:            "Locked in a protocol or a governance deposit by a receiving wallet.",
-	flowHeldDownstream:    "Sent on to another wallet (up to three hops) and still there, unstaked.",
-	flowStakedDownstream:  "Sent on to another wallet (up to three hops) that delegated it.",
-	flowUnbondDownstream:  "Sent on to another wallet (up to three hops) and unbonding there.",
-	flowLockedDownstream:  "Sent on to another wallet (up to three hops) and locked in a protocol there.",
+	flowHeldDownstream:    "Sent on to another wallet (up to ten hops) and still there, unstaked.",
+	flowStakedDownstream:  "Sent on to another wallet (up to ten hops) that delegated it.",
+	flowUnbondDownstream:  "Sent on to another wallet (up to ten hops) and unbonding there.",
+	flowLockedDownstream:  "Sent on to another wallet (up to ten hops) and locked in a protocol there.",
 	flowExchange:          "Sent to an address a named source labels as an exchange.",
-	flowExchangeLike:      "Sent to an address that receives deposit-style memos from many different senders, which is how exchange deposit addresses look. Inferred, not confirmed.",
+	flowExchangeLike:      "Sent to an address that looks like an exchange's from chain data alone: it receives deposit-style memos from many different senders, it collects from many deposit addresses that pass coins straight through and never stakes (a hot wallet), it receives most of what such a wallet sends on, or it is a fresh deposit address that swept everything into a hot wallet. Inferred, not confirmed.",
 	flowIBCOut:            "Sent over IBC; the detail names the chain on the other end. Marked (swap) when the memo asked Skip Go to swap there.",
 	flowFees:              "Paid as transaction fees.",
 	flowSwapped:           "Swapped for another asset on the Hub.",
@@ -41,8 +41,8 @@ var FlowClassNotes = map[string]string{ //nolint:gosec // class descriptions, no
 	flowGrantRecipient:    "Sent to a wallet that received a community pool spend, as named in the governance proposal. Derived from chain data.",
 	flowBridge:            "Sent to a bridge escrow or bridge contract; the detail names the bridge. Derived from chain data or the bridge's own published addresses.",
 	flowDexPool:           "Sent to a decentralized exchange pool; the detail names the pool. Derived from chain data.",
-	flowBeyondHops:        "Moved more than three wallets away from the receiving wallets.",
-	flowBusyWallet:        "Sent to a wallet with too much activity to trace (an exchange, a bridge or a service, most likely).",
+	flowBeyondHops:        "Moved more than ten wallets away from the receiving wallets.",
+	flowBusyWallet:        "Sent to a wallet with more than 500,000 ledger rows that no other class matched, too busy to trace (an exchange, a bridge or a service, most likely).",
 	flowWideDistributor:   "Sent to, or paid out by, a wallet that sent ATOM to more than " + flowFanoutText + " different wallets during the trace window, such as an exchange hot wallet or a reward or airdrop distributor. The trace stops there, so value reaching it is shown as one amount rather than followed to each recipient. Inferred, not confirmed.",
 	flowUnresolved:        "The trace could not read the receiving wallet's history.",
 	flowIndexGap:          "Sent to a wallet whose indexed history the report will not read yet; the detail names the gap, such as an IBC refund with no matching send. The trace stops there.",
@@ -62,11 +62,12 @@ func groupThousands(n int) string {
 }
 
 // FlowMethod is the method note served with every result.
-var FlowMethod = "Commission is followed from each withdrawal to the wallet that received it, then through every transfer, delegation, unbonding and IBC send of that wallet, and up to three wallets further. " +
+var FlowMethod = "Commission is followed from each withdrawal to the wallet that received it, then through every transfer, delegation, unbonding and IBC send of that wallet, and up to ten wallets further. " +
 	"Each receiving wallet starts from its rebuilt holdings on the day before tracing starts, so coins it already held count as other coins. " +
 	"Mixed coins need a rule: first in first out spends a wallet's oldest coins first, pro-rata spends every origin in proportion. Both are stored; neither is the truth, and the gap between them is the uncertainty. " +
 	"Selling commission is normal: it is taxable income when withdrawn and pays for servers, staff and that tax. The figures describe on-chain movements, not intent, and are never ranked. " +
-	"Exchange labels come only from the label table, each with its source; addresses inferred from deposit-style memos are reported separately as exchange_like. " +
+	"Exchange labels come only from the label table, each with its source. Addresses inferred from chain data are reported separately as exchange_like: wallets paid with deposit-style memos by many senders, wallets fed by many deposit addresses that pass coins straight through, hot wallets (at least 200 senders, of which at least 20 and at least half of those examined pass coins straight through, and no staking), and fresh deposit addresses that sweep everything into a hot wallet. Hot wallets and deposit addresses are worked out again for each trace window and never stored as labels. " +
+	"A wallet with more than 500,000 ledger rows that matches none of these is a busy wallet: the trace stops there. " +
 	"A wallet that sent ATOM to more than " + flowFanoutText + " different wallets during the trace window (an exchange hot wallet or a reward or airdrop distributor, for example) is a wide distributor: the trace stops there, and commission sent to it, or paid out by it when it received the commission, is reported as wide_distributor instead of being split across every recipient. " +
 	"Amounts are in ATOM. USD is the amount times that month's average ATOM price on the days commission was withdrawn, so it is the value when earned, not the sale price. " +
 	"Commission paid in other denoms is listed as untracked."

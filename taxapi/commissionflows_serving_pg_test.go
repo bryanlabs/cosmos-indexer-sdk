@@ -262,6 +262,44 @@ func TestAcceptFlowVersionRules(t *testing.T) {
 	require.False(t, ok, "another window")
 	_, ok = acceptFlowVersion(src, encode(run, nil), apiTestnet)
 	require.False(t, ok, "another chain")
+	except := src
+	except.Except = []string{flowValidatorRoot(flowPGOther), flowValidatorRoot(flowPGValidator)}
+	_, ok = acceptFlowVersion(except, encode(run, nil), apiMainnet)
+	require.False(t, ok, "a validator the collection must not serve")
+	except.Except = except.Except[:1]
+	_, ok = acceptFlowVersion(except, encode(run, nil), apiMainnet)
+	require.True(t, ok, "another validator's exception")
+}
+
+// The OPS-847 ten-hop reruns outrank every earlier collection, retries first,
+// and the one validator that failed release acceptance keeps its earlier row.
+func TestCommissionServingOps847First(t *testing.T) {
+	srcs := defaultCommissionServingSources[apiMainnet]
+	want := []struct{ version, build string }{
+		{"ops847-rerun-cd2864b-hotwallet1-r2-profile53da2904e3a6-sourcesade534f8e5f7-hops10", flowOps847HotWalletBuild},
+		{"ops847-rerun-cd2864b-hotwallet1-r1-profile53da2904e3a6-sourcesade534f8e5f7-hops10", flowOps847HotWalletBuild},
+		{"ops847-rerun-cd2864b-hotwallet1-profile53da2904e3a6-sourcesade534f8e5f7-hops10", flowOps847HotWalletBuild},
+		{"ops847-rerun-cd2864b-feefix1-profile53da2904e3a6-sourcesade534f8e5f7-hops10", flowOps847Build},
+		{"ops847-rerun-cd2864b-profile53da2904e3a6-sourcesade534f8e5f7-hops10", flowOps847Build},
+	}
+	for i, w := range want {
+		require.Equal(t, w.version, srcs[i].Version)
+		require.Equal(t, w.build, srcs[i].Build, w.version)
+		require.Equal(t, flowCorrectedProfile, srcs[i].Profile, w.version)
+		require.Empty(t, srcs[i].Root, w.version)
+	}
+	require.NotContains(t, srcs[len(want)].Version, "ops847-", "every OPS-847 collection is listed above the earlier ones")
+	const failed = "f1afab0130fb05642a485af36968c826238e912292f4616ac0658957fcfb28d1"
+	require.Equal(t, []string{failed}, srcs[2].Except)
+	for i, src := range srcs {
+		if i != 2 {
+			require.Empty(t, src.Except, src.Version)
+		}
+		if src.Root == failed {
+			return
+		}
+	}
+	t.Fatal("the excluded validator has no earlier collection to fall back to")
 }
 
 func TestDefaultCommissionServingSources(t *testing.T) {
@@ -277,7 +315,7 @@ func TestDefaultCommissionServingSources(t *testing.T) {
 		require.NotEmpty(t, src.Build)
 		require.NotEmpty(t, src.Profile)
 	}
-	require.Len(t, seen, 255)
+	require.Len(t, seen, 260)
 	require.Empty(t, defaultCommissionServingSources[apiTestnet])
 }
 

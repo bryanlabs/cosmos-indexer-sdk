@@ -32,7 +32,8 @@ import (
 
 // commissionServingSource is one versioned collection the API may serve.
 // Root, when set, limits a retry collection to the one validator whose
-// sha256 it pins.
+// sha256 it pins. Except names validator roots the collection must not serve:
+// their result there failed release acceptance, so they keep the one below.
 type commissionServingSource struct {
 	Version string
 	Build   string
@@ -40,6 +41,7 @@ type commissionServingSource struct {
 	FromDay string
 	AsOf    string
 	Root    string
+	Except  []string
 }
 
 const (
@@ -180,12 +182,39 @@ func flowMemoChunksRoot(suffix, root string) commissionServingSource {
 	return r
 }
 
+// The OPS-847 reruns follow commission ten wallets out instead of three, and
+// stop at exchange hot wallets and their deposit addresses (sdk 1090b43). Each
+// keeps the corrected profile and window under the ops847-rerun-cd2864b-
+// prefix. hotwallet1 and its two retries (r1, r2) run the hot-wallet build.
+// Validators whose trace never reached a hot wallet keep their plain hops10
+// row, or the fee-payer fix (feefix1) where one exists, from the build before
+// it. Every served row passed release acceptance on Dec 3, 2026: reconciled,
+// fates summing to commission each month, commission equal to the indexed
+// withdrawals, and overdraw and drift within tolerance.
+const (
+	flowOps847Prefix         = "ops847-rerun-cd2864b-"
+	flowOps847Suffix         = "profile53da2904e3a6-sourcesade534f8e5f7-hops10"
+	flowOps847Build          = "sha256:12d82436b99bedeb7fb0f1c8c930440ce10e7624287e90741a53a8b1d3ff4ffd"
+	flowOps847HotWalletBuild = "sha256:10c6082bbef5929df3d7d39ba6f6b3db1bce7d54096432a2d9f7b742dfd613d0"
+)
+
+func flowOps847(kind, build string, except ...string) commissionServingSource {
+	return commissionServingSource{Version: flowOps847Prefix + kind + flowOps847Suffix, Build: build, Profile: flowCorrectedProfile, FromDay: flowCorrectedFrom, AsOf: flowCorrectedAsOf, Except: except}
+}
+
 // defaultCommissionServingSources is in priority order: registered retries
 // first, then the corrected shards, then the two source collections the
 // shards adopt from. A validator is served from the first collection that
 // holds an accepted result for it.
 var defaultCommissionServingSources = map[string][]commissionServingSource{
 	apiMainnet: {
+		flowOps847("hotwallet1-r2-", flowOps847HotWalletBuild),
+		flowOps847("hotwallet1-r1-", flowOps847HotWalletBuild),
+		// f1afab0130fb overdraws 350 ATOM at ten hops, over its tolerance, so it
+		// keeps its all-fixes row.
+		flowOps847("hotwallet1-", flowOps847HotWalletBuild, "f1afab0130fb05642a485af36968c826238e912292f4616ac0658957fcfb28d1"),
+		flowOps847("feefix1-", flowOps847Build),
+		flowOps847("", flowOps847Build),
 		flowMemoChunksRoot("accel-four-s01-r120-20261121-fanout-v5", "9f4579e9c0c9fb0db26d6fb06961a2765fdc1c43bb5171b4a831fc84a82ce814"),
 		flowAllFixesRoot("accel-withdraw-fix-131a106eafdd-20261118-fanout-v1", "131a106eafddf1bb1a3228ebbbe88803d3024c87e82bf2d80d27af58e563eb5c"),
 		flowAllFixesRoot("accel-withdraw-fix-ed329a6a4108-20261118-fanout-v1", "ed329a6a41088912b52d8d74d524b852d6990bbb039b93ceda82f349ed3155c6"),
@@ -523,8 +552,14 @@ func acceptFlowVersion(src commissionServingSource, row flowVersionRow, chain st
 	if row.Version != src.Version || row.Chain != chain || row.Build != src.Build || row.PrivateProfileSHA256 != src.Profile {
 		return servedCommissionFlow{}, false
 	}
-	if src.Root != "" && flowValidatorRoot(row.Validator) != src.Root {
+	root := flowValidatorRoot(row.Validator)
+	if src.Root != "" && root != src.Root {
 		return servedCommissionFlow{}, false
+	}
+	for _, r := range src.Except {
+		if r == root {
+			return servedCommissionFlow{}, false
+		}
 	}
 	// A chunked field that inlineFlowPayloads could not verify is refused.
 	if isFlowPayloadMarker(row.RunJSON) || isFlowPayloadMarker(row.RowsJSON) {
