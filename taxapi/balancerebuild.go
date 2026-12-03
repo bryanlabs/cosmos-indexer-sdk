@@ -81,8 +81,7 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 		days, ends = append(days, d), append(ends, ht)
 	}
 
-	reader := NewServer(s.db, s.oracle, s.native)
-	reader.readOnlyLedger = true
+	reader := s.balanceReader()
 	rows := make([][]BalanceDay, len(addrs))
 	var mu sync.Mutex
 	var firstErr error

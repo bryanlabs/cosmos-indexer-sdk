@@ -130,6 +130,11 @@ type ledgerInput struct {
 	// OnAbsent, when set, hears of each delegation RateAt found no validator
 	// for at a target, and whether it was shown as zero.
 	OnAbsent func(v string, height int64, sp shareSpan, accepted bool)
+	// Absent holds the validator and height pairs at which archive reads
+	// proved the validator was not in state (before its creation block or
+	// after its removal). A target there is settled by the archive's absent
+	// rule without reading or valuing a rate.
+	Absent map[AbsentAt]bool
 	// FetchSamples, when set, reads a validator's recorded rates the first
 	// time the walk needs them, in place of Samples.
 	FetchSamples func(validator string) ([]rateSample, error)
@@ -687,6 +692,13 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 		UnbondingError:  unbErr,
 	}
 	tiny := shareEpsilon.Mul(decimal.NewFromInt(1000))
+	// Shares on a validator proved absent refuse the whole wallet, whatever
+	// another validator's rates say, so they are checked first.
+	for v, sp := range w.shares {
+		if in.Absent[AbsentAt{v, h}] && (sp.lo.GreaterThan(tiny) || sp.hi.LessThan(tiny.Neg())) {
+			return ledgerHoldings{}, ledgerInconsistent{fmt.Sprintf("the rebuilt delegation on %s at height %d is not zero, but the validator did not exist then", v, h)}
+		}
+	}
 	for v, sp := range w.shares {
 		if sp.hi.LessThanOrEqual(tiny.Neg()) {
 			// Fewer than no shares: the index lacks an event that added
@@ -700,12 +712,20 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 			// Emptied: no tokens at any rate, so no rate is needed.
 			continue
 		}
-		amt, bound, err := book.shown(v, h, *sp)
-		if err != nil && book.absent[rateRead{v, h}] {
-			// The archive answered that v did not exist at h, so no one
-			// held a delegation on it. That is the wallet's figure only
-			// if its own rebuild allows zero and none of its staking
-			// records on v leaves a delegator or validator unnamed.
+		// A pinned proof that v did not exist at h settles the day before
+		// any rate is read or valued.
+		proved := in.Absent[AbsentAt{v, h}]
+		var amt, bound *big.Int
+		var err error
+		if !proved {
+			amt, bound, err = book.shown(v, h, *sp)
+		}
+		if proved || (err != nil && book.absent[rateRead{v, h}]) {
+			// The archive answered (or a proof shows) that v did not
+			// exist at h, so no one held a delegation on it. That is the
+			// wallet's figure only if its own rebuild allows zero and
+			// none of its staking records on v leaves a delegator or
+			// validator unnamed.
 			switch {
 			case sp.lo.GreaterThan(tiny) || sp.hi.LessThan(tiny.Neg()):
 				if in.OnAbsent != nil {
@@ -717,6 +737,11 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 					in.OnAbsent(v, h, *sp, true)
 				}
 				continue
+			}
+			if proved {
+				// An unnamed record may be the wallet's, so the day is
+				// valued as it would be without the proof.
+				amt, bound, err = book.shown(v, h, *sp)
 			}
 		}
 		if err != nil {

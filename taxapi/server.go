@@ -38,6 +38,11 @@ type Server struct {
 	native NativeAsset
 	// Private trace readers may derive fee outcomes but never persist ledger data.
 	readOnlyLedger bool
+	// ledgerAbsent holds the proved heights at which a validator did not exist.
+	ledgerAbsent map[AbsentAt]bool
+	// deferredWriteWait is how long the deferred build waits for appends to
+	// finish before it writes; zero waits an hour.
+	deferredWriteWait time.Duration
 	// reportRowCap is the largest wallet history a report reads on request;
 	// zero reads every row.
 	reportRowCap int64

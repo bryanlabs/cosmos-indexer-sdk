@@ -109,6 +109,9 @@ func main() {
 	daysDeferred := flag.Bool("days-deferred", false, "build the deferred heavy wallets over the stored balance build's span")
 	daysSegment := flag.Int64("days-segment", 2000, "blocks read at a time by -days-deferred")
 	daysOnly := flag.String("days-only", "", "comma-separated deferred wallets -days-deferred builds, default all")
+	daysWriteWait := flag.Duration("days-write-wait", time.Hour, "how long -days-deferred waits for a running append before it gives up without writing")
+	flag.StringVar(&absentPath, "absent-proofs", "", "file of operator|height lines at which archive reads proved the validator did not exist")
+	flag.StringVar(&absentSHA, "absent-proofs-sha256", "", "exact digest of -absent-proofs")
 	flows := flag.Bool("commission-flows", false, "trace where each validator's commission went")
 	flowsFrom := flag.String("commission-flows-from", "2023-01-01", "first day of the commission trace")
 	flowsOnly := flag.String("commission-validators", "", "comma-separated valoper addresses to trace, default every validator")
@@ -306,7 +309,7 @@ func main() {
 		return
 	}
 	if *daysDeferred {
-		deferredDays(db, *chain, *daysSegment, *daysOnly)
+		deferredDays(db, *chain, *daysSegment, *daysOnly, *daysWriteWait)
 		return
 	}
 	if *daysFrom != "" {
@@ -332,6 +335,7 @@ func main() {
 		return
 	}
 	if *repeated {
+		useAbsent(srv)
 		hs, err := heightList(*repeatedHeights)
 		if err != nil {
 			log.Fatal(err)
@@ -401,6 +405,7 @@ func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int) 
 		log.Fatal(err)
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
 	if err := srv.BuildBalanceDays(chain, "cosmos", node, from, to, batch, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
 	}
@@ -446,6 +451,7 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers in
 		log.Fatal(err)
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
 	r, err := srv.RebuildBalanceDaysFor(chain, "cosmos", node, ids, listed, workers, write, before, after, rollback, log.Printf)
 	for _, f := range []*os.File{before, after, rollback} {
 		if cerr := f.Close(); cerr != nil && err == nil {
@@ -458,6 +464,21 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers in
 	log.Printf("balance rebuild: %d addresses, %s to %s, %d rows before, %d after, written=%v", r.Addresses, r.From.Format(time.DateOnly), r.To.Format(time.DateOnly), r.Before, r.After, r.Written)
 }
 
+var absentPath, absentSHA string
+
+// useAbsent hands srv the proved validator absences named by -absent-proofs.
+func useAbsent(srv *taxapi.Server) {
+	if absentPath == "" && absentSHA == "" {
+		return
+	}
+	absent, err := taxapi.LoadAbsentProofs(absentPath, absentSHA)
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv.UseAbsentProofs(absent)
+	log.Printf("absent proofs: %d validator heights", len(absent))
+}
+
 func appendDays(db *gorm.DB, chain string, workers int) {
 	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
 		log.Fatalf("migrate: %v", err)
@@ -467,6 +488,7 @@ func appendDays(db *gorm.DB, chain string, workers int) {
 		log.Fatal(err)
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
 	through := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
 	if err := srv.AppendBalanceDays(chain, "cosmos", node, through, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
@@ -605,7 +627,10 @@ func heightList(v string) ([]int64, error) {
 	return out, nil
 }
 
-func deferredDays(db *gorm.DB, chain string, segment int64, only string) {
+func deferredDays(db *gorm.DB, chain string, segment int64, only string, writeWait time.Duration) {
+	if writeWait <= 0 {
+		log.Fatal("-days-write-wait must be above zero")
+	}
 	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}
@@ -614,6 +639,8 @@ func deferredDays(db *gorm.DB, chain string, segment int64, only string) {
 		log.Fatal(err)
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
+	srv.SetDeferredWriteWait(writeWait)
 	var wallets []string
 	for _, w := range strings.Split(only, ",") {
 		if w = strings.TrimSpace(w); w != "" {

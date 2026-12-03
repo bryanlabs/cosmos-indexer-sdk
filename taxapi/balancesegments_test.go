@@ -564,6 +564,13 @@ func TestBuildDeferredBalanceDaysPostgres(t *testing.T) {
 	case <-time.After(2 * time.Second):
 	}
 	_ = done
+
+	// Past its write wait it gives up and writes nothing.
+	impatient := &Server{db: db, native: DefaultNativeAsset, readOnlyLedger: true}
+	impatient.SetDeferredWriteWait(time.Nanosecond)
+	err := impatient.BuildDeferredBalanceDays(segChain, sc.node, 4, nil, func(string, ...any) {})
+	require.ErrorContains(t, err, "stayed busy with appends")
+	require.Empty(t, storedDays(t, db, sc.wallets[5]), "nothing is written past the wait")
 }
 
 func TestHeavyWalletBuiltSegmentedPostgres(t *testing.T) {

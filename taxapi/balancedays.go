@@ -359,6 +359,10 @@ func replaceWalletDays(tx *gorm.DB, chain, addr string, days []time.Time, rows [
 	return tx.CreateInBatches(rows, 1000).Error
 }
 
+// SetDeferredWriteWait sets how long, in all, BuildDeferredBalanceDays waits
+// for running appends to finish before it gives up without writing.
+func (s *Server) SetDeferredWriteWait(d time.Duration) { s.deferredWriteWait = d }
+
 // BuildDeferredBalanceDays stores the deferred wallets' holdings over the
 // built span, walking them back together a segment of blocks at a time, and
 // clears their deferral, so /balance serves them from stored rows and later
@@ -437,10 +441,13 @@ func (s *Server) BuildDeferredBalanceDays(chain string, node *ledgerNode, segmen
 	if err := walk(from, to); err != nil {
 		return err
 	}
-	for attempt := 0; ; attempt++ {
-		if attempt == 120 {
-			return errors.New("the build stayed busy with appends; nothing was written")
-		}
+	// waitLeft is the time left to wait for running appends; walking the
+	// days they added does not use it.
+	waitLeft := s.deferredWriteWait
+	if waitLeft <= 0 {
+		waitLeft = time.Hour
+	}
+	for {
 		var busy bool
 		var newTo time.Time
 		stored, written := 0, 0
@@ -481,8 +488,13 @@ func (s *Server) BuildDeferredBalanceDays(chain string, node *ledgerNode, segmen
 		}
 		switch {
 		case busy:
+			if waitLeft <= 0 {
+				return errors.New("the build stayed busy with appends; nothing was written")
+			}
 			logf("balance days: an append is running; waiting to write")
-			time.Sleep(30 * time.Second)
+			nap := min(30*time.Second, waitLeft)
+			time.Sleep(nap)
+			waitLeft -= nap
 		case !newTo.IsZero():
 			if err := walk(to.AddDate(0, 0, 1), newTo); err != nil {
 				return err
