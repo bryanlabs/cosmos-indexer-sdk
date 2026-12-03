@@ -26,7 +26,12 @@ func (l *dbFlowLoader) slashes(start, end time.Time) ([]flowEvent, error) {
 		return nil, err
 	}
 	if l.archive != nil && l.chain == apiMainnet {
-		if err := l.archive.infractions(out); err != nil {
+		var receipts []FlowArchiveReceipt
+		err := l.archive.infractions(out, &receipts)
+		l.mu.Lock()
+		l.slashReceipts = append(l.slashReceipts, receipts...)
+		l.mu.Unlock()
+		if err != nil {
 			return nil, err
 		}
 	}
@@ -37,6 +42,15 @@ func (l *dbFlowLoader) slashes(start, end time.Time) ([]flowEvent, error) {
 	l.slashed[key] = out
 	l.mu.Unlock()
 	return out, nil
+}
+
+// archiveEvidence is the archive receipts a trace keeps: the reads for the
+// wallets it attempted, and this loader's own double-sign evidence reads.
+func (l *dbFlowLoader) archiveEvidence(attempted map[string]bool) []FlowArchiveReceipt {
+	out := l.archive.evidence(attempted)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append(out, l.slashReceipts...)
 }
 
 // flowSlashes loads validator slashes in [start, end) as flow events. Slash
@@ -148,8 +162,8 @@ ORDER BY b.height, be.id, a.index`,
 	return out, nil
 }
 
-// flowSlashReceiptAddress files the archive reads of double-sign evidence in
-// a run's archive receipts, which are otherwise kept per traced wallet.
+// flowSlashReceiptAddress names the archive reads of double-sign evidence,
+// which belong to no traced wallet. Each loader keeps its own (slashReceipts).
 const flowSlashReceiptAddress = "double-sign-evidence"
 
 // infractions sets Infraction on every double sign from the evidence in its
@@ -157,7 +171,7 @@ const flowSlashReceiptAddress = "double-sign-evidence"
 // validator update delay, and the staking module reaches only the entries
 // begun at or after that height. A block without evidence for the validator
 // leaves the slash reaching back one unbonding period.
-func (a *flowArchive) infractions(slashes []flowEvent) error {
+func (a *flowArchive) infractions(slashes []flowEvent, receipts *[]FlowArchiveReceipt) error {
 	for i := range slashes {
 		e := &slashes[i]
 		if !e.DoubleSign {
@@ -169,7 +183,7 @@ func (a *flowArchive) infractions(slashes []flowEvent) error {
 		}
 		q := url.Values{"height": {strconv.FormatInt(e.Key.Height, 10)}}
 		var body flowEvidenceBlock
-		if err := a.response(flowSlashReceiptAddress, e.Key.Height, "block", q, &body); err != nil {
+		if err := a.response(flowSlashReceiptAddress, e.Key.Height, "block", q, &body, receipts); err != nil {
 			return err
 		}
 		h, err := body.infraction(e.Key.Height, strings.ToUpper(hex.EncodeToString(bz)))
@@ -201,6 +215,10 @@ type flowEvidenceBlock struct {
 							Height           string `json:"height"`
 							ValidatorAddress string `json:"validator_address"`
 						} `json:"vote_a"`
+						CommonHeight        string `json:"common_height"`
+						ByzantineValidators []struct {
+							Address string `json:"address"`
+						} `json:"byzantine_validators"`
 					} `json:"value"`
 				} `json:"evidence"`
 			} `json:"evidence"`
@@ -208,26 +226,38 @@ type flowEvidenceBlock struct {
 	} `json:"result"`
 }
 
-// infraction is the height of the duplicate vote by the validator with hex
-// consensus address cons that the block at height carries, or 0 when it
-// carries none.
+// infraction is the height of the first evidence in the block at height that
+// names the validator with hex consensus address cons, or 0 when none does.
+// The evidence module handles a block's evidence in order and tombstones the
+// validator on the first, so later evidence for it slashes nothing. A
+// duplicate vote names its vote height, a light client attack its common
+// height with the validator among the byzantine ones.
 func (b flowEvidenceBlock) infraction(height int64, cons string) (int64, error) {
 	if b.Result.Block.Header.ChainID != "cosmoshub-4" || b.Result.Block.Header.Height != strconv.FormatInt(height, 10) {
 		return 0, fmt.Errorf("commission archive chain or header height mismatch")
 	}
-	var found int64
 	for _, ev := range b.Result.Block.Evidence.Evidence {
-		if ev.Type != "tendermint/DuplicateVoteEvidence" || !strings.EqualFold(ev.Value.VoteA.ValidatorAddress, cons) {
+		at := ""
+		switch ev.Type {
+		case "tendermint/DuplicateVoteEvidence":
+			if strings.EqualFold(ev.Value.VoteA.ValidatorAddress, cons) {
+				at = ev.Value.VoteA.Height
+			}
+		case "tendermint/LightClientAttackEvidence":
+			for _, v := range ev.Value.ByzantineValidators {
+				if strings.EqualFold(v.Address, cons) {
+					at = ev.Value.CommonHeight
+				}
+			}
+		}
+		if at == "" {
 			continue
 		}
-		h, err := strconv.ParseInt(ev.Value.VoteA.Height, 10, 64)
+		h, err := strconv.ParseInt(at, 10, 64)
 		if err != nil || h <= 0 || h > height {
 			return 0, fmt.Errorf("double sign at height %d: invalid evidence height", height)
 		}
-		if found != 0 && found != h {
-			return 0, fmt.Errorf("double sign at height %d: two evidence heights for one validator", height)
-		}
-		found = h
+		return h, nil
 	}
-	return found, nil
+	return 0, nil
 }

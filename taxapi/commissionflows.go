@@ -492,6 +492,9 @@ type dbFlowLoader struct {
 	chans       map[string]string
 	// slashed caches the window's validator slashes, by window.
 	slashed map[[2]time.Time][]flowEvent
+	// slashReceipts are the archive reads behind its double-sign infraction
+	// heights.
+	slashReceipts []FlowArchiveReceipt
 	// bonds caches the chain's self-bonds, by operator account.
 	bonds   map[string][]flowEvent
 	private bool
@@ -1881,7 +1884,7 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 			evidence.retainReadFailure(err, tr.order)
 		}
 		if loader.archive != nil {
-			evidence.Archive = loader.archive.evidence(tr.attempted)
+			evidence.Archive = loader.archiveEvidence(tr.attempted)
 		}
 		tr.reportProgress("saving_error_started", "", -1)
 		if saveErr := save(run, nil, evidence); saveErr != nil {
@@ -1990,7 +1993,7 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 		evidence.Stops = commissionFlowStopEvidence(tr.Stops)
 	}
 	if loader.archive != nil {
-		evidence.Archive = loader.archive.evidence(tr.attempted)
+		evidence.Archive = loader.archiveEvidence(tr.attempted)
 	}
 	tr.reportProgress("saving_started", "", 0)
 	if err := save(run, rows, evidence); err != nil {
