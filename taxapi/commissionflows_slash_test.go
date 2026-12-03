@@ -179,9 +179,27 @@ func TestFlowEvidenceBlockInfraction(t *testing.T) {
 	h, err := b.infraction(23587852, "8690c4")
 	require.NoError(t, err)
 	require.Equal(t, int64(23587851), h, "the vote by the slashed validator, not another one in the block")
+	h, err = b.infraction(23587852, "aaaa")
+	require.NoError(t, err)
+	require.Equal(t, int64(23587700), h)
 	h, err = b.infraction(23587852, "BBBB")
 	require.NoError(t, err)
 	require.Zero(t, h, "no evidence for the validator leaves the unbonding-period reach")
 	_, err = b.infraction(23587853, "8690C4")
 	require.Error(t, err, "a block at another height is refused")
+}
+
+func TestFlowEvidenceBlockFirstEvidenceAndLightClientAttack(t *testing.T) {
+	raw := `{"result":{"block":{"header":{"chain_id":"cosmoshub-4","height":"2000"},"evidence":{"evidence":[
+{"type":"tendermint/LightClientAttackEvidence","value":{"common_height":"1000","byzantine_validators":[{"address":"CCCC"},{"address":"DDDD"}]}},
+{"type":"tendermint/DuplicateVoteEvidence","value":{"vote_a":{"height":"1500","validator_address":"DDDD"}}},
+{"type":"tendermint/DuplicateVoteEvidence","value":{"vote_a":{"height":"1600","validator_address":"EEEE"}}},
+{"type":"tendermint/DuplicateVoteEvidence","value":{"vote_a":{"height":"1700","validator_address":"EEEE"}}}]}}}}`
+	var b flowEvidenceBlock
+	require.NoError(t, json.Unmarshal([]byte(raw), &b))
+	for cons, want := range map[string]int64{"cccc": 1000, "DDDD": 1000, "EEEE": 1600} {
+		h, err := b.infraction(2000, cons)
+		require.NoError(t, err)
+		require.Equal(t, want, h, "the first evidence naming %s tombstones it; later evidence slashes nothing", cons)
+	}
 }
