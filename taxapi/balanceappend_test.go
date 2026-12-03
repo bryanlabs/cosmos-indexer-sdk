@@ -1,9 +1,13 @@
 package taxapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -240,4 +244,70 @@ func TestAppendWalletsPostgres(t *testing.T) {
 		_, _, err := s.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, []heightTime{{Height: 121}})
 		require.ErrorContains(t, err, "no validator rates are recorded at height 121")
 	})
+}
+
+func TestTransientReadError(t *testing.T) {
+	timeout := &url.Error{Op: "Get", URL: "http://node/x", Err: context.DeadlineExceeded}
+	require.True(t, transientReadError(fmt.Errorf("anchor state at height 1: bank balances: %w", timeout)))
+	require.True(t, transientReadError(fmt.Errorf("x: %w", &servicehttp.StatusError{Code: 503})))
+	require.True(t, transientReadError(&servicehttp.StatusError{Code: 429}))
+	require.False(t, transientReadError(&servicehttp.StatusError{Code: 400}))
+	require.False(t, transientReadError(errors.New("rebuilt shares go below zero")))
+}
+
+func TestAppendEachResumesPostgres(t *testing.T) {
+	database := balanceDaysTestDB(t)
+	require.NoError(t, database.Exec("CREATE TEMP TABLE tax_balance_appended (chain text, address text, through date, PRIMARY KEY (chain, address))").Error)
+	s := &Server{db: database}
+	waits := appendRetryWaits
+	appendRetryWaits = []time.Duration{time.Millisecond, time.Millisecond}
+	t.Cleanup(func() { appendRetryWaits = waits })
+	to := time.Date(2025, 3, 10, 0, 0, 0, 0, time.UTC)
+	wallets := []string{"a", "b", "c", "d"}
+	timeout := &url.Error{Op: "Get", URL: "http://node/x", Err: context.DeadlineExceeded}
+
+	var mu sync.Mutex
+	calls := map[string]int{}
+	// b times out once and then succeeds; c always times out; d fails for
+	// good on its first try.
+	build := func(a string) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls[a]++
+		switch {
+		case a == "b" && calls[a] == 1, a == "c":
+			return 0, timeout
+		case a == "d":
+			return 0, errors.New("rebuilt shares go below zero")
+		}
+		return 1, nil
+	}
+	stored, err := s.appendEach("mainnet", wallets, to, 2, build, t.Logf)
+	require.Error(t, err)
+	require.Equal(t, 2, stored)
+	require.Equal(t, map[string]int{"a": 1, "b": 2, "c": 3, "d": 1}, calls, "only a read that may succeed later is retried, and every wallet is tried")
+
+	var done []string
+	require.NoError(t, database.Model(&BalanceAppended{}).Where("chain = 'mainnet'").Order("address").Pluck("address", &done).Error)
+	require.Equal(t, []string{"a", "b"}, done)
+
+	// A rerun of the same days rebuilds only the wallets that failed.
+	calls = map[string]int{}
+	_, err = s.appendEach("mainnet", wallets, to, 2, func(a string) (int, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls[a]++
+		return 1, nil
+	}, t.Logf)
+	require.NoError(t, err)
+	require.Equal(t, map[string]int{"c": 1, "d": 1}, calls)
+
+	// A record from another append's days is not a reason to skip.
+	calls = map[string]int{}
+	_, err = s.appendEach("mainnet", wallets, to.AddDate(0, 0, 1), 1, func(a string) (int, error) {
+		calls[a]++
+		return 0, nil
+	}, t.Logf)
+	require.NoError(t, err)
+	require.Len(t, calls, 4)
 }
