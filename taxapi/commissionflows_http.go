@@ -170,14 +170,20 @@ func flowExchangeLikeNote(rules flowTraceRules) string {
 
 // flowExchangeTests lists the exchange_like tests of an OPS-847 trace.
 func flowExchangeTests(rules flowTraceRules) string {
-	tests := "an address paid with deposit-style memos by at least " + strconv.Itoa(flowMemoMinSenders) + " different senders; " +
+	tests := "an address paid with deposit-style memos (after trimming spaces, " + strconv.Itoa(flowMemoMinLen) + " to " + strconv.Itoa(flowMemoMaxLen) + " plain letters A to Z, digits, hyphens or underscores, at least one a digit) by at least " + strconv.Itoa(flowMemoMinSenders) + " different senders before the as-of date; " +
 		"a wallet that received at least half of the ATOM in such an address's latest " + groupThousands(flowFollowSample) + " outgoing transfers (a dated label worked out once from chain data); " +
 		"or a wallet with more than " + flowBusyText + " ledger rows where at least " + strconv.Itoa(flowSweepMinDeposits) + " of its senders, and at least half of those examined, pass coins straight through to it"
 	if rules.HotWallet {
-		tests += "; also a hot wallet under that size that is not a validator's own account, with at least " + strconv.Itoa(flowHotMinSenders) + " senders, at least " + strconv.Itoa(flowSweepMinDeposits) + " and at least half of those examined passing coins straight through, and no staking; " +
-			"and a deposit address whose every movement was a transfer to one such hot wallet carrying at least 99.9% of what it received"
+		tests += "; also a hot wallet with at most that many rows that is not a validator's own account, with at least " + strconv.Itoa(flowHotMinSenders) + " senders, at least " + strconv.Itoa(flowSweepMinDeposits) + " and at least half of those examined passing coins straight through, and no staking before the as-of date; " +
+			"and a deposit address under the same two conditions that received no ATOM before the trace window and whose every ATOM movement in the window was a transfer to one such hot wallet, its own transfers carrying " + flowPercent(flowDepositForwardMin) + " to 100% of all the ATOM it received in the window"
 	}
-	return tests
+	return tests + ". Those examined are every other wallet that sent it ATOM by a plain transfer during the trace window; a sender passes coins straight through when every ATOM movement it made in the window was a transfer to that wallet, together carrying " +
+		flowPercent(flowSweepForwardMin) + " to 100% of all the ATOM credited to the sender in the window apart from what came from that wallet"
+}
+
+// flowPercent writes a share such as "0.999" as "99.9%".
+func flowPercent(share string) string {
+	return decimal.RequireFromString(share).Shift(2).String() + "%"
 }
 
 // flowBusyWalletNote describes busy_wallet for a trace run under rules.

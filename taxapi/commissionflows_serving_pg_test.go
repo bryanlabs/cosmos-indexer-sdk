@@ -717,7 +717,7 @@ func TestCommissionFlowTextFollowsServedRules(t *testing.T) {
 	require.Equal(t, flowServedRules, cur.rules())
 	require.Equal(t, flowTraceRules{Hops: flowMaxHops}, three.rules())
 	require.Equal(t, FlowMethod, flowMethodFor(cur.rules()))
-	const hot = "also a hot wallet under that size"
+	const hot = "also a hot wallet with at most that many rows"
 	require.Contains(t, FlowMethod, "up to ten wallets further")
 	require.Contains(t, FlowMethod, hot)
 	require.Contains(t, flowMethodFor(ten.rules()), "up to ten wallets further")
@@ -738,8 +738,13 @@ func TestCommissionFlowTextFollowsServedRules(t *testing.T) {
 	require.Contains(t, FlowClassNotes[flowExchangeLike], "not a validator's own account")
 	require.Contains(t, FlowClassNotes[flowBusyWallet], "no label, contract check, exchange test or wide distributor test stopped first")
 	require.NotContains(t, flowClassNotesFor(ten.rules())[flowExchangeLike], "hot wallet")
-	require.Contains(t, FlowClassNotes[flowExchangeLike], "every movement was a transfer to one such hot wallet carrying at least 99.9%")
+	require.Contains(t, FlowClassNotes[flowExchangeLike], "every ATOM movement in the window was a transfer to one such hot wallet, its own transfers carrying 99.9% to 100%")
 	require.Contains(t, FlowClassNotes[flowHeldDownstream], "(up to ten hops)")
+	for _, m := range []string{FlowMethod, FlowClassNotes[flowExchangeLike], flowClassNotesFor(ten.rules())[flowExchangeLike]} {
+		require.Contains(t, m, "(after trimming spaces, 4 to 40 plain letters A to Z, digits, hyphens or underscores, at least one a digit) by at least 100 different senders before the as-of date")
+		require.Contains(t, m, "together carrying 90% to 100% of all the ATOM credited to the sender in the window apart from what came from that wallet")
+	}
+	require.Contains(t, FlowMethod, "its own transfers carrying 99.9% to 100% of all the ATOM it received in the window")
 	require.Equal(t, len(FlowClassNotes), len(notes))
 
 	served := map[string]servedCommissionFlow{"a": cur, "b": three, "c": ten, "d": ten}
