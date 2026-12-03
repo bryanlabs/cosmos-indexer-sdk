@@ -1,16 +1,37 @@
 package taxapi
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
 	"github.com/cosmos/cosmos-sdk/types/bech32"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
+
+// BalanceAppended is a wallet the unfinished append through Through already
+// rebuilt, so a rerun of the same days skips it.
+type BalanceAppended struct {
+	Chain   string    `gorm:"primaryKey"`
+	Address string    `gorm:"primaryKey"`
+	Through time.Time `gorm:"type:date"`
+}
+
+func (BalanceAppended) TableName() string { return "tax_balance_appended" }
+
+// appendRetryWaits are the pauses before each retry of a wallet whose rebuild
+// failed on a read that may succeed later.
+var appendRetryWaits = []time.Duration{15 * time.Second, time.Minute, 4 * time.Minute, 10 * time.Minute}
 
 // AppendBalanceDays extends the built span with the finished days after it,
 // up to through. A wallet's holdings at the end of a day change only through
@@ -57,6 +78,12 @@ func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, throu
 		return fmt.Errorf("end of %s: %w", build.ToDay.Format(apiDateLayout), err)
 	}
 	through = through.UTC().Truncate(24 * time.Hour)
+	if build.AppendingTo != nil && through.After(*build.AppendingTo) {
+		// An append that stopped part way finishes its own days first, so
+		// the wallets it already rebuilt are not rebuilt again.
+		logf("balance days: finishing the append through %s", build.AppendingTo.Format(apiDateLayout))
+		through = *build.AppendingTo
+	}
 	var days []time.Time
 	var ends []heightTime
 	for d := build.ToDay.AddDate(0, 0, 1); !d.After(through); d = d.AddDate(0, 0, 1) {
@@ -107,15 +134,65 @@ func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, throu
 		if b.BuildingFrom != nil || !b.ToDay.Equal(*build.ToDay) {
 			return errors.New("the build changed while the append was prepared")
 		}
+		if b.AppendingTo == nil || !b.AppendingTo.Equal(to) {
+			if err := tx.Where("chain = ?", chain).Delete(&BalanceAppended{}).Error; err != nil {
+				return err
+			}
+		}
 		b.AppendingTo = &to
 		return tx.Save(b).Error
 	})
 	if err != nil {
 		return err
 	}
+	stored, err := s.appendEach(chain, wallets, to, workers, func(a string) (int, error) {
+		return s.buildWalletDays(chain, ids, node, a, days, ends)
+	}, logf)
+	if err != nil {
+		return err
+	}
+	err = s.lockBalanceBuild(chain, func(tx *gorm.DB, b *BalanceBuild) error {
+		if err := tx.Where("chain = ?", chain).Delete(&BalanceAppended{}).Error; err != nil {
+			return err
+		}
+		b.ToDay, b.AppendingTo = &to, nil
+		return tx.Save(b).Error
+	})
+	if err != nil {
+		return err
+	}
+	logf("balance days: appended %s to %s, %d addresses rebuilt, %d rows stored", from.Format(apiDateLayout), to.Format(apiDateLayout), len(wallets), stored)
+	return nil
+}
+
+// appendEach rebuilds each wallet with build, skipping those an earlier run
+// of the append through to already rebuilt and recording each it finishes, so
+// a run that stops part way resumes where it stopped. A rebuild that fails on
+// a read that may succeed later is retried after each of appendRetryWaits.
+// One wallet's failure does not stop the others; the first is returned once
+// every wallet was tried.
+func (s *Server) appendEach(chain string, wallets []string, to time.Time, workers int, build func(string) (int, error), logf func(string, ...any)) (int, error) {
+	var done []string
+	if err := s.db.Model(&BalanceAppended{}).Where("chain = ? AND through = ?", chain, to.Format(apiDateLayout)).Pluck("address", &done).Error; err != nil {
+		return 0, err
+	}
+	if len(done) > 0 {
+		skip := make(map[string]bool, len(done))
+		for _, a := range done {
+			skip[a] = true
+		}
+		left := wallets[:0:0]
+		for _, a := range wallets {
+			if !skip[a] {
+				left = append(left, a)
+			}
+		}
+		logf("balance days: resuming the append through %s, %d of %d addresses already rebuilt", to.Format(apiDateLayout), len(wallets)-len(left), len(wallets))
+		wallets = left
+	}
 	var mu sync.Mutex
 	var firstErr error
-	var stored int
+	var stored, finished int
 	work := make(chan string)
 	var wg sync.WaitGroup
 	for w := 0; w < max(workers, 1); w++ {
@@ -123,12 +200,23 @@ func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, throu
 		go func() {
 			defer wg.Done()
 			for a := range work {
-				n, err := s.buildWalletDays(chain, ids, node, a, days, ends)
+				n, err := build(a)
+				for i := 0; err != nil && i < len(appendRetryWaits) && transientReadError(err); i++ {
+					logf("balance days: %s: %v; retrying in %s", a, err, appendRetryWaits[i])
+					time.Sleep(appendRetryWaits[i])
+					n, err = build(a)
+				}
+				if err == nil {
+					err = s.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&BalanceAppended{Chain: chain, Address: a, Through: to}).Error
+				}
 				mu.Lock()
 				if err != nil && firstErr == nil {
 					firstErr = fmt.Errorf("%s: %w", a, err)
 				}
 				stored += n
+				if finished++; finished%5000 == 0 {
+					logf("balance days: %d of %d addresses rebuilt, %d rows stored", finished, len(wallets), stored)
+				}
 				mu.Unlock()
 			}
 		}()
@@ -138,18 +226,19 @@ func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, throu
 	}
 	close(work)
 	wg.Wait()
-	if firstErr != nil {
-		return firstErr
+	return stored, firstErr
+}
+
+// transientReadError reports whether err is a read that timed out, lost its
+// connection or was refused by a busy or restarting server.
+func transientReadError(err error) bool {
+	var status *servicehttp.StatusError
+	if errors.As(err, &status) {
+		return status.Code == http.StatusTooManyRequests || status.Code >= 500
 	}
-	err = s.lockBalanceBuild(chain, func(tx *gorm.DB, b *BalanceBuild) error {
-		b.ToDay, b.AppendingTo = &to, nil
-		return tx.Save(b).Error
-	})
-	if err != nil {
-		return err
-	}
-	logf("balance days: appended %s to %s, %d addresses rebuilt, %d rows stored", from.Format(apiDateLayout), to.Format(apiDateLayout), len(wallets), stored)
-	return nil
+	var netErr net.Error
+	return errors.As(err, &netErr) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // appendWallets lists, sorted, the wallets whose holdings at the end of one
