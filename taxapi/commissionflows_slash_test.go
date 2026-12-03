@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/shopspring/decimal"
@@ -142,4 +143,45 @@ func TestFlowPoolBurnKeepsTotals(t *testing.T) {
 		require.Equal(t, "9", p.total().String())
 		require.Equal(t, "10", p.total().Add(sum).String())
 	}
+}
+
+func TestFlowDoubleSignMissesEntriesBegunBeforeInfraction(t *testing.T) {
+	l := newFakeFlowLedger()
+	r := flowTestReceiver
+	l.commission(flowAt(1, 0), r, 1000000)
+	redelegate := flowAt(2, 0)
+	l.rows[r] = append(l.rows[r],
+		flowDelegate(flowAt(1, 5), flowTestValidator, 1000000),
+		flowEvent{Key: redelegate, Category: flowCatRedelegate, Dir: apiOut, Amount: amt(200000), From: r, Validator: flowTestOther, SrcValidator: flowTestValidator},
+		flowEvent{Key: flowAt(3, 0), Category: flowCatUndelegate, Dir: "in", Amount: amt(100000), To: r, Validator: flowTestValidator},
+	)
+	// The evidence names a vote after the redelegation began and before the
+	// unbonding did: the slash reaches only the unbonding, as the staking
+	// module slashes entries begun at or after the infraction.
+	l.slash(flowAt(5, 0), flowTestValidator, "0.05")
+	l.slashed[0].DoubleSign = true
+	l.slashed[0].Infraction = redelegate.Height + 1
+	tr := flowSlashWallet(t, l)
+
+	// 700,000 bonded loses 35,000, the unbonding 5,000, the redelegation nothing.
+	require.Equal(t, "960000", tr.order[0].simulated().String())
+	require.Equal(t, "200000", fate(tr, flowRuleFIFO, "2025-01", flowRestakedOther, flowTestOther, false))
+	require.Equal(t, "95000", fate(tr, flowRuleFIFO, "2025-01", flowUnbonding, "", false))
+	require.True(t, tr.order[0].Overdraw[flowRuleFIFO].IsZero())
+}
+
+func TestFlowEvidenceBlockInfraction(t *testing.T) {
+	raw := `{"result":{"block":{"header":{"chain_id":"cosmoshub-4","height":"23587852"},"evidence":{"evidence":[
+{"type":"tendermint/DuplicateVoteEvidence","value":{"vote_a":{"height":"23587700","validator_address":"AAAA"}}},
+{"type":"tendermint/DuplicateVoteEvidence","value":{"vote_a":{"height":"23587851","validator_address":"8690C4"}}}]}}}}`
+	var b flowEvidenceBlock
+	require.NoError(t, json.Unmarshal([]byte(raw), &b))
+	h, err := b.infraction(23587852, "8690c4")
+	require.NoError(t, err)
+	require.Equal(t, int64(23587851), h, "the vote by the slashed validator, not another one in the block")
+	h, err = b.infraction(23587852, "BBBB")
+	require.NoError(t, err)
+	require.Zero(t, h, "no evidence for the validator leaves the unbonding-period reach")
+	_, err = b.infraction(23587853, "8690C4")
+	require.Error(t, err, "a block at another height is refused")
 }

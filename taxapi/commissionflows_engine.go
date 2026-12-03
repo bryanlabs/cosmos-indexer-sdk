@@ -109,9 +109,10 @@ const flowSlashDetail = "slash"
 // the chain slashes in begin block.
 const flowSlashSub = math.MinInt
 
-// flowUnbondingPeriod is the Hub's unbonding time. A double-sign slash names
-// no infraction height, so it reaches every unbonding and redelegation entry
-// begun within this long before it, which is the most the chain can take.
+// flowUnbondingPeriod is the Hub's unbonding time. A double-sign slash event
+// names no infraction height; when the trace has no archive to read the
+// evidence from, it reaches every unbonding and redelegation entry begun
+// within this long before it, which is the most the chain can take.
 const flowUnbondingPeriod = 21 * 24 * time.Hour
 
 var flowDustAmount = decimal.RequireFromString(flowDust)
@@ -160,6 +161,12 @@ type flowEvent struct {
 	// and DoubleSign says it punished a double sign rather than downtime.
 	Fraction   decimal.Decimal
 	DoubleSign bool
+	// Consensus is the slashed validator's consensus address, and
+	// Infraction the lowest height of an unbonding or redelegation entry a
+	// double sign reaches: the height of the evidence the block carried,
+	// less the validator update delay. Zero when no block was read.
+	Consensus  string
+	Infraction int64
 }
 
 // flowHoldings is a wallet's native coin at the end of a day, in base units.
@@ -656,9 +663,11 @@ func (t *flowTrace) withSlashes(events []flowEvent, h flowHoldings, start time.T
 // slash burns e.Fraction of w's delegation to the slashed validator, and of
 // the entries it reaches, as the staking module does: unbondings from that
 // validator and redelegations away from it begun at or after the infraction.
-// A downtime infraction is two blocks before the slash; a double sign reaches
-// back one unbonding period (flowUnbondingPeriod). An entry loses the
-// fraction of its starting amount, capped by what its pool still holds.
+// A downtime infraction is two blocks before the slash; a double sign's is
+// the evidence height less the validator update delay (Infraction), or one
+// unbonding period back (flowUnbondingPeriod) when no evidence was read. An
+// entry loses the fraction of its starting amount, capped by what its pool
+// still holds.
 func (t *flowTrace) slash(w *flowWallet, e flowEvent) {
 	t.each(w, func(r int, p *flowPools) {
 		if b, ok := p.staked[e.Validator]; ok {
@@ -669,7 +678,13 @@ func (t *flowTrace) slash(w *flowWallet, e flowEvent) {
 		if en.Src != e.Validator {
 			continue
 		}
-		if e.DoubleSign {
+		if e.DoubleSign && e.Infraction > 0 {
+			// The staking module slashes only entries begun at or after
+			// the infraction the evidence names.
+			if en.Key.Height < e.Infraction {
+				continue
+			}
+		} else if e.DoubleSign {
 			if en.Key.Time.Before(e.Key.Time.Add(-flowUnbondingPeriod)) {
 				continue
 			}

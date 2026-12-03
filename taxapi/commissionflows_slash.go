@@ -1,11 +1,15 @@
 package taxapi
 
 import (
+	"encoding/hex"
 	"fmt"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	"github.com/cosmos/cosmos-sdk/types/bech32"
 	"github.com/shopspring/decimal"
 )
 
@@ -20,6 +24,11 @@ func (l *dbFlowLoader) slashes(start, end time.Time) ([]flowEvent, error) {
 	out, err := flowRead(func() ([]flowEvent, error) { return l.s.flowSlashes(l.chain, l.node, start, end) })
 	if err != nil {
 		return nil, err
+	}
+	if l.archive != nil && l.chain == apiMainnet {
+		if err := l.archive.infractions(out); err != nil {
+			return nil, err
+		}
 	}
 	l.mu.Lock()
 	if l.slashed == nil {
@@ -132,9 +141,93 @@ ORDER BY b.height, be.id, a.index`,
 			out = append(out, flowEvent{
 				Key:      flowKey{Time: ev.Time.UTC(), Height: ev.Height, Sub: flowSlashSub},
 				Category: flowCatSlash, Dir: apiOut, Amount: burned, Validator: op,
-				Fraction: fraction, DoubleSign: doubleSign,
+				Fraction: fraction, DoubleSign: doubleSign, Consensus: rec["address"],
 			})
 		}
 	}
 	return out, nil
+}
+
+// flowSlashReceiptAddress files the archive reads of double-sign evidence in
+// a run's archive receipts, which are otherwise kept per traced wallet.
+const flowSlashReceiptAddress = "double-sign-evidence"
+
+// infractions sets Infraction on every double sign from the evidence in its
+// slash block. The evidence module slashes at the evidence height less the
+// validator update delay, and the staking module reaches only the entries
+// begun at or after that height. A block without evidence for the validator
+// leaves the slash reaching back one unbonding period.
+func (a *flowArchive) infractions(slashes []flowEvent) error {
+	for i := range slashes {
+		e := &slashes[i]
+		if !e.DoubleSign {
+			continue
+		}
+		_, bz, err := bech32.DecodeAndConvert(e.Consensus)
+		if err != nil {
+			return fmt.Errorf("double sign at height %d: consensus address: %w", e.Key.Height, err)
+		}
+		q := url.Values{"height": {strconv.FormatInt(e.Key.Height, 10)}}
+		var body flowEvidenceBlock
+		if err := a.response(flowSlashReceiptAddress, e.Key.Height, "block", q, &body); err != nil {
+			return err
+		}
+		h, err := body.infraction(e.Key.Height, strings.ToUpper(hex.EncodeToString(bz)))
+		if err != nil {
+			return err
+		}
+		if h > 0 {
+			e.Infraction = h - flowValidatorUpdateDelay
+		}
+	}
+	return nil
+}
+
+// flowValidatorUpdateDelay is sdk.ValidatorUpdateDelay.
+const flowValidatorUpdateDelay = 1
+
+type flowEvidenceBlock struct {
+	Result struct {
+		Block struct {
+			Header struct {
+				ChainID string `json:"chain_id"`
+				Height  string `json:"height"`
+			} `json:"header"`
+			Evidence struct {
+				Evidence []struct {
+					Type  string `json:"type"`
+					Value struct {
+						VoteA struct {
+							Height           string `json:"height"`
+							ValidatorAddress string `json:"validator_address"`
+						} `json:"vote_a"`
+					} `json:"value"`
+				} `json:"evidence"`
+			} `json:"evidence"`
+		} `json:"block"`
+	} `json:"result"`
+}
+
+// infraction is the height of the duplicate vote by the validator with hex
+// consensus address cons that the block at height carries, or 0 when it
+// carries none.
+func (b flowEvidenceBlock) infraction(height int64, cons string) (int64, error) {
+	if b.Result.Block.Header.ChainID != "cosmoshub-4" || b.Result.Block.Header.Height != strconv.FormatInt(height, 10) {
+		return 0, fmt.Errorf("commission archive chain or header height mismatch")
+	}
+	var found int64
+	for _, ev := range b.Result.Block.Evidence.Evidence {
+		if ev.Type != "tendermint/DuplicateVoteEvidence" || !strings.EqualFold(ev.Value.VoteA.ValidatorAddress, cons) {
+			continue
+		}
+		h, err := strconv.ParseInt(ev.Value.VoteA.Height, 10, 64)
+		if err != nil || h <= 0 || h > height {
+			return 0, fmt.Errorf("double sign at height %d: invalid evidence height", height)
+		}
+		if found != 0 && found != h {
+			return 0, fmt.Errorf("double sign at height %d: two evidence heights for one validator", height)
+		}
+		found = h
+	}
+	return found, nil
 }

@@ -306,7 +306,7 @@ func (a *flowArchive) evidence(addresses map[string]bool) []FlowArchiveReceipt {
 	defer a.mu.Unlock()
 	var out []FlowArchiveReceipt
 	for _, r := range a.receipts {
-		if addresses == nil || addresses[r.Address] {
+		if addresses == nil || addresses[r.Address] || r.Address == flowSlashReceiptAddress {
 			out = append(out, r)
 		}
 	}
