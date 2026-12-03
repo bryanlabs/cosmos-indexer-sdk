@@ -272,10 +272,12 @@ func TestAcceptFlowVersionRules(t *testing.T) {
 }
 
 // The OPS-847 ten-hop reruns outrank every earlier collection, retries first,
-// and the one validator that failed release acceptance keeps its earlier row.
+// and the one validator whose hotwallet1 row failed release acceptance is
+// served from its dsslash1 rerun.
 func TestCommissionServingOps847First(t *testing.T) {
 	srcs := defaultCommissionServingSources[apiMainnet]
 	want := []struct{ version, build string }{
+		{"ops847-rerun-cd2864b-dsslash1-profile53da2904e3a6-sourcesade534f8e5f7-hops10", flowOps847DSSlashBuild},
 		{"ops847-rerun-cd2864b-hotwallet1-r2-profile53da2904e3a6-sourcesade534f8e5f7-hops10", flowOps847HotWalletBuild},
 		{"ops847-rerun-cd2864b-hotwallet1-r1-profile53da2904e3a6-sourcesade534f8e5f7-hops10", flowOps847HotWalletBuild},
 		{"ops847-rerun-cd2864b-hotwallet1-profile53da2904e3a6-sourcesade534f8e5f7-hops10", flowOps847HotWalletBuild},
@@ -288,15 +290,15 @@ func TestCommissionServingOps847First(t *testing.T) {
 		require.Equal(t, flowCorrectedProfile, srcs[i].Profile, w.version)
 		require.Empty(t, srcs[i].Root, w.version)
 		require.Equal(t, flowServedHops, srcs[i].Hops, w.version)
-		require.Equal(t, w.build == flowOps847HotWalletBuild, srcs[i].HotWallet, w.version)
+		require.Equal(t, w.build != flowOps847Build, srcs[i].HotWallet, w.version)
 		require.True(t, srcs[i].Ops847, w.version)
 	}
 	require.Zero(t, srcs[len(want)].Hops, "earlier collections traced the default limit")
 	require.NotContains(t, srcs[len(want)].Version, "ops847-", "every OPS-847 collection is listed above the earlier ones")
 	const failed = "f1afab0130fb05642a485af36968c826238e912292f4616ac0658957fcfb28d1"
-	require.Equal(t, []string{failed}, srcs[2].Except)
+	require.Equal(t, []string{failed}, srcs[3].Except)
 	for i, src := range srcs {
-		if i != 2 {
+		if i != 3 {
 			require.Empty(t, src.Except, src.Version)
 		}
 		if src.Root == failed {

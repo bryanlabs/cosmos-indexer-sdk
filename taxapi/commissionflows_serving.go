@@ -196,16 +196,19 @@ func flowMemoChunksRoot(suffix, root string) commissionServingSource {
 // row, or the fee-payer fix (feefix1) where one exists, from the build before
 // it. Every served row passed release acceptance on Dec 3, 2026: reconciled,
 // fates summing to commission each month, commission equal to the indexed
-// withdrawals, and overdraw and drift within tolerance.
+// withdrawals, and overdraw and drift within tolerance. dsslash1 reruns
+// f1afab0130fb on the hot-wallet build plus double-sign slashes bounded by
+// their evidence height (sdk aed115b), which its hotwallet1 row overdrew by.
 const (
 	flowOps847Prefix         = "ops847-rerun-cd2864b-"
 	flowOps847Suffix         = "profile53da2904e3a6-sourcesade534f8e5f7-hops10"
 	flowOps847Build          = "sha256:12d82436b99bedeb7fb0f1c8c930440ce10e7624287e90741a53a8b1d3ff4ffd"
 	flowOps847HotWalletBuild = "sha256:10c6082bbef5929df3d7d39ba6f6b3db1bce7d54096432a2d9f7b742dfd613d0"
+	flowOps847DSSlashBuild   = "sha256:82e4e05b490ad8ee8e9f17e81ff0582b2fbb814efc3991bb2329058b0d3f84d1"
 )
 
 func flowOps847(kind, build string, except ...string) commissionServingSource {
-	return commissionServingSource{Version: flowOps847Prefix + kind + flowOps847Suffix, Build: build, Profile: flowCorrectedProfile, FromDay: flowCorrectedFrom, AsOf: flowCorrectedAsOf, Except: except, Hops: flowServedHops, Ops847: true, HotWallet: build == flowOps847HotWalletBuild}
+	return commissionServingSource{Version: flowOps847Prefix + kind + flowOps847Suffix, Build: build, Profile: flowCorrectedProfile, FromDay: flowCorrectedFrom, AsOf: flowCorrectedAsOf, Except: except, Hops: flowServedHops, Ops847: true, HotWallet: build != flowOps847Build}
 }
 
 // defaultCommissionServingSources is in priority order: registered retries
@@ -214,10 +217,11 @@ func flowOps847(kind, build string, except ...string) commissionServingSource {
 // holds an accepted result for it.
 var defaultCommissionServingSources = map[string][]commissionServingSource{
 	apiMainnet: {
+		flowOps847("dsslash1-", flowOps847DSSlashBuild),
 		flowOps847("hotwallet1-r2-", flowOps847HotWalletBuild),
 		flowOps847("hotwallet1-r1-", flowOps847HotWalletBuild),
-		// f1afab0130fb overdraws 350 ATOM at ten hops, over its tolerance, so it
-		// keeps its all-fixes row.
+		// f1afab0130fb's hotwallet1 row overdraws 350 ATOM, over its tolerance;
+		// its dsslash1 row replaces it.
 		flowOps847("hotwallet1-", flowOps847HotWalletBuild, "f1afab0130fb05642a485af36968c826238e912292f4616ac0658957fcfb28d1"),
 		flowOps847("feefix1-", flowOps847Build),
 		flowOps847("", flowOps847Build),
