@@ -153,8 +153,11 @@ func writePrivateFile(path string, b []byte) error {
 }
 
 // flowDailyBuilds are the collector builds whose daily generations the API
-// serves.
-var flowDailyBuilds = []string{}
+// serves: 938186a, the OPS-818 daily collector (boot Dec 3, 2026, then the
+// cosmos-tax-sdk-flows-daily CronJob).
+var flowDailyBuilds = []string{
+	"sha256:796551388f8341ce4b0d3036d7dd150f13591649a6de9a45921fd6dbe9783d6e",
+}
 
 // flowDailyServed is how many of the latest daily generations are read
 // whole, newest first, so a validator whose latest day failed keeps its last
