@@ -230,15 +230,21 @@ func (s *Server) appendEach(chain string, wallets []string, to time.Time, worker
 }
 
 // transientReadError reports whether err is a read that timed out, lost its
-// connection or was refused by a busy or restarting server.
+// connection or was refused by a busy or restarting server. A certificate or
+// other configuration failure is not retried.
 func transientReadError(err error) bool {
 	var status *servicehttp.StatusError
 	if errors.As(err, &status) {
-		return status.Code == http.StatusTooManyRequests || status.Code >= 500
+		code := status.Code
+		return code == http.StatusRequestTimeout || code == http.StatusTooManyRequests || code >= 500
 	}
 	var netErr net.Error
-	return errors.As(err, &netErr) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED)
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // appendWallets lists, sorted, the wallets whose holdings at the end of one
