@@ -15,42 +15,106 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// FlowClassNotes explains each fate class on the page and in the API.
-var FlowClassNotes = map[string]string{ //nolint:gosec // class descriptions, not credentials
-	flowHeld:              "Still in a wallet the commission was paid to, unstaked.",
-	flowRestakedOwn:       "Delegated back to this validator by a receiving wallet and still bonded.",
-	flowRestakedOther:     "Delegated to another validator by a receiving wallet and still bonded.",
-	flowUnbonding:         "In the unbonding queue of a receiving wallet at the as-of date.",
-	flowLocked:            "Locked in a protocol or a governance deposit by a receiving wallet.",
-	flowHeldDownstream:    "Sent on to another wallet (up to ten hops) and still there, unstaked.",
-	flowStakedDownstream:  "Sent on to another wallet (up to ten hops) that delegated it.",
-	flowUnbondDownstream:  "Sent on to another wallet (up to ten hops) and unbonding there.",
-	flowLockedDownstream:  "Sent on to another wallet (up to ten hops) and locked in a protocol there.",
-	flowExchange:          "Sent to an address a named source labels as an exchange.",
-	flowExchangeLike:      "Sent to an address that looks like an exchange's from chain data alone: it receives deposit-style memos from many different senders, it collects from many deposit addresses that pass coins straight through and never stakes (a hot wallet), it receives most of what such a wallet sends on, or it is a fresh deposit address that swept everything into a hot wallet. Inferred, not confirmed.",
-	flowIBCOut:            "Sent over IBC; the detail names the chain on the other end. Marked (swap) when the memo asked Skip Go to swap there.",
-	flowFees:              "Paid as transaction fees.",
-	flowSwapped:           "Swapped for another asset on the Hub.",
-	flowSpent:             "Paid to a contract or for an NFT on the Hub.",
-	flowTokenized:         "Turned into liquid staking share tokens, which the trace does not follow.",
-	flowBurned:            "Burned with a governance deposit, or by a validator slash of the stake it was in (detail slash).",
-	flowCommunityPool:     "Given to the community pool.",
-	flowModule:            "Sent to another module account.",
-	flowContract:          "Sent to a contract or an interchain account, which the trace does not follow.",
-	flowInterchainAccount: "Sent to an interchain account, controlled from another chain over IBC; the detail names it. Derived from chain data.",
-	flowGrantRecipient:    "Sent to a wallet that received a community pool spend, as named in the governance proposal. Derived from chain data.",
-	flowBridge:            "Sent to a bridge escrow or bridge contract; the detail names the bridge. Derived from chain data or the bridge's own published addresses.",
-	flowDexPool:           "Sent to a decentralized exchange pool; the detail names the pool. Derived from chain data.",
-	flowBeyondHops:        "Moved more than ten wallets away from the receiving wallets.",
-	flowBusyWallet:        "Sent to a wallet with more than 500,000 ledger rows that no other class matched, too busy to trace (an exchange, a bridge or a service, most likely).",
-	flowWideDistributor:   "Sent to, or paid out by, a wallet that sent ATOM to more than " + flowFanoutText + " different wallets during the trace window, such as an exchange hot wallet or a reward or airdrop distributor. The trace stops there, so value reaching it is shown as one amount rather than followed to each recipient. Inferred, not confirmed.",
-	flowUnresolved:        "The trace could not read the receiving wallet's history.",
-	flowIndexGap:          "Sent to a wallet whose indexed history the report will not read yet; the detail names the gap, such as an IBC refund with no matching send. The trace stops there.",
-	flowBlockSpend:        "Spent by the chain at the start or end of a block with no receiver the indexer could classify; the detail names the block event. Under review.",
+// flowServedHops is how many wallets past the receiving wallets the served
+// OPS-847 traces follow. A validator still served from an earlier collection
+// was traced flowMaxHops, and its page says so.
+const flowServedHops = 10
+
+// hopWord writes a hop limit as the page does.
+func hopWord(n int) string {
+	switch n {
+	case 3:
+		return "three"
+	case 10:
+		return "ten"
+	}
+	return strconv.Itoa(n)
 }
 
-// flowFanoutText is the wide distributor threshold as the page writes it.
-var flowFanoutText = groupThousands(flowFanoutMaxReceivers)
+// FlowClassNotes explains each fate class on the page and in the API.
+var FlowClassNotes = flowClassNotesFor(flowServedHops)
+
+// flowClassNotesFor is FlowClassNotes for a trace that follows hops wallets.
+func flowClassNotesFor(hops int) map[string]string {
+	h := hopWord(hops)
+	return map[string]string{ //nolint:gosec // class descriptions, not credentials
+		flowHeld:              "Still in a wallet the commission was paid to, unstaked.",
+		flowRestakedOwn:       "Delegated back to this validator by a receiving wallet and still bonded.",
+		flowRestakedOther:     "Delegated to another validator by a receiving wallet and still bonded.",
+		flowUnbonding:         "In the unbonding queue of a receiving wallet at the as-of date.",
+		flowLocked:            "Locked in a protocol or a governance deposit by a receiving wallet.",
+		flowHeldDownstream:    "Sent on to another wallet (up to " + h + " hops) and still there, unstaked.",
+		flowStakedDownstream:  "Sent on to another wallet (up to " + h + " hops) that delegated it.",
+		flowUnbondDownstream:  "Sent on to another wallet (up to " + h + " hops) and unbonding there.",
+		flowLockedDownstream:  "Sent on to another wallet (up to " + h + " hops) and locked in a protocol there.",
+		flowExchange:          "Sent to an address a named source labels as an exchange.",
+		flowExchangeLike:      flowExchangeLikeNote(hops),
+		flowIBCOut:            "Sent over IBC; the detail names the chain on the other end. Marked (swap) when the memo asked Skip Go to swap there.",
+		flowFees:              "Paid as transaction fees.",
+		flowSwapped:           "Swapped for another asset on the Hub.",
+		flowSpent:             "Paid to a contract or for an NFT on the Hub.",
+		flowTokenized:         "Turned into liquid staking share tokens, which the trace does not follow.",
+		flowBurned:            "Burned with a governance deposit, or by a validator slash of the stake it was in (detail slash).",
+		flowCommunityPool:     "Given to the community pool.",
+		flowModule:            "Sent to another module account.",
+		flowContract:          "Sent to a contract or an interchain account, which the trace does not follow.",
+		flowInterchainAccount: "Sent to an interchain account, controlled from another chain over IBC; the detail names it. Derived from chain data.",
+		flowGrantRecipient:    "Sent to a wallet that received a community pool spend, as named in the governance proposal. Derived from chain data.",
+		flowBridge:            "Sent to a bridge escrow or bridge contract; the detail names the bridge. Derived from chain data or the bridge's own published addresses.",
+		flowDexPool:           "Sent to a decentralized exchange pool; the detail names the pool. Derived from chain data.",
+		flowBeyondHops:        "Moved more than " + h + " wallets away from the receiving wallets.",
+		flowBusyWallet:        "Sent to a wallet with more than " + flowBusyText + " ledger rows that the exchange and wide distributor tests did not match, too busy to trace (an exchange, a bridge or a service, most likely).",
+		flowWideDistributor:   "Sent to, or paid out by, a wallet that sent ATOM to more than " + flowFanoutText + " different wallets during the trace window, such as an exchange hot wallet or a reward or airdrop distributor. The trace stops there, so value reaching it is shown as one amount rather than followed to each recipient. Inferred, not confirmed.",
+		flowUnresolved:        "The trace could not read the receiving wallet's history.",
+		flowIndexGap:          "Sent to a wallet whose indexed history the report will not read yet; the detail names the gap, such as an IBC refund with no matching send. The trace stops there.",
+		flowBlockSpend:        "Spent by the chain at the start or end of a block with no receiver the indexer could classify; the detail names the block event. Under review.",
+	}
+}
+
+// flowShorterTracesNote names how many validators in the Hub totals are
+// still served from a trace shorter than flowServedHops, whose pages state
+// their own limit.
+func flowShorterTracesNote(served map[string]servedCommissionFlow, include map[string]bool) string {
+	byHops := map[int]int{}
+	for v, sv := range served {
+		if include[v] && sv.hops() != flowServedHops {
+			byHops[sv.hops()]++
+		}
+	}
+	hops := make([]int, 0, len(byHops))
+	for h := range byHops {
+		hops = append(hops, h)
+	}
+	slices.Sort(hops)
+	note := ""
+	for _, h := range hops {
+		n := byHops[h]
+		subject := strconv.Itoa(n) + " validators are"
+		if n == 1 {
+			subject = "1 validator is"
+		}
+		note += " " + subject + " still served from an earlier trace that follows up to " + hopWord(h) + " wallets and does not apply the hot wallet and deposit address rules; each validator's own page states its limit."
+	}
+	return note
+}
+
+// flowExchangeLikeNote describes the exchange_like rules a trace that
+// follows hops wallets ran. The hot wallet and deposit address rules came
+// with the ten-hop traces.
+func flowExchangeLikeNote(hops int) string {
+	note := "Sent to an address that looks like an exchange's from chain data alone: one that receives deposit-style memos from at least " + strconv.Itoa(flowMemoMinSenders) + " different senders, the wallet such a memo address sends at least half of its ATOM to, or a busy wallet whose senders are mostly deposit addresses that pass coins straight through"
+	if hops >= flowServedHops {
+		note += "; also an exchange hot wallet (at least " + strconv.Itoa(flowHotMinSenders) + " senders, at least " + strconv.Itoa(flowSweepMinDeposits) + " and at least half of those examined passing coins straight through, and no staking), and a fresh deposit address that sent 99.9% to 100% of what it received to that one hot wallet"
+	}
+	return note + ". Inferred, not confirmed."
+}
+
+// flowFanoutText is the wide distributor threshold as the page writes it,
+// and flowBusyText the busy wallet cutoff.
+var (
+	flowFanoutText = groupThousands(flowFanoutMaxReceivers)
+	flowBusyText   = groupThousands(ledgerHeavyRows)
+)
 
 // groupThousands writes a non-negative count with comma separators.
 func groupThousands(n int) string {
@@ -62,15 +126,24 @@ func groupThousands(n int) string {
 }
 
 // FlowMethod is the method note served with every result.
-var FlowMethod = "Commission is followed from each withdrawal to the wallet that received it, then through every transfer, delegation, unbonding and IBC send of that wallet, and up to ten wallets further. " +
-	"Each receiving wallet starts from its rebuilt holdings on the day before tracing starts, so coins it already held count as other coins. " +
-	"Mixed coins need a rule: first in first out spends a wallet's oldest coins first, pro-rata spends every origin in proportion. Both are stored; neither is the truth, and the gap between them is the uncertainty. " +
-	"Selling commission is normal: it is taxable income when withdrawn and pays for servers, staff and that tax. The figures describe on-chain movements, not intent, and are never ranked. " +
-	"Exchange labels come only from the label table, each with its source. Addresses inferred from chain data are reported separately as exchange_like: wallets paid with deposit-style memos by many senders, wallets fed by many deposit addresses that pass coins straight through, hot wallets (at least 200 senders, of which at least 20 and at least half of those examined pass coins straight through, and no staking), and fresh deposit addresses that sweep everything into a hot wallet. Hot wallets and deposit addresses are worked out again for each trace window and never stored as labels. " +
-	"A wallet with more than 500,000 ledger rows that matches none of these is a busy wallet: the trace stops there. " +
-	"A wallet that sent ATOM to more than " + flowFanoutText + " different wallets during the trace window (an exchange hot wallet or a reward or airdrop distributor, for example) is a wide distributor: the trace stops there, and commission sent to it, or paid out by it when it received the commission, is reported as wide_distributor instead of being split across every recipient. " +
-	"Amounts are in ATOM. USD is the amount times that month's average ATOM price on the days commission was withdrawn, so it is the value when earned, not the sale price. " +
-	"Commission paid in other denoms is listed as untracked."
+var FlowMethod = flowMethodFor(flowServedHops)
+
+// flowMethodFor is FlowMethod for a trace that follows hops wallets.
+func flowMethodFor(hops int) string {
+	exchangeLike := "Addresses inferred from chain data are reported separately as exchange_like: addresses paid with deposit-style memos by at least " + strconv.Itoa(flowMemoMinSenders) + " senders, the wallet such an address sends at least half of its ATOM to, and busy wallets whose senders are mostly deposit addresses that pass coins straight through. "
+	if hops >= flowServedHops {
+		exchangeLike += "Exchange hot wallets are exchange_like too: at least " + strconv.Itoa(flowHotMinSenders) + " senders, at least " + strconv.Itoa(flowSweepMinDeposits) + " and at least half of those examined passing coins straight through, and no staking. So is a fresh deposit address that sent 99.9% to 100% of what it received to one such hot wallet. Hot wallets and deposit addresses are worked out again for each trace window and never stored as labels. "
+	}
+	return "Commission is followed from each withdrawal to the wallet that received it, then through every transfer, delegation, unbonding and IBC send of that wallet, and up to " + hopWord(hops) + " wallets further. " +
+		"Each receiving wallet starts from its rebuilt holdings on the day before tracing starts, so coins it already held count as other coins. " +
+		"Mixed coins need a rule: first in first out spends a wallet's oldest coins first, pro-rata spends every origin in proportion. Both are stored; neither is the truth, and the gap between them is the uncertainty. " +
+		"Selling commission is normal: it is taxable income when withdrawn and pays for servers, staff and that tax. The figures describe on-chain movements, not intent, and are never ranked. " +
+		"Exchange labels come only from the label table, each with its source. " + exchangeLike +
+		"A wallet that sent ATOM to more than " + flowFanoutText + " different wallets during the trace window (an exchange hot wallet or a reward or airdrop distributor, for example) is a wide distributor: the trace stops there, and commission sent to it, or paid out by it when it received the commission, is reported as wide_distributor instead of being split across every recipient. " +
+		"A wallet with more than " + flowBusyText + " ledger rows that the exchange and wide distributor tests do not match is a busy wallet: the trace stops there. " +
+		"Amounts are in ATOM. USD is the amount times that month's average ATOM price on the days commission was withdrawn, so it is the value when earned, not the sale price. " +
+		"Commission paid in other denoms is listed as untracked."
+}
 
 type flowMonthPrice struct {
 	at     time.Time
@@ -393,7 +466,7 @@ func (s *Server) handleValidatorCommissionFlows(w http.ResponseWriter, r *http.R
 			"receivers": run.Receivers, "wallets": run.Wallets, "opening_unknown": run.OpeningUnknown, "unresolved": run.Unresolved,
 			"overdraw": overdraw, "drift": s.displayAmount(drift),
 		},
-		Receivers: receivers, Months: months, Total: flowTotals(months), Classes: FlowClassNotes, Method: FlowMethod, Symbol: s.native.Symbol,
+		Receivers: receivers, Months: months, Total: flowTotals(months), Classes: flowClassNotesFor(sv.hops()), Method: flowMethodFor(sv.hops()), Symbol: s.native.Symbol,
 	}
 	if out.Receivers == nil {
 		out.Receivers = []CommissionReceiver{}
@@ -563,6 +636,7 @@ func (s *Server) handleCommissionFlowsHub(w http.ResponseWriter, r *http.Request
 		return
 	}
 	out := CommissionFlowsHub{Chain: chain, Rule: rule, Rules: flowRuleNames[:], Statuses: map[string]int{}, Classes: FlowClassNotes, Method: FlowMethod, Symbol: s.native.Symbol}
+	out.Method += flowShorterTracesNote(served, include)
 	withdrawn := map[string]decimal.Decimal{}
 	unreconciled := decimal.Zero
 	var asOf time.Time

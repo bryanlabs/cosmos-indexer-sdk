@@ -700,3 +700,34 @@ func TestCommissionFlowsServeChunkedPayloadsPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, served)
 }
+
+// A validator served from an earlier three-hop collection is described with
+// its own limit and without the hot wallet rules, and the Hub says how many
+// such validators its totals hold.
+func TestCommissionFlowTextFollowsServedHops(t *testing.T) {
+	ten, three := servedCommissionFlow{Hops: flowServedHops}, servedCommissionFlow{}
+	require.Equal(t, flowServedHops, ten.hops())
+	require.Equal(t, flowMaxHops, three.hops())
+	require.Equal(t, FlowMethod, flowMethodFor(ten.hops()))
+	require.Contains(t, flowMethodFor(ten.hops()), "up to ten wallets further")
+	require.Contains(t, flowMethodFor(ten.hops()), "Exchange hot wallets are exchange_like")
+	require.Contains(t, flowMethodFor(three.hops()), "up to three wallets further")
+	require.NotContains(t, flowMethodFor(three.hops()), "Exchange hot wallets are exchange_like")
+	for _, m := range []string{flowMethodFor(3), flowMethodFor(10)} {
+		require.Contains(t, m, "more than 500,000 ledger rows")
+		require.Less(t, strings.Index(m, "is a wide distributor"), strings.Index(m, "is a busy wallet"), "busy wallet follows the wide distributor test")
+	}
+	notes := flowClassNotesFor(three.hops())
+	require.Equal(t, "Moved more than three wallets away from the receiving wallets.", notes[flowBeyondHops])
+	require.Contains(t, notes[flowHeldDownstream], "(up to three hops)")
+	require.NotContains(t, notes[flowExchangeLike], "hot wallet")
+	require.Contains(t, FlowClassNotes[flowExchangeLike], "99.9% to 100%")
+	require.Contains(t, FlowClassNotes[flowHeldDownstream], "(up to ten hops)")
+	require.Equal(t, len(FlowClassNotes), len(notes))
+
+	served := map[string]servedCommissionFlow{"a": ten, "b": three, "c": three, "d": three}
+	require.Equal(t, "", flowShorterTracesNote(served, map[string]bool{"a": true}))
+	require.Equal(t, " 1 validator is still served from an earlier trace that follows up to three wallets and does not apply the hot wallet and deposit address rules; each validator's own page states its limit.",
+		flowShorterTracesNote(served, map[string]bool{"a": true, "b": true}))
+	require.Contains(t, flowShorterTracesNote(served, map[string]bool{"b": true, "c": true}), " 2 validators are still served")
+}

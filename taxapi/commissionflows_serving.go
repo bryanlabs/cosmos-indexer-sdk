@@ -42,6 +42,8 @@ type commissionServingSource struct {
 	AsOf    string
 	Root    string
 	Except  []string
+	// Hops is how far the collection traced; zero means flowMaxHops.
+	Hops int
 }
 
 const (
@@ -199,7 +201,7 @@ const (
 )
 
 func flowOps847(kind, build string, except ...string) commissionServingSource {
-	return commissionServingSource{Version: flowOps847Prefix + kind + flowOps847Suffix, Build: build, Profile: flowCorrectedProfile, FromDay: flowCorrectedFrom, AsOf: flowCorrectedAsOf, Except: except}
+	return commissionServingSource{Version: flowOps847Prefix + kind + flowOps847Suffix, Build: build, Profile: flowCorrectedProfile, FromDay: flowCorrectedFrom, AsOf: flowCorrectedAsOf, Except: except, Hops: flowServedHops}
 }
 
 // defaultCommissionServingSources is in priority order: registered retries
@@ -538,6 +540,15 @@ type servedCommissionFlow struct {
 	// stay in the legacy flow table.
 	Rows      []CommissionFlow
 	Versioned bool
+	// Hops is how far the served result traced; zero means flowMaxHops.
+	Hops int
+}
+
+func (f servedCommissionFlow) hops() int {
+	if f.Hops > 0 {
+		return f.Hops
+	}
+	return flowMaxHops
 }
 
 func flowValidatorRoot(validator string) string {
@@ -589,7 +600,7 @@ func acceptFlowVersion(src commissionServingSource, row flowVersionRow, chain st
 			return servedCommissionFlow{}, false
 		}
 	}
-	return servedCommissionFlow{Run: run, Rows: rows, Versioned: true}, true
+	return servedCommissionFlow{Run: run, Rows: rows, Versioned: true, Hops: src.Hops}, true
 }
 
 // isFlowPayloadMarker matches the collector's chunked-payload placeholder,
