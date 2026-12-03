@@ -719,11 +719,19 @@ func ComputeSanctionsExposure(ctx context.Context, db *gorm.DB, opts SanctionsEx
 	sort.Strings(all)
 	var seeds []*sanctionsNode
 	for _, src := range sources {
-		for i := 0; i < len(all); i += 2000 {
-			chunk := all[i:min(i+2000, len(all))]
+		for i := 0; i < len(all); i += 500 {
+			chunk := all[i:min(i+500, len(all))]
 			for _, side := range []string{"from_addr", "to_addr"} {
 				var rows []partyRow
-				if err := db.WithContext(ctx).Raw(src.query(sanctionsPartyCols, `e.`+side+` IN ?`), append([]any{chunk}, src.args...)...).Scan(&rows).Error; err != nil {
+				// Common party values make a long IN list look cheaper as a
+				// full scan of the event table; these are index lookups.
+				err := db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+					if err := tx.Exec(`SET LOCAL enable_seqscan = off`).Error; err != nil {
+						return err
+					}
+					return tx.Raw(src.query(sanctionsPartyCols, `e.`+side+` IN ?`), append([]any{chunk}, src.args...)...).Scan(&rows).Error
+				})
+				if err != nil {
 					return res, fmt.Errorf("%s %s: %w", src.from, side, err)
 				}
 				for _, r := range rows {
