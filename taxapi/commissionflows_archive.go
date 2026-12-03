@@ -53,7 +53,9 @@ type flowArchive struct {
 }
 
 func newFlowArchive(origin string) (*flowArchive, error) {
-	rpc, err := servicehttp.New(&http.Client{Timeout: 30 * time.Second}, origin)
+	// The archive has slow spells of several minutes in which a block takes
+	// longer than 30 seconds; a request abandoned early only adds to its load.
+	rpc, err := servicehttp.New(&http.Client{Timeout: 120 * time.Second}, origin)
 	if err != nil {
 		return nil, fmt.Errorf("invalid commission archive configuration")
 	}
@@ -81,9 +83,19 @@ func (a *flowArchive) response(addr string, height int64, method string, q url.V
 // height, so a later answer is the same bytes, and only the answer that is
 // used is retained as evidence. A JSON-RPC error inside a 200 body is an
 // answer, not a failed request, and is never retried here.
-var flowArchiveAttempts = 5
+//
+// Forty attempts with the backoff capped at a minute wait out more than half
+// an hour of a slow or refusing archive. Five attempts covered under three
+// minutes, and an eight minute slow spell on Dec 3 2026 failed two roots hours
+// into their traces.
+var flowArchiveAttempts = 40
 
-var flowArchiveBackoff = func(attempt int) time.Duration { return time.Duration(1<<attempt) * time.Second }
+var flowArchiveBackoff = func(attempt int) time.Duration {
+	if attempt >= 6 {
+		return time.Minute
+	}
+	return time.Duration(1<<attempt) * time.Second
+}
 
 func (a *flowArchive) getJSON(method string, q url.Values, out *json.RawMessage) error {
 	var cause string

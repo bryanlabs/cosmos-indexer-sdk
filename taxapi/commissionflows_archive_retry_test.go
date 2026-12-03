@@ -126,7 +126,7 @@ func TestFlowArchiveCausesCountedWithoutURL(t *testing.T) {
 		t.Fatalf("error %v", err)
 	}
 	got := a.causeCounts()
-	if got["status_429"] != 1 || got["decode"] != 1 || got["status_502"] != 3 || a.callRetries.Load() != 4 {
+	if got["status_429"] != 1 || got["decode"] != 1 || got["status_502"] != int64(flowArchiveAttempts-2) || a.callRetries.Load() != int64(flowArchiveAttempts-1) {
 		t.Fatalf("causes %v retries %d", got, a.callRetries.Load())
 	}
 	if strings.Contains(logs.String(), "secret") || strings.Contains(logs.String(), "127.0.0.1") || !strings.Contains(logs.String(), "status_429; retrying") {
@@ -136,5 +136,19 @@ func TestFlowArchiveCausesCountedWithoutURL(t *testing.T) {
 	b, _ := newFlowArchive(secret)
 	if err := b.response("x", 7, "abci_query", url.Values{}, &out); err == nil || strings.Contains(err.Error(), "secret") || b.causeCounts()["transport"] != int64(flowArchiveAttempts) {
 		t.Fatalf("closed server %v %v", err, b.causeCounts())
+	}
+}
+
+func TestFlowArchiveBackoffIsCappedAndOutlastsASlowSpell(t *testing.T) {
+	var total time.Duration
+	for attempt := 1; attempt < flowArchiveAttempts; attempt++ {
+		wait := flowArchiveBackoff(attempt)
+		if wait <= 0 || wait > time.Minute {
+			t.Fatalf("attempt %d waits %s", attempt, wait)
+		}
+		total += wait
+	}
+	if total < 30*time.Minute {
+		t.Fatalf("all waits together are %s, under the half hour a slow archive spell must not outlast", total)
 	}
 }
