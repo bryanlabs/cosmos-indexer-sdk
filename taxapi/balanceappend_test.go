@@ -2,15 +2,19 @@ package taxapi
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -251,7 +255,13 @@ func TestTransientReadError(t *testing.T) {
 	require.True(t, transientReadError(fmt.Errorf("anchor state at height 1: bank balances: %w", timeout)))
 	require.True(t, transientReadError(fmt.Errorf("x: %w", &servicehttp.StatusError{Code: 503})))
 	require.True(t, transientReadError(&servicehttp.StatusError{Code: 429}))
+	require.True(t, transientReadError(&servicehttp.StatusError{Code: 408}))
 	require.False(t, transientReadError(&servicehttp.StatusError{Code: 400}))
+	require.True(t, transientReadError(fmt.Errorf("x: %w", io.EOF)), "a 200 that closed before its body")
+	refused := &url.Error{Op: "Get", URL: "http://node/x", Err: &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}}
+	require.True(t, transientReadError(refused))
+	untrusted := &url.Error{Op: "Get", URL: "https://node/x", Err: x509.UnknownAuthorityError{}}
+	require.False(t, transientReadError(untrusted), "a certificate the client refuses stays refused")
 	require.False(t, transientReadError(errors.New("rebuilt shares go below zero")))
 }
 
