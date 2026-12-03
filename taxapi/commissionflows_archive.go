@@ -80,10 +80,15 @@ func (a *flowArchive) response(addr string, height int64, method string, q url.V
 // request that got no usable body is sent again: the archive answers a fixed
 // height, so a later answer is the same bytes, and only the answer that is
 // used is retained as evidence. A JSON-RPC error inside a 200 body is an
-// answer, not a failed request, and is never retried here.
-var flowArchiveAttempts = 5
+// answer, not a failed request, and is never retried here. Eight attempts
+// with backoff up to a minute ride out the archive's slow spells (five in a
+// row timed out on Dec 3, 2026) for about seven minutes before the trace
+// stores an error row.
+var flowArchiveAttempts = 8
 
-var flowArchiveBackoff = func(attempt int) time.Duration { return time.Duration(1<<attempt) * time.Second }
+var flowArchiveBackoff = func(attempt int) time.Duration {
+	return min(time.Duration(1<<attempt)*time.Second, time.Minute)
+}
 
 func (a *flowArchive) getJSON(method string, q url.Values, out *json.RawMessage) error {
 	var cause string
