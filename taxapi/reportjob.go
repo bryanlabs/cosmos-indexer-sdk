@@ -345,6 +345,9 @@ func (s *Server) handleReportJob(w http.ResponseWriter, r *http.Request) {
 			// Coverage is evaluated per response, not cached with the job,
 			// so a cached report picks up backfill progress immediately.
 			"index_coverage": s.periodCoverage(start, end),
+			// The sanctions screen is read the same way, so a daily list
+			// refresh reaches reports that are already cached.
+			"sanctions_screen": s.sanctionsScreen(r.Context(), chain, addresses),
 		})
 	case ReportJobFailed:
 		writeJSON(w, map[string]any{apiStatus: ReportJobFailed, apiError: job.Error})

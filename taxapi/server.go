@@ -151,6 +151,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /staking/where-atom-goes", s.handleWhereAtomGoes)
 	mux.HandleFunc("GET /staking/my-staking", s.withPeriodCoverage(s.handleMyStaking))
 	mux.HandleFunc("GET /address-labels", s.handleAddressLabels)
+	mux.HandleFunc("GET /sanctions-screen", s.handleSanctionsScreen)
 	mux.HandleFunc("GET /validators", s.handleValidatorList)
 	mux.HandleFunc("GET /validators/jurisdictions", s.handleValidatorJurisdictions)
 	mux.HandleFunc("GET /validators/attest/check", s.handleAttestationCheck)
