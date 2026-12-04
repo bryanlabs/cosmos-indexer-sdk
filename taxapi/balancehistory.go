@@ -650,7 +650,13 @@ func (s *Server) ledgerTip(ids []int64, node *ledgerNode, scannedTo int64) (heig
 
 type ledgerCoverage struct {
 	mu       sync.Mutex
-	verified map[int64]coveredSpan
+	verified map[coverKey]coveredSpan
+}
+
+// coverKey names a window's start and the chain rows it was counted over.
+type coverKey struct {
+	ids string
+	lo  int64
 }
 
 // coveredSpan is a window (lo, hi] found fully indexed, and when the count
@@ -679,15 +685,20 @@ func (s *Server) windowIndexed(ids []int64, lo, hi int64) (int64, error) {
 	cov := s.ledgerCoverageMemory()
 	cov.mu.Lock()
 	if cov.verified == nil {
-		cov.verified = map[int64]coveredSpan{}
+		cov.verified = map[coverKey]coveredSpan{}
 	}
+	key := coverKey{ids: fmt.Sprint(ids), lo: lo}
 	from := lo
-	if v, ok := cov.verified[lo]; ok && (s.ledgerCovSince.IsZero() || v.at.Before(s.ledgerCovSince)) {
-		if v.hi >= hi {
+	if v, ok := cov.verified[key]; ok && (s.ledgerCovSince.IsZero() || v.at.Before(s.ledgerCovSince)) {
+		// A longer span proves a shorter one only over one chain row, whose
+		// heights are unique; across rows a duplicate height could hide a hole.
+		if v.hi == hi || (v.hi > hi && len(ids) == 1) {
 			cov.mu.Unlock()
 			return 0, nil
 		}
-		from = v.hi
+		if v.hi < hi {
+			from = v.hi
+		}
 	}
 	cov.mu.Unlock()
 	if from >= hi {
@@ -701,8 +712,8 @@ func (s *Server) windowIndexed(ids []int64, lo, hi int64) (int64, error) {
 	if missing == 0 {
 		at := time.Now()
 		cov.mu.Lock()
-		if v, ok := cov.verified[lo]; !ok || v.hi <= hi {
-			cov.verified[lo] = coveredSpan{hi: hi, at: at}
+		if v, ok := cov.verified[key]; !ok || v.hi <= hi {
+			cov.verified[key] = coveredSpan{hi: hi, at: at}
 		}
 		cov.mu.Unlock()
 	}

@@ -98,3 +98,23 @@ func TestWindowIndexedSnapshotUsesOnlyEarlierVerification(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, missing)
 }
+
+// A span counted over several chain rows does not prove a shorter one, and a
+// span counted for one set of rows says nothing about another set.
+func TestWindowIndexedSpanReuseNeedsOneChainRow(t *testing.T) {
+	s, mock := coverageTestServer(t)
+	q := `SELECT count\(\*\) FROM "blocks"`
+	mock.ExpectQuery(q).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(4))
+	missing, err := s.windowIndexed([]int64{1, 2}, 100, 104)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+	mock.ExpectQuery(q).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	missing, err = s.windowIndexed([]int64{1, 2}, 100, 102)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, missing)
+	mock.ExpectQuery(q).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	missing, err = s.windowIndexed([]int64{3}, 100, 102)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, missing)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
