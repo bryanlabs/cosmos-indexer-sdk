@@ -4,6 +4,7 @@ import (
 	"errors"
 	"github.com/DATA-DOG/go-sqlmock"
 	"math/big"
+	"strconv"
 	"testing"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -413,7 +414,8 @@ func TestSegmentedShareRecordCutoffKeepsAnsweredDays(t *testing.T) {
 func TestWindowShareRecordHighIDRead(t *testing.T) {
 	s, m := correctionTestSQL(t, nil)
 	m.ExpectQuery("WITH wtx AS MATERIALIZED").WillReturnRows(sqlmock.NewRows([]string{"event_id"}))
-	r := testRecord(t, "1048577")
+	// An id past every scan bound so far, never noted.
+	r := testRecord(t, strconv.FormatUint(recordIDBound()+7, 10))
 	if _, err := windowShareRecordEvents(s.db, "", nil, []int64{1}, []string{r}, 20, 40); err != nil {
 		t.Fatal(err)
 	}
@@ -432,5 +434,25 @@ func TestWindowShareRecordOrdinaryReadsNothing(t *testing.T) {
 	}
 	if err := m.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The rate is read only when the rebuilt shares sit in the drift band, so a
+// missing rate neither keeps a span outside it nor refuses an exact one.
+func TestUndoShareRecordRateReadOnlyInDriftBand(t *testing.T) {
+	v := testAccount(t, "cosmosvaloper", 7, 20)
+	rec := map[string]string{"validator": v, "share_record_id": "42", "tokenized_shares": "1000" + v + "/42"}
+	noRate := func(string, int64) (bool, error) { return false, ledgerUnknown{"no rate"} }
+	for _, c := range []struct {
+		shares string
+		want   string
+	}{{"600", "inconsistent"}, {"1000", "ok"}} {
+		sp := shareSpan{decimal.RequireFromString(c.shares), decimal.RequireFromString(c.shares)}
+		err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, func(string) *shareSpan { return &sp }, noRate)
+		var inc ledgerInconsistent
+		switch {
+		case c.want == "ok" && err != nil, c.want == "inconsistent" && !errors.As(err, &inc):
+			t.Errorf("%s shares: got %v, want %s", c.shares, err, c.want)
+		}
 	}
 }

@@ -248,18 +248,22 @@ func undoShareRecord(ev ledgerEvent, rec map[string]string, span func(string) *s
 	sp := span(v)
 	switch ev.Type {
 	case ledgerRecordTokenize:
-		// The drift is allowed only where the validator's rate as the
-		// record was made is not certainly one.
-		unit, err := unitAt(v, ev.Height)
-		if err != nil {
-			return err
+		missing := ledgerInconsistent{fmt.Sprintf("the share record created at height %d minted %s share tokens, but its rebuilt shares on %s then are %s to %s, so the index is missing one of its redemptions", ev.Height, n, v, sp.lo, sp.hi)}
+		strict := n.Sub(shareRecordSlack)
+		if sp.lo.LessThan(strict.Sub(n.Mul(shareRecordDrift))) || sp.hi.GreaterThan(n.Add(one).Add(shareRecordSlack)) {
+			return missing
 		}
-		low := n.Sub(shareRecordSlack)
-		if !unit {
-			low = low.Sub(n.Mul(shareRecordDrift))
-		}
-		if sp.lo.LessThan(low) || sp.hi.GreaterThan(n.Add(one).Add(shareRecordSlack)) {
-			return ledgerInconsistent{fmt.Sprintf("the share record created at height %d minted %s share tokens, but its rebuilt shares on %s then are %s to %s, so the index is missing one of its redemptions", ev.Height, n, v, sp.lo, sp.hi)}
+		// Within the drift only: allowed where the validator's rate as the
+		// record was made is not certainly one, so the rate is read only
+		// when it decides.
+		if sp.lo.LessThan(strict) {
+			unit, err := unitAt(v, ev.Height)
+			if err != nil {
+				return err
+			}
+			if unit {
+				return missing
+			}
 		}
 		sp.lo, sp.hi = decimal.Zero, decimal.Zero
 	case ledgerRecordRedeem:
