@@ -713,7 +713,12 @@ func (s *Server) windowIndexed(ids []int64, lo, hi int64) (int64, error) {
 	}
 	cov.mu.Unlock()
 	var n int64
-	if err := s.db.Table("blocks").Where("chain_id IN ? AND height > ? AND height <= ? AND tx_indexed AND block_events_indexed", ids, from, hi).Count(&n).Error; err != nil {
+	q := s.db.Table("blocks").Where("chain_id IN ? AND height > ? AND height <= ? AND tx_indexed AND block_events_indexed", ids, from, hi)
+	if len(ids) > 1 {
+		// Several chain rows can each hold a height; count each height once.
+		q = q.Distinct("height")
+	}
+	if err := q.Count(&n).Error; err != nil {
 		return 0, err
 	}
 	missing := (hi - from) - n

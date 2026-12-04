@@ -103,7 +103,7 @@ func TestWindowIndexedSnapshotUsesOnlyEarlierVerification(t *testing.T) {
 // span counted for one set of rows says nothing about another set.
 func TestWindowIndexedSpanReuseNeedsOneChainRow(t *testing.T) {
 	s, mock := coverageTestServer(t)
-	q := `SELECT count\(\*\) FROM "blocks"`
+	q := `SELECT COUNT\(DISTINCT\("height"\)\) FROM "blocks"`
 	mock.ExpectQuery(q).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(4))
 	missing, err := s.windowIndexed([]int64{1, 2}, 100, 104)
 	require.NoError(t, err)
@@ -112,7 +112,7 @@ func TestWindowIndexedSpanReuseNeedsOneChainRow(t *testing.T) {
 	missing, err = s.windowIndexed([]int64{1, 2}, 100, 102)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, missing)
-	mock.ExpectQuery(q).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery(`SELECT count\(\*\) FROM "blocks"`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
 	missing, err = s.windowIndexed([]int64{3}, 100, 102)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, missing)
@@ -147,5 +147,16 @@ func TestWindowIndexedCoveringSpanOverOneChainRow(t *testing.T) {
 	missing, err = s.windowIndexed([]int64{1}, 50, 1010)
 	require.NoError(t, err)
 	require.Zero(t, missing)
+	require.NoError(t, m.ExpectationsWereMet())
+}
+
+// Over several chain rows each height counts once, so a height indexed under
+// two rows cannot stand in for a missing one.
+func TestWindowIndexedCountsDistinctHeightsAcrossChainRows(t *testing.T) {
+	s, m := coverageTestServer(t)
+	m.ExpectQuery(`SELECT COUNT\(DISTINCT\("height"\)\) FROM "blocks"`).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
+	missing, err := s.windowIndexed([]int64{1, 2}, 100, 103)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, missing)
 	require.NoError(t, m.ExpectationsWereMet())
 }
