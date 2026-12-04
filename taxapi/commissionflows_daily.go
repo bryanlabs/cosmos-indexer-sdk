@@ -153,13 +153,26 @@ func writePrivateFile(path string, b []byte) error {
 }
 
 // flowDailyBuilds are the collector builds whose daily generations the API
-// serves: 938186a, the OPS-818 daily collector (boot version 2026-12-03),
-// and 712ef71, the same collector with archive retry (boot version
-// 2026-12-04, then the cosmos-tax-sdk-flows-daily CronJob). Each daily
-// version is written by one of them.
+// serves: 938186a, the OPS-818 daily collector (boot version 2026-12-03);
+// 712ef71, the same collector with archive retry, as built from
+// Dockerfile.tax (boot version 2026-12-04); and 0e7dbab, the faster engine
+// (the cosmos-tax-sdk-flows-daily CronJob from 2026-12-05). Each daily
+// version is written by exactly one of them.
 var flowDailyBuilds = []string{
 	"sha256:796551388f8341ce4b0d3036d7dd150f13591649a6de9a45921fd6dbe9783d6e",
-	"sha256:4b23a76884c887eac3f3fa7eab61a93017754501af59e3b3d63b2445eb957d9b",
+	"sha256:8ec2c6ae14e8281cb755b66c51eb144bd7094b1bd4504af09e339071e83c2e42",
+	"sha256:99bc8d22cda320b392b109e69860196d1952718516dee9b5fe4c17422b2d7d77",
+}
+
+// flowDailyBuild reports whether build is one whose daily generations are
+// served.
+func flowDailyBuild(build string) bool {
+	for _, b := range flowDailyBuilds {
+		if b == build {
+			return true
+		}
+	}
+	return false
 }
 
 // flowDailyServed is how many of the latest daily generations are read
@@ -232,8 +245,10 @@ func (s *Server) acceptOlderDaily(chain, validator string, older []commissionSer
 }
 
 // dailyServingSources lists every daily generation, newest first.
-// Each version is written by one build under one profile (the generation
-// registry refuses another), read here from its rows.
+// Each version is written by one listed build under one profile (the
+// generation registry refuses another), read here from its rows. A version
+// whose rows name an unlisted build, two builds or two profiles is not
+// served.
 func (s *Server) dailyServingSources(chain string) ([]commissionServingSource, error) {
 	if len(flowDailyBuilds) == 0 {
 		return nil, nil
@@ -244,7 +259,7 @@ func (s *Server) dailyServingSources(chain string) ([]commissionServingSource, e
 		PrivateProfileSHA256 string
 	}
 	if err := s.db.Table(flowVersionsTable).Distinct("version", "build", "private_profile_sha256").
-		Where("version >= ? AND version < ? AND chain = ? AND build IN ?", flowDailyPrefix, strings.TrimSuffix(flowDailyPrefix, "-")+".", chain, flowDailyBuilds).
+		Where("version >= ? AND version < ? AND chain = ?", flowDailyPrefix, strings.TrimSuffix(flowDailyPrefix, "-")+".", chain).
 		Scan(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -257,26 +272,33 @@ func dailySources(rows []struct {
 	PrivateProfileSHA256 string
 }) []commissionServingSource {
 	type gen struct {
-		src  commissionServingSource
-		day  time.Time
-		seen int
+		src    commissionServingSource
+		day    time.Time
+		seen   int
+		usable bool
 	}
 	byVersion := map[string]*gen{}
 	for _, r := range rows {
 		day, ok := dailyVersionDay(r.Version)
-		if !ok || !correctionHash(r.PrivateProfileSHA256) || !strings.Contains(r.Version, "-profile"+r.PrivateProfileSHA256[:12]+"-") {
+		if !ok {
 			continue
 		}
+		// Every (build, profile) a version's rows name counts, well formed
+		// or not, so a stray tuple withholds the version rather than hiding
+		// behind the good one. The stored profile digest covers the profile
+		// and the source corrections together (profileSHA), so it is not
+		// the profile digest the version name carries.
 		g := byVersion[r.Version]
 		if g == nil {
 			g = &gen{day: day, src: commissionServingSource{Version: r.Version, Build: r.Build, Profile: r.PrivateProfileSHA256, FromDay: flowCorrectedFrom, AsOf: flowDateText(day.AddDate(0, 0, -1)), Hops: flowServedHops, Ops847: true, HotWallet: true, Daily: true}}
 			byVersion[r.Version] = g
 		}
 		g.seen++
+		g.usable = correctionHash(r.PrivateProfileSHA256) && flowDailyBuild(r.Build)
 	}
 	var gens []*gen
 	for _, g := range byVersion {
-		if g.seen == 1 {
+		if g.seen == 1 && g.usable {
 			gens = append(gens, g)
 		}
 	}
