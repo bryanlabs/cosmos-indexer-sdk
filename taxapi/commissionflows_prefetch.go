@@ -15,11 +15,24 @@ type flowPrefetcher interface {
 	// prefetchSlots is how many wallets may be read ahead at once.
 	prefetchSlots() int
 	// prefetch starts reading addr as the trace would discover it: its stop
-	// check when needStop, then, when follow, its holdings at the end of
-	// day and its events from the next day to end.
-	prefetch(addr string, day, end time.Time, follow, needStop bool)
+	// check (every rule's read for a trace from start to end) when
+	// needStop, then, when follow, its holdings at the end of day and its
+	// events from the next day to end. near is the queued transfer the hint
+	// is for: the nearest hinted reads run first, and hinting an
+	// outstanding wallet again only moves its read nearer.
+	prefetch(addr string, start, day, end time.Time, follow, needStop bool, near flowAheadOrder)
 	// release drops what was read ahead for addr and not asked for.
 	release(addr string)
+}
+
+// flowAheadOrder is a queued event's place in the trace queue.
+type flowAheadOrder struct {
+	key flowKey
+	seq int
+}
+
+func (o flowAheadOrder) before(p flowAheadOrder) bool {
+	return flowQueueOrder(o.key, o.seq, p.key, p.seq)
 }
 
 // flowAheadCand is a queued transfer out to a wallet the trace may discover.
@@ -68,8 +81,10 @@ type flowAhead struct {
 	// transfer was offered since then.
 	steps int
 	fresh bool
-	// want and keep are lookAhead's scratch space, reused between scans.
-	want map[string]flowAheadCand
+	// want, near and keep are lookAhead's scratch space, reused between
+	// scans; near is want's wallets in queue order.
+	want map[string]flowAheadHint
+	near []string
 	keep []flowAheadCand
 }
 
@@ -82,9 +97,15 @@ type flowAheadHint struct {
 	needStop bool
 }
 
-// flowAheadScan bounds how many queued transfers, per slot, lookAhead looks
-// at in one step.
+// flowAheadScan bounds how many queued transfers, per hinted wallet,
+// lookAhead looks at in one step.
 const flowAheadScan = 8
+
+// flowAheadDepth is how many wallets lookAhead keeps hinted per slot. The
+// slots read the nearest first; the deeper hints let a slot start the next
+// read while the trace still waits on a slow one, instead of when the trace
+// reaches the transfer.
+const flowAheadDepth = 4
 
 // due reports whether lookAhead should scan before this applied event. With
 // s slots it scans every max(1, s/4) events, and at once after a newly
@@ -139,24 +160,28 @@ func (a *flowAhead) stop() {
 
 // lookAhead runs before cur is applied. It keeps hints on the first wallets,
 // in queue order, that a queued transfer out may discover: wallets the trace
-// does not follow yet and has not stopped at, sent to by a wallet that holds
-// coins of a commission month now. The sender test is only a guess at which
-// transfer will discover a wallet; a wrong guess costs a read, never a
-// result. A hint that a nearer transfer displaces is released.
+// does not follow yet and has not stopped at. Each hint reads the wallet's
+// stop check; the nearest slots hints whose sender holds coins of a
+// commission month now also read its holdings and events. The sender test is
+// only a guess at which transfer will discover a wallet; a wrong guess costs
+// a read, never a result. A hint that a nearer transfer displaces, or whose
+// read changes, is released.
 func (t *flowTrace) lookAhead(cur flowQueued) {
 	a := &t.ahead
 	if a.pre == nil {
 		return
 	}
 	slots := a.pre.prefetchSlots()
+	depth := slots * flowAheadDepth
 	if a.want == nil {
-		a.want = make(map[string]flowAheadCand, slots)
+		a.want = make(map[string]flowAheadHint, depth)
 	}
 	want := a.want
 	clear(want)
 	keep := a.keep[:0]
+	near := a.near[:0]
 	looked := 0
-	for len(want) < slots && looked < flowAheadScan*slots && a.cands.Len() > 0 {
+	for len(want) < depth && looked < flowAheadScan*depth && a.cands.Len() > 0 {
 		c := heap.Pop(&a.cands).(flowAheadCand)
 		looked++
 		if flowQueueOrder(c.key, c.seq, cur.key, cur.seq) {
@@ -166,7 +191,8 @@ func (t *flowTrace) lookAhead(cur flowQueued) {
 		if c.key == cur.key && c.seq == cur.seq {
 			// cur is applied next: its hint, if any, is about to be used.
 			if h, ok := a.hinted[c.to]; ok && h.cand.key == c.key && h.cand.seq == c.seq {
-				want[c.to] = c
+				want[c.to] = h
+				near = append(near, c.to)
 			}
 			continue
 		}
@@ -174,17 +200,27 @@ func (t *flowTrace) lookAhead(cur flowQueued) {
 			a.count("traced")
 			continue
 		}
-		follow := c.wallet.Hop < t.hopLimit()
 		stop, stopped := t.stops[c.to]
-		if stopped && (stop.Class != "" || !follow) {
+		if stopped && (stop.Class != "" || c.wallet.Hop >= t.hopLimit()) {
 			a.count("stopped")
 			continue
 		}
 		keep = append(keep, c)
-		if _, dup := want[c.to]; dup || !c.wallet.holdsTagged() {
+		h := a.hintFor(t, c, len(near) < slots)
+		if w, dup := want[c.to]; dup {
+			if h.follow && !w.follow && len(near) < slots {
+				// A later transfer from a sender that holds commission
+				// needs the holdings and events the nearer one did not.
+				w.follow = true
+				want[c.to] = w
+			}
 			continue
 		}
-		want[c.to] = c
+		if !h.follow && !h.needStop {
+			continue
+		}
+		want[c.to] = h
+		near = append(near, c.to)
 	}
 	for _, c := range keep {
 		heap.Push(&a.cands, c)
@@ -193,14 +229,20 @@ func (t *flowTrace) lookAhead(cur flowQueued) {
 	a.keep = keep[:0]
 	for addr, h := range a.hinted {
 		w, ok := want[addr]
-		if ok && w.key == h.cand.key && w.seq == h.cand.seq {
+		// h covers w when it asks for the same reads or more: a hint
+		// that was near keeps its holdings and events.
+		covers := ok && w.day.Equal(h.day) && (h.needStop || !w.needStop) && (h.follow || !w.follow)
+		if covers && w.cand.key == h.cand.key && w.cand.seq == h.cand.seq {
+			want[addr] = h
 			continue
 		}
-		if ok && a.sameRead(t, h, w) {
+		if covers {
 			// A nearer transfer now leads to addr, but the read it needs
-			// is the one already asked for: keep it.
-			h.cand = w
+			// is the one already asked for: keep it, read as near as w.
+			h.cand = w.cand
 			a.hinted[addr] = h
+			want[addr] = h
+			a.pre.prefetch(addr, t.From, h.day, t.AsOf, h.follow, h.needStop, flowAheadOrder{w.cand.key, w.cand.seq})
 			a.count("moved")
 			continue
 		}
@@ -208,28 +250,26 @@ func (t *flowTrace) lookAhead(cur flowQueued) {
 		delete(a.hinted, addr)
 		a.count("released")
 	}
-	for addr, c := range want {
+	for _, addr := range near {
 		if _, ok := a.hinted[addr]; ok {
 			continue
 		}
-		h := a.hintFor(t, c)
-		a.pre.prefetch(addr, h.day, t.AsOf, h.follow, h.needStop)
+		h := want[addr]
+		a.pre.prefetch(addr, t.From, h.day, t.AsOf, h.follow, h.needStop, flowAheadOrder{h.cand.key, h.cand.seq})
 		a.hinted[addr] = h
 		a.count("hinted")
 	}
+	clear(near)
+	a.near = near[:0]
 }
 
-// hintFor is the read a hint on c asks for.
-func (a *flowAhead) hintFor(t *flowTrace, c flowAheadCand) flowAheadHint {
+// hintFor is the read a hint on c asks for. The stop check is read for any
+// sender, since a sender often receives commission just before it pays on.
+// Holdings and events, which can be large, only for the nearest hints
+// (close) whose sender holds commission now.
+func (a *flowAhead) hintFor(t *flowTrace, c flowAheadCand, close bool) flowAheadHint {
 	_, stopped := t.stops[c.to]
-	return flowAheadHint{cand: c, day: flowDay(c.key.Time).AddDate(0, 0, -1), follow: c.wallet.Hop < t.hopLimit(), needStop: !stopped}
-}
-
-// sameRead reports whether a hint on c would ask for exactly the read h
-// already asked for.
-func (a *flowAhead) sameRead(t *flowTrace, h flowAheadHint, c flowAheadCand) bool {
-	n := a.hintFor(t, c)
-	return n.day.Equal(h.day) && n.follow == h.follow && n.needStop == h.needStop
+	return flowAheadHint{cand: c, day: flowDay(c.key.Time).AddDate(0, 0, -1), follow: close && c.wallet.Hop < t.hopLimit() && c.wallet.holdsTagged(), needStop: !stopped}
 }
 
 // holdsTagged reports whether w holds liquid coins of a commission month
@@ -256,9 +296,11 @@ const (
 // where and as they would without prefetch.
 type flowPrefetchJob struct {
 	addr     string
+	start    time.Time
 	day, end time.Time
 	follow   bool
 	needStop bool
+	near     flowAheadOrder
 	state    int
 	dropped  atomic.Bool
 	done     chan struct{}
@@ -312,14 +354,20 @@ func (l *dbFlowLoader) prefetchSlots() int {
 	return l.pre.slots
 }
 
-func (l *dbFlowLoader) prefetch(addr string, day, end time.Time, follow, needStop bool) {
+func (l *dbFlowLoader) prefetch(addr string, start, day, end time.Time, follow, needStop bool, near flowAheadOrder) {
 	p := l.pre
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.closed || p.jobs[addr] != nil {
+	if p.closed {
+		return
+	}
+	if j := p.jobs[addr]; j != nil {
+		if near.before(j.near) {
+			j.near = near
+		}
 		return
 	}
 	if !p.started {
@@ -328,7 +376,7 @@ func (l *dbFlowLoader) prefetch(addr string, day, end time.Time, follow, needSto
 			go p.work()
 		}
 	}
-	j := &flowPrefetchJob{addr: addr, day: day, end: end, follow: follow, needStop: needStop, done: make(chan struct{})}
+	j := &flowPrefetchJob{addr: addr, start: start, day: day, end: end, follow: follow, needStop: needStop, near: near, done: make(chan struct{})}
 	p.jobs[addr] = j
 	p.queue = append(p.queue, j)
 	p.cond.Signal()
@@ -381,9 +429,7 @@ func (p *flowPrefetch) work() {
 			p.mu.Unlock()
 			return
 		}
-		j := p.queue[0]
-		p.queue[0] = nil
-		p.queue = p.queue[1:]
+		j := p.nearest()
 		if j.dropped.Load() {
 			p.mu.Unlock()
 			close(j.done)
@@ -397,6 +443,23 @@ func (p *flowPrefetch) work() {
 		p.mu.Unlock()
 		close(j.done)
 	}
+}
+
+// nearest takes the queued job nearest the trace off the queue. The caller
+// holds p.mu and the queue is not empty.
+func (p *flowPrefetch) nearest() *flowPrefetchJob {
+	at := 0
+	for i, q := range p.queue {
+		if q.near.before(p.queue[at].near) {
+			at = i
+		}
+	}
+	j := p.queue[at]
+	last := len(p.queue) - 1
+	p.queue[at] = p.queue[last]
+	p.queue[last] = nil
+	p.queue = p.queue[:last]
+	return j
 }
 
 // read makes the same index reads stop, opening and events make, in the
@@ -423,6 +486,9 @@ func (p *flowPrefetch) read(j *flowPrefetchJob) {
 			return
 		}
 		j.rows, j.rowsOK = rows, true
+		if l.s.flowShared != nil && !l.warmStop(j, ok, rows) {
+			return
+		}
 		if rows > ledgerHeavyRows {
 			return
 		}
@@ -457,6 +523,45 @@ func (p *flowPrefetch) read(j *flowPrefetchJob) {
 		return
 	}
 	j.events, j.reader, j.eventsOK = events, r, true
+}
+
+// warmStop runs the rest of classify's reads for j's wallet ahead, in
+// classify's order, through the shared history: the trace then asks for
+// each one and is answered by the same query, already finished. It reports
+// whether classify can end without a stop, so the wallet's holdings and
+// events may be needed. Deposit-address reads are not shared and are left
+// to the trace.
+func (l *dbFlowLoader) warmStop(j *flowPrefetchJob, operator bool, rows int64) bool {
+	if rows > ledgerHeavyRows {
+		_, _, _ = l.s.sweepDepositSenders(j.addr, j.start, j.end)
+		return false
+	}
+	if !operator && rows >= flowHotMinSenders && !j.dropped.Load() {
+		n, err := l.s.hotSenders(j.addr, j.start, j.end, flowHotMinSenders)
+		if err != nil {
+			return false
+		}
+		if n >= flowHotMinSenders {
+			examined, deposits, err := l.s.sweepDepositSenders(j.addr, j.start, j.end)
+			if err != nil {
+				return false
+			}
+			if sweepExchange(examined, deposits) {
+				if staked, err := l.s.staked(j.addr, j.end); err != nil || !staked {
+					return false
+				}
+			}
+		}
+	}
+	if j.dropped.Load() {
+		return false
+	}
+	limit := l.fanoutLimit
+	if limit <= 0 {
+		limit = flowFanoutMaxReceivers
+	}
+	n, err := l.s.fanoutReceivers(j.addr, j.start, j.end, limit)
+	return err == nil && n <= limit
 }
 
 // wait returns addr's finished job, or nil when there is none to use. A job
