@@ -99,6 +99,12 @@ type Server struct {
 	// shapes; off, those dates are refused.
 	earlyHub earlyHubLedger
 
+	// rebuildStrict, set only on a balance rebuild's reader, fails an
+	// address's walk on a node read that failed in transport, so the walk is
+	// repeated rather than a fee outcome left unknown, and holds the highest
+	// tip the rebuild has walked from.
+	rebuildStrict *rebuildStrict
+
 	// preview, set only on a repair run's own Server, stands in for the
 	// inclusion and clearance tables.
 	preview *inclusionPreview

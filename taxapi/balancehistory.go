@@ -1409,7 +1409,10 @@ ORDER BY height, tx_id`,
 	}
 	// A repair run's preview never records fee outcomes.
 	if len(pending) > 0 && node != nil && s.preview == nil {
-		resolved := s.resolveFailedFees(chain, pending, node)
+		resolved, err := s.resolveFailedFees(chain, pending, node)
+		if err != nil {
+			return nil, 0, err
+		}
 		for id, charged := range resolved {
 			r := failed[id]
 			r.Resolved, r.Charged = true, charged
@@ -1435,8 +1438,10 @@ ORDER BY height, tx_id`,
 }
 
 // resolveFailedFees reads failed transactions' fee outcomes from the node's
-// block results and records them.
-func (s *Server) resolveFailedFees(chain string, rows []ledgerFeeRow, node *ledgerNode) map[uint]string {
+// block results and records them. A block it cannot read leaves its outcomes
+// unknown, except on a balance rebuild's reader, where a read that failed in
+// transport is returned so the walk is repeated.
+func (s *Server) resolveFailedFees(chain string, rows []ledgerFeeRow, node *ledgerNode) (map[uint]string, error) {
 	byHeight := map[int64][]ledgerFeeRow{}
 	for _, r := range rows {
 		byHeight[r.Height] = append(byHeight[r.Height], r)
@@ -1445,6 +1450,9 @@ func (s *Server) resolveFailedFees(chain string, rows []ledgerFeeRow, node *ledg
 	for h, rs := range byHeight {
 		charges, err := node.failedTxCharges(h, chainParam(chain) == apiMainnet && h < hubFailedTxEventsFrom)
 		if err != nil {
+			if s.rebuildStrict != nil && rebuildTransient(err) {
+				return nil, fmt.Errorf("failed transaction fees at height %d: %w", h, err)
+			}
 			continue
 		}
 		for _, r := range rs {
@@ -1462,7 +1470,7 @@ func (s *Server) resolveFailedFees(chain string, rows []ledgerFeeRow, node *ledg
 			out[r.TxID] = charged
 		}
 	}
-	return out
+	return out, nil
 }
 
 // SweepFailedTxFees records fee outcomes for failed transactions in the
@@ -1496,7 +1504,7 @@ WHERE b.chain_id IN @ids AND b.height > @lo AND x.code <> 0 AND o.tx_id IS NULL`
 	if len(rows) == 0 {
 		return
 	}
-	done := s.resolveFailedFees(chain, rows, node)
+	done, _ := s.resolveFailedFees(chain, rows, node)
 	logf("failed-fee sweep: recorded %d of %d failed transactions", len(done), len(rows))
 }
 
@@ -1854,6 +1862,11 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 	tip, err := s.ledgerTip(ids, node, scan.FeeGrantsTo)
 	if err != nil {
 		return nil, 0, err
+	}
+	if s.rebuildStrict != nil {
+		if err := s.rebuildStrict.holdTip(tip.Height); err != nil {
+			return nil, 0, err
+		}
 	}
 	out, usable, lowest, err := s.ledgerTargets(chain, ids, addr, targets, scan, tip)
 	if err != nil {

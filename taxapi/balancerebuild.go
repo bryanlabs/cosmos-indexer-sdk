@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
@@ -85,6 +87,7 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 	}
 
 	reader := s.balanceReader()
+	reader.rebuildStrict = &rebuildStrict{}
 	rows := make([][]BalanceDay, len(addrs))
 	var mu sync.Mutex
 	var firstErr error
@@ -97,21 +100,26 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 			defer wg.Done()
 			for i := range work {
 				a := addrs[i]
-				n, err := reader.walletRows(a, ledgerHeavyRows)
-				if err == nil && n > ledgerHeavyRows {
-					err = fmt.Errorf("names %d event attribute rows, too many to rebuild", n)
-				}
-				var r []BalanceDay
-				if err == nil {
-					r, err = reader.walletDayRows(chain, ids, node, a, days, ends)
-					// A read-only walk is repeated whole when the node or
-					// the network failed under it, instead of losing the
-					// batch to one timed-out read.
-					for try := 0; err != nil && try < len(rebuildRetryDelays) && rebuildTransient(err); try++ {
-						logf("balance rebuild: address %d of %d hit a transient read error, walking it again in %s (try %d of %d)", i+1, len(addrs), rebuildRetryDelays[try], try+2, len(rebuildRetryDelays)+1)
-						rebuildSleep(rebuildRetryDelays[try])
-						r, err = reader.walletDayRows(chain, ids, node, a, days, ends)
+				walk := func() ([]BalanceDay, error) {
+					n, err := reader.walletRows(a, ledgerHeavyRows)
+					if err != nil {
+						return nil, err
 					}
+					if n > ledgerHeavyRows {
+						return nil, fmt.Errorf("names %d event attribute rows, too many to rebuild", n)
+					}
+					return reader.walletDayRows(chain, ids, node, a, days, ends)
+				}
+				// A read-only walk is repeated whole when the node or the
+				// network failed under it, instead of losing the batch to
+				// one timed-out read.
+				r, err := walk()
+				for try := 0; err != nil && try < len(rebuildRetryDelays) && rebuildTransient(err); try++ {
+					mu.Lock()
+					logf("balance rebuild: address %d of %d hit a transient read error, walking it again in %s (try %d of %d)", i+1, len(addrs), rebuildRetryDelays[try], try+2, len(rebuildRetryDelays)+1)
+					mu.Unlock()
+					rebuildSleep(rebuildRetryDelays[try])
+					r, err = walk()
 				}
 				mu.Lock()
 				if err != nil && firstErr == nil {
@@ -307,12 +315,47 @@ var rebuildRetryDelays = []time.Duration{10 * time.Second, 30 * time.Second, 90 
 
 var rebuildSleep = time.Sleep
 
+// rebuildStrict is a balance rebuild's hold on its node reads.
+type rebuildStrict struct {
+	tipFloor atomic.Int64
+}
+
+// holdTip refuses a tip below one the rebuild already walked from, as when
+// the node restarted from an older state, so no wallet is walked to a lower
+// anchor than the rest; the refusal is transient, since the node catches up.
+func (g *rebuildStrict) holdTip(tip int64) error {
+	for {
+		f := g.tipFloor.Load()
+		if tip < f {
+			return nodeBehind{tip: tip, floor: f}
+		}
+		if tip == f || g.tipFloor.CompareAndSwap(f, tip) {
+			return nil
+		}
+	}
+}
+
+type nodeBehind struct{ tip, floor int64 }
+
+func (e nodeBehind) Error() string {
+	return fmt.Sprintf("the node answers to height %d, below height %d this rebuild already walked from", e.tip, e.floor)
+}
+
 // rebuildTransient reports a read that failed in transport (a timeout, a
-// dropped connection, an overloaded or restarting node) rather than on what
-// the data says, so walking the address again can succeed.
+// refused or dropped connection, an overloaded or restarting node, a node
+// behind the rebuild's tip) rather than on what the data says, so walking the
+// address again can succeed. A misconfigured endpoint is not transient.
 func rebuildTransient(err error) bool {
+	var behind nodeBehind
+	if errors.As(err, &behind) {
+		return true
+	}
 	var ne net.Error
-	if errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
 		return true
 	}
 	var se *servicehttp.StatusError

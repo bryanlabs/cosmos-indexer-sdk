@@ -40,9 +40,73 @@ func TestRebuildTransientNodeTimeouts(t *testing.T) {
 			t.Errorf("status %d transient=%t, want %t", code, got, want)
 		}
 	}
+	refused := httptest.NewServer(http.NotFoundHandler())
+	origin := refused.URL
+	refused.Close()
+	down, err := servicehttp.New(&http.Client{Timeout: time.Second}, origin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := down.GetJSON("/status", nil, &out); !rebuildTransient(err) {
+		t.Errorf("refused connection %v not transient", err)
+	}
+	badPort, err := servicehttp.New(&http.Client{Timeout: time.Second}, "http://127.0.0.1:99999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := badPort.GetJSON("/status", nil, &out); err == nil || rebuildTransient(err) {
+		t.Errorf("misconfigured endpoint %v counted as transient", err)
+	}
+	if !rebuildTransient(fmt.Errorf("a: %w", nodeBehind{tip: 99, floor: 101})) {
+		t.Error("node behind the rebuild tip not transient")
+	}
 	for _, e := range []error{errors.New("names 9 event attribute rows, too many to rebuild"), ledgerInconsistent{"missing redemption"}, ledgerUnknown{"no rate"}} {
 		if rebuildTransient(e) {
 			t.Errorf("%v counted as transient", e)
 		}
+	}
+}
+
+// A node that restarted from older state may not anchor a wallet below the
+// tip the rebuild already walked from.
+func TestRebuildHoldsTip(t *testing.T) {
+	var g rebuildStrict
+	for _, h := range []int64{100, 101, 101} {
+		if err := g.holdTip(h); err != nil {
+			t.Fatalf("tip %d: %v", h, err)
+		}
+	}
+	err := g.holdTip(99)
+	var behind nodeBehind
+	if !errors.As(err, &behind) || behind.floor != 101 {
+		t.Fatalf("tip 99 after 101: %v", err)
+	}
+	if err := g.holdTip(102); err != nil || g.tipFloor.Load() != 102 {
+		t.Fatalf("tip 102: %v floor %d", err, g.tipFloor.Load())
+	}
+}
+
+// On a rebuild's reader a fee outcome the node failed to serve fails the walk
+// so it is repeated; elsewhere the outcome stays unknown, as before.
+func TestRebuildFailedFeeReadIsRetried(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	rpc, err := servicehttp.New(http.DefaultClient, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	node := &ledgerNode{rpc: rpc}
+	rows := []ledgerFeeRow{{TxID: 7, Hash: "AB", Height: 30000000}}
+	s := &Server{readOnlyLedger: true}
+	got, err := s.resolveFailedFees("cosmoshub", rows, node)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("outside a rebuild: %v %v", got, err)
+	}
+	s.rebuildStrict = &rebuildStrict{}
+	_, err = s.resolveFailedFees("cosmoshub", rows, node)
+	if err == nil || !rebuildTransient(err) {
+		t.Fatalf("rebuild reader: %v", err)
 	}
 }
