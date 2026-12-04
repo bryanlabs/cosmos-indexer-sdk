@@ -50,7 +50,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	indexerDB "github.com/DefiantLabs/cosmos-indexer/db"
@@ -481,10 +480,6 @@ func appendDays(db *gorm.DB, chain string, workers int) {
 	}
 }
 
-// ledgerArchiveOnce starts the process-wide ledger archive once, however
-// many hop-plan runs the job makes.
-var ledgerArchiveOnce sync.Once
-
 func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, version, build, asOfText, archiveConfig string, readTimeout time.Duration, profile *taxapi.CommissionPrivateProfile, corrections *taxapi.CommissionSourceCorrections, labels *taxapi.CommissionLabelFile, maxHops, prefetch int, shared *taxapi.CommissionSharedHistory, dryRun string, state commissionState, nodeRetry time.Duration, archive taxapi.CommissionArchiveOptions) error {
 	if strings.TrimSpace(version) == "" || strings.TrimSpace(build) == "" || asOfText == "" {
 		log.Fatal("commission flows require --commission-output-version, --commission-build and --commission-as-of; replacement of prior output is disabled")
@@ -508,16 +503,11 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, ver
 		if archiveRPC == "" {
 			log.Fatal("commission archive configuration has no RPC endpoint")
 		}
-		// With LEDGER_ARCHIVE_RPS set, balance reads below the heights our
-		// node still holds (staking rates and delegations) go to the same
-		// archive, as the API's do, instead of coming back unread.
-		if os.Getenv("LEDGER_ARCHIVE_RPS") != "" {
-			ledgerArchiveOnce.Do(func() {
-				if err := taxapi.StartLedgerArchive(archiveRPC, os.Getenv, log.Printf); err != nil {
-					log.Printf("commission ledger archive off: %v", err)
-				}
-			})
-		}
+		// The ledger archive is deliberately not started here. A balance our
+		// node pruned comes back unread, and the wallet's holding is then read
+		// from the commission archive, which keeps a receipt for every answer.
+		// The ledger archive keeps none, so a holding it answered would lose
+		// that evidence.
 	}
 	taxapi.SetLedgerNodeRetry(nodeRetry, log.Printf)
 	node, err := taxapi.NewLedgerNode()
