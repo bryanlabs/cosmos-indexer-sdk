@@ -292,7 +292,7 @@ func (w *segWallet) feed(events, unmatched []ledgerEvent, lo, hi int64, bondDeno
 			}
 		}
 		switch e.Type {
-		case "delegate", "unbond", "redelegate", "cancel_unbonding_delegation", "tokenize_shares", "redeem_shares", "create_validator":
+		case "delegate", "unbond", "redelegate", "cancel_unbonding_delegation", "tokenize_shares", "redeem_shares", "create_validator", ledgerRecordTokenize, ledgerRecordRedeem:
 			w.needs = true
 		}
 	}
@@ -474,6 +474,7 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 	}
 	var msgRows, blockRows []ledgerAttrRow
 	var cands []stakeCand
+	var records map[string][]ledgerEvent
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		// Every read here is driven from the segment's blocks by id; a
 		// sequential scan of an event table is never cheaper.
@@ -489,7 +490,9 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 		if err := tx.Raw(segmentStakeQuery(rel), params).Scan(&cands).Error; err != nil {
 			return fmt.Errorf("segment redelegation messages: %w", err)
 		}
-		return nil
+		var err error
+		records, err = windowShareRecordEvents(tx, rel, rp, ids, addrs, lo, hi)
+		return err
 	})
 	if err != nil {
 		return nil, nil, err
@@ -515,6 +518,11 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 				}
 			}
 		}
+	}
+	// In ledgerStakeEvents' order: message and block events, then the
+	// record's own share record events, then the staking records.
+	for w, got := range records {
+		events[w] = append(events[w], got...)
 	}
 	msgs := map[string][]uint64{}
 	for _, c := range cands {

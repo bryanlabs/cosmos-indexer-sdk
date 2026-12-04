@@ -761,7 +761,61 @@ func (s *Server) ledgerStakeEvents(ids []int64, addr, operator string, lo, hi in
 		return nil, nil, err
 	}
 	events := append(groupLedgerRows(msgRows), groupLedgerRows(blockRows)...)
+	records, err := s.shareRecordEventsFor(rel, rp, ids, addr, lo, hi)
+	if err != nil {
+		return nil, nil, err
+	}
+	events = append(events, records...)
 	return append(events, redelegations...), unmatched, nil
+}
+
+// shareRecordEventsFor reads, when addr is a 32-byte account, the
+// tokenize_shares and redeem_shares events in (lo, hi] of the messages that
+// name it, and gives it those of its own share record (shareRecordEvents).
+func (s *Server) shareRecordEventsFor(rel string, rp map[string]any, ids []int64, addr string, lo, hi int64) ([]ledgerEvent, error) {
+	if _, ok := moduleLength(addr); !ok {
+		return nil, nil
+	}
+	if s.blockReads {
+		got, err := windowShareRecordEvents(s.db, rel, rp, ids, []string{addr}, lo, hi)
+		return got[addr], err
+	}
+	var rows []ledgerAttrRow
+	if err := s.db.Raw(shareRecordQuery(rel), withParams(rp, map[string]any{qpAddr: addr, "types": lsmEventTypes, qpIDs: ids, "lo": lo, "hi": hi})).Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("share record events: %w", err)
+	}
+	events := groupLedgerRows(rows)
+	named := map[uint64]bool{}
+	for _, ev := range events {
+		named[ev.Msg] = true
+	}
+	return shareRecordEvents(addr, events, named), nil
+}
+
+// shareRecordQuery is shareRecordEventsFor's read: every tokenize_shares
+// and redeem_shares event, dated at its transaction's effective inclusion in
+// (@lo, @hi], of a message one of whose events names @addr.
+func shareRecordQuery(rel string) string {
+	// The messages that name the account come first, materialized, so the
+	// planner starts from the attribute index and never scans every
+	// tokenize_shares and redeem_shares event for the window.
+	return `WITH named AS MATERIALIZED (
+  SELECT DISTINCT me0.message_id FROM message_event_attributes a0
+  JOIN message_events me0 ON me0.id = a0.message_event_id
+  WHERE left(a0.value, 100) = left(@addr, 100) AND a0.value = @addr)
+SELECT * FROM (` + datedBranches(`
+SELECT me.id AS event_id, me.message_id, b.height, b.time_stamp, 1 AS phase, t.type, k.key, a.value, a.index AS attr_index
+FROM named n
+JOIN messages m ON m.id = n.message_id
+JOIN message_events me ON me.message_id = m.id
+JOIN message_event_types t ON t.id = me.message_event_type_id
+JOIN txes x ON x.id = m.tx_id
+{{BLOCK}}
+JOIN message_event_attributes a ON a.message_event_id = me.id
+JOIN message_event_attribute_keys k ON k.id = a.message_event_attribute_key_id
+WHERE t.type IN @types
+AND b.chain_id IN @ids AND b.height > @lo AND b.height <= @hi {{OWN}}`, rel) + `) u
+ORDER BY height, event_id, attr_index`
 }
 
 // ledgerQueries are ledgerStakeEvents' reads of a wallet's message events,
@@ -2218,7 +2272,7 @@ func needsSlashes(anchor ledgerAnchor, events []ledgerEvent) bool {
 	}
 	for _, e := range events {
 		switch e.Type {
-		case "delegate", "unbond", "redelegate", "cancel_unbonding_delegation", "tokenize_shares", "redeem_shares", "create_validator":
+		case "delegate", "unbond", "redelegate", "cancel_unbonding_delegation", "tokenize_shares", "redeem_shares", "create_validator", ledgerRecordTokenize, ledgerRecordRedeem:
 			return true
 		}
 	}

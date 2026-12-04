@@ -959,6 +959,10 @@ func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledge
 				}
 				remove(dst, lo, hi)
 			}
+		case ledgerRecordTokenize, ledgerRecordRedeem:
+			if err := undoShareRecord(ev, rec, span); err != nil {
+				return err
+			}
 		case "create_validator":
 			// The self-bond of a new validator names only the operator, and
 			// a new validator issues one share per token.

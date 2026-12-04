@@ -1,0 +1,237 @@
+package taxapi
+
+import (
+	"errors"
+	"math/big"
+	"testing"
+
+	"github.com/cosmos/cosmos-sdk/types/bech32"
+	"github.com/shopspring/decimal"
+)
+
+// testAccount is a made-up account of n bytes, all b.
+func testAccount(t *testing.T, hrp string, b byte, n int) string {
+	t.Helper()
+	bz := make([]byte, n)
+	for i := range bz {
+		bz[i] = b
+	}
+	s, err := bech32.ConvertAndEncode(hrp, bz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func testRecord(t *testing.T, id string) string {
+	t.Helper()
+	a, err := shareRecordAccount("cosmos", id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+// msgEv is a message event of message msg, as the index stores it.
+func msgEv(id, msg uint64, h int64, typ string, kv ...string) ledgerEvent {
+	e := ev(id, h, phaseTx, typ, kv...)
+	e.Msg = msg
+	return e
+}
+
+// liquidTokenize is the events of a Gaia x/liquid MsgTokenizeShares by w on
+// val for record id: the delegator's unbonded tokens sent to the record's
+// account and delegated from it, then tokenize_shares naming w.
+func liquidTokenize(firstID, msg uint64, h int64, w, val, rec, id, tokens, minted string) []ledgerEvent {
+	return []ledgerEvent{
+		msgEv(firstID, msg, h, "coin_received", "receiver", rec, "amount", tokens+"uatom", "msg_index", "0"),
+		msgEv(firstID+1, msg, h, "coin_spent", "spender", rec, "amount", tokens+"uatom", "msg_index", "0"),
+		msgEv(firstID+2, msg, h, "tokenize_shares", "delegator", w, "validator", val, "share_owner", w,
+			"share_record_id", id, "amount", tokens+"uatom", "tokenized_shares", minted+val+"/"+id, "msg_index", "0"),
+	}
+}
+
+// liquidRedeem is the events of a redemption by w of n share tokens of record
+// id: the record's rewards withdrawn (named even when zero), then
+// redeem_shares naming w.
+func liquidRedeem(firstID, msg uint64, h int64, w, val, rec, id, n string) []ledgerEvent {
+	return []ledgerEvent{
+		msgEv(firstID, msg, h, "withdraw_rewards", "amount", "", "validator", val, "delegator", rec, "msg_index", "0"),
+		msgEv(firstID+1, msg, h, "redeem_shares", "delegator", w, "validator", val, "amount", n+val+"/"+id, "msg_index", "0"),
+	}
+}
+
+func TestShareRecordEventsTakeOnlyTheOwnRecord(t *testing.T) {
+	val := testAccount(t, "cosmosvaloper", 7, 20)
+	w := testAccount(t, "cosmos", 3, 20)
+	rec, other := testRecord(t, "42"), testRecord(t, "43")
+	var events []ledgerEvent
+	events = append(events, liquidTokenize(1, 11, 10, w, val, rec, "42", "1000", "1000")...)
+	// A contract tokenizing twice in one message: only record 42 is rec's.
+	events = append(events, liquidTokenize(4, 11, 10, w, val, other, "43", "500", "500")...)
+	events = append(events, liquidRedeem(7, 12, 20, w, val, rec, "42", "400")...)
+	// A redemption of record 42 in a message that does not name rec.
+	events = append(events, liquidRedeem(9, 13, 30, w, val, other, "42", "100")...)
+	got := shareRecordEvents(rec, events, map[uint64]bool{11: true, 12: true})
+	if len(got) != 2 {
+		t.Fatalf("got %d record events, want the tokenize and the named redemption: %+v", len(got), got)
+	}
+	if got[0].Type != ledgerRecordTokenize || got[0].ID != 3 || got[0].Height != 10 || got[0].Msg != 11 {
+		t.Fatalf("tokenize = %+v", got[0])
+	}
+	if got[1].Type != ledgerRecordRedeem || got[1].ID != 8 || got[1].Height != 20 {
+		t.Fatalf("redeem = %+v", got[1])
+	}
+	if r := got[1].records(); len(r) != 1 || r[0]["validator"] != val || r[0]["amount"] != "400"+val+"/42" {
+		t.Fatalf("redeem records = %v", r)
+	}
+	// An ordinary 20-byte wallet is never a record's account, and the
+	// wallet that tokenized keeps its own events only.
+	if got := shareRecordEvents(w, events, map[uint64]bool{11: true, 12: true, 13: true}); len(got) != 0 {
+		t.Fatalf("a 20-byte wallet got record events %+v", got)
+	}
+}
+
+func shareRecordInput(rec, val string, anchorShares string, events []ledgerEvent) ledgerInput {
+	in := ledgerInput{
+		Address:   rec,
+		BondDenom: "uatom",
+		Anchor: ledgerAnchor{
+			Height:      100,
+			Bank:        map[string]*big.Int{},
+			Delegations: map[string]*big.Int{},
+			Shares:      map[string]decimal.Decimal{},
+			Rates:       map[string]validatorRate{val: rate(1000, 1000)},
+		},
+		Events: events,
+	}
+	if anchorShares != "" {
+		sh := decimal.RequireFromString(anchorShares)
+		in.Anchor.Shares[val] = sh
+		in.Anchor.Delegations[val] = sh.BigInt()
+	}
+	return in
+}
+
+// recordEvents is what ledgerStakeEvents gives a record account: the events
+// that name it, then its own record's events from those messages.
+func recordEvents(rec string, all []ledgerEvent) []ledgerEvent {
+	named := map[uint64]bool{}
+	var out []ledgerEvent
+	for _, e := range all {
+		for _, a := range e.Attrs {
+			if a.Value == rec {
+				named[e.Msg] = true
+				if e.Type == "coin_received" || e.Type == "coin_spent" {
+					out = append(out, e)
+				}
+				break
+			}
+		}
+	}
+	return append(out, shareRecordEvents(rec, all, named)...)
+}
+
+func TestWalkBackShareRecordStillOpen(t *testing.T) {
+	val := testAccount(t, "cosmosvaloper", 7, 20)
+	w := testAccount(t, "cosmos", 3, 20)
+	rec := testRecord(t, "42")
+	var all []ledgerEvent
+	all = append(all, liquidTokenize(1, 11, 10, w, val, rec, "42", "1000", "1000")...)
+	all = append(all, liquidRedeem(4, 12, 30, w, val, rec, "42", "400")...)
+	// The record kept the fraction its tokenize did not mint a token for.
+	in := shareRecordInput(rec, val, "600.5", recordEvents(rec, all))
+	got, err := walkBack(in, []int64{40, 20, 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intsEqual(t, "h40", got[40].Delegations, map[string]int64{val: 600})
+	intsEqual(t, "h20", got[20].Delegations, map[string]int64{val: 1000})
+	intsEqual(t, "h5 before the record existed", got[5].Delegations, map[string]int64{})
+	intsEqual(t, "h5 liquid", got[5].Liquid, map[string]int64{})
+	for _, h := range []int64{40, 20, 5} {
+		if len(got[h].DelegationError) > 0 {
+			t.Fatalf("h%d: a record still open rebuilds exactly, got bounds %v", h, got[h].DelegationError)
+		}
+	}
+
+	// Before the fix the walk only had the coin events and kept the
+	// anchor's delegation back past the record's creation.
+	in.Events = nil
+	for _, e := range all {
+		if (e.Type == "coin_received" || e.Type == "coin_spent") && (e.Attrs[1].Value == rec || e.Attrs[0].Value == rec) {
+			in.Events = append(in.Events, e)
+		}
+	}
+	old, err := walkBack(in, []int64{5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old[5].Delegations[val] == nil || old[5].Delegations[val].Int64() != 600 {
+		t.Fatalf("the defect this fixes: without record events h5 = %v", old[5].Delegations)
+	}
+}
+
+func TestWalkBackShareRecordFullyRedeemed(t *testing.T) {
+	val := testAccount(t, "cosmosvaloper", 7, 20)
+	w, w2 := testAccount(t, "cosmos", 3, 20), testAccount(t, "cosmos", 4, 20)
+	rec := testRecord(t, "42")
+	var all []ledgerEvent
+	all = append(all, liquidTokenize(1, 11, 10, w, val, rec, "42", "1000", "1000")...)
+	all = append(all, liquidRedeem(4, 12, 30, w, val, rec, "42", "400")...)
+	// The last share tokens, held by another wallet, take the fraction too
+	// and delete the record.
+	all = append(all, liquidRedeem(6, 13, 60, w2, val, rec, "42", "600")...)
+	in := shareRecordInput(rec, val, "", recordEvents(rec, all))
+	in.Absent = map[AbsentAt]bool{{val, 5}: true}
+	got, err := walkBack(in, []int64{70, 40, 20, 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intsEqual(t, "h70 after the record was deleted", got[70].Delegations, map[string]int64{})
+	for h, want := range map[int64]int64{40: 600, 20: 1000} {
+		d := got[h].Delegations[val]
+		if d == nil || d.Int64() < want || d.Int64() > want+1 {
+			t.Fatalf("h%d: got %v, want %d plus the fraction under one share", h, d, want)
+		}
+		if b := got[h].DelegationError[val]; b == nil || b.Int64() > 1 {
+			t.Fatalf("h%d: the unknown fraction is a bound of at most one token, got %v", h, b)
+		}
+	}
+	// The validator did not exist before the record; that no longer
+	// refuses the record, which held nothing then.
+	intsEqual(t, "h5", got[5].Delegations, map[string]int64{})
+}
+
+func TestWalkBackShareRecordMissedRedemptionRefuses(t *testing.T) {
+	val := testAccount(t, "cosmosvaloper", 7, 20)
+	w := testAccount(t, "cosmos", 3, 20)
+	rec := testRecord(t, "42")
+	// A redemption the index does not name the record in (before SDK 0.47
+	// a redemption with no rewards to withdraw named only the redeemer) is
+	// missing: the record's shares at its creation do not fit what it
+	// minted, so the days are refused rather than shown wrong.
+	all := liquidTokenize(1, 11, 10, w, val, rec, "42", "1000", "1000")
+	in := shareRecordInput(rec, val, "600.5", recordEvents(rec, all))
+	got, err := walkBack(in, []int64{40, 5})
+	var inc ledgerInconsistent
+	if !errors.As(err, &inc) {
+		t.Fatalf("a missed redemption must refuse the record, got %v %v", got, err)
+	}
+}
+
+func TestUndoShareRecordRedeemNeedsWholeOrNone(t *testing.T) {
+	val := testAccount(t, "cosmosvaloper", 7, 20)
+	rec := testRecord(t, "42")
+	red := liquidRedeem(1, 11, 30, testAccount(t, "cosmos", 3, 20), val, rec, "42", "5")
+	got := shareRecordEvents(rec, red, map[uint64]bool{11: true})
+	if len(got) != 1 {
+		t.Fatalf("got %+v", got)
+	}
+	shares := map[string]*shareSpan{val: {decimal.RequireFromString("0.4"), decimal.RequireFromString("0.4")}}
+	span := func(v string) *shareSpan { return shares[v] }
+	var inc ledgerInconsistent
+	if err := undoShareRecord(got[0], got[0].records()[0], span); !errors.As(err, &inc) {
+		t.Fatalf("a record left with part of a share after a redemption is impossible, got %v", err)
+	}
+}

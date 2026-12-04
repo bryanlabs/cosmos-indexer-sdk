@@ -404,6 +404,48 @@ func newSegScenario(t *testing.T) *segScenario {
 	f.move(w[3], "uatom", 200)
 	f.fee(235, w[3], 15, true)
 
+	// Two liquid staking share records, whose module accounts are wallets
+	// too: each tokenize and redemption names the wallet that made it, and
+	// the record's account only in its coin moves and its reward
+	// withdrawal. Record 7 on v2 is still open at the tip, record 8 on v1
+	// was redeemed whole before it.
+	rec7, err := shareRecordAccount("cosmos", "7")
+	require.NoError(t, err)
+	rec8, err := shareRecordAccount("cosmos", "8")
+	require.NoError(t, err)
+	tok7, tok8 := v2+"/7", v1+"/8"
+	f.msg(180, fxe("coin_received", "receiver", w[3], "amount", "950uatom"), fxe("coin_received", "receiver", w[3], "amount", "1000"+tok7),
+		fxe("coin_spent", "spender", w[3], "amount", "950uatom"), fxe("coin_received", "receiver", rec7, "amount", "950uatom"),
+		fxe("coin_spent", "spender", rec7, "amount", "950uatom"),
+		fxe("tokenize_shares", "delegator", w[3], "validator", v2, "share_owner", w[3], "share_record_id", "7", "amount", "950uatom", "tokenized_shares", "1000"+tok7))
+	f.move(w[3], tok7, 1000)
+	f.share(w[3], v2, decimal.NewFromInt(-1000))
+	f.share(rec7, v2, decimal.NewFromInt(1000))
+	f.msg(185, fxe("coin_received", "receiver", w[5], "amount", "1000uatom"), fxe("coin_received", "receiver", w[5], "amount", "1000"+tok8),
+		fxe("coin_spent", "spender", w[5], "amount", "1000uatom"), fxe("coin_received", "receiver", rec8, "amount", "1000uatom"),
+		fxe("coin_spent", "spender", rec8, "amount", "1000uatom"),
+		fxe("tokenize_shares", "delegator", w[5], "validator", v1, "share_owner", w[5], "share_record_id", "8", "amount", "1000uatom", "tokenized_shares", "1000"+tok8))
+	f.move(w[5], tok8, 1000)
+	f.share(w[5], v1, decimal.NewFromInt(-1000))
+	f.share(rec8, v1, decimal.NewFromInt(1000))
+	// Redemptions with no rewards to withdraw name the record only in the
+	// zero withdrawal.
+	f.msg(205, fxe("withdraw_rewards", "amount", "", "validator", v2, "delegator", rec7),
+		fxe("coin_spent", "spender", w[3], "amount", "300"+tok7), fxe("coin_received", "receiver", w[3], "amount", "285uatom"),
+		fxe("coin_spent", "spender", w[3], "amount", "285uatom"),
+		fxe("redeem_shares", "delegator", w[3], "validator", v2, "amount", "300"+tok7))
+	f.move(w[3], tok7, -300)
+	f.share(w[3], v2, decimal.NewFromInt(300))
+	f.share(rec7, v2, decimal.NewFromInt(-300))
+	f.msg(215, fxe("withdraw_rewards", "amount", "", "validator", v1, "delegator", rec8),
+		fxe("coin_spent", "spender", w[5], "amount", "1000"+tok8), fxe("coin_received", "receiver", w[5], "amount", "1000uatom"),
+		fxe("coin_spent", "spender", w[5], "amount", "1000uatom"),
+		fxe("redeem_shares", "delegator", w[5], "validator", v1, "amount", "1000"+tok8))
+	f.move(w[5], tok8, -1000)
+	f.share(w[5], v1, decimal.NewFromInt(1000))
+	f.share(rec8, v1, decimal.NewFromInt(-1000))
+	w = append(w, rec7, rec8)
+
 	s := &Server{db: database, native: DefaultNativeAsset, readOnlyLedger: true}
 	return &segScenario{f: f, s: s, node: f.serve(), wallets: w, ids: []int64{1}}
 }
@@ -485,6 +527,39 @@ func TestSegmentedHoldingsMatchesWalkBackPostgres(t *testing.T) {
 			for i := range targets {
 				require.Equal(t, segKey(want[a][i]), segKey(got[a][i]), "pruned %d wallet %d alone target %d", pruned, wi, targets[i].Height)
 			}
+		}
+	}
+}
+
+func TestShareRecordAccountsRebuiltPostgres(t *testing.T) {
+	sc := newSegScenario(t)
+	rec7, rec8 := sc.wallets[6], sc.wallets[7]
+	v1, v2 := testValoper(t, 21), testValoper(t, 22)
+	var targets []heightTime
+	// Days before the unmatched slash at 175 are refused for every staker.
+	for _, h := range []int64{176, 179, 180, 184, 185, 200, 204, 205, 214, 215, 250} {
+		targets = append(targets, heightTime{Height: h})
+	}
+	want := map[string]map[int64]map[string]int64{
+		// 1000 shares on v2 at 0.95 tokens a share, 700 after the
+		// redemption of 300.
+		rec7: {176: {}, 179: {}, 180: {v2: 950}, 184: {v2: 950}, 200: {v2: 950}, 204: {v2: 950}, 205: {v2: 665}, 250: {v2: 665}},
+		rec8: {176: {}, 184: {}, 185: {v1: 1000}, 214: {v1: 1000}, 215: {}, 250: {}},
+	}
+	for _, a := range []string{rec7, rec8} {
+		days, _, err := sc.s.rebuildHoldings(segChain, sc.ids, sc.node, a, targets)
+		require.NoError(t, err)
+		for i, tg := range targets {
+			exp, ok := want[a][tg.Height]
+			if !ok {
+				continue
+			}
+			require.Empty(t, days[i].Status, "height %d: %s", tg.Height, days[i].Reason)
+			got := map[string]int64{}
+			for v, n := range days[i].Holdings.Delegations {
+				got[v] = n.Int64()
+			}
+			require.Equal(t, exp, got, "record %s height %d", a == rec7, tg.Height)
 		}
 	}
 }
