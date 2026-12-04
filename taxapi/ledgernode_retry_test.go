@@ -115,4 +115,8 @@ func TestLedgerNodeRetryReturnsAPrunedHeightAtOnce(t *testing.T) {
 	if !nodeOutage(&servicehttp.StatusError{Code: 503}) || !flowSourceUnavailable(&servicehttp.StatusError{Code: 500, Message: "panic"}) {
 		t.Fatal("other 5xx stay outages")
 	}
+	disk := &servicehttp.StatusError{Code: 500, Message: "failed to load state at height 150; failed to get commit info: input/output error"}
+	if nodeStateNotHeld(disk) || !nodeOutage(disk) {
+		t.Fatal("a storage failure while loading state is an outage, not a pruned height")
+	}
 }

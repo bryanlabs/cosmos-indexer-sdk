@@ -579,6 +579,11 @@ func (l *dbFlowLoader) holdingsWith(addr string, day time.Time, db *flowHoldingR
 		h, source, err = l.flowHoldingsAt(addr, day)
 	}
 	known := source.Kind != ""
+	if err != nil && l.archive != nil && l.chain == apiMainnet && nodeStateNotHeld(err) {
+		// Our node pruned a height the index read needed: the archive's
+		// exact holdings answer instead.
+		err = nil
+	}
 	if err != nil || known || l.archive == nil {
 		h.Source = source
 		return h, known, err

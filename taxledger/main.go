@@ -50,6 +50,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	indexerDB "github.com/DefiantLabs/cosmos-indexer/db"
@@ -480,6 +481,10 @@ func appendDays(db *gorm.DB, chain string, workers int) {
 	}
 }
 
+// ledgerArchiveOnce starts the process-wide ledger archive once, however
+// many hop-plan runs the job makes.
+var ledgerArchiveOnce sync.Once
+
 func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, version, build, asOfText, archiveConfig string, readTimeout time.Duration, profile *taxapi.CommissionPrivateProfile, corrections *taxapi.CommissionSourceCorrections, labels *taxapi.CommissionLabelFile, maxHops, prefetch int, shared *taxapi.CommissionSharedHistory, dryRun string, state commissionState, nodeRetry time.Duration, archive taxapi.CommissionArchiveOptions) error {
 	if strings.TrimSpace(version) == "" || strings.TrimSpace(build) == "" || asOfText == "" {
 		log.Fatal("commission flows require --commission-output-version, --commission-build and --commission-as-of; replacement of prior output is disabled")
@@ -507,9 +512,11 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, ver
 		// node still holds (staking rates and delegations) go to the same
 		// archive, as the API's do, instead of coming back unread.
 		if os.Getenv("LEDGER_ARCHIVE_RPS") != "" {
-			if err := taxapi.StartLedgerArchive(archiveRPC, os.Getenv, log.Printf); err != nil {
-				log.Fatal(err)
-			}
+			ledgerArchiveOnce.Do(func() {
+				if err := taxapi.StartLedgerArchive(archiveRPC, os.Getenv, log.Printf); err != nil {
+					log.Printf("commission ledger archive off: %v", err)
+				}
+			})
 		}
 	}
 	taxapi.SetLedgerNodeRetry(nodeRetry, log.Printf)

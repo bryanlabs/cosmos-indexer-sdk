@@ -36,11 +36,11 @@ func lostBondDenom(err error) bool {
 // nodeStateNotHeld is our node answering that it no longer holds the state
 // at the height asked (pruned): "failed to load state at height H; no commit
 // info found", or the older "version does not exist". The node gives the
-// same answer every time, so it is an answer, not an outage.
+// same answer every time, so it is an answer, not an outage. "failed to load
+// state" alone is not enough: the node says that for a storage failure too.
 func nodeStateNotHeld(err error) bool {
 	var se *servicehttp.StatusError
-	return errors.As(err, &se) && se.Code == 500 && (strings.Contains(se.Message, "failed to load state at height") ||
-		strings.Contains(se.Message, "no commit info found") || strings.Contains(se.Message, "version does not exist"))
+	return errors.As(err, &se) && se.Code == 500 && (strings.Contains(se.Message, "no commit info found") || strings.Contains(se.Message, "version does not exist"))
 }
 
 // ledgerNodeAnswer is a 5xx from our node that is its own lasting answer.
