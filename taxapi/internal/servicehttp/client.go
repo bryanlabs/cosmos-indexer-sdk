@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -39,11 +40,14 @@ type Endpoint struct {
 // answers. Every retry is logged. Once For has passed since the read's first
 // failure it returns the last error, with how long it kept failing.
 type Retry struct {
-	For   time.Duration
-	Max   time.Duration
-	Logf  func(string, ...any)
-	sleep func(time.Duration)
-	now   func() time.Time
+	For time.Duration
+	Max time.Duration
+	// Timeouts also retries a request that timed out, for a caller that
+	// would rather wait out a slow service than fail.
+	Timeouts bool
+	Logf     func(string, ...any)
+	sleep    func(time.Duration)
+	now      func() time.Time
 }
 
 // WithRetry returns a copy of the endpoint whose reads follow r.
@@ -72,12 +76,47 @@ func Transient(err error) bool {
 		errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
+// Interrupted is an answer that ended before it was read in full: the
+// connection dropped or timed out part way through the body.
+type Interrupted struct{ Err error }
+
+func (e *Interrupted) Error() string { return e.Err.Error() }
+func (e *Interrupted) Unwrap() error { return e.Err }
+
+// Unavailable reports whether err, from a read of an endpoint, says the
+// service could not be reached or could not answer just now, rather than
+// answering: any failure to complete the request (refused, reset, dropped,
+// DNS, timeout), an answer cut short, a 5xx or a 429. A caller that must
+// never record an outage as a result checks it. Only errors this package
+// made count, so another layer's timeout or dropped connection does not.
+func Unavailable(err error) bool {
+	var ue *url.Error
+	var cut *Interrupted
+	var se *StatusError
+	switch {
+	case err == nil:
+		return false
+	case errors.As(err, &ue), errors.As(err, &cut):
+		return true
+	case errors.As(err, &se):
+		return se.Code >= 500 || se.Code == http.StatusTooManyRequests
+	}
+	return false
+}
+
+func timedOut(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
 var bech32Like = regexp.MustCompile(`[a-z]+1[02-9ac-hj-np-z]{20,}`)
 
 func failureClass(err error, status int) string {
 	switch {
 	case status != 0:
 		return fmt.Sprintf("HTTP %d", status)
+	case timedOut(err):
+		return "timeout"
 	case errors.Is(err, syscall.ECONNREFUSED):
 		return "connection refused"
 	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.ECONNABORTED), errors.Is(err, syscall.EPIPE):
@@ -136,13 +175,20 @@ func (e *Endpoint) GetJSONWithHeaders(path string, query url.Values, headers map
 					_ = json.Unmarshal(raw, &body)
 					return &StatusError{Code: resp.StatusCode, Message: body.Message}
 				}
-				return json.NewDecoder(resp.Body).Decode(out)
+				if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+					var ne net.Error
+					if Transient(err) || errors.As(err, &ne) {
+						return &Interrupted{Err: err}
+					}
+					return err
+				}
+				return nil
 			}
 			status = resp.StatusCode
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
 			resp.Body.Close()
 			err = &StatusError{Code: status}
-		} else if e.retry == nil || !Transient(err) {
+		} else if e.retry == nil || !(Transient(err) || (e.retry.Timeouts && timedOut(err))) {
 			return err
 		}
 		now := e.retry.now()

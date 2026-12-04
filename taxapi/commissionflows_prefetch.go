@@ -208,6 +208,9 @@ type flowPrefetchJob struct {
 	events   []flowEvent
 	reader   *Server
 	eventsOK bool
+	// warm names the archive requests sent ahead for this wallet alone,
+	// under the prefetch lock.
+	warm []string
 }
 
 // flowHoldingRead is the index part of a holdings read.
@@ -273,11 +276,17 @@ func (l *dbFlowLoader) release(addr string) {
 		return
 	}
 	p.mu.Lock()
+	var warm []string
 	if j := p.jobs[addr]; j != nil {
 		j.dropped.Store(true)
 		delete(p.jobs, addr)
+		warm = j.warm
+		l.waits.count(flowCountReadAheadReleased)
 	}
 	p.mu.Unlock()
+	if l.archive != nil {
+		l.archive.forget(warm)
+	}
 }
 
 // closePrefetch stops the workers. A read already running finishes in the
@@ -365,6 +374,19 @@ func (p *flowPrefetch) read(j *flowPrefetchJob) {
 	if j.dropped.Load() {
 		return
 	}
+	if source.Kind == "" && l.archive != nil {
+		// The index has no exact balance, so the trace will ask the archive
+		// when it opens this wallet: send those requests now.
+		keys := l.archive.warmHoldings(l.s, l.chain, j.addr, j.day)
+		p.mu.Lock()
+		j.warm = keys
+		dropped := j.dropped.Load()
+		p.mu.Unlock()
+		if dropped {
+			l.archive.forget(keys)
+			return
+		}
+	}
 	r := l.s.prefetchReader()
 	events, err := r.flowEvents(l.chain, j.addr, j.day.AddDate(0, 0, 1), j.end)
 	if err != nil {
@@ -389,10 +411,14 @@ func (p *flowPrefetch) wait(addr string) *flowPrefetchJob {
 		j.dropped.Store(true)
 		delete(p.jobs, addr)
 		p.mu.Unlock()
+		p.l.waits.count(flowCountReadAheadInline)
 		return nil
 	}
 	p.mu.Unlock()
+	began := time.Now()
 	<-j.done
+	p.l.waits.since(flowWaitReadAhead, began)
+	p.l.waits.count(flowCountReadAheadUsed)
 	return j
 }
 
@@ -466,6 +492,9 @@ func (l *dbFlowLoader) closingReads(order []*flowWallet, day time.Time) *flowClo
 				if err != nil {
 					c.results[i] <- nil
 					return
+				}
+				if source.Kind == "" && l.archive != nil {
+					l.archive.warmHoldings(l.s, l.chain, addr, day)
 				}
 				c.results[i] <- &flowHoldingRead{h: h, source: source}
 			}(i, w.Addr)

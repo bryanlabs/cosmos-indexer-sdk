@@ -178,7 +178,7 @@ func (s *Server) privateProjectionTrace(base *dbFlowLoader) (*Server, *dbFlowLoa
 		r.sourceCorrectionReceipts = newCorrectionJournal()
 	}
 	r.flowShared = s.flowShared
-	l := &dbFlowLoader{s: r, chain: base.chain, node: base.node, private: base.private, maxHops: base.maxHops, archive: base.archive, progress: base.progress, prefetchN: base.prefetchN, state: base.state, mu: &sync.Mutex{}, labels: map[string]AddressLabel{}, chans: map[string]string{}}
+	l := &dbFlowLoader{s: r, chain: base.chain, node: base.node, private: base.private, maxHops: base.maxHops, archive: base.archive, progress: base.progress, prefetchN: base.prefetchN, state: base.state, waits: base.waits, nodeDown: base.nodeDown, mu: &sync.Mutex{}, labels: map[string]AddressLabel{}, chans: map[string]string{}}
 	base.mu.Lock()
 	for k, v := range base.labels {
 		l.labels[k] = v

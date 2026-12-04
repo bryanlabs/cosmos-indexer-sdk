@@ -1,12 +1,16 @@
 package servicehttp
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -172,5 +176,69 @@ func TestRetryRecoversFromResetConnections(t *testing.T) {
 	var out map[string]bool
 	if err := e.GetJSON("/x", nil, &out); err != nil || !out["ok"] || hits.Load() != 3 || len(logs) != 2 {
 		t.Fatalf("err %v out %v hits %d logs %q", err, out, hits.Load(), logs)
+	}
+}
+
+func TestUnavailableNamesOutagesNotAnswers(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/busy":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/limited":
+			w.WriteHeader(http.StatusTooManyRequests)
+		case "/missing":
+			w.WriteHeader(http.StatusNotFound)
+		case "/slow":
+			time.Sleep(200 * time.Millisecond)
+		default:
+			_, _ = w.Write([]byte(`{"ok":`))
+		}
+	}))
+	e, err := New(&http.Client{Timeout: 50 * time.Millisecond}, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	for path, want := range map[string]bool{"/busy": true, "/limited": true, "/slow": true, "/cut": true, "/missing": false} {
+		if got := Unavailable(e.GetJSON(path, nil, &out)); got != want {
+			t.Fatalf("%s: unavailable %v, want %v", path, got, want)
+		}
+	}
+	srv.Close()
+	if !Unavailable(e.GetJSON("/gone", nil, &out)) {
+		t.Fatal("a refused connection is an outage")
+	}
+	if Unavailable(nil) || Unavailable(errors.New("slash at height 5 has no power")) {
+		t.Fatal("an answer or an accounting refusal is not an outage")
+	}
+	if Unavailable(context.DeadlineExceeded) || Unavailable(io.ErrUnexpectedEOF) || Unavailable(syscall.ECONNREFUSED) {
+		t.Fatal("only a failed read of an endpoint counts, not another layer's timeout or dropped connection")
+	}
+	if !Unavailable(fmt.Errorf("slashing params: %w", &StatusError{Code: 502})) {
+		t.Fatal("a wrapped outage is still an outage")
+	}
+}
+
+func TestRetryWaitsOutTimeoutsOnlyWhenAsked(t *testing.T) {
+	var hits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if hits.Add(1) < 3 {
+			time.Sleep(150 * time.Millisecond)
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+	base, err := New(&http.Client{Timeout: 40 * time.Millisecond}, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	plain := base.WithRetry(Retry{For: time.Minute, sleep: func(time.Duration) {}})
+	if err := plain.GetJSON("/x", nil, &out); err == nil || hits.Load() != 1 {
+		t.Fatalf("a timeout was retried without being asked: %v after %d", err, hits.Load())
+	}
+	patient := base.WithRetry(Retry{For: time.Minute, Timeouts: true, sleep: func(time.Duration) {}})
+	if err := patient.GetJSON("/x", nil, &out); err != nil || hits.Load() != 3 {
+		t.Fatalf("timeouts not waited out: %v after %d", err, hits.Load())
 	}
 }

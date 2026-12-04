@@ -469,6 +469,7 @@ type flowTrace struct {
 	attempted map[string]bool
 
 	progress                    func(commissionFlowProgress)
+	waits                       *flowWaits
 	started                     time.Time
 	progressSequence            int
 	appliedQueuedEvents         int
@@ -571,7 +572,11 @@ func (t *flowTrace) drain() error {
 	for t.queue.Len() > 0 {
 		q := heap.Pop(&t.queue).(flowQueued)
 		t.frontier = q.key.Time
-		t.lookAhead(q)
+		if t.ahead.pre != nil {
+			began := time.Now()
+			t.lookAhead(q)
+			t.waits.since(flowWaitLookAhead, began)
+		}
 		if err := t.apply(q.wallet, q.event, true); err != nil {
 			return err
 		}
@@ -610,7 +615,9 @@ func (t *flowTrace) discover(addr string, hop int, at time.Time, cursor *flowKey
 		w.Overdraw[r] = decimal.Zero
 	}
 	t.reportProgress("opening_started", addr, -1)
+	began := time.Now()
 	h, known, err := t.load.opening(addr, start.AddDate(0, 0, -1))
+	t.waits.since(flowWaitOpening, began)
 	if err != nil {
 		return err
 	}
@@ -633,7 +640,9 @@ func (t *flowTrace) discover(addr string, hop int, at time.Time, cursor *flowKey
 		}
 	}
 	t.reportProgress("events_started", addr, -1)
+	began = time.Now()
 	events, err := t.load.events(addr, start, t.AsOf)
+	t.waits.since(flowWaitEvents, began)
 	if err != nil {
 		return err
 	}
@@ -1156,7 +1165,9 @@ func (t *flowTrace) stopFor(addr string) (flowStop, error) {
 	if s, ok := t.stops[addr]; ok {
 		return s, nil
 	}
+	began := time.Now()
 	s, err := t.load.stop(addr, t.From, t.AsOf)
+	t.waits.since(flowWaitStop, began)
 	if err != nil {
 		return flowStop{}, err
 	}

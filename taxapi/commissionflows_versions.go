@@ -85,6 +85,9 @@ type CommissionFlowBuildOptions struct {
 	// StateAcceptBuilds are earlier builds whose saved traces this build may
 	// resume: builds whose rules are the same as this one's.
 	StateAcceptBuilds []string
+	// Archive tunes how archive requests are sent. Results do not depend on
+	// it.
+	Archive CommissionArchiveOptions
 }
 
 func (o CommissionFlowBuildOptions) profileSHA() string {
@@ -98,7 +101,7 @@ func (o CommissionFlowBuildOptions) profileSHA() string {
 	return ""
 }
 
-const maxCommissionWalletPrefetch = 16
+const maxCommissionWalletPrefetch = 64
 
 func (o CommissionFlowBuildOptions) validate() error {
 	if o.ReadSnapshotTimeout < 0 {
@@ -106,6 +109,12 @@ func (o CommissionFlowBuildOptions) validate() error {
 	}
 	if o.WalletPrefetch < 0 || o.WalletPrefetch > maxCommissionWalletPrefetch {
 		return fmt.Errorf("commission wallet prefetch must be 0 to %d", maxCommissionWalletPrefetch)
+	}
+	if err := o.Archive.validate(); err != nil {
+		return err
+	}
+	if (o.Archive != CommissionArchiveOptions{}) && o.ArchiveRPC == "" {
+		return fmt.Errorf("commission archive tuning requires an archive")
 	}
 	if strings.TrimSpace(o.Version) == "" || strings.TrimSpace(o.Build) == "" || o.AsOf.IsZero() {
 		return fmt.Errorf("versioned commission output requires version, build and exclusive as-of date")

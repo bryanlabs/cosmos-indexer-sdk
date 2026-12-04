@@ -220,7 +220,7 @@ func newLedgerNode() (*ledgerNode, error) {
 var ledgerNodeRetry atomic.Pointer[servicehttp.Retry]
 
 // SetLedgerNodeRetry makes every ledger node opened after it retry a read our
-// own node refused, reset or answered with a 5xx, with backoff, for d before
+// own node refused, reset, timed out on or answered with a 5xx, with backoff, for d before
 // failing it, logging each retry. It never reads another source. A long
 // collection run uses it so a node restart does not end hours of work; the
 // API's live reads do not.
@@ -229,7 +229,7 @@ func SetLedgerNodeRetry(d time.Duration, logf func(string, ...any)) {
 		ledgerNodeRetry.Store(nil)
 		return
 	}
-	ledgerNodeRetry.Store(&servicehttp.Retry{For: d, Max: 30 * time.Second, Logf: logf})
+	ledgerNodeRetry.Store(&servicehttp.Retry{For: d, Max: 30 * time.Second, Timeouts: true, Logf: logf})
 }
 
 func (n *ledgerNode) at(path string, q url.Values, height int64, out any) error {
@@ -1710,6 +1710,15 @@ const rewardsNote = "Unclaimed staking rewards are not included in a past-date b
 // HistoricalBalances rebuilds addr at the end of each day. One anchor and one
 // event read serve every day.
 func (s *Server) HistoricalBalances(chain, addr string, days []time.Time) ([]HistoricalBalance, error) {
+	return s.historicalBalances(chain, addr, days, false)
+}
+
+// historicalBalances is HistoricalBalances; with amountsOnly it leaves every
+// line's symbol, quantity, price and value unset and asks the price service
+// nothing, for a caller that reads only base amounts, buckets, validators,
+// the approximate marks, the status and the height. Those are the same
+// either way.
+func (s *Server) historicalBalances(chain, addr string, days []time.Time, amountsOnly bool) ([]HistoricalBalance, error) {
 	out := make([]HistoricalBalance, len(days))
 	for i, d := range days {
 		out[i] = HistoricalBalance{Address: addr, Date: d.UTC().Format(apiDateLayout), Lines: []BalanceLine{}}
@@ -1746,7 +1755,10 @@ func (s *Server) HistoricalBalances(chain, addr string, days []time.Time) ([]His
 	if err != nil {
 		return nil, err
 	}
-	meta := s.oracle.Denoms(chain)
+	var meta map[string]DenomMeta
+	if !amountsOnly {
+		meta = s.oracle.Denoms(chain)
+	}
 	var idx []int
 	var targets []heightTime
 	for i, d := range days {
@@ -1775,7 +1787,7 @@ func (s *Server) HistoricalBalances(chain, addr string, days []time.Time) ([]His
 			hb := &out[i]
 			bt := ht.TimeStamp.UTC()
 			hb.Height, hb.BlockTime, hb.AnchorHeight = ht.Height, &bt, row.AnchorHeight
-			s.fillBalanceLines(chain, meta, hb, h, d)
+			s.fillBalanceLinesWith(chain, meta, hb, h, d, amountsOnly)
 			continue
 		}
 		idx, targets = append(idx, i), append(targets, ht)
@@ -1795,7 +1807,7 @@ func (s *Server) HistoricalBalances(chain, addr string, days []time.Time) ([]His
 		}
 		bt := targets[j].TimeStamp.UTC()
 		hb.Height, hb.BlockTime, hb.AnchorHeight = targets[j].Height, &bt, anchor
-		s.fillBalanceLines(chain, meta, hb, r.Holdings, days[idx[j]])
+		s.fillBalanceLinesWith(chain, meta, hb, r.Holdings, days[idx[j]], amountsOnly)
 	}
 	return out, nil
 }
@@ -2259,6 +2271,10 @@ func balanceStatusFor(err error) (string, string) {
 
 // fillBalanceLines prices each holding at the day's close and totals them.
 func (s *Server) fillBalanceLines(chain string, meta map[string]DenomMeta, hb *HistoricalBalance, h ledgerHoldings, day time.Time) {
+	s.fillBalanceLinesWith(chain, meta, hb, h, day, false)
+}
+
+func (s *Server) fillBalanceLinesWith(chain string, meta map[string]DenomMeta, hb *HistoricalBalance, h ledgerHoldings, day time.Time, amountsOnly bool) {
 	for _, m := range []map[string]*big.Int{h.DelegationError, h.UnbondingError} {
 		for _, v := range sortedKeys(m) {
 			if m[v].Cmp(balanceMaxError) > 0 {
@@ -2270,8 +2286,17 @@ func (s *Server) fillBalanceLines(chain string, meta map[string]DenomMeta, hb *H
 	}
 	hb.Status = balanceExact
 	add := func(bucket, validator, denom string, amt, bound *big.Int) {
-		row := s.buildRow(chain, meta, day, "", "balance", "", denom, amt.String(), "", "")
 		approx := bound != nil && bound.Sign() > 0
+		if amountsOnly {
+			line := BalanceLine{Bucket: bucket, Validator: validator, Denom: denom, AmountBase: amt.String(), Approximate: approx}
+			if approx {
+				line.MaxErrorBase = bound.String()
+				hb.Status = balanceApproximate
+			}
+			hb.Lines = append(hb.Lines, line)
+			return
+		}
+		row := s.buildRow(chain, meta, day, "", "balance", "", denom, amt.String(), "", "")
 		line := BalanceLine{
 			Bucket: bucket, Validator: validator, Denom: denom, Symbol: row.exportSymbol(),
 			AmountBase: amt.String(), Quantity: row.Amount, PriceMissing: row.PriceMissing,

@@ -192,7 +192,7 @@ func TestFlowPrefetchHintsLeaveTraceUnchanged(t *testing.T) {
 // (zero is flowMaxHops).
 func testFlowPrefetchHints(t *testing.T, hops int) {
 	for seed := int64(1); seed <= 12; seed++ {
-		for _, slots := range []int{1, 4, 16} {
+		for _, slots := range []int{1, 4, 16, 64} {
 			base, group := randomFlowLedger(seed, 300)
 			asOf := flowTestStart.AddDate(0, 3, 0)
 			serial := &recordingFlowLedger{fakeFlowLedger: base}
