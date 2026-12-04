@@ -233,7 +233,7 @@ func TestUndoShareRecordRedeemNeedsWholeOrNone(t *testing.T) {
 	shares := map[string]*shareSpan{val: {decimal.RequireFromString("0.4"), decimal.RequireFromString("0.4")}}
 	span := func(v string) *shareSpan { return shares[v] }
 	var inc ledgerInconsistent
-	if err := undoShareRecord(got[0], got[0].records()[0], span); !errors.As(err, &inc) {
+	if err := undoShareRecord(got[0], got[0].records()[0], span, nil); !errors.As(err, &inc) {
 		t.Fatalf("a record left with part of a share after a redemption is impossible, got %v", err)
 	}
 }
@@ -262,14 +262,14 @@ func TestUndoShareRecordTokenizeRateDrift(t *testing.T) {
 	}
 	sp := shareSpan{d, d}
 	rec := map[string]string{"validator": v, "share_record_id": "42", "tokenized_shares": minted.String() + v + "/42"}
-	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, func(string) *shareSpan { return &sp }); err != nil {
+	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, func(string) *shareSpan { return &sp }, nil); err != nil {
 		t.Fatalf("paid %v minted %v issued %v: %v", paid, minted, issued, err)
 	}
 	// A whole share token fewer than the drift allows is still a missed
 	// redemption.
 	sp = shareSpan{d.Sub(decimal.NewFromInt(100)), d.Sub(decimal.NewFromInt(100))}
 	var inc ledgerInconsistent
-	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, func(string) *shareSpan { return &sp }); !errors.As(err, &inc) {
+	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, func(string) *shareSpan { return &sp }, nil); !errors.As(err, &inc) {
 		t.Fatalf("100 shares short must refuse, got %v", err)
 	}
 }
@@ -316,13 +316,15 @@ func TestWalkBackShareRecordBeforeNamedRedemptions(t *testing.T) {
 	all = append(all, liquidRedeem(4, 12, 60, w, val, rec, "42", "400")...)
 	in := shareRecordInput(rec, val, "600.5", recordEvents(rec, all))
 	in.RecordsNamedFrom = 50
-	got, err := walkBack(in, []int64{70, 55, 20})
+	got, err := walkBack(in, []int64{70, 55, 49, 20})
 	var unk ledgerUnknown
 	if !errors.As(err, &unk) {
 		t.Fatalf("a record account below the first named redemption must stop, got %v %v", got, err)
 	}
 	intsEqual(t, "h70", got[70].Delegations, map[string]int64{val: 600})
 	intsEqual(t, "h55", got[55].Delegations, map[string]int64{val: 1000})
+	// The end of block 49 undoes blocks 50 on, all named.
+	intsEqual(t, "h49", got[49].Delegations, map[string]int64{val: 1000})
 	if _, ok := got[20]; ok {
 		t.Fatal("h20 is below the first named redemption and must not be answered")
 	}
@@ -331,5 +333,22 @@ func TestWalkBackShareRecordBeforeNamedRedemptions(t *testing.T) {
 	in.RecordsNamedFrom = 50
 	if _, err := walkBack(in, []int64{20}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// At a rate of one the record's shares are the tokens minted exactly, so a
+// missed redemption of any whole share token refuses the record.
+func TestUndoShareRecordUnitRateNoDrift(t *testing.T) {
+	v := testAccount(t, "cosmosvaloper", 7, 20)
+	rec := map[string]string{"validator": v, "share_record_id": "42", "tokenized_shares": "1000000000" + v + "/42"}
+	sp := shareSpan{decimal.NewFromInt(999999100), decimal.NewFromInt(999999100)}
+	span := func(string) *shareSpan { return &sp }
+	var inc ledgerInconsistent
+	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, span, map[string]bool{v: true}); !errors.As(err, &inc) {
+		t.Fatalf("900 shares short at a unit rate must refuse, got %v", err)
+	}
+	sp = shareSpan{decimal.NewFromInt(999999100), decimal.NewFromInt(999999100)}
+	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, span, nil); err != nil {
+		t.Fatalf("within a millionth on a validator whose rate is not one: %v", err)
 	}
 }

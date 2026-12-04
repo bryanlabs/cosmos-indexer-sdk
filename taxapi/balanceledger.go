@@ -541,9 +541,6 @@ func walkBack(in ledgerInput, targets []int64) (map[int64]ledgerHoldings, error)
 		if h > in.Anchor.Height {
 			return nil, fmt.Errorf("target height %d is after the anchor %d", h, in.Anchor.Height)
 		}
-		if h < in.RecordsNamedFrom && isShareRecordAccount(in.Address) {
-			return out, ledgerUnknown{fmt.Sprintf("a share record's account is not named by its redemptions before height %d", in.RecordsNamedFrom)}
-		}
 		hold, err := w.answer(h)
 		if err != nil {
 			var unk ledgerUnknown
@@ -687,6 +684,10 @@ func (w *ledgerWalker) noteNamed(ev ledgerEvent) {
 // answer is the wallet at the end of block h, below every target answered
 // before. Every event above h must have been added.
 func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
+	// The end of block h undoes blocks h+1 on, all named when h+1 is.
+	if h+1 < w.in.RecordsNamedFrom && isShareRecordAccount(w.in.Address) {
+		return ledgerHoldings{}, ledgerUnknown{fmt.Sprintf("a share record's account is not named by its redemptions before height %d", w.in.RecordsNamedFrom)}
+	}
 	if err := w.undo(h); err != nil {
 		return ledgerHoldings{}, err
 	}
@@ -969,7 +970,7 @@ func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledge
 				remove(dst, lo, hi)
 			}
 		case ledgerRecordTokenize, ledgerRecordRedeem:
-			if err := undoShareRecord(ev, rec, span); err != nil {
+			if err := undoShareRecord(ev, rec, span, book.unit); err != nil {
 				return err
 			}
 		case "create_validator":

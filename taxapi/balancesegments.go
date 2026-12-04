@@ -175,6 +175,9 @@ func (s *Server) segmentedHoldings(chain string, ids []int64, node *ledgerNode, 
 			}
 		}
 		in := ledgerInput{Address: w.addr, Operator: w.operator, BondDenom: s.native.Denom, Anchor: anchor, Fees: fees, Slashes: slashes.above(w.lowest), FetchSamples: fetch, RateAt: rateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent}
+		if chainParam(chain) == apiMainnet {
+			in.RecordsNamedFrom = hubStakingDelegatorFrom
+		}
 		if w.walker, err = newLedgerWalker(in); err != nil {
 			w.walkErr, w.errAt = err, tip.Height
 		}
