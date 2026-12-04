@@ -178,6 +178,7 @@ func TestDailySourcesAcrossCollectorBuilds(t *testing.T) {
 		dead   = "sha256:4b23a76884c887eac3f3fa7eab61a93017754501af59e3b3d63b2445eb957d9b"
 	)
 	require.True(t, flowDailyBuild(retry) && flowDailyBuild(engine))
+	require.True(t, flowDailyBuild("sha256:1422ee82e1940cdafffed80a6ccd3db0395a2a21f292f8e30e64e7f87c78ab24"))
 	require.False(t, flowDailyBuild(dead))
 	// The collector stores the digest of the profile and the corrections
 	// together (profileSHA), not the profile digest the version names.
