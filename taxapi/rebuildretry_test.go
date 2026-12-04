@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
+	"github.com/shopspring/decimal"
 )
 
 // The two errors that ended rebuild batches: a node read timing out while
@@ -159,6 +161,12 @@ func TestRebuildTransientArchiveAndHTTP2(t *testing.T) {
 	if !rebuildTransient(fmt.Errorf("d: %w", errArchiveUnreachable)) || !errors.Is(errArchiveUnreachable, errArchiveFailed) {
 		t.Error("archive transport failure")
 	}
+	if !rebuildTransient(fmt.Errorf("r: %w", errArchiveUnconfirmed)) || errors.Is(errArchiveUnconfirmed, errArchiveLimited) || !errors.Is(errArchiveUnconfirmed, errArchiveFailed) {
+		t.Error("absence left unconfirmed by pacing")
+	}
+	if !rebuildTransient(fmt.Errorf("r: %w", syscall.EHOSTUNREACH)) {
+		t.Error("lost route not transient")
+	}
 	if !rebuildTransient(fmt.Errorf("r: %w", errArchiveLimited)) {
 		t.Error("archive pacing refusal not transient")
 	}
@@ -196,5 +204,26 @@ func TestRebuildSleepStops(t *testing.T) {
 	}
 	if !rebuildSleep(time.Millisecond, make(chan struct{})) {
 		t.Fatal("sleep without stop reported stopped")
+	}
+}
+
+// One validator short of shares and another without a rate give the same
+// answer on every walk, whatever order the map yields them in.
+func TestWalkBackValidatorOrderFixed(t *testing.T) {
+	in := absentInput(nil)
+	in.Events = in.Events[:1]
+	in.RateAt = nil
+	v := ledgerTestVal2
+	in.Anchor.Rates[v] = rate(999, 1000)
+	in.Samples[v] = []rateSample{{40, rate(999, 1000)}}
+	in.Anchor.Delegations[v] = bi(999)
+	in.Anchor.Shares[v] = decimal.NewFromInt(1000)
+	seen := map[int]bool{}
+	for i := 0; i < 200; i++ {
+		r, _ := walkBack(in, []int64{50, 20})
+		seen[len(r)] = true
+	}
+	if len(seen) != 1 {
+		t.Fatalf("identical walks answered %v heights", seen)
 	}
 }

@@ -707,14 +707,21 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 		UnbondingError:  unbErr,
 	}
 	tiny := shareEpsilon.Mul(decimal.NewFromInt(1000))
-	// Shares on a validator proved absent refuse the whole wallet, whatever
-	// another validator's rates say, so they are checked first.
-	for v, sp := range w.shares {
+	// Validators are taken in a fixed order, so walks of the same history
+	// give the same answer.
+	vals := make([]string, 0, len(w.shares))
+	for v := range w.shares {
+		vals = append(vals, v)
+	}
+	sort.Strings(vals)
+	// Shares on a validator proved absent, or fewer than none, refuse the
+	// whole wallet, whatever another validator's rates say, so they are
+	// checked first.
+	for _, v := range vals {
+		sp := w.shares[v]
 		if in.Absent[AbsentAt{v, h}] && (sp.lo.GreaterThan(tiny) || sp.hi.LessThan(tiny.Neg())) {
 			return ledgerHoldings{}, ledgerInconsistent{fmt.Sprintf("the rebuilt delegation on %s at height %d is not zero, but the validator did not exist then", v, h)}
 		}
-	}
-	for v, sp := range w.shares {
 		if sp.hi.LessThanOrEqual(tiny.Neg()) {
 			// Fewer than no shares: the index lacks an event that added
 			// them (an undelegation it never saw, say). Later days were
@@ -723,6 +730,13 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 			log.Printf("balance ledger: negative share span at height %d on validator %s [%s, %s]", h, hashLabel(v), sp.lo, sp.hi)
 			return ledgerHoldings{}, ledgerInconsistent{fmt.Sprintf("rebuilt shares at height %d are below zero (%s to %s), so the index is missing an event", h, sp.lo, sp.hi)}
 		}
+	}
+	// A validator whose figure is unknown is held back until every other
+	// validator is checked, since one the archive shows absent with shares
+	// left refuses the whole wallet instead.
+	var unknown error
+	for _, v := range vals {
+		sp := w.shares[v]
 		if sp.lo.Sign() <= 0 && sp.hi.LessThan(tiny) {
 			// Emptied: no tokens at any rate, so no rate is needed.
 			continue
@@ -760,7 +774,14 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 			}
 		}
 		if err != nil {
-			return ledgerHoldings{}, err
+			var inc ledgerInconsistent
+			if errors.As(err, &inc) {
+				return ledgerHoldings{}, err
+			}
+			if unknown == nil {
+				unknown = err
+			}
+			continue
 		}
 		if amt.Sign() != 0 || bound.Sign() != 0 {
 			hold.Delegations[v] = amt
@@ -768,6 +789,9 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 		if bound.Sign() != 0 {
 			hold.DelegationError[v] = bound
 		}
+	}
+	if unknown != nil {
+		return ledgerHoldings{}, unknown
 	}
 	for _, m := range []map[string]*big.Int{hold.Liquid, hold.Delegations, hold.Unbonding} {
 		for k, v := range m {

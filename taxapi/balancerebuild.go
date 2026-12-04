@@ -402,7 +402,7 @@ func rebuildTransient(err error) bool {
 	}
 	// An archive call the local pacing turned away is retried too: the
 	// failed call before it may have spent the token.
-	if errors.Is(err, errArchiveUnreachable) || errors.Is(err, errArchiveLimited) || h2Reset(err) {
+	if errors.Is(err, errArchiveUnreachable) || errors.Is(err, errArchiveUnconfirmed) || errors.Is(err, errArchiveLimited) || h2Reset(err) {
 		return true
 	}
 	var dns *net.DNSError
@@ -410,7 +410,8 @@ func rebuildTransient(err error) bool {
 		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
-		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) {
 		return true
 	}
 	var se *servicehttp.StatusError

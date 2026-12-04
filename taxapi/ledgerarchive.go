@@ -69,6 +69,9 @@ var (
 	// errArchiveUnreachable is a read that failed in transport; it is also
 	// errArchiveFailed.
 	errArchiveUnreachable = fmt.Errorf("%w in transport", errArchiveFailed)
+	// errArchiveUnconfirmed is a validator's absence the pacing left
+	// unconfirmed; it is also errArchiveFailed, never errArchiveLimited.
+	errArchiveUnconfirmed = fmt.Errorf("%w, absence unconfirmed under pacing", errArchiveFailed)
 	errArchiveHeight      = errors.New("archive: answered at another height")
 	errArchiveAnswer      = errors.New("archive: unexpected answer")
 	// errArchiveLostDenom is the delegation query failing where the archive's
@@ -375,8 +378,11 @@ func (a *ledgerArchive) rate(b *archiveBudget, v string, height int64) (validato
 	if err := a.query(b, validatorQuery, &stakingtypes.QueryValidatorRequest{ValidatorAddr: v}, &r, height); err != nil {
 		if errors.Is(err, errArchiveAbsent) {
 			if serves, err := a.servesValidators(b, height); err != nil || !serves {
-				if errors.Is(err, errArchiveUnreachable) || errors.Is(err, errArchiveLimited) {
-					return validatorRate{}, err
+				switch {
+				case errors.Is(err, errArchiveUnreachable):
+					return validatorRate{}, errArchiveUnreachable
+				case errors.Is(err, errArchiveLimited):
+					return validatorRate{}, errArchiveUnconfirmed
 				}
 				return validatorRate{}, errArchiveFailed
 			}
