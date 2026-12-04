@@ -229,7 +229,11 @@ func SetLedgerNodeRetry(d time.Duration, logf func(string, ...any)) {
 		ledgerNodeRetry.Store(nil)
 		return
 	}
-	ledgerNodeRetry.Store(&servicehttp.Retry{For: d, Max: 30 * time.Second, Timeouts: true, Logf: logf})
+	// A historical delegation the node cannot price answers 500 "invalid
+	// denom" every time; it is read from the staking store instead, so it is
+	// returned at once rather than waited out as an outage.
+	answer := func(se *servicehttp.StatusError) bool { return lostBondDenom(se) }
+	ledgerNodeRetry.Store(&servicehttp.Retry{For: d, Max: 30 * time.Second, Timeouts: true, Answer: answer, Logf: logf})
 }
 
 func (n *ledgerNode) at(path string, q url.Values, height int64, out any) error {
@@ -592,7 +596,10 @@ func (s *Server) dayEndBlock(ids []int64, day time.Time) (heightTime, error) {
 		}
 	}
 	next, ok, err := first(l)
-	if err != nil || !ok {
+	if err != nil {
+		return heightTime{}, fmt.Errorf("day boundary lookup: %w", err)
+	}
+	if !ok {
 		return heightTime{}, fmt.Errorf("day boundary lookup: %v", err)
 	}
 	var h heightTime
@@ -1374,7 +1381,12 @@ ORDER BY height, tx_id`,
 	}
 	// A repair run's preview never records fee outcomes.
 	if len(pending) > 0 && node != nil && s.preview == nil {
-		resolved := s.resolveFailedFees(chain, pending, node)
+		resolved, outage := s.resolveFailedFees(chain, pending, node)
+		if len(resolved) < len(pending) && outage != nil {
+			// A fee outcome left unknown only because the node could not
+			// answer is an outage, never an unknown fee.
+			return nil, 0, fmt.Errorf("failed transaction fee outcomes: %w", outage)
+		}
 		for id, charged := range resolved {
 			r := failed[id]
 			r.Resolved, r.Charged = true, charged
@@ -1400,16 +1412,21 @@ ORDER BY height, tx_id`,
 }
 
 // resolveFailedFees reads failed transactions' fee outcomes from the node's
-// block results and records them.
-func (s *Server) resolveFailedFees(chain string, rows []ledgerFeeRow, node *ledgerNode) map[uint]string {
+// block results and records them. It also returns the first read that failed
+// because the node could not answer, if any.
+func (s *Server) resolveFailedFees(chain string, rows []ledgerFeeRow, node *ledgerNode) (map[uint]string, error) {
 	byHeight := map[int64][]ledgerFeeRow{}
 	for _, r := range rows {
 		byHeight[r.Height] = append(byHeight[r.Height], r)
 	}
 	out := map[uint]string{}
+	var outage error
 	for h, rs := range byHeight {
 		charges, err := node.failedTxCharges(h, chainParam(chain) == apiMainnet && h < hubFailedTxEventsFrom)
 		if err != nil {
+			if outage == nil && servicehttp.Unavailable(err) {
+				outage = err
+			}
 			continue
 		}
 		for _, r := range rs {
@@ -1427,7 +1444,7 @@ func (s *Server) resolveFailedFees(chain string, rows []ledgerFeeRow, node *ledg
 			out[r.TxID] = charged
 		}
 	}
-	return out
+	return out, outage
 }
 
 // SweepFailedTxFees records fee outcomes for failed transactions in the
@@ -1461,7 +1478,7 @@ WHERE b.chain_id IN @ids AND b.height > @lo AND x.code <> 0 AND o.tx_id IS NULL`
 	if len(rows) == 0 {
 		return
 	}
-	done := s.resolveFailedFees(chain, rows, node)
+	done, _ := s.resolveFailedFees(chain, rows, node)
 	logf("failed-fee sweep: recorded %d of %d failed transactions", len(done), len(rows))
 }
 

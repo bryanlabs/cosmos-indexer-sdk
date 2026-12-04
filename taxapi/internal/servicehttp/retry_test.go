@@ -186,6 +186,8 @@ func TestUnavailableNamesOutagesNotAnswers(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 		case "/limited":
 			w.WriteHeader(http.StatusTooManyRequests)
+		case "/timeout":
+			w.WriteHeader(http.StatusRequestTimeout)
 		case "/missing":
 			w.WriteHeader(http.StatusNotFound)
 		case "/slow":
@@ -199,7 +201,7 @@ func TestUnavailableNamesOutagesNotAnswers(t *testing.T) {
 		t.Fatal(err)
 	}
 	var out map[string]any
-	for path, want := range map[string]bool{"/busy": true, "/limited": true, "/slow": true, "/cut": true, "/missing": false} {
+	for path, want := range map[string]bool{"/busy": true, "/limited": true, "/timeout": true, "/slow": true, "/cut": true, "/missing": false} {
 		if got := Unavailable(e.GetJSON(path, nil, &out)); got != want {
 			t.Fatalf("%s: unavailable %v, want %v", path, got, want)
 		}
@@ -240,5 +242,36 @@ func TestRetryWaitsOutTimeoutsOnlyWhenAsked(t *testing.T) {
 	patient := base.WithRetry(Retry{For: time.Minute, Timeouts: true, sleep: func(time.Duration) {}})
 	if err := patient.GetJSON("/x", nil, &out); err != nil || hits.Load() != 3 {
 		t.Fatalf("timeouts not waited out: %v after %d", err, hits.Load())
+	}
+}
+
+// A 5xx the service gives as its own answer keeps its message, and one the
+// caller names as an answer is returned at once rather than waited out.
+func TestRetryKeepsTheServiceMessageAndReturnsAnswers(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":2,"message":"invalid denom: ","details":[]}`))
+	}))
+	defer srv.Close()
+	base, err := New(&http.Client{Timeout: 5 * time.Second}, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs []string
+	c := &fakeClock{t: time.Unix(0, 0)}
+	r := c.retry(time.Minute, &logs)
+	var out map[string]any
+	var se *StatusError
+	err = base.WithRetry(r).GetJSON("/d", nil, &out)
+	if !errors.As(err, &se) || se.Code != 500 || !strings.Contains(se.Message, "invalid denom") || hits.Load() < 2 {
+		t.Fatalf("the message is kept after the retries: %v after %d", err, hits.Load())
+	}
+	hits.Store(0)
+	r.Answer = func(se *StatusError) bool { return strings.Contains(se.Message, "invalid denom") }
+	err = base.WithRetry(r).GetJSON("/d", nil, &out)
+	if !errors.As(err, &se) || !strings.Contains(se.Message, "invalid denom") || hits.Load() != 1 {
+		t.Fatalf("an answer is returned at once: %v after %d", err, hits.Load())
 	}
 }

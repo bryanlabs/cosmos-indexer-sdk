@@ -41,6 +41,7 @@ type FlowArchiveReceipt struct {
 
 type flowArchive struct {
 	rpc          *servicehttp.Endpoint
+	origin       string
 	mu           sync.Mutex
 	receipts     []FlowArchiveReceipt
 	holdings     map[string]flowHoldings
@@ -67,7 +68,7 @@ func newFlowArchive(origin string) (*flowArchive, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid commission archive configuration")
 	}
-	return &flowArchive{rpc: rpc, holdings: map[string]flowHoldings{}}, nil
+	return &flowArchive{rpc: rpc, origin: origin, holdings: map[string]flowHoldings{}}, nil
 }
 
 func (a *flowArchive) response(addr string, height int64, method string, q url.Values, out any, local ...*[]FlowArchiveReceipt) error {

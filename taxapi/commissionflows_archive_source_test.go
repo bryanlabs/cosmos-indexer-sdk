@@ -217,10 +217,19 @@ func TestFlowArchiveAheadAndDiskLeaveHoldingsAndEvidenceUnchanged(t *testing.T) 
 		server.Close()
 
 		dir := privateDir(t)
+		// The answers kept on disk belong to one endpoint, so the run that
+		// keeps them and the runs that reuse them ask the same address.
+		var cur atomic.Pointer[fakeFlowArchive]
+		shared := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { cur.Load().ServeHTTP(w, r) }))
 		for _, ahead := range []int{1, 8, 64} {
 			fake := &fakeFlowArchive{flaky: flaky}
 			server := httptest.NewServer(fake)
-			a, err := newFlowArchive(server.URL)
+			url := server.URL
+			if ahead == 64 {
+				cur.Store(fake)
+				url = shared.URL
+			}
+			a, err := newFlowArchive(url)
 			require.NoError(t, err)
 			o := CommissionArchiveOptions{Ahead: ahead, Rate: 5000}
 			if ahead == 64 {
@@ -245,7 +254,8 @@ func TestFlowArchiveAheadAndDiskLeaveHoldingsAndEvidenceUnchanged(t *testing.T) 
 
 		// A second run over the kept answers asks the archive nothing.
 		fake = &fakeFlowArchive{}
-		server = httptest.NewServer(fake)
+		cur.Store(fake)
+		server = shared
 		for _, ahead := range []int{0, 8} {
 			a, err := newFlowArchive(server.URL)
 			require.NoError(t, err)
@@ -265,16 +275,23 @@ func TestFlowArchiveAheadAndDiskLeaveHoldingsAndEvidenceUnchanged(t *testing.T) 
 func TestFlowArchiveDiskKeepsOnlyCompleteAnswersAndChecksThem(t *testing.T) {
 	noArchiveBackoff(t)
 	dir := privateDir(t)
-	d, err := newFlowArchiveDisk(dir)
+	good := json.RawMessage(`{"result":{"response":{"code":0,"height":"123","value":"AA=="}}}`)
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write(good)
+	}))
+	defer server.Close()
+	d, err := newFlowArchiveDisk(dir, server.URL)
 	require.NoError(t, err)
 	q := url64("abci", 123)
 	key := flowArchiveKey("abci_query", q)
-	good := json.RawMessage(`{"result":{"response":{"code":0,"height":"123","value":"AA=="}}}`)
 	for name, bad := range map[string]string{
 		"error answer":   `{"error":{"code":-32603,"message":"unavailable"},"result":{"response":{"code":0,"height":"123","value":"AA=="}}}`,
 		"failed query":   `{"result":{"response":{"code":38,"height":"123","value":"AA=="}}}`,
 		"another height": `{"result":{"response":{"code":0,"height":"124","value":"AA=="}}}`,
 		"no state":       `{"result":{"response":{"code":0,"height":"123","value":""}}}`,
+		"not base64":     `{"result":{"response":{"code":0,"height":"123","value":"!"}}}`,
 		"not an answer":  `<html>busy</html>`,
 	} {
 		require.False(t, d.put(key, "abci_query", q, json.RawMessage(bad)), name)
@@ -296,12 +313,6 @@ func TestFlowArchiveDiskKeepsOnlyCompleteAnswersAndChecksThem(t *testing.T) {
 	require.False(t, d.has(otherKey), "a file that is not its request's answer is removed")
 	// A damaged file is removed and the request goes to the archive again.
 	require.NoError(t, os.WriteFile(d.path(key), body[:len(body)/2], 0o600))
-	var hits atomic.Int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		_, _ = w.Write(good)
-	}))
-	defer server.Close()
 	a, err := newFlowArchive(server.URL)
 	require.NoError(t, err)
 	require.NoError(t, a.configure(CommissionArchiveOptions{CacheDir: dir}))
@@ -311,12 +322,29 @@ func TestFlowArchiveDiskKeepsOnlyCompleteAnswersAndChecksThem(t *testing.T) {
 	require.EqualValues(t, 1, hits.Load())
 	require.NoError(t, a.getJSON("abci_query", q, &out))
 	require.EqualValues(t, 1, hits.Load(), "the rewritten answer is used")
+	// Another endpoint never reads this one's answers.
+	other2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write(good)
+	}))
+	defer other2.Close()
+	b, err := newFlowArchive(other2.URL)
+	require.NoError(t, err)
+	require.NoError(t, b.configure(CommissionArchiveOptions{CacheDir: dir}))
+	require.NoError(t, b.getJSON("abci_query", q, &out))
+	require.EqualValues(t, 2, hits.Load(), "a second endpoint asks its own archive")
+	names, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, names, 2)
+	for _, n := range names {
+		require.NotContains(t, n.Name(), "127.0.0.1", "the endpoint is never written")
+	}
 
-	_, err = newFlowArchiveDisk(filepath.Join(dir, "missing"))
+	_, err = newFlowArchiveDisk(filepath.Join(dir, "missing"), server.URL)
 	require.Error(t, err)
 	open := t.TempDir()
 	require.NoError(t, os.Chmod(open, 0o755))
-	_, err = newFlowArchiveDisk(open)
+	_, err = newFlowArchiveDisk(open, server.URL)
 	require.Error(t, err, "a directory others can read is refused")
 }
 

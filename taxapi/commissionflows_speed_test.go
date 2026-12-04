@@ -20,6 +20,7 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
+	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
@@ -217,6 +218,9 @@ func TestFlowTraceOutageStoresNothing(t *testing.T) {
 		"the database connection dropped": func(*dbFlowLoader) error {
 			return &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
 		},
+		"the database closed the connection part way through an answer": func(*dbFlowLoader) error {
+			return io.ErrUnexpectedEOF
+		},
 	} {
 		saved = nil
 		probe := &dbFlowLoader{nodeDown: &atomic.Bool{}}
@@ -261,6 +265,8 @@ func TestFlowDatabaseUnavailableNamesOutagesNotAnswers(t *testing.T) {
 		&pgconn.PgError{Code: "53300"},
 		&pgconn.PgError{Code: "55P03"},
 		fmt.Errorf("read: %w", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}),
+		io.ErrUnexpectedEOF,
+		fmt.Errorf("events: %w", io.EOF),
 	}
 	for _, err := range outages {
 		require.True(t, flowDatabaseUnavailable(err), "%v", err)
@@ -272,7 +278,6 @@ func TestFlowDatabaseUnavailableNamesOutagesNotAnswers(t *testing.T) {
 		&pgconn.PgError{Code: "22P02"},
 		&pgconn.PgError{Code: "42703"},
 		&pgconn.PgError{Code: "23505"},
-		io.ErrUnexpectedEOF,
 	}
 	for _, err := range findings {
 		require.False(t, flowDatabaseUnavailable(err), "%v", err)
@@ -291,4 +296,50 @@ func TestFlowChannelChainDatabaseOutageMarksSourceDown(t *testing.T) {
 	l := &dbFlowLoader{s: &Server{db: db}, chain: apiMainnet, mu: &sync.Mutex{}, chans: map[string]string{}, nodeDown: &atomic.Bool{}}
 	l.channelChain("transfer", "channel-0")
 	require.True(t, l.sourceDown())
+}
+
+// A database deadline on the last day-boundary read keeps its kind, so the
+// trace counts it as an outage rather than storing it as a finding.
+func TestDayEndBlockKeepsADatabaseDeadline(t *testing.T) {
+	day := flowTestStart
+	s, m := correctionTestSQL(t, nil)
+	for _, v := range []int{2, 1, 1} {
+		m.ExpectQuery("SELECT height").WillReturnRows(sqlmock.NewRows([]string{"height", "time_stamp"}).AddRow(v, day.AddDate(0, 0, v-1)))
+	}
+	m.ExpectQuery("SELECT height").WillReturnError(context.DeadlineExceeded)
+	_, err := s.dayEndBlock([]int64{1}, day)
+	require.Error(t, err)
+	require.True(t, flowSourceUnavailable(err), "%v", err)
+}
+
+// A failed transaction's fee outcome left unknown only because the node
+// could not answer is an outage, never an unknown fee.
+func TestLedgerFeesNodeOutageIsAnOutage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	rpc, err := servicehttp.New(&http.Client{Timeout: 5 * time.Second}, srv.URL)
+	require.NoError(t, err)
+	s, m := correctionTestSQL(t, nil)
+	m.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"tx_id", "hash", "height", "code", "resolved"}).AddRow(7, "AB", 30000000, 1, false))
+	_, unknown, err := s.ledgerFees(apiMainnet, []int64{1}, "w", 29999999, 30000000, &ledgerNode{rpc: rpc})
+	require.Error(t, err)
+	require.True(t, flowSourceUnavailable(err), "%v", err)
+	require.Zero(t, unknown)
+}
+
+// An archive answer whose state does not decode stays a stored finding, even
+// though the decoder reports a truncated message.
+func TestFlowArchiveTruncatedStateStaysAFinding(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"result":{"response":{"code":0,"height":"12","value":"CgQ="}}}`))
+	}))
+	defer srv.Close()
+	a, err := newFlowArchive(srv.URL)
+	require.NoError(t, err)
+	var resp banktypes.QueryAllBalancesResponse
+	err = a.query("w", 12, "/cosmos.bank.v1beta1.Query/AllBalances", flowArchiveBalancesRequest("w", nil), &resp)
+	require.Error(t, err)
+	require.False(t, flowSourceUnavailable(err), "%v", err)
 }

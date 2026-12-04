@@ -45,9 +45,13 @@ type Retry struct {
 	// Timeouts also retries a request that timed out, for a caller that
 	// would rather wait out a slow service than fail.
 	Timeouts bool
-	Logf     func(string, ...any)
-	sleep    func(time.Duration)
-	now      func() time.Time
+	// Answer reports whether a 5xx is the service's own answer to the
+	// request (an application error it gives every time), returned at
+	// once instead of retried.
+	Answer func(*StatusError) bool
+	Logf   func(string, ...any)
+	sleep  func(time.Duration)
+	now    func() time.Time
 }
 
 // WithRetry returns a copy of the endpoint whose reads follow r.
@@ -86,7 +90,7 @@ func (e *Interrupted) Unwrap() error { return e.Err }
 // Unavailable reports whether err, from a read of an endpoint, says the
 // service could not be reached or could not answer just now, rather than
 // answering: any failure to complete the request (refused, reset, dropped,
-// DNS, timeout), an answer cut short, a 5xx or a 429. A caller that must
+// DNS, timeout), an answer cut short, a 5xx, a 408 or a 429. A caller that must
 // never record an outage as a result checks it. Only errors this package
 // made count, so another layer's timeout or dropped connection does not.
 func Unavailable(err error) bool {
@@ -99,7 +103,7 @@ func Unavailable(err error) bool {
 	case errors.As(err, &ue), errors.As(err, &cut):
 		return true
 	case errors.As(err, &se):
-		return se.Code >= 500 || se.Code == http.StatusTooManyRequests
+		return se.Code >= 500 || se.Code == http.StatusTooManyRequests || se.Code == http.StatusRequestTimeout
 	}
 	return false
 }
@@ -185,9 +189,17 @@ func (e *Endpoint) GetJSONWithHeaders(path string, query url.Values, headers map
 				return nil
 			}
 			status = resp.StatusCode
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<16))
+			var body struct {
+				Message string `json:"message"`
+			}
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 			resp.Body.Close()
-			err = &StatusError{Code: status}
+			_ = json.Unmarshal(raw, &body)
+			se := &StatusError{Code: status, Message: body.Message}
+			if e.retry.Answer != nil && e.retry.Answer(se) {
+				return se
+			}
+			err = se
 		} else if e.retry == nil || !(Transient(err) || (e.retry.Timeouts && timedOut(err))) {
 			return err
 		}

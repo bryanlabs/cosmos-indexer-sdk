@@ -112,7 +112,7 @@ func main() {
 	flows := flag.Bool("commission-flows", false, "trace where each validator's commission went")
 	flowsFrom := flag.String("commission-flows-from", "2023-01-01", "first day of the commission trace")
 	flowsOnly := flag.String("commission-validators", "", "comma-separated valoper addresses to trace, default every validator")
-	flowsWorkers := flag.Int("commission-workers", 4, "validators traced in parallel")
+	flowsWorkers := flag.Int("commission-workers", 1, "validators traced in parallel (every taxledger trace is versioned, so a job with more than one validator takes one)")
 	flowsVersion := flag.String("commission-output-version", "", "required immutable output version, leaves existing serving rows untouched")
 	flowsBuild := flag.String("commission-build", "", "required image digest or source build for this output version")
 	flowsAsOf := flag.String("commission-as-of", "", "required exclusive end date (YYYY-MM-DD UTC) for this output version")

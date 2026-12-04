@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -88,6 +89,14 @@ func flowDatabaseUnavailable(err error) bool {
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
 		errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) || pgconn.Timeout(err) {
+		return true
+	}
+	// A connection the server closed part way through an answer (a backend
+	// killed without a goodbye) reaches the trace as a bare EOF from pgx.
+	// Nothing else in a trace carries one: an archive answer that does not
+	// decode becomes its own error with no cause attached, and a node answer
+	// cut short is already an interrupted read.
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var state interface{ SQLState() string }
@@ -189,7 +198,11 @@ func flowArchiveGoodAnswer(method string, q url.Values, raw []byte) bool {
 			return false
 		}
 		r := body.Result.Response
-		return r.Code == 0 && r.Height == height && r.Value != ""
+		if r.Code != 0 || r.Height != height || r.Value == "" {
+			return false
+		}
+		value, err := base64.StdEncoding.DecodeString(r.Value)
+		return err == nil && len(value) > 0
 	}
 	return false
 }
@@ -201,18 +214,33 @@ type flowArchiveDisk struct {
 	dir string
 }
 
+// flowArchiveDiskSpace names the cache subdirectory for one archive
+// endpoint: a digest of its origin and path, so answers from one endpoint
+// are never served as another's and the endpoint itself is never written.
+func flowArchiveDiskSpace(origin string) string {
+	sum := sha256.Sum256([]byte("commission-archive-cache/v1\n" + origin))
+	return "endpoint-" + hex.EncodeToString(sum[:8])
+}
+
 type flowArchiveDiskEntry struct {
 	Key      string
 	SHA256   string
 	Response string
 }
 
-func newFlowArchiveDisk(dir string) (*flowArchiveDisk, error) {
+func newFlowArchiveDisk(dir, origin string) (*flowArchiveDisk, error) {
 	st, err := os.Stat(dir)
 	if err != nil || !filepath.IsAbs(dir) || !st.IsDir() || st.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("commission archive cache directory must be an existing absolute private directory")
 	}
-	return &flowArchiveDisk{dir: dir}, nil
+	space := filepath.Join(dir, flowArchiveDiskSpace(origin))
+	if err := os.Mkdir(space, 0o700); err != nil && !os.IsExist(err) {
+		return nil, fmt.Errorf("commission archive cache directory could not be prepared")
+	}
+	if st, err := os.Lstat(space); err != nil || !st.IsDir() || st.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("commission archive cache directory must be an existing absolute private directory")
+	}
+	return &flowArchiveDisk{dir: space}, nil
 }
 
 func (d *flowArchiveDisk) path(key string) string {
@@ -331,7 +359,7 @@ func (a *flowArchive) configure(o CommissionArchiveOptions) error {
 		a.ahead = &flowArchiveAhead{jobs: map[string]*flowArchiveWarm{}, sem: make(chan struct{}, o.Ahead)}
 	}
 	if o.CacheDir != "" {
-		d, err := newFlowArchiveDisk(o.CacheDir)
+		d, err := newFlowArchiveDisk(o.CacheDir, a.origin)
 		if err != nil {
 			return err
 		}
