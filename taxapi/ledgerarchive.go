@@ -399,6 +399,10 @@ func (n *ledgerNode) delegationsAt(addr string, height int64, b *archiveBudget) 
 		return a.delegations(b, addr, height)
 	}
 	d, _, err := n.delegations(addr, height)
+	if a := n.archive; a != nil && nodeStateNotHeld(err) {
+		// The node pruned the height after the floor was last read.
+		return a.delegations(b, addr, height)
+	}
 	return d, err
 }
 
@@ -408,7 +412,12 @@ func (n *ledgerNode) rateAtHeight(v string, height int64, b *archiveBudget) (val
 	if a := n.archive; a != nil && a.below(height) {
 		return a.rate(b, v, height)
 	}
-	return n.rateAt(v, height)
+	r, err := n.rateAt(v, height)
+	if a := n.archive; a != nil && nodeStateNotHeld(err) {
+		// The node pruned the height after the floor was last read.
+		return a.rate(b, v, height)
+	}
+	return r, err
 }
 
 // tokenBucket admits calls at rate a second, with up to burst at once.

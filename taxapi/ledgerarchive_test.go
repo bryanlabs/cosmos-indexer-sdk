@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,7 +156,7 @@ func TestLedgerNodeReadsArchiveOnlyBelowItsFloor(t *testing.T) {
 	main := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mainReads = append(mainReads, r.URL.Path+"@"+r.Header.Get(heightHeader))
 		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"code":2,"message":"version does not exist"}`))
+		_, _ = w.Write([]byte(`{"code":2,"message":"internal error"}`))
 	}))
 	defer main.Close()
 	rest, err := servicehttp.New(http.DefaultClient, main.URL)
@@ -572,4 +573,66 @@ func TestLedgerNodeEarliestHeight(t *testing.T) {
 	answer = `{"result":{"sync_info":{}}}`
 	_, err = node.earliestHeight()
 	require.Error(t, err)
+}
+
+// A height our node pruned after the floor was read answers 500 "failed to
+// load state" every time: it goes to the archive at once, with no retry, and
+// is answered from there. A node that is down is still waited out.
+func TestLedgerNodeSendsAPrunedHeightToTheArchive(t *testing.T) {
+	wallet, val := bech(t, "cosmos", 1), bech(t, "cosmosvaloper", 2)
+	fake := &fakeArchive{
+		delegations: map[int64]map[string]int64{150: {val: 700}},
+		rates:       map[int64]map[string][2]int64{150: {val: {985, 1000}}},
+	}
+	srv := fake.serve(t)
+	defer srv.Close()
+	var nodeReads, down atomic.Int32
+	main := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nodeReads.Add(1)
+		if r.Header.Get(heightHeader) == "150" {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"code":2,"message":"codespace sdk code 38: not found: failed to load state at height 150; no commit info found (latest height: 900)","details":[]}`))
+			return
+		}
+		if down.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{"validator":{"operator_address":"` + val + `","tokens":"990","delegator_shares":"1000"}}`))
+	}))
+	defer main.Close()
+	t.Setenv("NODE_REST_API", main.URL)
+	t.Setenv("NODE_RPC_API", main.URL)
+	var logs atomic.Int32
+	SetLedgerNodeRetry(10*time.Minute, func(string, ...any) { logs.Add(1) })
+	defer SetLedgerNodeRetry(0, nil)
+	node, err := newLedgerNode()
+	require.NoError(t, err)
+	node.archive = testArchive(t, srv, 100)
+
+	b := newArchiveBudget()
+	d, err := node.delegationsAt(wallet, 150, b)
+	require.NoError(t, err)
+	require.Equal(t, "700", d[val].String())
+	r, err := node.rateAtHeight(val, 150, b)
+	require.NoError(t, err)
+	require.Equal(t, "985", r.Tokens.String())
+	require.EqualValues(t, 2, nodeReads.Load(), "one node read each, never retried")
+	require.Zero(t, logs.Load())
+	require.Len(t, fake.calls, 2, "both answered by the archive")
+
+	// Without an archive the pruned answer comes back at once and is not an outage.
+	node.archive = nil
+	_, err = node.rateAtHeight(val, 150, b)
+	require.True(t, nodeStateNotHeld(err))
+	require.False(t, flowSourceUnavailable(err))
+	require.Zero(t, logs.Load())
+
+	// A node outage at a height it holds is retried, not sent to the archive.
+	node.archive = testArchive(t, srv, 100)
+	r, err = node.rateAtHeight(val, 200, b)
+	require.NoError(t, err)
+	require.Equal(t, "990", r.Tokens.String())
+	require.EqualValues(t, 1, logs.Load(), "the 503 was waited out")
+	require.Len(t, fake.calls, 2, "the archive was not asked")
 }

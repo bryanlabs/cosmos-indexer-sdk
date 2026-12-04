@@ -492,6 +492,26 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, ver
 	if err != nil {
 		log.Fatalf("-commission-flows-from: %v", err)
 	}
+	archiveRPC := ""
+	if archiveConfig != "" {
+		config := viper.New()
+		config.SetConfigFile(archiveConfig)
+		if err := config.ReadInConfig(); err != nil {
+			log.Fatal("cannot read commission archive configuration")
+		}
+		archiveRPC = config.GetString("probe.rpc")
+		if archiveRPC == "" {
+			log.Fatal("commission archive configuration has no RPC endpoint")
+		}
+		// With LEDGER_ARCHIVE_RPS set, balance reads below the heights our
+		// node still holds (staking rates and delegations) go to the same
+		// archive, as the API's do, instead of coming back unread.
+		if os.Getenv("LEDGER_ARCHIVE_RPS") != "" {
+			if err := taxapi.StartLedgerArchive(archiveRPC, os.Getenv, log.Printf); err != nil {
+				log.Fatal(err)
+			}
+		}
+	}
 	taxapi.SetLedgerNodeRetry(nodeRetry, log.Printf)
 	node, err := taxapi.NewLedgerNode()
 	if err != nil {
@@ -503,18 +523,6 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, ver
 	for _, v := range strings.Split(only, ",") {
 		if v = strings.TrimSpace(v); v != "" {
 			validators = append(validators, v)
-		}
-	}
-	archiveRPC := ""
-	if archiveConfig != "" {
-		config := viper.New()
-		config.SetConfigFile(archiveConfig)
-		if err := config.ReadInConfig(); err != nil {
-			log.Fatal("cannot read commission archive configuration")
-		}
-		archiveRPC = config.GetString("probe.rpc")
-		if archiveRPC == "" {
-			log.Fatal("commission archive configuration has no RPC endpoint")
 		}
 	}
 	if err := srv.BuildCommissionFlows(chain, node, from, validators, workers, log.Printf, taxapi.CommissionFlowBuildOptions{Version: version, Build: build, AsOf: asOf, ArchiveRPC: archiveRPC, ReadSnapshotTimeout: readTimeout, WalletPrefetch: prefetch, PrivateProfile: profile, SourceCorrections: corrections, Labels: labels, MaxHops: maxHops, SharedHistory: shared, DryRunDir: dryRun, StateDir: state.dir, StateAcceptBuilds: state.accept, Archive: archive}); err != nil {
