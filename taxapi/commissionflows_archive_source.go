@@ -22,7 +22,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
 	querytypes "github.com/cosmos/cosmos-sdk/types/query"
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
@@ -72,7 +71,7 @@ func (e *flowSourceUnavailableError) Error() string { return e.msg }
 // chain or the accounts.
 func flowSourceUnavailable(err error) bool {
 	var u *flowSourceUnavailableError
-	return errors.As(err, &u) || servicehttp.Unavailable(err) || flowDatabaseUnavailable(err)
+	return errors.As(err, &u) || nodeOutage(err) || flowDatabaseUnavailable(err)
 }
 
 // flowDatabaseUnavailable reports whether err says the index database could

@@ -2,6 +2,8 @@ package taxapi
 
 import (
 	"net/http"
+
+	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
@@ -78,5 +80,39 @@ func TestLedgerNodeRetryKeepsTheInvalidDenomAnswer(t *testing.T) {
 	err = node.at("/cosmos/staking/v1beta1/delegations/x", nil, 10, &out)
 	if !lostBondDenom(err) || hits.Load() != 1 || logs.Load() != 0 {
 		t.Fatalf("fallback answer %v after %d reads and %d retry logs", err, hits.Load(), logs.Load())
+	}
+}
+
+// A height our node has pruned answers 500 "failed to load state" every
+// time: with retry on it comes back at once, and it is not an outage.
+func TestLedgerNodeRetryReturnsAPrunedHeightAtOnce(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":2,"message":"codespace sdk code 38: not found: failed to load state at height 19000000; no commit info found (latest height: 34165264)","details":[]}`))
+	}))
+	defer srv.Close()
+	t.Setenv("NODE_REST_API", srv.URL)
+	t.Setenv("NODE_RPC_API", srv.URL)
+	var logs atomic.Int32
+	SetLedgerNodeRetry(10*time.Minute, func(string, ...any) { logs.Add(1) })
+	defer SetLedgerNodeRetry(0, nil)
+	node, err := newLedgerNode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = node.rateAt("cosmosvaloper1test", 19000000)
+	if !nodeStateNotHeld(err) || hits.Load() != 1 || logs.Load() != 0 {
+		t.Fatalf("pruned answer %v after %d reads and %d retry logs", err, hits.Load(), logs.Load())
+	}
+	if nodeOutage(err) || flowSourceUnavailable(err) {
+		t.Fatalf("a pruned height counted as an outage: %v", err)
+	}
+	if !lostBondDenom(&servicehttp.StatusError{Code: 500, Message: "invalid denom: "}) || nodeOutage(&servicehttp.StatusError{Code: 500, Message: "invalid denom: "}) {
+		t.Fatal("invalid denom is an answer")
+	}
+	if !nodeOutage(&servicehttp.StatusError{Code: 503}) || !flowSourceUnavailable(&servicehttp.StatusError{Code: 500, Message: "panic"}) {
+		t.Fatal("other 5xx stay outages")
 	}
 }

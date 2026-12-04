@@ -230,9 +230,10 @@ func SetLedgerNodeRetry(d time.Duration, logf func(string, ...any)) {
 		return
 	}
 	// A historical delegation the node cannot price answers 500 "invalid
-	// denom" every time; it is read from the staking store instead, so it is
-	// returned at once rather than waited out as an outage.
-	answer := func(se *servicehttp.StatusError) bool { return lostBondDenom(se) }
+	// denom" every time (it is read from the staking store instead), and a
+	// height the node has pruned answers 500 "failed to load state" every
+	// time. Both are returned at once rather than waited out as an outage.
+	answer := func(se *servicehttp.StatusError) bool { return ledgerNodeAnswer(se) }
 	ledgerNodeRetry.Store(&servicehttp.Retry{For: d, Max: 30 * time.Second, Timeouts: true, Answer: answer, Logf: logf})
 }
 
@@ -1424,7 +1425,7 @@ func (s *Server) resolveFailedFees(chain string, rows []ledgerFeeRow, node *ledg
 	for h, rs := range byHeight {
 		charges, err := node.failedTxCharges(h, chainParam(chain) == apiMainnet && h < hubFailedTxEventsFrom)
 		if err != nil {
-			if outage == nil && servicehttp.Unavailable(err) {
+			if outage == nil && nodeOutage(err) {
 				outage = err
 			}
 			continue

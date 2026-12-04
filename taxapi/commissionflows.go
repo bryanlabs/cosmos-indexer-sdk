@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/DefiantLabs/cosmos-indexer/tax"
-	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
 	"github.com/cosmos/cosmos-sdk/types/bech32"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
@@ -1613,7 +1612,7 @@ func (l *dbFlowLoader) channelChain(port, channel string) string {
 			} `json:"identified_client_state"`
 		}
 		err := l.node.rest.GetJSON("/ibc/core/channel/v1/channels/"+channel+"/ports/"+port+"/client_state", nil, &body)
-		if l.nodeDown != nil && servicehttp.Unavailable(err) {
+		if l.nodeDown != nil && nodeOutage(err) {
 			// The channel would be named by itself only because the node
 			// was unreachable; the trace must not store that.
 			l.nodeDown.Store(true)
