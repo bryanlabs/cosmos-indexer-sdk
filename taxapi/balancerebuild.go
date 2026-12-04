@@ -88,6 +88,10 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 
 	reader := s.balanceReader()
 	reader.rebuildStrict = &rebuildStrict{}
+	// Every day of the span has ended below the tip any walk anchors at.
+	if len(ends) > 0 {
+		reader.rebuildStrict.tipFloor.Store(ends[len(ends)-1].Height)
+	}
 	rows := make([][]BalanceDay, len(addrs))
 	var mu sync.Mutex
 	var firstErr error
@@ -108,7 +112,19 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 					if n > ledgerHeavyRows {
 						return nil, fmt.Errorf("names %d event attribute rows, too many to rebuild", n)
 					}
-					return reader.walletDayRows(chain, ids, node, a, days, ends)
+					// A walk that went on past a read the node failed to
+					// serve may have left a day unknown that a clean walk
+					// answers, so it counts as failed in transport.
+					if node == nil {
+						return reader.walletDayRows(chain, ids, nil, a, days, ends)
+					}
+					wn := *node
+					wn.transient = new(atomic.Int64)
+					r, err := reader.walletDayRows(chain, ids, &wn, a, days, ends)
+					if err == nil && wn.transient.Load() > 0 {
+						return nil, walkInterrupted{wn.transient.Load()}
+					}
+					return r, err
 				}
 				// A read-only walk is repeated whole when the node or the
 				// network failed under it, instead of losing the batch to
@@ -335,6 +351,14 @@ func (g *rebuildStrict) holdTip(tip int64) error {
 	}
 }
 
+// walkInterrupted is a walk that finished past reads the node failed to
+// serve.
+type walkInterrupted struct{ reads int64 }
+
+func (e walkInterrupted) Error() string {
+	return fmt.Sprintf("%d node reads failed in transport during the walk", e.reads)
+}
+
 type nodeBehind struct{ tip, floor int64 }
 
 func (e nodeBehind) Error() string {
@@ -347,7 +371,8 @@ func (e nodeBehind) Error() string {
 // address again can succeed. A misconfigured endpoint is not transient.
 func rebuildTransient(err error) bool {
 	var behind nodeBehind
-	if errors.As(err, &behind) {
+	var interrupted walkInterrupted
+	if errors.As(err, &behind) || errors.As(err, &interrupted) {
 		return true
 	}
 	var ne net.Error

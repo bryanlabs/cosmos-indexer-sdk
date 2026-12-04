@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -108,5 +109,45 @@ func TestRebuildFailedFeeReadIsRetried(t *testing.T) {
 	_, err = s.resolveFailedFees("cosmoshub", rows, node)
 	if err == nil || !rebuildTransient(err) {
 		t.Fatalf("rebuild reader: %v", err)
+	}
+}
+
+// A read the walk went on without marks the walk as failed in transport; a
+// clean or merely refused read does not.
+func TestRebuildNodeNotesTransientReads(t *testing.T) {
+	var status int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte("{}"))
+	}))
+	defer srv.Close()
+	rest, err := servicehttp.New(http.DefaultClient, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := &ledgerNode{rest: rest, rpc: rest}
+	var out map[string]any
+	status = http.StatusServiceUnavailable
+	if err := base.at("/x", nil, 5, &out); err == nil {
+		t.Fatal("503 read returned no error")
+	}
+	wn := *base
+	wn.transient = new(atomic.Int64)
+	for _, c := range []int{http.StatusOK, http.StatusBadRequest, http.StatusNotFound} {
+		status = c
+		_ = wn.at("/x", nil, 5, &out)
+		_ = wn.rpcResult("block", 5, &out)
+	}
+	if n := wn.transient.Load(); n != 0 {
+		t.Fatalf("clean and refused reads counted %d", n)
+	}
+	status = http.StatusGatewayTimeout
+	_ = wn.at("/x", nil, 5, &out)
+	_ = wn.rpcResult("block", 5, &out)
+	if n := wn.transient.Load(); n != 2 {
+		t.Fatalf("504 reads counted %d, want 2", n)
+	}
+	if !rebuildTransient(fmt.Errorf("a: %w", walkInterrupted{2})) {
+		t.Error("interrupted walk not transient")
 	}
 }

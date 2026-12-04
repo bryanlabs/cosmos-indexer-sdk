@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -185,6 +186,9 @@ type ledgerNode struct {
 	// archive, when set, answers balance history's delegation and rate reads
 	// below the lowest height the node holds.
 	archive *ledgerArchive
+	// transient, set only on one rebuild walk's copy, counts the walk's
+	// reads that failed in transport.
+	transient *atomic.Int64
 }
 
 func newLedgerNode() (*ledgerNode, error) {
@@ -214,7 +218,16 @@ func newLedgerNode() (*ledgerNode, error) {
 }
 
 func (n *ledgerNode) at(path string, q url.Values, height int64, out any) error {
-	return n.rest.GetJSONWithHeaders(path, q, map[string]string{heightHeader: strconv.FormatInt(height, 10)}, out)
+	return n.note(n.rest.GetJSONWithHeaders(path, q, map[string]string{heightHeader: strconv.FormatInt(height, 10)}, out))
+}
+
+// note counts a read that failed in transport on a rebuild walk's node, so
+// the walk is repeated even when it went on without that read.
+func (n *ledgerNode) note(err error) error {
+	if err != nil && n.transient != nil && rebuildTransient(err) {
+		n.transient.Add(1)
+	}
+	return err
 }
 
 func (n *ledgerNode) latestHeight() (int64, error) {
@@ -225,7 +238,7 @@ func (n *ledgerNode) latestHeight() (int64, error) {
 			} `json:"header"`
 		} `json:"block"`
 	}
-	if err := n.rest.GetJSON("/cosmos/base/tendermint/v1beta1/blocks/latest", nil, &body); err != nil {
+	if err := n.note(n.rest.GetJSON("/cosmos/base/tendermint/v1beta1/blocks/latest", nil, &body)); err != nil {
 		return 0, err
 	}
 	return strconv.ParseInt(body.Block.Header.Height, 10, 64)

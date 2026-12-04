@@ -197,7 +197,7 @@ func (n *ledgerNode) earliestHeight() (int64, error) {
 			} `json:"sync_info"`
 		} `json:"result"`
 	}
-	if err := n.rpc.GetJSON("/status", nil, &body); err != nil {
+	if err := n.note(n.rpc.GetJSON("/status", nil, &body)); err != nil {
 		return 0, err
 	}
 	h, err := strconv.ParseInt(body.Result.SyncInfo.EarliestBlockHeight, 10, 64)
