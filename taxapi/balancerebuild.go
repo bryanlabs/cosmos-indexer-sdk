@@ -1,15 +1,18 @@
 package taxapi
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
 	"github.com/cosmos/cosmos-sdk/types/bech32"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -101,6 +104,14 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 				var r []BalanceDay
 				if err == nil {
 					r, err = reader.walletDayRows(chain, ids, node, a, days, ends)
+					// A read-only walk is repeated whole when the node or
+					// the network failed under it, instead of losing the
+					// batch to one timed-out read.
+					for try := 0; err != nil && try < len(rebuildRetryDelays) && rebuildTransient(err); try++ {
+						logf("balance rebuild: address %d of %d hit a transient read error, walking it again in %s (try %d of %d)", i+1, len(addrs), rebuildRetryDelays[try], try+2, len(rebuildRetryDelays)+1)
+						rebuildSleep(rebuildRetryDelays[try])
+						r, err = reader.walletDayRows(chain, ids, node, a, days, ends)
+					}
 				}
 				mu.Lock()
 				if err != nil && firstErr == nil {
@@ -287,4 +298,29 @@ func writeRollback(w io.Writer, chain string, addrs []string, from, to time.Time
 	b.WriteString("COMMIT;\n")
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// rebuildRetryDelays are the pauses before each repeated walk of an address
+// whose walk failed on a transient read error, about 15 minutes in all, long
+// enough to outlast a fullnode restart.
+var rebuildRetryDelays = []time.Duration{10 * time.Second, 30 * time.Second, 90 * time.Second, 180 * time.Second, 300 * time.Second, 300 * time.Second}
+
+var rebuildSleep = time.Sleep
+
+// rebuildTransient reports a read that failed in transport (a timeout, a
+// dropped connection, an overloaded or restarting node) rather than on what
+// the data says, so walking the address again can succeed.
+func rebuildTransient(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var se *servicehttp.StatusError
+	if errors.As(err, &se) {
+		switch se.Code {
+		case 429, 502, 503, 504:
+			return true
+		}
+	}
+	return false
 }
