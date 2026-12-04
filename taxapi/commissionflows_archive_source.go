@@ -3,12 +3,16 @@ package taxapi
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,6 +25,7 @@ import (
 	querytypes "github.com/cosmos/cosmos-sdk/types/query"
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The archive answers a fixed height of a finished chain, so the bytes it
@@ -61,11 +66,59 @@ type flowSourceUnavailableError struct{ msg string }
 
 func (e *flowSourceUnavailableError) Error() string { return e.msg }
 
-// flowSourceUnavailable reports whether err is an outage of the archive or of
-// our own node rather than a finding about the chain or the accounts.
+// flowSourceUnavailable reports whether err is an outage of the archive, of
+// our own node or of the index database rather than a finding about the
+// chain or the accounts.
 func flowSourceUnavailable(err error) bool {
 	var u *flowSourceUnavailableError
-	return errors.As(err, &u) || servicehttp.Unavailable(err)
+	return errors.As(err, &u) || servicehttp.Unavailable(err) || flowDatabaseUnavailable(err)
+}
+
+// flowDatabaseUnavailable reports whether err says the index database could
+// not answer just now, rather than answering: a deadline (ours, a statement
+// or lock timeout, or a cancelled read), a connection that failed or dropped,
+// or a server that is shutting down, starting up or out of resources. Reads
+// over a finished window return the same rows once the database answers, so
+// none of these is a finding. A deterministic one (a read that always runs
+// past its deadline) ends every run the same way; the run exits non-zero and
+// the driver's bounded restart decides, instead of an immutable error row.
+func flowDatabaseUnavailable(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, driver.ErrBadConn) || errors.Is(err, sql.ErrConnDone) || pgconn.Timeout(err) {
+		return true
+	}
+	var state interface{ SQLState() string }
+	if errors.As(err, &state) {
+		code := state.SQLState()
+		if len(code) != 5 {
+			return false
+		}
+		switch code[:2] {
+		case "08", "53", "57", "58":
+			// Connection exception, insufficient resources, operator
+			// intervention (statement timeout, cancel, shutdown), system
+			// error.
+			return true
+		}
+		switch code {
+		case "40P01", "55P03", "40001", "25P03", "25P04":
+			// Deadlock, lock timeout and serialization failure (flowRead
+			// already retried them), idle and transaction timeouts.
+			return true
+		}
+		return false
+	}
+	// A failure pgx made itself below a server answer: connecting, or the
+	// connection breaking during a read.
+	var pg interface{ SafeToRetry() bool }
+	if errors.As(err, &pg) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne)
 }
 
 // flowArchiveKey names one request: the chain, the method and the whole query.

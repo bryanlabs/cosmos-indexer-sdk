@@ -60,15 +60,49 @@ type flowAhead struct {
 	checked bool
 	pre     flowPrefetcher
 	cands   flowAheadHeap
-	// hinted is the transfer each outstanding hint was made for, by wallet.
-	hinted map[string]flowAheadCand
+	// hinted is each outstanding hint, by wallet.
+	hinted map[string]flowAheadHint
 	// counts is what became of the transfers looked at, for diagnosis.
 	counts map[string]int
+	// steps counts calls to due since the last scan; fresh is set when a
+	// transfer was offered since then.
+	steps int
+	fresh bool
+	// want and keep are lookAhead's scratch space, reused between scans.
+	want map[string]flowAheadCand
+	keep []flowAheadCand
+}
+
+// flowAheadHint is an outstanding hint: the transfer it was made for and the
+// read it asked for.
+type flowAheadHint struct {
+	cand     flowAheadCand
+	day      time.Time
+	follow   bool
+	needStop bool
 }
 
 // flowAheadScan bounds how many queued transfers, per slot, lookAhead looks
 // at in one step.
 const flowAheadScan = 8
+
+// due reports whether lookAhead should scan before this applied event. With
+// s slots it scans every max(1, s/4) events, and at once after a newly
+// loaded wallet offered transfers (so a near one is hinted in time): hints
+// reach s wallets ahead, so moving them on every event only costs CPU on the
+// trace's own thread. At four slots or fewer it scans every event. Hints
+// decide only what is read early, never what is applied or read.
+func (a *flowAhead) due() bool {
+	if a.pre == nil {
+		return false
+	}
+	a.steps++
+	if !a.fresh && a.steps < max(1, a.pre.prefetchSlots()/4) {
+		return false
+	}
+	a.steps, a.fresh = 0, false
+	return true
+}
 
 func (a *flowAhead) count(what string) {
 	if a.counts == nil {
@@ -81,7 +115,7 @@ func (a *flowAhead) offer(load flowLoader, q flowQueued) {
 	if !a.checked {
 		a.checked = true
 		if p, ok := load.(flowPrefetcher); ok && p.prefetchSlots() > 0 {
-			a.pre, a.hinted = p, map[string]flowAheadCand{}
+			a.pre, a.hinted = p, map[string]flowAheadHint{}
 		}
 	}
 	e := q.event
@@ -89,6 +123,7 @@ func (a *flowAhead) offer(load flowLoader, q flowQueued) {
 		return
 	}
 	a.count("offered")
+	a.fresh = true
 	heap.Push(&a.cands, flowAheadCand{key: q.key, seq: q.seq, wallet: q.wallet, to: e.To})
 }
 
@@ -99,7 +134,7 @@ func (a *flowAhead) stop() {
 	for addr := range a.hinted {
 		a.pre.release(addr)
 	}
-	a.hinted, a.cands = map[string]flowAheadCand{}, nil
+	a.hinted, a.cands = map[string]flowAheadHint{}, nil
 }
 
 // lookAhead runs before cur is applied. It keeps hints on the first wallets,
@@ -114,8 +149,12 @@ func (t *flowTrace) lookAhead(cur flowQueued) {
 		return
 	}
 	slots := a.pre.prefetchSlots()
-	want := make(map[string]flowAheadCand, slots)
-	var keep []flowAheadCand
+	if a.want == nil {
+		a.want = make(map[string]flowAheadCand, slots)
+	}
+	want := a.want
+	clear(want)
+	keep := a.keep[:0]
 	looked := 0
 	for len(want) < slots && looked < flowAheadScan*slots && a.cands.Len() > 0 {
 		c := heap.Pop(&a.cands).(flowAheadCand)
@@ -126,7 +165,7 @@ func (t *flowTrace) lookAhead(cur flowQueued) {
 		}
 		if c.key == cur.key && c.seq == cur.seq {
 			// cur is applied next: its hint, if any, is about to be used.
-			if h, ok := a.hinted[c.to]; ok && h.key == c.key && h.seq == c.seq {
+			if h, ok := a.hinted[c.to]; ok && h.cand.key == c.key && h.cand.seq == c.seq {
 				want[c.to] = c
 			}
 			continue
@@ -150,22 +189,47 @@ func (t *flowTrace) lookAhead(cur flowQueued) {
 	for _, c := range keep {
 		heap.Push(&a.cands, c)
 	}
+	clear(keep)
+	a.keep = keep[:0]
 	for addr, h := range a.hinted {
-		if w, ok := want[addr]; !ok || w.key != h.key || w.seq != h.seq {
-			a.pre.release(addr)
-			delete(a.hinted, addr)
-			a.count("released")
+		w, ok := want[addr]
+		if ok && w.key == h.cand.key && w.seq == h.cand.seq {
+			continue
 		}
+		if ok && a.sameRead(t, h, w) {
+			// A nearer transfer now leads to addr, but the read it needs
+			// is the one already asked for: keep it.
+			h.cand = w
+			a.hinted[addr] = h
+			a.count("moved")
+			continue
+		}
+		a.pre.release(addr)
+		delete(a.hinted, addr)
+		a.count("released")
 	}
 	for addr, c := range want {
 		if _, ok := a.hinted[addr]; ok {
 			continue
 		}
-		_, stopped := t.stops[addr]
-		a.pre.prefetch(addr, flowDay(c.key.Time).AddDate(0, 0, -1), t.AsOf, c.wallet.Hop < t.hopLimit(), !stopped)
-		a.hinted[addr] = c
+		h := a.hintFor(t, c)
+		a.pre.prefetch(addr, h.day, t.AsOf, h.follow, h.needStop)
+		a.hinted[addr] = h
 		a.count("hinted")
 	}
+}
+
+// hintFor is the read a hint on c asks for.
+func (a *flowAhead) hintFor(t *flowTrace, c flowAheadCand) flowAheadHint {
+	_, stopped := t.stops[c.to]
+	return flowAheadHint{cand: c, day: flowDay(c.key.Time).AddDate(0, 0, -1), follow: c.wallet.Hop < t.hopLimit(), needStop: !stopped}
+}
+
+// sameRead reports whether a hint on c would ask for exactly the read h
+// already asked for.
+func (a *flowAhead) sameRead(t *flowTrace, h flowAheadHint, c flowAheadCand) bool {
+	n := a.hintFor(t, c)
+	return n.day.Equal(h.day) && n.follow == h.follow && n.needStop == h.needStop
 }
 
 // holdsTagged reports whether w holds liquid coins of a commission month

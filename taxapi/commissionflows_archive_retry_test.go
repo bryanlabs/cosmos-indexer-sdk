@@ -2,7 +2,6 @@ package taxapi
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -189,7 +188,6 @@ func TestFlowArchiveAnswersAreNotOutages(t *testing.T) {
 		fmt.Errorf("commission opening requires exact archive state"),
 		fmt.Errorf("commission archive day boundary differs from indexed boundary"),
 		fmt.Errorf("slash at height 5 has no power"),
-		context.DeadlineExceeded,
 	} {
 		if flowSourceUnavailable(finding) {
 			t.Fatalf("%v is not an outage of a source", finding)

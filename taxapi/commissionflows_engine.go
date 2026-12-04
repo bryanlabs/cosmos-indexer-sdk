@@ -572,7 +572,7 @@ func (t *flowTrace) drain() error {
 	for t.queue.Len() > 0 {
 		q := heap.Pop(&t.queue).(flowQueued)
 		t.frontier = q.key.Time
-		if t.ahead.pre != nil {
+		if t.ahead.due() {
 			began := time.Now()
 			t.lookAhead(q)
 			t.waits.since(flowWaitLookAhead, began)

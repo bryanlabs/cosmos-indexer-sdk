@@ -516,8 +516,8 @@ type dbFlowLoader struct {
 	state *flowStateStore
 	// waits is where the job's wall time went, for the progress file.
 	waits *flowWaits
-	// nodeDown is set once our own node could not be reached for a read
-	// whose failure the trace would otherwise paper over.
+	// nodeDown is set once our own node or the index database could not
+	// answer a read whose failure the trace would otherwise paper over.
 	nodeDown *atomic.Bool
 }
 
@@ -1599,6 +1599,10 @@ func (l *dbFlowLoader) channelChain(port, channel string) string {
 	var row IBCChannel
 	if err := l.s.db.Where("chain = ? AND port = ? AND channel = ?", l.chain, port, channel).Limit(1).Find(&row).Error; err == nil && row.ChainID != "" {
 		v = row.ChainID
+	} else if err != nil && l.nodeDown != nil && flowDatabaseUnavailable(err) {
+		// The stored channel may name its chain; without the database the
+		// answer could differ, so the trace must not store it.
+		l.nodeDown.Store(true)
 	} else if l.node != nil && l.node.rest != nil {
 		var body struct {
 			Identified struct {

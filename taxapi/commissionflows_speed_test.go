@@ -1,19 +1,26 @@
 package taxapi
 
 import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -201,6 +208,15 @@ func TestFlowTraceOutageStoresNothing(t *testing.T) {
 		"the archive gave up on this read": func(*dbFlowLoader) error {
 			return fmt.Errorf("opening: %w", &flowSourceUnavailableError{msg: "commission archive block request failed after 40 attempts: timeout"})
 		},
+		"the private read ran past its deadline": func(*dbFlowLoader) error {
+			return &CommissionReadFailure{wrappedErr: fmt.Errorf("receivers: %w", context.DeadlineExceeded)}
+		},
+		"postgres cancelled the statement at its timeout": func(*dbFlowLoader) error {
+			return &pgconn.PgError{Code: "57014", Message: "canceling statement due to statement timeout"}
+		},
+		"the database connection dropped": func(*dbFlowLoader) error {
+			return &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+		},
 	} {
 		saved = nil
 		probe := &dbFlowLoader{nodeDown: &atomic.Bool{}}
@@ -228,4 +244,51 @@ func TestFlowLoaderStopsReadingAfterAnOutage(t *testing.T) {
 	require.False(t, known)
 	require.True(t, flowSourceUnavailable(err))
 	require.False(t, (&dbFlowLoader{}).sourceDown(), "a loader without the flag never reports an outage")
+}
+
+// A database that cannot answer just now is an outage; an answer that refuses
+// the read is a finding and is stored as before.
+func TestFlowDatabaseUnavailableNamesOutagesNotAnswers(t *testing.T) {
+	outages := []error{
+		context.DeadlineExceeded,
+		fmt.Errorf("events: %w", context.Canceled),
+		&CommissionReadFailure{wrappedErr: context.DeadlineExceeded},
+		driver.ErrBadConn,
+		sql.ErrConnDone,
+		&pgconn.PgError{Code: "57014"},
+		&pgconn.PgError{Code: "57P01"},
+		&pgconn.PgError{Code: "08006"},
+		&pgconn.PgError{Code: "53300"},
+		&pgconn.PgError{Code: "55P03"},
+		fmt.Errorf("read: %w", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}),
+	}
+	for _, err := range outages {
+		require.True(t, flowDatabaseUnavailable(err), "%v", err)
+		require.True(t, flowSourceUnavailable(err), "%v", err)
+	}
+	findings := []error{
+		nil,
+		errors.New("commission closing requires exact archive state"),
+		&pgconn.PgError{Code: "22P02"},
+		&pgconn.PgError{Code: "42703"},
+		&pgconn.PgError{Code: "23505"},
+		io.ErrUnexpectedEOF,
+	}
+	for _, err := range findings {
+		require.False(t, flowDatabaseUnavailable(err), "%v", err)
+	}
+}
+
+// A channel whose stored chain cannot be read because the database is down
+// marks the job's sources down instead of naming the chain by its channel.
+func TestFlowChannelChainDatabaseOutageMarksSourceDown(t *testing.T) {
+	raw, m, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, m.ExpectationsWereMet()); raw.Close() })
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: raw}), &gorm.Config{DisableAutomaticPing: true, Logger: logger.Discard})
+	require.NoError(t, err)
+	m.ExpectQuery("ibc_channels").WillReturnError(&pgconn.PgError{Code: "57P01"})
+	l := &dbFlowLoader{s: &Server{db: db}, chain: apiMainnet, mu: &sync.Mutex{}, chans: map[string]string{}, nodeDown: &atomic.Bool{}}
+	l.channelChain("transfer", "channel-0")
+	require.True(t, l.sourceDown())
 }
