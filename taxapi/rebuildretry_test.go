@@ -151,3 +151,40 @@ func TestRebuildNodeNotesTransientReads(t *testing.T) {
 		t.Error("interrupted walk not transient")
 	}
 }
+
+// Archive reads that failed in transport, and HTTP/2 streams the peer reset,
+// count as transient; other archive failures and protocol errors do not.
+func TestRebuildTransientArchiveAndHTTP2(t *testing.T) {
+	if !rebuildTransient(fmt.Errorf("d: %w", errArchiveUnreachable)) || !errors.Is(errArchiveUnreachable, errArchiveFailed) {
+		t.Error("archive transport failure")
+	}
+	for _, e := range []error{errArchiveFailed, errArchiveAbsent, errArchiveHeight} {
+		if rebuildTransient(e) {
+			t.Errorf("%v counted as transient", e)
+		}
+	}
+	for m, want := range map[string]bool{
+		"delegations: stream error: stream ID 1; INTERNAL_ERROR; received from peer": true,
+		"stream error: stream ID 3; REFUSED_STREAM":                                  true,
+		`http2: server sent GOAWAY and closed the connection; LastStreamID=1`:        true,
+		"stream error: stream ID 1; PROTOCOL_ERROR":                                  false,
+		"invalid character 'x' looking for beginning of value":                       false,
+	} {
+		if got := rebuildTransient(errors.New(m)); got != want {
+			t.Errorf("%q transient=%t, want %t", m, got, want)
+		}
+	}
+}
+
+// A batch that already failed stops waiting to walk an address again.
+func TestRebuildSleepStops(t *testing.T) {
+	stop := make(chan struct{})
+	close(stop)
+	start := time.Now()
+	if rebuildSleep(time.Hour, stop) || time.Since(start) > time.Second {
+		t.Fatal("sleep did not stop")
+	}
+	if !rebuildSleep(time.Millisecond, make(chan struct{})) {
+		t.Fatal("sleep without stop reported stopped")
+	}
+}

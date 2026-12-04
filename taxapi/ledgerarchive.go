@@ -66,8 +66,11 @@ var (
 	errArchiveCeiling = errors.New("archive: call limit for this wallet reached")
 	errArchiveLimited = errors.New("archive: rate limited")
 	errArchiveFailed  = errors.New("archive: read failed")
-	errArchiveHeight  = errors.New("archive: answered at another height")
-	errArchiveAnswer  = errors.New("archive: unexpected answer")
+	// errArchiveUnreachable is a read that failed in transport; it is also
+	// errArchiveFailed.
+	errArchiveUnreachable = fmt.Errorf("%w in transport", errArchiveFailed)
+	errArchiveHeight      = errors.New("archive: answered at another height")
+	errArchiveAnswer      = errors.New("archive: unexpected answer")
 	// errArchiveLostDenom is the delegation query failing where the archive's
 	// newer binary cannot price delegations at the height (lostBondDenom).
 	errArchiveLostDenom = errors.New("archive: delegations cannot be priced at the height")
@@ -247,6 +250,9 @@ func (a *ledgerArchive) abci(b *archiveBudget, path string, data []byte, height 
 	q := url.Values{"path": {strconv.Quote(path)}, "data": {"0x" + hex.EncodeToString(data)}, rpcHeightParam: {strconv.FormatInt(height, 10)}}
 	if err := a.rpc.GetJSON("/abci_query", q, &body); err != nil {
 		countArchive(archiveResultFailed)
+		if rebuildTransient(err) {
+			return nil, errArchiveUnreachable
+		}
 		return nil, errArchiveFailed
 	}
 	r := body.Result.Response
@@ -396,7 +402,8 @@ func (a *ledgerArchive) servesValidators(b *archiveBudget, height int64) bool {
 // the archive below the lowest height the node holds, spending b.
 func (n *ledgerNode) delegationsAt(addr string, height int64, b *archiveBudget) (map[string]*big.Int, error) {
 	if a := n.archive; a != nil && a.below(height) {
-		return a.delegations(b, addr, height)
+		d, err := a.delegations(b, addr, height)
+		return d, n.note(err)
 	}
 	d, _, err := n.delegations(addr, height)
 	return d, err
@@ -406,7 +413,8 @@ func (n *ledgerNode) delegationsAt(addr string, height int64, b *archiveBudget) 
 // archive below the lowest height the node holds, spending b.
 func (n *ledgerNode) rateAtHeight(v string, height int64, b *archiveBudget) (validatorRate, error) {
 	if a := n.archive; a != nil && a.below(height) {
-		return a.rate(b, v, height)
+		r, err := a.rate(b, v, height)
+		return r, n.note(err)
 	}
 	return n.rateAt(v, height)
 }

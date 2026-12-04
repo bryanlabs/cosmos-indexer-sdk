@@ -54,6 +54,9 @@ type balanceDayLine struct {
 // written.
 func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, addressIDs []int64, listed []string, workers int, write bool, before, after, rollback io.Writer, logf func(string, ...any)) (BalanceRebuild, error) {
 	var out BalanceRebuild
+	if node == nil {
+		return out, errors.New("a balance rebuild reads the node, and none is configured")
+	}
 	addrs, err := s.rebuildAddresses(chain, prefix, addressIDs, listed)
 	if err != nil {
 		return out, err
@@ -96,6 +99,9 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 	var mu sync.Mutex
 	var firstErr error
 	work := make(chan int)
+	// stop closes on the first address that fails for good: the batch can no
+	// longer be written, so the rest is not walked.
+	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	done := 0
 	for w := 0; w < max(workers, 1); w++ {
@@ -103,6 +109,11 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 		go func() {
 			defer wg.Done()
 			for i := range work {
+				select {
+				case <-stop:
+					continue
+				default:
+				}
 				a := addrs[i]
 				walk := func() ([]BalanceDay, error) {
 					n, err := reader.walletRows(a, ledgerHeavyRows)
@@ -115,9 +126,6 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 					// A walk that went on past a read the node failed to
 					// serve may have left a day unknown that a clean walk
 					// answers, so it counts as failed in transport.
-					if node == nil {
-						return reader.walletDayRows(chain, ids, nil, a, days, ends)
-					}
 					wn := *node
 					wn.transient = new(atomic.Int64)
 					r, err := reader.walletDayRows(chain, ids, &wn, a, days, ends)
@@ -134,12 +142,15 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 					mu.Lock()
 					logf("balance rebuild: address %d of %d hit a transient read error, walking it again in %s (try %d of %d)", i+1, len(addrs), rebuildRetryDelays[try], try+2, len(rebuildRetryDelays)+1)
 					mu.Unlock()
-					rebuildSleep(rebuildRetryDelays[try])
+					if !rebuildSleep(rebuildRetryDelays[try], stop) {
+						break
+					}
 					r, err = walk()
 				}
 				mu.Lock()
 				if err != nil && firstErr == nil {
 					firstErr = fmt.Errorf("%s: %w", a, err)
+					close(stop)
 				}
 				rows[i] = r
 				done++
@@ -329,7 +340,17 @@ func writeRollback(w io.Writer, chain string, addrs []string, from, to time.Time
 // enough to outlast a fullnode restart.
 var rebuildRetryDelays = []time.Duration{10 * time.Second, 30 * time.Second, 90 * time.Second, 180 * time.Second, 300 * time.Second, 300 * time.Second}
 
-var rebuildSleep = time.Sleep
+// rebuildSleep waits d, reporting false when stop closed first.
+var rebuildSleep = func(d time.Duration, stop <-chan struct{}) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-stop:
+		return false
+	}
+}
 
 // rebuildStrict is a balance rebuild's hold on its node reads.
 type rebuildStrict struct {
@@ -379,6 +400,9 @@ func rebuildTransient(err error) bool {
 	if errors.As(err, &ne) && ne.Timeout() {
 		return true
 	}
+	if errors.Is(err, errArchiveUnreachable) || h2Reset(err) {
+		return true
+	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
 		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) {
 		return true
@@ -391,4 +415,19 @@ func rebuildTransient(err error) bool {
 		}
 	}
 	return false
+}
+
+// h2Reset reports an HTTP/2 stream the peer reset or a connection it shut
+// down mid-read. net/http keeps those error types unexported, so their text
+// is matched.
+func h2Reset(err error) bool {
+	m := err.Error()
+	if strings.Contains(m, "stream error: ") {
+		for _, code := range []string{"INTERNAL_ERROR", "REFUSED_STREAM", "CANCEL", "ENHANCE_YOUR_CALM"} {
+			if strings.Contains(m, "; "+code) {
+				return true
+			}
+		}
+	}
+	return strings.Contains(m, "http2: server sent GOAWAY") || strings.Contains(m, "http2: client connection lost")
 }
