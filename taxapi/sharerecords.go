@@ -234,7 +234,7 @@ func shareRecordEvents(addr string, events []ledgerEvent, named map[uint64]bool)
 // point that do not fit the minted tokens mean a redemption the index does
 // not name the record in was missed, and the record is refused rather than
 // shown with a delegation it did not have.
-func undoShareRecord(ev ledgerEvent, rec map[string]string, span func(string) *shareSpan, unit map[string]bool) error {
+func undoShareRecord(ev ledgerEvent, rec map[string]string, span func(string) *shareSpan, unitAt func(v string, h int64) (bool, error)) error {
 	v := rec["validator"]
 	if v == "" {
 		return ledgerInconsistent{fmt.Sprintf("the share record event at height %d names no validator", ev.Height)}
@@ -248,8 +248,14 @@ func undoShareRecord(ev ledgerEvent, rec map[string]string, span func(string) *s
 	sp := span(v)
 	switch ev.Type {
 	case ledgerRecordTokenize:
+		// The drift is allowed only where the validator's rate as the
+		// record was made is not certainly one.
+		unit, err := unitAt(v, ev.Height)
+		if err != nil {
+			return err
+		}
 		low := n.Sub(shareRecordSlack)
-		if !unit[v] {
+		if !unit {
 			low = low.Sub(n.Mul(shareRecordDrift))
 		}
 		if sp.lo.LessThan(low) || sp.hi.GreaterThan(n.Add(one).Add(shareRecordSlack)) {
@@ -274,12 +280,11 @@ func undoShareRecord(ev ledgerEvent, rec map[string]string, span func(string) *s
 // reads it: every tokenize_shares and redeem_shares event of the window, and
 // then which of their messages name the record accounts they move.
 func windowShareRecordEvents(db *gorm.DB, rel string, rp map[string]any, ids []int64, wallets []string, lo, hi int64) (map[string][]ledgerEvent, error) {
-	seeded := seedShareRecordIDs(db)
+	// Every 32-byte wallet is a candidate; shareRecordEvents keeps only the
+	// events whose own record id gives the wallet's account.
 	records := map[string]bool{}
 	for _, w := range wallets {
-		// Without the newest record id, every 32-byte wallet is read, and
-		// its events matched by their own ids.
-		if _, ok := moduleLength(w); ok && (!seeded || isShareRecordAccount(w)) {
+		if _, ok := moduleLength(w); ok {
 			records[w] = true
 		}
 	}
@@ -364,36 +369,6 @@ WHERE a.value IN @accts`, map[string]any{"msgs": msgArray(msgs), "accts": accts}
 		}
 	}
 	return out, nil
-}
-
-var recordSeed struct {
-	once sync.Once
-	ok   bool
-}
-
-// seedShareRecordIDs notes, once a process, the id of the newest share record
-// the index holds, so that isShareRecordAccount's scan reaches every record a
-// window can name. It says whether the read succeeded (about 1.6 s on the
-// Hub).
-func seedShareRecordIDs(db *gorm.DB) bool {
-	recordSeed.once.Do(func() {
-		var v string
-		err := db.Raw(`SELECT x.value FROM message_event_types t
-JOIN message_events e ON e.message_event_type_id = t.id
-JOIN message_event_attributes x ON x.message_event_id = e.id
-JOIN message_event_attribute_keys k ON k.id = x.message_event_attribute_key_id
-WHERE t.type = 'tokenize_shares' AND k.key = 'share_record_id'
-ORDER BY e.id DESC LIMIT 1`).Scan(&v).Error
-		switch {
-		case err != nil:
-		case v == "":
-			recordSeed.ok = true
-		case isDigits(v):
-			noteShareRecordID(v)
-			recordSeed.ok = true
-		}
-	})
-	return recordSeed.ok
 }
 
 // msgArray is ids as a Postgres array literal.

@@ -2,6 +2,7 @@ package taxapi
 
 import (
 	"errors"
+	"github.com/DATA-DOG/go-sqlmock"
 	"math/big"
 	"testing"
 
@@ -233,7 +234,7 @@ func TestUndoShareRecordRedeemNeedsWholeOrNone(t *testing.T) {
 	shares := map[string]*shareSpan{val: {decimal.RequireFromString("0.4"), decimal.RequireFromString("0.4")}}
 	span := func(v string) *shareSpan { return shares[v] }
 	var inc ledgerInconsistent
-	if err := undoShareRecord(got[0], got[0].records()[0], span, nil); !errors.As(err, &inc) {
+	if err := undoShareRecord(got[0], got[0].records()[0], span, rateNotUnit); !errors.As(err, &inc) {
 		t.Fatalf("a record left with part of a share after a redemption is impossible, got %v", err)
 	}
 }
@@ -262,14 +263,14 @@ func TestUndoShareRecordTokenizeRateDrift(t *testing.T) {
 	}
 	sp := shareSpan{d, d}
 	rec := map[string]string{"validator": v, "share_record_id": "42", "tokenized_shares": minted.String() + v + "/42"}
-	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, func(string) *shareSpan { return &sp }, nil); err != nil {
+	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, func(string) *shareSpan { return &sp }, rateNotUnit); err != nil {
 		t.Fatalf("paid %v minted %v issued %v: %v", paid, minted, issued, err)
 	}
 	// A whole share token fewer than the drift allows is still a missed
 	// redemption.
 	sp = shareSpan{d.Sub(decimal.NewFromInt(100)), d.Sub(decimal.NewFromInt(100))}
 	var inc ledgerInconsistent
-	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, func(string) *shareSpan { return &sp }, nil); !errors.As(err, &inc) {
+	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, func(string) *shareSpan { return &sp }, rateNotUnit); !errors.As(err, &inc) {
 		t.Fatalf("100 shares short must refuse, got %v", err)
 	}
 }
@@ -344,11 +345,92 @@ func TestUndoShareRecordUnitRateNoDrift(t *testing.T) {
 	sp := shareSpan{decimal.NewFromInt(999999100), decimal.NewFromInt(999999100)}
 	span := func(string) *shareSpan { return &sp }
 	var inc ledgerInconsistent
-	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, span, map[string]bool{v: true}); !errors.As(err, &inc) {
+	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, span, rateUnit); !errors.As(err, &inc) {
 		t.Fatalf("900 shares short at a unit rate must refuse, got %v", err)
 	}
 	sp = shareSpan{decimal.NewFromInt(999999100), decimal.NewFromInt(999999100)}
-	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, span, nil); err != nil {
+	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, span, rateNotUnit); err != nil {
 		t.Fatalf("within a millionth on a validator whose rate is not one: %v", err)
+	}
+}
+
+func rateNotUnit(string, int64) (bool, error) { return false, nil }
+func rateUnit(string, int64) (bool, error)    { return true, nil }
+
+// A validator at one token per share when the record is made gets no drift
+// allowance, though a later slash takes it off one for the walk as a whole.
+func TestWalkBackShareRecordUnitRateBeforeSlash(t *testing.T) {
+	v := testAccount(t, "cosmosvaloper", 7, 20)
+	r := testRecord(t, "42")
+	a := testAccount(t, "cosmos", 3, 20)
+	in := shareRecordInput(r, v, "999999100", recordEvents(r, liquidTokenize(1, 11, 10, a, v, r, "42", "1000000000", "1000000000")))
+	in.Anchor.Rates[v] = rate(1900000000, 2000000000)
+	unit := rate(2000000000, 2000000000)
+	in.Samples = map[string][]rateSample{v: {{9, unit}, {10, unit}}}
+	in.Slashes = []ledgerSlash{{Height: 80, Validator: v, Fraction: decimal.New(5, -2)}}
+	got, err := walkBack(in, []int64{10, 5})
+	var inc ledgerInconsistent
+	if !errors.As(err, &inc) {
+		t.Fatalf("900 shares short at a unit rate must refuse, got %v (h10 %v)", err, got[10].Delegations[v])
+	}
+}
+
+// The segmented walk keeps the days above the cutoff when the record's
+// history below it does not reconcile, as the eager walk does.
+func TestSegmentedShareRecordCutoffKeepsAnsweredDays(t *testing.T) {
+	v := testAccount(t, "cosmosvaloper", 7, 20)
+	r := testRecord(t, "42")
+	a := testAccount(t, "cosmos", 3, 20)
+	in := shareRecordInput(r, v, "600", recordEvents(r, liquidTokenize(1, 11, 10, a, v, r, "42", "1000", "1000")))
+	in.RecordsNamedFrom = 50
+	eager, _ := walkBack(in, []int64{60, 5})
+	if eager[60].Delegations[v] == nil {
+		t.Fatalf("eager walk lost h60")
+	}
+	w, err := newLedgerWalker(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := w.answer(60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := segWallet{walker: w, touched: map[string]bool{}, usable: []int{0, 1}, out: make([]walletDay, 2), held: map[int64]ledgerHoldings{60: h}}
+	s.feed(in.Events, nil, 5, 60, "uatom")
+	if err := s.finish([]heightTime{{Height: 60}, {Height: 5}}, slashWindow{}); err != nil {
+		t.Fatal(err)
+	}
+	if s.out[0].Status == balanceIncompleteS {
+		t.Fatalf("h60 refused: %s", s.out[0].Reason)
+	}
+	if s.out[1].Status != balanceIncompleteS {
+		t.Fatalf("h5 answered below the cutoff")
+	}
+}
+
+// The window reader reads every 32-byte wallet, so a record past the first
+// id scan is matched by its own events' ids.
+func TestWindowShareRecordHighIDRead(t *testing.T) {
+	s, m := correctionTestSQL(t, nil)
+	m.ExpectQuery("WITH wtx AS MATERIALIZED").WillReturnRows(sqlmock.NewRows([]string{"event_id"}))
+	r := testRecord(t, "1048577")
+	if _, err := windowShareRecordEvents(s.db, "", nil, []int64{1}, []string{r}, 20, 40); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ExpectationsWereMet(); err != nil {
+		t.Fatalf("the window was not read for record 1048577: %v", err)
+	}
+}
+
+// A batch with no 32-byte wallet reads nothing.
+func TestWindowShareRecordOrdinaryReadsNothing(t *testing.T) {
+	s, m := correctionTestSQL(t, nil)
+	a := testAccount(t, "cosmos", 3, 20)
+	got, err := windowShareRecordEvents(s.db, "", nil, []int64{1}, []string{a}, 20, 40)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	if err := m.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -633,6 +633,15 @@ func (w *ledgerWalker) add(events []ledgerEvent) {
 
 // undo reverses the queued events and the fees above h.
 func (w *ledgerWalker) undo(h int64) error {
+	// A share record's account is walked back only through the blocks whose
+	// redemptions name it: the end of block h undoes blocks h+1 on.
+	if cut := w.in.RecordsNamedFrom; h+1 < cut && isShareRecordAccount(w.in.Address) {
+		if err := w.undo(cut - 1); err != nil {
+			return err
+		}
+		w.failedAt = cut
+		return ledgerUnknown{fmt.Sprintf("a share record's account is not named by its redemptions before height %d", cut)}
+	}
 	ei := 0
 	for ei < len(w.pending) && w.pending[ei].Height > h {
 		ev := w.pending[ei]
@@ -684,10 +693,6 @@ func (w *ledgerWalker) noteNamed(ev ledgerEvent) {
 // answer is the wallet at the end of block h, below every target answered
 // before. Every event above h must have been added.
 func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
-	// The end of block h undoes blocks h+1 on, all named when h+1 is.
-	if h+1 < w.in.RecordsNamedFrom && isShareRecordAccount(w.in.Address) {
-		return ledgerHoldings{}, ledgerUnknown{fmt.Sprintf("a share record's account is not named by its redemptions before height %d", w.in.RecordsNamedFrom)}
-	}
 	if err := w.undo(h); err != nil {
 		return ledgerHoldings{}, err
 	}
@@ -970,7 +975,14 @@ func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledge
 				remove(dst, lo, hi)
 			}
 		case ledgerRecordTokenize, ledgerRecordRedeem:
-			if err := undoShareRecord(ev, rec, span, book.unit); err != nil {
+			unitAt := func(v string, h int64) (bool, error) {
+				if book.unit[v] {
+					return true, nil
+				}
+				lo, hi, err := book.at(v, h-1, h, h)
+				return err == nil && lo.Equal(one) && hi.Equal(one), err
+			}
+			if err := undoShareRecord(ev, rec, span, unitAt); err != nil {
 				return err
 			}
 		case "create_validator":
