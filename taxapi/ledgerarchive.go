@@ -373,8 +373,13 @@ func (a *ledgerArchive) storeDelegations(b *archiveBudget, addr string, height i
 func (a *ledgerArchive) rate(b *archiveBudget, v string, height int64) (validatorRate, error) {
 	var r stakingtypes.QueryValidatorResponse
 	if err := a.query(b, validatorQuery, &stakingtypes.QueryValidatorRequest{ValidatorAddr: v}, &r, height); err != nil {
-		if errors.Is(err, errArchiveAbsent) && !a.servesValidators(b, height) {
-			return validatorRate{}, errArchiveFailed
+		if errors.Is(err, errArchiveAbsent) {
+			if serves, err := a.servesValidators(b, height); err != nil || !serves {
+				if errors.Is(err, errArchiveUnreachable) || errors.Is(err, errArchiveLimited) {
+					return validatorRate{}, err
+				}
+				return validatorRate{}, errArchiveFailed
+			}
 		}
 		return validatorRate{}, err
 	}
@@ -390,12 +395,12 @@ func (a *ledgerArchive) rate(b *archiveBudget, v string, height int64) (validato
 
 // servesValidators says whether the archive holds the staking state at
 // height: it answers for that height with a validator of the set.
-func (a *ledgerArchive) servesValidators(b *archiveBudget, height int64) bool {
+func (a *ledgerArchive) servesValidators(b *archiveBudget, height int64) (bool, error) {
 	var r stakingtypes.QueryValidatorsResponse
 	if err := a.query(b, "/cosmos.staking.v1beta1.Query/Validators", &stakingtypes.QueryValidatorsRequest{Pagination: &query.PageRequest{Limit: 1}}, &r, height); err != nil {
-		return false
+		return false, err
 	}
-	return len(r.Validators) == 1 && r.Validators[0].OperatorAddress != ""
+	return len(r.Validators) == 1 && r.Validators[0].OperatorAddress != "", nil
 }
 
 // delegationsAt reads addr's delegations at height from the node, or from

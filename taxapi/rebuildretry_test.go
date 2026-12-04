@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -158,7 +159,16 @@ func TestRebuildTransientArchiveAndHTTP2(t *testing.T) {
 	if !rebuildTransient(fmt.Errorf("d: %w", errArchiveUnreachable)) || !errors.Is(errArchiveUnreachable, errArchiveFailed) {
 		t.Error("archive transport failure")
 	}
-	for _, e := range []error{errArchiveFailed, errArchiveAbsent, errArchiveHeight} {
+	if !rebuildTransient(fmt.Errorf("r: %w", errArchiveLimited)) {
+		t.Error("archive pacing refusal not transient")
+	}
+	if !rebuildTransient(fmt.Errorf("r: %w", &net.DNSError{Name: "n", Err: "server misbehaving", IsTemporary: true})) {
+		t.Error("temporary DNS failure not transient")
+	}
+	if rebuildTransient(fmt.Errorf("r: %w", &net.DNSError{Name: "n", Err: "no such host", IsNotFound: true})) {
+		t.Error("unknown host counted as transient")
+	}
+	for _, e := range []error{errArchiveFailed, errArchiveAbsent, errArchiveHeight, errArchiveCeiling} {
 		if rebuildTransient(e) {
 			t.Errorf("%v counted as transient", e)
 		}

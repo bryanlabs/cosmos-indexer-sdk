@@ -400,7 +400,13 @@ func rebuildTransient(err error) bool {
 	if errors.As(err, &ne) && ne.Timeout() {
 		return true
 	}
-	if errors.Is(err, errArchiveUnreachable) || h2Reset(err) {
+	// An archive call the local pacing turned away is retried too: the
+	// failed call before it may have spent the token.
+	if errors.Is(err, errArchiveUnreachable) || errors.Is(err, errArchiveLimited) || h2Reset(err) {
+		return true
+	}
+	var dns *net.DNSError
+	if errors.As(err, &dns) && (dns.IsTemporary || dns.IsTimeout) {
 		return true
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
