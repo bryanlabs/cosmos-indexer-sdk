@@ -1,0 +1,100 @@
+package taxapi
+
+import (
+	"testing"
+	"time"
+
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+func coverageTestServer(t *testing.T) (*Server, sqlmock.Sqlmock) {
+	t.Helper()
+	raw, m, err := sqlmock.New()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, m.ExpectationsWereMet()); raw.Close() })
+	db, err := gorm.Open(postgres.New(postgres.Config{Conn: raw}), &gorm.Config{DisableAutomaticPing: true, Logger: logger.Discard})
+	require.NoError(t, err)
+	return &Server{db: db}, m
+}
+
+func expectBlockCount(m sqlmock.Sqlmock, from, hi, n int64) {
+	m.ExpectQuery(`SELECT count\(\*\) FROM "blocks"`).WithArgs(int64(1), from, hi).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(n))
+}
+
+// The commission trace reads balances through facades made per read
+// (prefetchReader, sharedReader). They share the Server's verified windows, so
+// a window is counted once and only its new tail after that, with the same
+// answer a fresh count gives.
+func TestWindowIndexedSharedAcrossReadFacades(t *testing.T) {
+	s, m := coverageTestServer(t)
+	ids := []int64{1}
+
+	expectBlockCount(m, 100, 1000, 900)
+	missing, err := s.prefetchReader().windowIndexed(ids, 100, 1000)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+
+	// Another facade: no query for a window inside the verified one.
+	missing, err = s.sharedReader().windowIndexed(ids, 100, 1000)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+	missing, err = s.prefetchReader().windowIndexed(ids, 100, 900)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+	missing, err = s.windowIndexed(ids, 100, 1000)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+
+	// A longer window counts only its tail.
+	expectBlockCount(m, 1000, 1010, 10)
+	missing, err = s.sharedReader().windowIndexed(ids, 100, 1010)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+
+	// An incomplete window is never remembered: it is counted every time.
+	expectBlockCount(m, 50, 1010, 958)
+	missing, err = s.sharedReader().windowIndexed(ids, 50, 1010)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, missing)
+	expectBlockCount(m, 50, 1010, 960)
+	missing, err = s.prefetchReader().windowIndexed(ids, 50, 1010)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+}
+
+// A read snapshot does not see blocks indexed after it began (a failed block
+// retried later), so it uses only windows verified before it began.
+func TestWindowIndexedSnapshotUsesOnlyEarlierVerification(t *testing.T) {
+	s, m := coverageTestServer(t)
+	ids := []int64{1}
+	began := time.Now()
+	old := &Server{db: s.db, ledgerCovShared: s.ledgerCoverageMemory(), ledgerCovSince: began}
+
+	expectBlockCount(m, 100, 1000, 900)
+	missing, err := s.windowIndexed(ids, 100, 1000)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+
+	// Verified after the old snapshot began: it counts in its own snapshot.
+	expectBlockCount(m, 100, 1000, 899)
+	missing, err = old.windowIndexed(ids, 100, 1000)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, missing)
+
+	// Its facades inherit the snapshot start.
+	expectBlockCount(m, 100, 1000, 899)
+	missing, err = old.prefetchReader().windowIndexed(ids, 100, 1000)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, missing)
+
+	// A snapshot that began after the verification uses it.
+	later := &Server{db: s.db, ledgerCovShared: s.ledgerCoverageMemory(), ledgerCovSince: time.Now().Add(time.Millisecond)}
+	time.Sleep(2 * time.Millisecond)
+	missing, err = later.sharedReader().windowIndexed(ids, 100, 1000)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+}

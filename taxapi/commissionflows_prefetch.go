@@ -499,7 +499,7 @@ func (p *flowPrefetch) forget(addr string, j *flowPrefetchJob) {
 // are its own, so a read the trace never asks for leaves no receipt; the
 // trace merges them when it takes the events.
 func (s *Server) prefetchReader() *Server {
-	r := &Server{db: s.db, native: s.native, readOnlyLedger: s.readOnlyLedger, privateReadSnapshotTimeout: s.privateReadSnapshotTimeout, commissionPrivateProfile: s.commissionPrivateProfile, commissionSourceCorrections: s.commissionSourceCorrections, flowShared: s.flowShared}
+	r := &Server{db: s.db, native: s.native, readOnlyLedger: s.readOnlyLedger, privateReadSnapshotTimeout: s.privateReadSnapshotTimeout, commissionPrivateProfile: s.commissionPrivateProfile, commissionSourceCorrections: s.commissionSourceCorrections, flowShared: s.flowShared, ledgerCovShared: s.ledgerCoverageMemory(), ledgerCovSince: s.ledgerCovSince}
 	if s.privateProjectionReceipts != nil {
 		r.privateProjectionReceipts = &commissionProjectionJournal{rows: map[string]CommissionPrivateProjectionReceipt{}}
 	}

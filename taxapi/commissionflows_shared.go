@@ -125,7 +125,7 @@ func (c *CommissionSharedHistory) read(k flowSharedKey, fill func(*flowSharedEnt
 // the trace's caches but not the shared history, so it reads the index.
 func (s *Server) sharedReader() *Server {
 	r := &Server{db: s.db, oracle: s.oracle, native: s.native, readOnlyLedger: s.readOnlyLedger, privateReadSnapshotTimeout: s.privateReadSnapshotTimeout,
-		commissionPrivateProfile: s.commissionPrivateProfile, commissionSourceCorrections: s.commissionSourceCorrections, covRollup: s.covRollup, staking: s.staking}
+		commissionPrivateProfile: s.commissionPrivateProfile, commissionSourceCorrections: s.commissionSourceCorrections, covRollup: s.covRollup, staking: s.staking, ledgerCovShared: s.ledgerCoverageMemory(), ledgerCovSince: s.ledgerCovSince}
 	if s.privateProjectionReceipts != nil {
 		r.privateProjectionReceipts = &commissionProjectionJournal{rows: map[string]CommissionPrivateProjectionReceipt{}}
 	}

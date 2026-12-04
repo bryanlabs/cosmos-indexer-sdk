@@ -650,21 +650,46 @@ func (s *Server) ledgerTip(ids []int64, node *ledgerNode, scannedTo int64) (heig
 
 type ledgerCoverage struct {
 	mu       sync.Mutex
-	verified map[int64]int64
+	verified map[int64]coveredSpan
+}
+
+// coveredSpan is a window (lo, hi] found fully indexed, and when the count
+// that found it had finished.
+type coveredSpan struct {
+	hi int64
+	at time.Time
+}
+
+// ledgerCoverageMemory is the verified-window memory this reader shares with the Server
+// it was made from, so the per-read facades the commission trace builds do
+// not each count the whole window again.
+func (s *Server) ledgerCoverageMemory() *ledgerCoverage {
+	if s.ledgerCovShared != nil {
+		return s.ledgerCovShared
+	}
+	return &s.ledgerCov
 }
 
 // windowIndexed reports whether every block in (lo, hi] has its transactions
-// and block events indexed. Verified spans are remembered per lo.
+// and block events indexed. Verified spans are remembered per lo. Blocks stay
+// indexed once they are, so a remembered span still holds; a read snapshot
+// uses one only if it was verified before the snapshot began, since a block
+// indexed later (a retried failed block) is not visible to it.
 func (s *Server) windowIndexed(ids []int64, lo, hi int64) (int64, error) {
-	s.ledgerCov.mu.Lock()
-	if s.ledgerCov.verified == nil {
-		s.ledgerCov.verified = map[int64]int64{}
+	cov := s.ledgerCoverageMemory()
+	cov.mu.Lock()
+	if cov.verified == nil {
+		cov.verified = map[int64]coveredSpan{}
 	}
 	from := lo
-	if v, ok := s.ledgerCov.verified[lo]; ok && v <= hi {
-		from = v
+	if v, ok := cov.verified[lo]; ok && (s.ledgerCovSince.IsZero() || v.at.Before(s.ledgerCovSince)) {
+		if v.hi >= hi {
+			cov.mu.Unlock()
+			return 0, nil
+		}
+		from = v.hi
 	}
-	s.ledgerCov.mu.Unlock()
+	cov.mu.Unlock()
 	if from >= hi {
 		return 0, nil
 	}
@@ -674,9 +699,12 @@ func (s *Server) windowIndexed(ids []int64, lo, hi int64) (int64, error) {
 	}
 	missing := (hi - from) - n
 	if missing == 0 {
-		s.ledgerCov.mu.Lock()
-		s.ledgerCov.verified[lo] = hi
-		s.ledgerCov.mu.Unlock()
+		at := time.Now()
+		cov.mu.Lock()
+		if v, ok := cov.verified[lo]; !ok || v.hi <= hi {
+			cov.verified[lo] = coveredSpan{hi: hi, at: at}
+		}
+		cov.mu.Unlock()
 	}
 	return missing, nil
 }

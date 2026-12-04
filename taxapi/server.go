@@ -62,6 +62,12 @@ type Server struct {
 	stmtCache       statementCache
 
 	ledgerCov ledgerCoverage
+	// ledgerCovShared, when set, is the coverage memory of the Server this
+	// facade was made from (see ledgerCoverageMemory).
+	ledgerCovShared *ledgerCoverage
+	// ledgerCovSince is when this facade's read snapshot began (zero outside
+	// one); remembered spans verified later are not used (see windowIndexed).
+	ledgerCovSince time.Time
 
 	flowExpMu sync.Mutex
 	flowExp   map[string]*flowExpected
