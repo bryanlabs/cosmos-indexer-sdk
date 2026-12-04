@@ -138,6 +138,12 @@ type ledgerInput struct {
 	// FetchSamples, when set, reads a validator's recorded rates the first
 	// time the walk needs them, in place of Samples.
 	FetchSamples func(validator string) ([]rateSample, error)
+	// RecordsNamedFrom, when set, is the first height from which every
+	// redemption of a share record names the record's account (Gaia v15,
+	// SDK 0.47, added the delegator to the reward withdrawal each redemption
+	// makes). Below it a redemption can be missing from a record account's
+	// events, so the account's targets there are refused.
+	RecordsNamedFrom int64
 }
 
 // ledgerHoldings is the rebuilt state at one block, in base units.
@@ -534,6 +540,9 @@ func walkBack(in ledgerInput, targets []int64) (map[int64]ledgerHoldings, error)
 	for _, h := range order {
 		if h > in.Anchor.Height {
 			return nil, fmt.Errorf("target height %d is after the anchor %d", h, in.Anchor.Height)
+		}
+		if h < in.RecordsNamedFrom && isShareRecordAccount(in.Address) {
+			return out, ledgerUnknown{fmt.Sprintf("a share record's account is not named by its redemptions before height %d", in.RecordsNamedFrom)}
 		}
 		hold, err := w.answer(h)
 		if err != nil {

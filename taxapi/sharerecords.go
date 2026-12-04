@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"gorm.io/gorm"
 
@@ -36,12 +37,19 @@ var lsmEventTypes = []string{"tokenize_shares", "redeem_shares"}
 
 // shareRecordSlack is how far a record's rebuilt shares at its creation may
 // sit outside [T, T+1), T the share tokens it minted, before the walk is
-// taken to have missed one of its events. The record's shares are the
-// delegated tokens over the rate after the delegator's unbond, the tokens
-// minted those tokens over the rate before it, truncated; the two rates differ
-// far less than this. A missed redemption moves the shares by whole share
-// tokens.
+// taken to have missed one of its events. A missed redemption moves the
+// shares by whole share tokens.
 var shareRecordSlack = decimal.New(5, -1)
+
+// shareRecordDrift bounds, as a fraction of the share tokens minted, how far
+// below them the record's shares can sit. The tokens minted are the payout
+// over the validator's rate before the delegator's unbond, truncated, and the
+// record's shares the same payout over the rate after it. The unbond pays
+// out its tokens rounded down, which leaves the validator up to one token
+// more than its shares are worth, so the rate after it holds fewer shares
+// per token, by under one part in the validator's remaining tokens. One part
+// in a million covers every validator left with at least one ATOM.
+var shareRecordDrift = decimal.New(1, -6)
 
 // shareRecordAccount is the module account of share record id, under hrp.
 func shareRecordAccount(hrp, id string) (string, error) {
@@ -55,32 +63,70 @@ func moduleLength(addr string) (string, bool) {
 	return hrp, err == nil && len(bz) == 32
 }
 
-// shareRecordIDBound is the highest record id isShareRecordAccount tries.
-// The Hub had made about 170,000 records by the end of 2026.
+// shareRecordIDBound is the lowest record id isShareRecordAccount tries up
+// to. The Hub had made about 170,000 records by the end of 2026; the ids
+// record events show raise the bound past it when they reach it
+// (noteShareRecordID).
 const shareRecordIDBound = 1 << 20
 
-var recordAccounts sync.Map
+var (
+	recordAccounts sync.Map // address -> recordScan
+	recordIDMax    atomic.Uint64
+)
+
+// recordScan is what isShareRecordAccount found for an address, up to which
+// record id.
+type recordScan struct {
+	found bool
+	upTo  uint64
+}
+
+// noteShareRecordID records a record id an event named, so that
+// isShareRecordAccount tries every id up to well past the highest seen.
+func noteShareRecordID(id string) {
+	n, err := strconv.ParseUint(id, 10, 64)
+	if err != nil {
+		return
+	}
+	for {
+		cur := recordIDMax.Load()
+		if n <= cur || recordIDMax.CompareAndSwap(cur, n) {
+			return
+		}
+	}
+}
+
+// recordIDBound is the highest record id isShareRecordAccount tries now.
+func recordIDBound() uint64 {
+	return max(shareRecordIDBound, 2*recordIDMax.Load())
+}
 
 // isShareRecordAccount says whether addr is the module account of a share
-// record with an id up to shareRecordIDBound. The answer for a 32-byte
-// account costs about 0.6 s the first time and is kept, so that a wallet that
-// is no record never pays for its window's record reads.
+// record with an id up to recordIDBound. The answer for a 32-byte account
+// costs about 0.6 s the first time and is kept until the bound rises, so that
+// a wallet that is no record never pays for its window's record reads.
 func isShareRecordAccount(addr string) bool {
 	_, bz, err := bech32.DecodeAndConvert(addr)
 	if err != nil || len(bz) != 32 {
 		return false
 	}
+	bound := recordIDBound()
+	from := uint64(1)
 	if v, ok := recordAccounts.Load(addr); ok {
-		return v.(bool)
+		got := v.(recordScan)
+		if got.found || got.upTo >= bound {
+			return got.found
+		}
+		from = got.upTo + 1
 	}
 	found := false
-	for id := 1; id <= shareRecordIDBound; id++ {
-		if bytes.Equal(address.Module("lsm", []byte("tokenizeshare_"+strconv.Itoa(id))), bz) {
+	for id := from; id <= bound; id++ {
+		if bytes.Equal(address.Module("lsm", []byte("tokenizeshare_"+strconv.FormatUint(id, 10))), bz) {
 			found = true
 			break
 		}
 	}
-	recordAccounts.Store(addr, found)
+	recordAccounts.Store(addr, recordScan{found: found, upTo: bound})
 	return found
 }
 
@@ -91,6 +137,7 @@ func shareRecordID(typ string, rec map[string]string) string {
 	switch typ {
 	case "tokenize_shares", ledgerRecordTokenize:
 		if id := rec["share_record_id"]; isDigits(id) {
+			noteShareRecordID(id)
 			return id
 		}
 	case "redeem_shares", ledgerRecordRedeem:
@@ -99,6 +146,7 @@ func shareRecordID(typ string, rec map[string]string) string {
 			return ""
 		}
 		if _, id, ok := strings.Cut(coins[0].Denom, "/"); ok && isDigits(id) {
+			noteShareRecordID(id)
 			return id
 		}
 	}
@@ -126,9 +174,11 @@ func recordShareCount(typ string, rec map[string]string, v string) (decimal.Deci
 // shareRecordEvents gives addr, when it is a share record's account, the
 // tokenize_shares and redeem_shares records of its own record among events,
 // as record events, taking only those in a message that names addr (named).
+// Each event's record id is turned into its account and compared with addr,
+// so no id is out of reach.
 func shareRecordEvents(addr string, events []ledgerEvent, named map[uint64]bool) []ledgerEvent {
 	hrp, ok := moduleLength(addr)
-	if !ok || !isShareRecordAccount(addr) {
+	if !ok {
 		return nil
 	}
 	var out []ledgerEvent
@@ -196,7 +246,7 @@ func undoShareRecord(ev ledgerEvent, rec map[string]string, span func(string) *s
 	sp := span(v)
 	switch ev.Type {
 	case ledgerRecordTokenize:
-		if sp.lo.LessThan(n.Sub(shareRecordSlack)) || sp.hi.GreaterThan(n.Add(one).Add(shareRecordSlack)) {
+		if sp.lo.LessThan(n.Sub(shareRecordSlack).Sub(n.Mul(shareRecordDrift))) || sp.hi.GreaterThan(n.Add(one).Add(shareRecordSlack)) {
 			return ledgerInconsistent{fmt.Sprintf("the share record created at height %d minted %s share tokens, but its rebuilt shares on %s then are %s to %s, so the index is missing one of its redemptions", ev.Height, n, v, sp.lo, sp.hi)}
 		}
 		sp.lo, sp.hi = decimal.Zero, decimal.Zero

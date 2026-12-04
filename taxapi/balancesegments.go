@@ -287,7 +287,7 @@ func (w *segWallet) feed(events, unmatched []ledgerEvent, lo, hi int64, bondDeno
 	}
 	for _, e := range events {
 		for _, a := range e.Attrs {
-			if hrp, _, ok := strings.Cut(a.Value, "1"); ok && strings.HasSuffix(hrp, apiValoper) {
+			if isOperatorValue(a.Value) {
 				w.touched[a.Value] = true
 			}
 		}

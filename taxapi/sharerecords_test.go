@@ -5,7 +5,9 @@ import (
 	"math/big"
 	"testing"
 
+	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/cosmos-sdk/types/bech32"
+	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 	"github.com/shopspring/decimal"
 )
 
@@ -233,5 +235,101 @@ func TestUndoShareRecordRedeemNeedsWholeOrNone(t *testing.T) {
 	var inc ledgerInconsistent
 	if err := undoShareRecord(got[0], got[0].records()[0], span); !errors.As(err, &inc) {
 		t.Fatalf("a record left with part of a share after a redemption is impossible, got %v", err)
+	}
+}
+
+// A tokenize of most of a small validator: the record's shares, the payout
+// over the rate after the delegator's unbond, sit two shares under the
+// tokens minted over the rate before it. That is rounding, not a missed
+// redemption.
+func TestUndoShareRecordTokenizeRateDrift(t *testing.T) {
+	val := stakingtypes.Validator{Tokens: sdk.NewInt(95000000), DelegatorShares: sdk.NewDec(100000000)}
+	sh, err := val.SharesFromTokens(sdk.NewInt(66500011))
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, paid := val.RemoveDelShares(sh)
+	pre, err := val.SharesFromTokens(paid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	minted := pre.TruncateInt()
+	_, issued := after.AddTokensFromDel(paid)
+	v := testAccount(t, "cosmosvaloper", 7, 20)
+	d := decimal.RequireFromString(issued.String())
+	if d.GreaterThan(decimal.NewFromBigInt(minted.BigInt(), 0).Sub(shareRecordSlack)) {
+		t.Fatalf("the case is meant to fall outside the fixed slack: minted %v issued %v", minted, issued)
+	}
+	sp := shareSpan{d, d}
+	rec := map[string]string{"validator": v, "share_record_id": "42", "tokenized_shares": minted.String() + v + "/42"}
+	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, func(string) *shareSpan { return &sp }); err != nil {
+		t.Fatalf("paid %v minted %v issued %v: %v", paid, minted, issued, err)
+	}
+	// A whole share token fewer than the drift allows is still a missed
+	// redemption.
+	sp = shareSpan{d.Sub(decimal.NewFromInt(100)), d.Sub(decimal.NewFromInt(100))}
+	var inc ledgerInconsistent
+	if err := undoShareRecord(ledgerEvent{Type: ledgerRecordTokenize, Height: 10}, rec, func(string) *shareSpan { return &sp }); !errors.As(err, &inc) {
+		t.Fatalf("100 shares short must refuse, got %v", err)
+	}
+}
+
+// A share token amount, 400cosmosvaloper1.../42, is not an operator the
+// wallet touched.
+func TestTouchedValidatorsSkipShareTokenAmounts(t *testing.T) {
+	v := testAccount(t, "cosmosvaloper", 7, 20)
+	rec := testRecord(t, "42")
+	got := touchedValidators(ledgerAnchor{}, recordEvents(rec, liquidRedeem(4, 12, 30, testAccount(t, "cosmos", 3, 20), v, rec, "42", "400")))
+	if len(got) != 1 || !got[v] {
+		t.Fatalf("touched = %v, want only the validator", got)
+	}
+}
+
+// A record past the id isShareRecordAccount first scans to is still taken
+// back to before its creation: its events are matched by their own id.
+func TestWalkBackShareRecordHighID(t *testing.T) {
+	val := testAccount(t, "cosmosvaloper", 7, 20)
+	w := testAccount(t, "cosmos", 3, 20)
+	id := "1048577"
+	rec := testRecord(t, id)
+	in := shareRecordInput(rec, val, "1000", recordEvents(rec, liquidTokenize(1, 11, 10, w, val, rec, id, "1000", "1000")))
+	got, err := walkBack(in, []int64{20, 5})
+	if err != nil {
+		t.Fatal(err)
+	}
+	intsEqual(t, "h20", got[20].Delegations, map[string]int64{val: 1000})
+	intsEqual(t, "h5 before the record existed", got[5].Delegations, map[string]int64{})
+	if !isShareRecordAccount(rec) {
+		t.Fatal("the id the tokenize named raises the scan bound past it")
+	}
+}
+
+// Before redemptions named the record's account (Gaia v15), one the index
+// cannot see would leave the record too small, so a record account's
+// targets there are refused, and those from then on answered.
+func TestWalkBackShareRecordBeforeNamedRedemptions(t *testing.T) {
+	val := testAccount(t, "cosmosvaloper", 7, 20)
+	w := testAccount(t, "cosmos", 3, 20)
+	rec := testRecord(t, "42")
+	var all []ledgerEvent
+	all = append(all, liquidTokenize(1, 11, 10, w, val, rec, "42", "1000", "1000")...)
+	all = append(all, liquidRedeem(4, 12, 60, w, val, rec, "42", "400")...)
+	in := shareRecordInput(rec, val, "600.5", recordEvents(rec, all))
+	in.RecordsNamedFrom = 50
+	got, err := walkBack(in, []int64{70, 55, 20})
+	var unk ledgerUnknown
+	if !errors.As(err, &unk) {
+		t.Fatalf("a record account below the first named redemption must stop, got %v %v", got, err)
+	}
+	intsEqual(t, "h70", got[70].Delegations, map[string]int64{val: 600})
+	intsEqual(t, "h55", got[55].Delegations, map[string]int64{val: 1000})
+	if _, ok := got[20]; ok {
+		t.Fatal("h20 is below the first named redemption and must not be answered")
+	}
+	// An ordinary wallet is not held to it.
+	in = shareRecordInput(w, val, "", nil)
+	in.RecordsNamedFrom = 50
+	if _, err := walkBack(in, []int64{20}); err != nil {
+		t.Fatal(err)
 	}
 }

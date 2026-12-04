@@ -2010,7 +2010,7 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 	for _, i := range usable {
 		heights = append(heights, targets[i].Height)
 	}
-	held, err := walkBack(ledgerInput{Address: addr, Operator: operator, BondDenom: s.native.Denom, Anchor: anchor, Events: events, Fees: fees, Slashes: slashes, Samples: samples, RateAt: rateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent, TransfersBelow: transfersBelow}, heights)
+	held, err := walkBack(ledgerInput{Address: addr, Operator: operator, BondDenom: s.native.Denom, Anchor: anchor, Events: events, Fees: fees, Slashes: slashes, Samples: samples, RateAt: rateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent, TransfersBelow: transfersBelow, RecordsNamedFrom: hubStakingDelegatorFrom}, heights)
 	if err != nil {
 		var inc ledgerInconsistent
 		if errors.As(err, &inc) {
@@ -2114,13 +2114,34 @@ func touchedValidators(anchor ledgerAnchor, events []ledgerEvent) map[string]boo
 	}
 	for _, e := range events {
 		for _, a := range e.Attrs {
-			if hrp, _, ok := strings.Cut(a.Value, "1"); ok && strings.HasSuffix(hrp, apiValoper) {
+			if isOperatorValue(a.Value) {
 				out[a.Value] = true
 			}
 		}
 	}
 	return out
 }
+
+// isOperatorValue says whether an event attribute's value has the form of a
+// validator's operator address as a whole: a letters-only prefix ending in
+// valoper, a 1, then bech32 characters only. A share token amount such as
+// 400cosmosvaloper1.../42 also has valoper before its first 1, but is not
+// one.
+func isOperatorValue(v string) bool {
+	hrp, data, ok := strings.Cut(v, "1")
+	if !ok || data == "" || !strings.HasSuffix(hrp, apiValoper) {
+		return false
+	}
+	for _, c := range hrp {
+		if c < 'a' || c > 'z' {
+			return false
+		}
+	}
+	return strings.Trim(data, bech32Charset) == ""
+}
+
+// bech32Charset is the characters a bech32 address's data part is written in.
+const bech32Charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
 // sampledValidators is every validator the wallet touched whose rate is not
 // known to be one throughout the window.
