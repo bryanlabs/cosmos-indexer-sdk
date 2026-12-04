@@ -355,7 +355,13 @@ func rebuildWalk(walk func() ([]BalanceDay, error), frozen *atomic.Int64, stop <
 		// On a resume the timed-out read and the freeze tick fire together,
 		// so the tick gets a moment to land before the failure is judged.
 		if rebuildFreezeSettle > 0 {
-			time.Sleep(rebuildFreezeSettle)
+			t := time.NewTimer(rebuildFreezeSettle)
+			select {
+			case <-t.C:
+			case <-stop:
+				t.Stop()
+				return r, err
+			}
 		}
 		if frozen.Load() != before && excused < rebuildFrozenRetries {
 			excused++
@@ -390,10 +396,11 @@ var rebuildFreezeSettle = 2 * time.Second
 // rebuildFreezeGap, until quit closes.
 var rebuildFreezes = func(quit <-chan struct{}) *atomic.Int64 {
 	n := new(atomic.Int64)
+	// Started before the first walk, so a stop under it is seen.
+	t := time.NewTicker(time.Second)
+	last := time.Now()
 	go func() {
-		t := time.NewTicker(time.Second)
 		defer t.Stop()
-		last := time.Now()
 		for {
 			select {
 			case <-quit:

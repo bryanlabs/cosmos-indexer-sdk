@@ -320,3 +320,21 @@ func TestRebuildWalkWaitsForFreezeTick(t *testing.T) {
 		t.Fatalf("err %v walks %d", err, walks)
 	}
 }
+
+// A batch that ended stops a worker waiting to judge a failed walk.
+func TestRebuildWalkSettleStops(t *testing.T) {
+	settle := rebuildFreezeSettle
+	rebuildFreezeSettle = time.Hour
+	defer func() { rebuildFreezeSettle = settle }()
+	stop := make(chan struct{})
+	time.AfterFunc(20*time.Millisecond, func() { close(stop) })
+	start := time.Now()
+	walks := 0
+	_, err := rebuildWalk(func() ([]BalanceDay, error) {
+		walks++
+		return nil, &net.OpError{Op: "read", Err: context.DeadlineExceeded}
+	}, new(atomic.Int64), stop, func(string, ...any) { t.Error("logged a retry after stop") })
+	if err == nil || walks != 1 || time.Since(start) > 5*time.Second {
+		t.Fatalf("err %v walks %d after %s", err, walks, time.Since(start))
+	}
+}
