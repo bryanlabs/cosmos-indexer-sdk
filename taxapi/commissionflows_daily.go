@@ -156,16 +156,17 @@ func writePrivateFile(path string, b []byte) error {
 // serves: 938186a, the OPS-818 daily collector (boot version 2026-12-03);
 // 712ef71, the same collector with archive retry, as built from
 // Dockerfile.tax (boot version 2026-12-04); 0e7dbab, the faster engine;
-// bbe521b, that engine with shared index-coverage memory; and d6b402f, which
+// bbe521b, that engine with shared index-coverage memory; d6b402f, which
 // also counts only past a verified span (the cosmos-tax-sdk-flows-daily
-// CronJob from 2026-12-05). Each daily version is written by exactly one of
-// them.
+// CronJob from 2026-12-05); and 9ae78a1, which reads stop checks further
+// ahead, nearest first. Each daily version is written by exactly one of them.
 var flowDailyBuilds = []string{
 	"sha256:796551388f8341ce4b0d3036d7dd150f13591649a6de9a45921fd6dbe9783d6e",
 	"sha256:8ec2c6ae14e8281cb755b66c51eb144bd7094b1bd4504af09e339071e83c2e42",
 	"sha256:99bc8d22cda320b392b109e69860196d1952718516dee9b5fe4c17422b2d7d77",
 	"sha256:1422ee82e1940cdafffed80a6ccd3db0395a2a21f292f8e30e64e7f87c78ab24",
 	"sha256:e0f54c248bb4f800c96a9f137333c6f39974d5c79a17b424d1cf6d432f9bb988",
+	"sha256:6a497e5acf0175a577c944f9ed4488cbee6eae717f9511c72b0d7f0a546273fc",
 }
 
 // flowDailyBuild reports whether build is one whose daily generations are
