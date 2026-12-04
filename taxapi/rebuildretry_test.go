@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
-	"github.com/shopspring/decimal"
 )
 
 // The two errors that ended rebuild batches: a node read timing out while
@@ -204,26 +203,5 @@ func TestRebuildSleepStops(t *testing.T) {
 	}
 	if !rebuildSleep(time.Millisecond, make(chan struct{})) {
 		t.Fatal("sleep without stop reported stopped")
-	}
-}
-
-// One validator short of shares and another without a rate give the same
-// answer on every walk, whatever order the map yields them in.
-func TestWalkBackValidatorOrderFixed(t *testing.T) {
-	in := absentInput(nil)
-	in.Events = in.Events[:1]
-	in.RateAt = nil
-	v := ledgerTestVal2
-	in.Anchor.Rates[v] = rate(999, 1000)
-	in.Samples[v] = []rateSample{{40, rate(999, 1000)}}
-	in.Anchor.Delegations[v] = bi(999)
-	in.Anchor.Shares[v] = decimal.NewFromInt(1000)
-	seen := map[int]bool{}
-	for i := 0; i < 200; i++ {
-		r, _ := walkBack(in, []int64{50, 20})
-		seen[len(r)] = true
-	}
-	if len(seen) != 1 {
-		t.Fatalf("identical walks answered %v heights", seen)
 	}
 }

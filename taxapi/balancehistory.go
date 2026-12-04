@@ -175,6 +175,8 @@ func BalanceHistoryMigrate(db *gorm.DB) error {
 
 const heightHeader = "x-cosmos-block-height"
 
+var errNoIndexedTip = errors.New("no indexed block the node can answer for")
+
 // ledgerNode reads state at a height from the chain's REST API and block
 // results from its RPC.
 type ledgerNode struct {
@@ -629,7 +631,7 @@ func (s *Server) ledgerTip(ids []int64, node *ledgerNode, scannedTo int64) (heig
 		return heightTime{}, res.Error
 	}
 	if res.RowsAffected == 0 {
-		return heightTime{}, errors.New("no indexed block the node can answer for")
+		return heightTime{}, errNoIndexedTip
 	}
 	return t, nil
 }
@@ -1874,6 +1876,11 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 	}
 	tip, err := s.ledgerTip(ids, node, scan.FeeGrantsTo)
 	if err != nil {
+		// A rebuild's node that answers below every indexed block has
+		// restarted from older state; the span's end proves it served more.
+		if g := s.rebuildStrict; g != nil && errors.Is(err, errNoIndexedTip) && g.tipFloor.Load() > 0 {
+			return nil, 0, nodeBehind{floor: g.tipFloor.Load()}
+		}
 		return nil, 0, err
 	}
 	if s.rebuildStrict != nil {
