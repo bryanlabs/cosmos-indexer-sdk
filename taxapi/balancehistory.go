@@ -680,7 +680,11 @@ func (s *Server) ledgerCoverageMemory() *ledgerCoverage {
 // and block events indexed. Verified spans are remembered per lo. Blocks stay
 // indexed once they are, so a remembered span still holds; a read snapshot
 // uses one only if it was verified before the snapshot began, since a block
-// indexed later (a retried failed block) is not visible to it.
+// indexed later (a retried failed block) is not visible to it. Over one chain
+// row, whose heights are unique, any remembered span that starts at or below
+// lo and reaches past it proves the blocks it covers, so only the rest is
+// counted and that span is extended; across several rows a duplicate height
+// could hide a hole, so only a span remembered for this exact lo is used.
 func (s *Server) windowIndexed(ids []int64, lo, hi int64) (int64, error) {
 	cov := s.ledgerCoverageMemory()
 	cov.mu.Lock()
@@ -688,22 +692,26 @@ func (s *Server) windowIndexed(ids []int64, lo, hi int64) (int64, error) {
 		cov.verified = map[coverKey]coveredSpan{}
 	}
 	key := coverKey{ids: fmt.Sprint(ids), lo: lo}
+	usable := func(v coveredSpan) bool { return s.ledgerCovSince.IsZero() || v.at.Before(s.ledgerCovSince) }
 	from := lo
-	if v, ok := cov.verified[key]; ok && (s.ledgerCovSince.IsZero() || v.at.Before(s.ledgerCovSince)) {
-		// A longer span proves a shorter one only over one chain row, whose
-		// heights are unique; across rows a duplicate height could hide a hole.
-		if v.hi == hi || (v.hi > hi && len(ids) == 1) {
-			cov.mu.Unlock()
-			return 0, nil
+	if len(ids) == 1 {
+		for k, v := range cov.verified {
+			if k.ids == key.ids && k.lo <= lo && v.hi > from && usable(v) {
+				from, key = v.hi, k
+			}
 		}
-		if v.hi < hi {
+	} else if v, ok := cov.verified[key]; ok && usable(v) {
+		if v.hi == hi {
+			from = hi
+		} else if v.hi < hi {
 			from = v.hi
 		}
 	}
-	cov.mu.Unlock()
 	if from >= hi {
+		cov.mu.Unlock()
 		return 0, nil
 	}
+	cov.mu.Unlock()
 	var n int64
 	if err := s.db.Table("blocks").Where("chain_id IN ? AND height > ? AND height <= ? AND tx_indexed AND block_events_indexed", ids, from, hi).Count(&n).Error; err != nil {
 		return 0, err

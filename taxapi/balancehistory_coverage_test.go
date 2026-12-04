@@ -118,3 +118,34 @@ func TestWindowIndexedSpanReuseNeedsOneChainRow(t *testing.T) {
 	require.EqualValues(t, 1, missing)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+// Over one chain row a span verified from a lower start proves a later
+// window's start, so only the blocks past it are counted and the span grows.
+func TestWindowIndexedCoveringSpanOverOneChainRow(t *testing.T) {
+	s, m := coverageTestServer(t)
+	expectBlockCount(m, 100, 1000, 900)
+	missing, err := s.windowIndexed([]int64{1}, 100, 1000)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+	missing, err = s.windowIndexed([]int64{1}, 200, 1000)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+	expectBlockCount(m, 1000, 1010, 10)
+	missing, err = s.windowIndexed([]int64{1}, 300, 1010)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+	missing, err = s.windowIndexed([]int64{1}, 100, 1005)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+	// A window starting below every verified span is counted in full, and a
+	// hole found there is reported and not remembered.
+	expectBlockCount(m, 50, 1010, 959)
+	missing, err = s.windowIndexed([]int64{1}, 50, 1010)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, missing)
+	expectBlockCount(m, 50, 1010, 960)
+	missing, err = s.windowIndexed([]int64{1}, 50, 1010)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+	require.NoError(t, m.ExpectationsWereMet())
+}
