@@ -102,6 +102,9 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 	// stop closes on the first address that fails for good: the batch can no
 	// longer be written, so the rest is not walked.
 	stop := make(chan struct{})
+	quit := make(chan struct{})
+	defer close(quit)
+	frozen := rebuildFreezes(quit)
 	var wg sync.WaitGroup
 	done := 0
 	for w := 0; w < max(workers, 1); w++ {
@@ -134,19 +137,11 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 					}
 					return r, err
 				}
-				// A read-only walk is repeated whole when the node or the
-				// network failed under it, instead of losing the batch to
-				// one timed-out read.
-				r, err := walk()
-				for try := 0; err != nil && try < len(rebuildRetryDelays) && rebuildTransient(err); try++ {
+				r, err := rebuildWalk(walk, frozen, stop, func(format string, a ...any) {
 					mu.Lock()
-					logf("balance rebuild: address %d of %d hit a transient read error, walking it again in %s (try %d of %d)", i+1, len(addrs), rebuildRetryDelays[try], try+2, len(rebuildRetryDelays)+1)
-					mu.Unlock()
-					if !rebuildSleep(rebuildRetryDelays[try], stop) {
-						break
-					}
-					r, err = walk()
-				}
+					defer mu.Unlock()
+					logf("balance rebuild: address %d of %d "+format, append([]any{i + 1, len(addrs)}, a...)...)
+				})
 				mu.Lock()
 				if err != nil && firstErr == nil {
 					firstErr = fmt.Errorf("%s: %w", a, err)
@@ -339,6 +334,81 @@ func writeRollback(w io.Writer, chain string, addrs []string, from, to time.Time
 // whose walk failed on a transient read error, about 15 minutes in all, long
 // enough to outlast a fullnode restart.
 var rebuildRetryDelays = []time.Duration{10 * time.Second, 30 * time.Second, 90 * time.Second, 180 * time.Second, 300 * time.Second, 300 * time.Second}
+
+// rebuildFrozenRetries bounds the walks of one address repeated because the
+// process was stopped under them.
+const rebuildFrozenRetries = 200
+
+// rebuildWalk walks one address, repeating a read-only walk whole when the
+// node or the network failed under it instead of losing the batch to one
+// timed-out read. A walk that failed while this process was stopped (a
+// SIGSTOP pause holds a read in flight past its wall-clock timeout) is
+// repeated without using up a try: the failure says nothing about the node.
+func rebuildWalk(walk func() ([]BalanceDay, error), frozen *atomic.Int64, stop <-chan struct{}, logf func(format string, a ...any)) ([]BalanceDay, error) {
+	try, excused := 0, 0
+	for {
+		before := frozen.Load()
+		r, err := walk()
+		if err == nil || !rebuildTransient(err) {
+			return r, err
+		}
+		// On a resume the timed-out read and the freeze tick fire together,
+		// so the tick gets a moment to land before the failure is judged.
+		if rebuildFreezeSettle > 0 {
+			time.Sleep(rebuildFreezeSettle)
+		}
+		if frozen.Load() != before && excused < rebuildFrozenRetries {
+			excused++
+			logf("failed a read while this process was paused, walking it again (%d of %d)", excused, rebuildFrozenRetries)
+			select {
+			case <-stop:
+				return r, err
+			default:
+			}
+			continue
+		}
+		if try >= len(rebuildRetryDelays) {
+			return r, err
+		}
+		logf("hit a transient read error, walking it again in %s (try %d of %d)", rebuildRetryDelays[try], try+2, len(rebuildRetryDelays)+1)
+		if !rebuildSleep(rebuildRetryDelays[try], stop) {
+			return r, err
+		}
+		try++
+	}
+}
+
+// rebuildFreezeGap is how far apart two one-second ticks must land for the
+// process to count as having been stopped between them.
+const rebuildFreezeGap = 5 * time.Second
+
+// rebuildFreezeSettle is how long a transient failure waits for the freeze
+// counter before it is judged, longer than the counter's one-second tick.
+var rebuildFreezeSettle = 2 * time.Second
+
+// rebuildFreezes counts the times this process was stopped for longer than
+// rebuildFreezeGap, until quit closes.
+var rebuildFreezes = func(quit <-chan struct{}) *atomic.Int64 {
+	n := new(atomic.Int64)
+	go func() {
+		t := time.NewTicker(time.Second)
+		defer t.Stop()
+		last := time.Now()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-t.C:
+				now := time.Now()
+				if now.Sub(last) > rebuildFreezeGap {
+					n.Add(1)
+				}
+				last = now
+			}
+		}
+	}()
+	return n
+}
 
 // rebuildSleep waits d, reporting false when stop closed first.
 var rebuildSleep = func(d time.Duration, stop <-chan struct{}) bool {

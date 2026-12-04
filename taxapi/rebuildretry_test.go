@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -203,5 +204,119 @@ func TestRebuildSleepStops(t *testing.T) {
 	}
 	if !rebuildSleep(time.Millisecond, make(chan struct{})) {
 		t.Fatal("sleep without stop reported stopped")
+	}
+}
+
+// A walk that timed out while the process was stopped is walked again without
+// spending one of the tries a failing node gets.
+func TestRebuildWalkExcusesPausedFailures(t *testing.T) {
+	slept := 0
+	old := rebuildSleep
+	rebuildSleep = func(time.Duration, <-chan struct{}) bool { slept++; return true }
+	settle := rebuildFreezeSettle
+	rebuildFreezeSettle = 0
+	defer func() { rebuildSleep, rebuildFreezeSettle = old, settle }()
+	timeout := &net.OpError{Op: "read", Err: context.DeadlineExceeded}
+	quiet := func(string, ...any) {}
+
+	frozen := new(atomic.Int64)
+	walks := 0
+	r, err := rebuildWalk(func() ([]BalanceDay, error) {
+		walks++
+		if walks <= 20 {
+			frozen.Add(1)
+			return nil, timeout
+		}
+		return []BalanceDay{{Day: time.Unix(0, 0)}}, nil
+	}, frozen, make(chan struct{}), quiet)
+	if err != nil || len(r) != 1 || walks != 21 || slept != 0 {
+		t.Fatalf("paused failures: rows %d err %v walks %d sleeps %d", len(r), err, walks, slept)
+	}
+
+	// Without a pause a failing node still gets the bounded tries.
+	walks, slept = 0, 0
+	_, err = rebuildWalk(func() ([]BalanceDay, error) { walks++; return nil, timeout }, new(atomic.Int64), make(chan struct{}), quiet)
+	if err == nil || walks != len(rebuildRetryDelays)+1 || slept != len(rebuildRetryDelays) {
+		t.Fatalf("node failures: err %v walks %d sleeps %d", err, walks, slept)
+	}
+
+	// Pauses excuse a bounded number of walks, then the tries apply.
+	walks, slept = 0, 0
+	frozen = new(atomic.Int64)
+	_, err = rebuildWalk(func() ([]BalanceDay, error) { walks++; frozen.Add(1); return nil, timeout }, frozen, make(chan struct{}), quiet)
+	if err == nil || walks != rebuildFrozenRetries+len(rebuildRetryDelays)+1 {
+		t.Fatalf("endless pauses: err %v walks %d", err, walks)
+	}
+
+	// A final error is never repeated, paused or not.
+	walks = 0
+	final := errors.New("names too many rows")
+	frozen = new(atomic.Int64)
+	if _, err = rebuildWalk(func() ([]BalanceDay, error) { walks++; frozen.Add(1); return nil, final }, frozen, make(chan struct{}), quiet); !errors.Is(err, final) || walks != 1 {
+		t.Fatalf("final error: err %v walks %d", err, walks)
+	}
+
+	// A closed stop ends paused repeats.
+	walks = 0
+	stop := make(chan struct{})
+	close(stop)
+	frozen = new(atomic.Int64)
+	if _, err = rebuildWalk(func() ([]BalanceDay, error) { walks++; frozen.Add(1); return nil, timeout }, frozen, stop, quiet); err == nil || walks != 1 {
+		t.Fatalf("stopped: err %v walks %d", err, walks)
+	}
+}
+
+// The freeze counter sees a stop of this process and nothing else.
+func TestRebuildFreezesCountsStops(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs a real SIGSTOP")
+	}
+	quit := make(chan struct{})
+	defer close(quit)
+	n := rebuildFreezes(quit)
+	time.Sleep(2500 * time.Millisecond)
+	if n.Load() != 0 {
+		t.Fatalf("counted %d freezes while running", n.Load())
+	}
+	pid := syscall.Getpid()
+	// A helper resumes this process after it stopped itself.
+	resume := fmt.Sprintf("sleep 7; kill -CONT %d", pid)
+	cmd := exec.Command("sh", "-c", resume)
+	if err := cmd.Start(); err != nil {
+		t.Skip(err)
+	}
+	if err := syscall.Kill(pid, syscall.SIGSTOP); err != nil {
+		t.Skip(err)
+	}
+	_ = cmd.Wait()
+	deadline := time.Now().Add(3 * time.Second)
+	for n.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	if n.Load() != 1 {
+		t.Fatalf("counted %d freezes across one stop", n.Load())
+	}
+}
+
+// A read that times out on a resume is excused even when it returns before
+// the freeze tick lands.
+func TestRebuildWalkWaitsForFreezeTick(t *testing.T) {
+	old := rebuildSleep
+	rebuildSleep = func(time.Duration, <-chan struct{}) bool { t.Fatal("a paused failure spent a try"); return true }
+	settle := rebuildFreezeSettle
+	rebuildFreezeSettle = 50 * time.Millisecond
+	defer func() { rebuildSleep, rebuildFreezeSettle = old, settle }()
+	frozen := new(atomic.Int64)
+	walks := 0
+	_, err := rebuildWalk(func() ([]BalanceDay, error) {
+		walks++
+		if walks == 1 {
+			time.AfterFunc(10*time.Millisecond, func() { frozen.Add(1) })
+			return nil, &net.OpError{Op: "read", Err: context.DeadlineExceeded}
+		}
+		return nil, nil
+	}, frozen, make(chan struct{}), func(string, ...any) {})
+	if err != nil || walks != 2 {
+		t.Fatalf("err %v walks %d", err, walks)
 	}
 }
