@@ -676,6 +676,11 @@ func (l *dbFlowLoader) prefetchedEvents(addr string, start, end time.Time) ([]fl
 			l.s.mergePrefetchReceipts(j.reader)
 			return j.events, nil
 		}
+		if l.archive != nil && !j.day.AddDate(0, 0, 1).Equal(start) {
+			// Read ahead for another opening day: its archive requests
+			// are not this opening's.
+			l.archive.forget(j.warm)
+		}
 	}
 	return flowRead(func() ([]flowEvent, error) { return l.s.flowEvents(l.chain, addr, start, end) })
 }

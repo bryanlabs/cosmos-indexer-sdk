@@ -265,8 +265,8 @@ func TestFlowPrefetchReadsNearestFirst(t *testing.T) {
 	l.prefetch("far", day, day, day, false, true, at(30, 1))
 	l.prefetch("near", day, day, day, false, true, at(10, 2))
 	l.prefetch("mid", day, day, day, false, true, at(20, 3))
-	// A nearer transfer to an outstanding wallet moves its read nearer;
-	// a farther one leaves it.
+	// A hint moved to another transfer is read at that transfer's place,
+	// nearer or farther.
 	l.prefetch("far", day, day, day, false, true, at(5, 4))
 	l.prefetch("near", day, day, day, false, true, at(40, 5))
 	require.Len(t, p.queue, 3)
@@ -274,7 +274,13 @@ func TestFlowPrefetchReadsNearestFirst(t *testing.T) {
 	for len(p.queue) > 0 {
 		got = append(got, p.nearest().addr)
 	}
-	require.Equal(t, []string{"far", "near", "mid"}, got)
+	require.Equal(t, []string{"far", "mid", "near"}, got)
+	// A released or inline-read hint leaves the queue.
+	l.prefetch("a", day, day, day, false, true, at(1, 6))
+	l.prefetch("b", day, day, day, false, true, at(2, 7))
+	l.release("a")
+	require.Nil(t, p.wait("b"))
+	require.Empty(t, p.queue)
 }
 
 func TestFlowPrefetchOptionBounds(t *testing.T) {

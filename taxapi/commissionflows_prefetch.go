@@ -208,9 +208,10 @@ func (t *flowTrace) lookAhead(cur flowQueued) {
 		keep = append(keep, c)
 		h := a.hintFor(t, c, len(near) < slots)
 		if w, dup := want[c.to]; dup {
-			if h.follow && !w.follow && len(near) < slots {
-				// A later transfer from a sender that holds commission
-				// needs the holdings and events the nearer one did not.
+			if h.follow && !w.follow && h.day.Equal(w.day) && len(near) < slots {
+				// A later transfer the same day from a sender that holds
+				// commission needs the holdings and events the nearer one
+				// did not.
 				w.follow = true
 				want[c.to] = w
 			}
@@ -365,9 +366,8 @@ func (l *dbFlowLoader) prefetch(addr string, start, day, end time.Time, follow, 
 		return
 	}
 	if j := p.jobs[addr]; j != nil {
-		if near.before(j.near) {
-			j.near = near
-		}
+		// The hint moved to another transfer: read it at that one's place.
+		j.near = near
 		return
 	}
 	if !p.started {
@@ -392,6 +392,7 @@ func (l *dbFlowLoader) release(addr string) {
 	if j := p.jobs[addr]; j != nil {
 		j.dropped.Store(true)
 		delete(p.jobs, addr)
+		p.unqueue(j)
 		warm = j.warm
 		l.waits.count(flowCountReadAheadReleased)
 	}
@@ -442,6 +443,24 @@ func (p *flowPrefetch) work() {
 		j.state = flowJobDone
 		p.mu.Unlock()
 		close(j.done)
+	}
+}
+
+// unqueue takes a dropped job off the queue, so the workers never see it, and
+// closes it. The caller holds p.mu.
+func (p *flowPrefetch) unqueue(j *flowPrefetchJob) {
+	if j.state != flowJobQueued {
+		return
+	}
+	for i, q := range p.queue {
+		if q == j {
+			last := len(p.queue) - 1
+			p.queue[i] = p.queue[last]
+			p.queue[last] = nil
+			p.queue = p.queue[:last]
+			close(j.done)
+			return
+		}
 	}
 }
 
@@ -532,21 +551,31 @@ func (p *flowPrefetch) read(j *flowPrefetchJob) {
 // events may be needed. Deposit-address reads are not shared and are left
 // to the trace.
 func (l *dbFlowLoader) warmStop(j *flowPrefetchJob, operator bool, rows int64) bool {
-	if rows > ledgerHeavyRows {
-		_, _, _ = l.s.sweepDepositSenders(j.addr, j.start, j.end)
+	if j.dropped.Load() {
 		return false
 	}
-	if !operator && rows >= flowHotMinSenders && !j.dropped.Load() {
+	if rows > ledgerHeavyRows {
+		// busy: the sweep, then the distributor when it is no sweep.
+		examined, deposits, err := l.s.sweepDepositSenders(j.addr, j.start, j.end)
+		if err == nil && !sweepExchange(examined, deposits) && !j.dropped.Load() {
+			l.warmFanout(j)
+		}
+		return false
+	}
+	if !operator && rows >= flowHotMinSenders {
 		n, err := l.s.hotSenders(j.addr, j.start, j.end, flowHotMinSenders)
 		if err != nil {
 			return false
 		}
-		if n >= flowHotMinSenders {
+		if n >= flowHotMinSenders && !j.dropped.Load() {
 			examined, deposits, err := l.s.sweepDepositSenders(j.addr, j.start, j.end)
 			if err != nil {
 				return false
 			}
 			if sweepExchange(examined, deposits) {
+				if j.dropped.Load() {
+					return false
+				}
 				if staked, err := l.s.staked(j.addr, j.end); err != nil || !staked {
 					return false
 				}
@@ -556,6 +585,12 @@ func (l *dbFlowLoader) warmStop(j *flowPrefetchJob, operator bool, rows int64) b
 	if j.dropped.Load() {
 		return false
 	}
+	return l.warmFanout(j)
+}
+
+// warmFanout reads the distributor rule's fan-out count for j's wallet and
+// reports whether the rule passes it.
+func (l *dbFlowLoader) warmFanout(j *flowPrefetchJob) bool {
 	limit := l.fanoutLimit
 	if limit <= 0 {
 		limit = flowFanoutMaxReceivers
@@ -579,6 +614,7 @@ func (p *flowPrefetch) wait(addr string) *flowPrefetchJob {
 	if j.state == flowJobQueued {
 		j.dropped.Store(true)
 		delete(p.jobs, addr)
+		p.unqueue(j)
 		p.mu.Unlock()
 		p.l.waits.count(flowCountReadAheadInline)
 		return nil
