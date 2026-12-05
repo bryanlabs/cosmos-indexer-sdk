@@ -32,14 +32,22 @@ type flowStateStore struct {
 	// saves carries them.
 	marks flowHistoryMarks
 
-	// labelSet is the label set marks.Labels is the digest of; it is kept
-	// beside the saved traces once, before the first one is stored.
+	// labels is the label set marks.Labels is the digest of, by address.
+	// added caches, per saved digest, the operator labels this run adds to
+	// it, or why the difference refuses every resume.
+	labels     map[string]flowLabelEntry
 	labelSet   []byte
 	labelsKept bool
+	added      map[string]*flowLabelsAdded
 
 	// history says why the index's history before a saved as-of changed
 	// since the saved run began; with no index it refuses every resume.
 	history func(saved flowHistoryMarks, from, prior time.Time) (string, error)
+
+	// journal is the change journal as this run began; journalOn says
+	// whether resumes are checked against it (every run with an index).
+	journal   *flowJournal
+	journalOn bool
 
 	mu      sync.Mutex
 	active  map[[2]time.Time]*flowActiveSet
@@ -74,6 +82,9 @@ type flowMarksResult struct {
 	once   sync.Once
 	reason string
 	err    error
+	// active names the addresses the change journal saw written since the
+	// saved run.
+	active map[string]bool
 }
 
 // flowSelfBondReader reads every self-bond on the chain by operator account.
@@ -81,8 +92,8 @@ type flowSelfBondReader interface {
 	selfBonds() (map[string][]flowEvent, error)
 }
 
-// flowActiveSet is every address named by a taxable row or a fee in one
-// window, read once per process.
+// flowActiveSet is every address named by a taxable row, a fee or an event
+// attribute in one window, read once per process.
 type flowActiveSet struct {
 	once  sync.Once
 	addrs map[string]bool
@@ -99,7 +110,10 @@ type CommissionFlowResumeEvidence struct {
 	SlashedOnly   int
 	Moved         int
 	Rechecked     int
-	StateSHA256   string `json:",omitempty"`
+	// DependentRechecked is how many of Rechecked were about an address
+	// with no rows in the new days whose rules read one that has some.
+	DependentRechecked int
+	StateSHA256        string `json:",omitempty"`
 }
 
 func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept []string, asOf time.Time) (*flowStateStore, error) {
@@ -131,6 +145,7 @@ func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept
 			return nil, err
 		}
 	}
+	store.journalOn = true
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Raw(`SELECT (SELECT coalesce(max(id), 0) FROM taxable_events) AS taxable_id,
   (SELECT coalesce(max(id), 0) FROM fees) AS fee_id,
@@ -138,11 +153,14 @@ func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept
   pg_current_snapshot()::text AS journal`).Scan(&store.marks).Error; err != nil {
 			return err
 		}
+		var err error
+		if store.journal, err = readFlowJournal(tx); err != nil {
+			return err
+		}
 		if asOf.IsZero() {
 			return nil
 		}
-		h, err := flowAsOfHeight(tx, ids, asOf)
-		store.marks.AsOfHeight = h
+		store.marks.AsOfHeight, err = flowAsOfHeight(tx, ids, asOf)
 		return err
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}); err != nil {
 		return nil, fmt.Errorf("commission history marks: %w", err)
@@ -150,12 +168,17 @@ func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept
 	return store, nil
 }
 
+// flowLabelEntry is the part of a label its digest covers.
+type flowLabelEntry struct{ Address, Kind, Name, Source string }
+
 // setLabels records the digest of the labels this run classifies with.
 func (st *flowStateStore) setLabels(labels map[string]AddressLabel) {
-	type entry struct{ Address, Kind, Name, Source string }
-	list := make([]entry, 0, len(labels))
+	list := make([]flowLabelEntry, 0, len(labels))
+	st.labels = make(map[string]flowLabelEntry, len(labels))
 	for _, l := range labels {
-		list = append(list, entry{l.Address, l.Kind, l.Name, l.Source})
+		e := flowLabelEntry{l.Address, l.Kind, l.Name, l.Source}
+		list = append(list, e)
+		st.labels[l.Address] = e
 	}
 	sort.Slice(list, func(i, j int) bool { return list[i].Address < list[j].Address })
 	b, _ := json.Marshal(list)
@@ -185,8 +208,58 @@ func (st *flowStateStore) historyChanged(saved flowHistoryMarks, from, prior tim
 			return
 		}
 		r.reason, r.err = st.history(saved, from, prior)
+		if r.err != nil || r.reason != "" || !st.journalOn {
+			return
+		}
+		var legacy uint64
+		if saved.Journal == "" && st.journal != nil {
+			if legacy, r.err = st.s.flowLegacyJournalFloor(saved.TaxableID); r.err != nil {
+				return
+			}
+		}
+		c := st.journal.check(saved, legacy, prior)
+		r.reason, r.active = c.reason, c.active
 	})
 	return r.reason, r.err
+}
+
+// journalActive is the addresses the change journal saw written since the
+// saved run, once historyChanged passed it.
+func (st *flowStateStore) journalActive(saved flowHistoryMarks, from, prior time.Time) map[string]bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if r := st.changed[flowMarksCheck{saved, from, prior}]; r != nil {
+		return r.active
+	}
+	return nil
+}
+
+// addJournalExports reaches the journal back to earlier exports, each a
+// private file and its SHA-256. An export that cannot be joined to the
+// journal is logged and left out; an unreadable one, or one whose digest
+// differs, fails the run.
+func (st *flowStateStore) addJournalExports(exports []string, logf func(string, ...any)) error {
+	for _, e := range exports {
+		path, sum, ok := strings.Cut(e, "@")
+		if !ok || path == "" || len(sum) != 64 {
+			return fmt.Errorf("commission change journal export must be path@sha256")
+		}
+		if st.journal == nil {
+			return fmt.Errorf("commission change journal export given, but the index has no journal")
+		}
+		x, err := readFlowJournalExport(path, sum)
+		if err != nil {
+			return err
+		}
+		if why := st.journal.extend(x); why != "" {
+			if logf != nil {
+				logf("commission change journal export %s left out: %s", filepath.Base(path), why)
+			}
+		} else if logf != nil {
+			logf("commission change journal export %s joined: %d entries, %d links", filepath.Base(path), len(x.blocks), len(x.links))
+		}
+	}
+	return nil
 }
 
 func (s *Server) flowHistoryChanged(chain string, saved, now flowHistoryMarks, from, prior time.Time) (string, error) {
@@ -201,8 +274,11 @@ func (s *Server) flowHistoryChanged(chain string, saved, now flowHistoryMarks, f
 		return "", err
 	}
 	var found struct{ Taxable, Fee, ParserError bool }
+	// The memo, staking, busy and deposit rules read an address's rows from
+	// before From too, so a taxable row added with any earlier timestamp is
+	// history the saved trace did not see.
 	if err := s.db.Raw(`SELECT
-  EXISTS (SELECT 1 FROM taxable_events WHERE id > @taxable AND timestamp >= @from AND timestamp < @prior) AS taxable,
+  EXISTS (SELECT 1 FROM taxable_events WHERE id > @taxable AND timestamp < @prior) AS taxable,
   EXISTS (SELECT 1 FROM fees f JOIN txes x ON x.id = f.tx_id JOIN blocks b ON b.id = x.block_id
     WHERE f.id > @fee AND b.chain_id IN @ids AND b.time_stamp >= @from AND b.time_stamp < @prior) AS fee,
   EXISTS (SELECT 1 FROM message_parser_errors WHERE id > @parser) AS parser_error`,
@@ -269,6 +345,12 @@ func (st *flowStateStore) activeIn(start, end time.Time) (func(string) bool, err
 	return func(addr string) bool { return a.addrs[addr] }, nil
 }
 
+// flowAttributeAddressSQL is the shape of an event attribute value that can
+// be an address. The busy cutoff counts the attribute rows naming an
+// address, on any chain, so one named in the new days is active even with no
+// taxable row there.
+const flowAttributeAddressSQL = `^[a-z][a-z0-9]*1[a-z0-9]*$`
+
 func (s *Server) flowActiveAddresses(chain string, start, end time.Time) (map[string]bool, error) {
 	ids, err := s.chainRowIDs(chain)
 	if err != nil {
@@ -282,8 +364,18 @@ UNION SELECT a.address FROM blocks b
   JOIN txes x ON x.block_id = b.id
   JOIN fees f ON f.tx_id = x.id
   JOIN addresses a ON a.id = f.payer_address_id
-  WHERE b.chain_id IN @ids AND b.time_stamp >= @start AND b.time_stamp < @end`,
-		map[string]any{"ids": ids, "start": start, "end": end}).Scan(&addrs).Error; err != nil {
+  WHERE b.chain_id IN @ids AND b.time_stamp >= @start AND b.time_stamp < @end
+UNION SELECT a.value FROM blocks b
+  JOIN txes x ON x.block_id = b.id
+  JOIN messages m ON m.tx_id = x.id
+  JOIN message_events me ON me.message_id = m.id
+  JOIN message_event_attributes a ON a.message_event_id = me.id
+  WHERE b.time_stamp >= @start AND b.time_stamp < @end AND length(a.value) BETWEEN @minlen AND @maxlen AND a.value ~ @shape
+UNION SELECT a.value FROM blocks b
+  JOIN block_events be ON be.block_id = b.id
+  JOIN block_event_attributes a ON a.block_event_id = be.id
+  WHERE b.time_stamp >= @start AND b.time_stamp < @end AND length(a.value) BETWEEN @minlen AND @maxlen AND a.value ~ @shape`,
+		map[string]any{"ids": ids, "start": start, "end": end, "minlen": evidenceAddressMinLen, "maxlen": evidenceAddressMaxLen, "shape": flowAttributeAddressSQL}).Scan(&addrs).Error; err != nil {
 		return nil, fmt.Errorf("commission active addresses: %w", err)
 	}
 	out := make(map[string]bool, len(addrs))
@@ -325,8 +417,25 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 		return nil, nil
 	}
 	// The saved trace decided [From, prior) from the index as it then
-	// stood; any change to that history is a full trace's to decide.
-	if ev.Refused, err = st.historyChanged(tr.marks, from, prior); err != nil || ev.Refused != "" {
+	// stood; any change to that history is a full trace's to decide. Labels
+	// that differ only by operator accounts of validators that began earning
+	// commission since are checked against what this trace decided instead.
+	marks := tr.marks
+	if marks.Labels != st.marks.Labels && marks.Labels != "" {
+		added, reason := st.labelsAdded(marks.Labels)
+		if reason == "" {
+			reason, err = operatorLabelsChangeTrace(tr, load, added, from, prior)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if reason != "" {
+			ev.Refused = reason
+			return nil, nil
+		}
+		marks.Labels = st.marks.Labels
+	}
+	if ev.Refused, err = st.historyChanged(marks, from, prior); err != nil || ev.Refused != "" {
 		return nil, err
 	}
 	slashes, err := load.slashes(from, prior)
@@ -344,14 +453,25 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 		if _, err := load.events(addr, from, asOf); err == nil {
 			ev.Refused = "an index gap the saved trace stopped at is now readable"
 			return nil, nil
-		} else if _, gap := flowIndexGapStop(err); !gap {
+		} else if now, gap := flowIndexGapStop(err); !gap {
 			return nil, err
+		} else if now != tr.stops[addr] {
+			ev.Refused = "an index gap the saved trace stopped at changed"
+			return nil, nil
 		}
 	}
 	active, err := st.activeIn(prior, asOf)
 	if err != nil {
 		return nil, err
 	}
+	// An address the journal saw written since the saved run began counts
+	// as active too: a row the saved run could not see, in the new days,
+	// may be one the as-of window above does not cover.
+	if written := st.journalActive(marks, from, prior); len(written) > 0 {
+		inWindow := active
+		active = func(addr string) bool { return inWindow(addr) || written[addr] }
+	}
+	rowsActive := active
 	// A self-bond is read from its MsgCreateValidator, not a taxable row.
 	if b, ok := load.(flowSelfBondReader); ok {
 		bonds, err := b.selfBonds()
@@ -374,6 +494,11 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 	tr.stateTag, tr.marks = st.tag, st.marks
 	tr.keepOpen = true
 	tr.strict, tr.progress = fresh.strict, fresh.progress
+	// Rules read taxable rows only, so a decision's dependencies are on
+	// row-active addresses; the self-bond widening is for addresses' own
+	// holdings.
+	tr.rowActive = rowsActive
+	tr.activeSet = fmt.Sprintf("%d/%d/%d/%s/%s/%s/%s", marks.TaxableID, marks.FeeID, marks.ParserErrorID, marks.Journal, marks.Labels, st.marks.Labels, asOf.Format(time.RFC3339))
 	stats, err := tr.resume(asOf, group, active)
 	if errors.Is(err, errFlowResumeRefused) {
 		ev.Refused = strings.TrimPrefix(err.Error(), errFlowResumeRefused.Error()+": ")
@@ -382,7 +507,7 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 	if err != nil {
 		return nil, err
 	}
-	ev.LoadedWallets, ev.SlashedOnly, ev.Moved, ev.Rechecked = stats.LoadedWallets, stats.SlashedOnly, stats.Moved, stats.Rechecked
+	ev.LoadedWallets, ev.SlashedOnly, ev.Moved, ev.Rechecked, ev.DependentRechecked = stats.LoadedWallets, stats.SlashedOnly, stats.Moved, stats.Rechecked, stats.DependentRechecked
 	return tr, nil
 }
 

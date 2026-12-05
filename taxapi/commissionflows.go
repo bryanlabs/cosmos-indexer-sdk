@@ -1841,6 +1841,9 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 		if err != nil {
 			return err
 		}
+		if err = loader.state.addJournalExports(options[0].StateJournalExports, logf); err != nil {
+			return err
+		}
 	}
 	if len(options) == 1 && options[0].ArchiveRPC != "" {
 		var err error

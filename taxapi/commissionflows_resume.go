@@ -276,6 +276,10 @@ type flowResumeStats struct {
 	LoadedWallets int
 	SlashedOnly   int
 	Rechecked     int
+	// DependentRechecked counts the rechecked decisions about an address
+	// with no rows in the new days, made again because their rules read an
+	// address that has some.
+	DependentRechecked int
 	// Moved counts wallets with no row named in the new days whose holdings
 	// changed anyway, which were then loaded.
 	Moved int
@@ -336,20 +340,29 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 	}
 	t.AsOf = asOf
 	// Every stop or distributor decision the saved trace made counts over
-	// [From, as-of), so one about an address with rows in the new days is
-	// made again over the longer window. A different answer would change
+	// [From, as-of), so one about an address with rows in the new days, or
+	// one whose rules read the rows of an address with rows in the new days,
+	// is made again over the longer window. A different answer would change
 	// the past, which a full trace must decide.
-	for _, addr := range sortedStopKeys(t.stops) {
-		s := t.stops[addr]
-		if s.Class == flowIndexGap || s.Class == flowUnresolved || !active(addr) {
+	// An index_gap or unresolved stop records what tracing the wallet
+	// found after its rules made no stop, so the rules must still make none.
+	addrs := sortedStopKeys(t.stops)
+	for _, r := range t.recheckStops(addrs, asOf, active, prior) {
+		if r.err != nil {
+			return stats, r.err
+		}
+		if !r.need {
 			continue
 		}
 		stats.Rechecked++
-		now, err := t.load.stop(addr, t.From, asOf)
-		if err != nil {
-			return stats, err
+		if r.dependent {
+			stats.DependentRechecked++
 		}
-		if now != s {
+		want := t.stops[r.addr]
+		if want.Class == flowIndexGap || want.Class == flowUnresolved {
+			want = flowStop{}
+		}
+		if r.now != want {
 			return stats, flowResumeRefusal("a stop decision changed over the longer window")
 		}
 	}

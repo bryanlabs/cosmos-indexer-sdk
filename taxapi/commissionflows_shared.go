@@ -53,6 +53,9 @@ const (
 	flowSharedSweep
 	flowSharedHotSenders
 	flowSharedStaking
+	// flowSharedDepends is whether a saved stop decision reads rows of an
+	// address with rows in [end, until); see stopDependsOnActive.
+	flowSharedDepends
 )
 
 type flowSharedKey struct {
@@ -60,8 +63,11 @@ type flowSharedKey struct {
 	chain      string
 	addr       string
 	start, end time.Time
+	until      time.Time
 	n          int
 	strict     bool
+	// set names the active set and labels a dependency answer read.
+	set string
 }
 
 type flowSharedEntry struct {

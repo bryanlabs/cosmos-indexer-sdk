@@ -135,6 +135,7 @@ func main() {
 	flowsHopPlan := flag.String("commission-hop-plan", "", "private versioned runs only: a file of '<hop limit> <validator>' lines, run hop limit by hop limit in file order in this process; --commission-output-version names each run with {hops}")
 	flowsDryRun := flag.String("commission-dry-run-dir", "", "read only: write each versioned trace's run, rows and evidence here as <validator>.json.gz instead of saving it")
 	flowsStateDir := flag.String("commission-state-dir", "", "private versioned runs only: keep each passing trace in this private directory and resume from the latest earlier one (results do not depend on it)")
+	flowsStateJournal := flag.String("commission-state-journal", "", "comma-separated earlier change journal exports, each path@sha256, that reach resumes back to saved traces the live journal no longer covers")
 	flowsStateAccept := flag.String("commission-state-accept-builds", "", "comma-separated earlier builds whose saved traces this build may resume (their rules must match this build's)")
 	flowsDaily := flag.String("commission-daily-inputs-dir", "", "daily generation: derive the --commission-as-of profile and source corrections from the served base files into this private directory and name the version from them (needs --commission-state-dir, no --commission-output-version)")
 	flowsReadTimeout := flag.Duration("commission-read-snapshot-timeout", 0, "opt-in private versioned read snapshot deadline (0 keeps 30s; does not change public API reads)")
@@ -284,6 +285,14 @@ func main() {
 			if b = strings.TrimSpace(b); b != "" {
 				state.accept = append(state.accept, b)
 			}
+		}
+		for _, e := range strings.Split(*flowsStateJournal, ",") {
+			if e = strings.TrimSpace(e); e != "" {
+				state.journal = append(state.journal, e)
+			}
+		}
+		if len(state.journal) > 0 && state.dir == "" {
+			log.Fatal("commission change journal exports need a commission state directory")
 		}
 		var failed []string
 		for _, r := range runs {
@@ -522,7 +531,7 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, ver
 			validators = append(validators, v)
 		}
 	}
-	if err := srv.BuildCommissionFlows(chain, node, from, validators, workers, log.Printf, taxapi.CommissionFlowBuildOptions{Version: version, Build: build, AsOf: asOf, ArchiveRPC: archiveRPC, ReadSnapshotTimeout: readTimeout, WalletPrefetch: prefetch, PrivateProfile: profile, SourceCorrections: corrections, Labels: labels, MaxHops: maxHops, SharedHistory: shared, DryRunDir: dryRun, StateDir: state.dir, StateAcceptBuilds: state.accept, Archive: archive}); err != nil {
+	if err := srv.BuildCommissionFlows(chain, node, from, validators, workers, log.Printf, taxapi.CommissionFlowBuildOptions{Version: version, Build: build, AsOf: asOf, ArchiveRPC: archiveRPC, ReadSnapshotTimeout: readTimeout, WalletPrefetch: prefetch, PrivateProfile: profile, SourceCorrections: corrections, Labels: labels, MaxHops: maxHops, SharedHistory: shared, DryRunDir: dryRun, StateDir: state.dir, StateAcceptBuilds: state.accept, StateJournalExports: state.journal, Archive: archive}); err != nil {
 		return err
 	}
 	return nil
@@ -531,8 +540,9 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, ver
 // commissionState is where passing traces are kept for the next run, and
 // the earlier builds whose kept traces this one may resume.
 type commissionState struct {
-	dir    string
-	accept []string
+	dir     string
+	accept  []string
+	journal []string
 }
 
 // commissionHopRun is one versioned run of a hop plan.

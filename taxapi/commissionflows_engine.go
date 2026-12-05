@@ -461,6 +461,11 @@ func (q *flowQueue) Pop() any {
 
 // flowTrace is one validator's trace.
 type flowTrace struct {
+	// rowActive, during a resume, names the addresses with taxable rows in
+	// the new days; stop decisions about other addresses read only those.
+	rowActive func(string) bool
+	// activeSet names rowActive and the run's labels for shared answers.
+	activeSet string
 	Validator string
 	From      time.Time
 	AsOf      time.Time // exclusive
