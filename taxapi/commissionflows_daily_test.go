@@ -139,25 +139,93 @@ func TestDailySourcesNewestFirst(t *testing.T) {
 	profile := strings.Repeat("c", 64)
 	var rows []row
 	for d := 0; d < 20; d++ {
-		rows = append(rows, row{ver(d), "sha256:b", profile})
+		rows = append(rows, row{ver(d), flowDailyBuilds[0], profile})
 	}
-	// A version stored under two profiles is not served; nor a malformed one.
-	rows = append(rows, row{ver(19), "sha256:b", profile[:12] + strings.Repeat("d", 52)}, row{ver(17), "sha256:b", strings.Repeat("d", 64)}, row{"ops818-daily-junk", "sha256:b", profile})
+	// A version stored under two profiles is not served, nor one with a
+	// malformed profile beside its good one; a malformed version is skipped.
+	rows = append(rows, row{ver(19), flowDailyBuilds[0], profile[:12] + strings.Repeat("d", 52)}, row{ver(17), flowDailyBuilds[0], strings.Repeat("d", 64)}, row{ver(16), flowDailyBuilds[0], ""}, row{"ops818-daily-junk", flowDailyBuilds[0], profile})
 	all := dailySources(rows)
-	require.Len(t, all, 19)
+	require.Len(t, all, 17)
 	got, older := splitOlderDaily(all)
 	require.Len(t, got, flowDailyServed)
-	require.Len(t, older, 5)
+	require.Len(t, older, 3)
 	require.Equal(t, ver(18), got[0].Version)
 	require.Equal(t, "2026-11-30", got[0].AsOf)
-	require.Equal(t, ver(5), got[len(got)-1].Version)
-	require.Equal(t, ver(4), older[0].Version, "older generations stay for validators no recent one serves")
+	require.Equal(t, ver(15), got[1].Version)
+	require.Equal(t, ver(3), got[len(got)-1].Version)
+	require.Equal(t, ver(2), older[0].Version, "older generations stay for validators no recent one serves")
 	for _, s := range all {
 		require.True(t, s.Daily && s.Ops847 && s.HotWallet)
 		require.Equal(t, flowServedHops, s.Hops)
 		require.Equal(t, profile, s.Profile)
 		require.Equal(t, flowCorrectedFrom, s.FromDay)
 	}
+}
+
+// The 2026-12-04 daily version is written by the archive-retry collector and
+// later days by the faster engine: each is served under its own build, newest
+// first. A version naming an unlisted build (the dead first 712ef71 image) or
+// two builds is not served.
+func TestDailySourcesAcrossCollectorBuilds(t *testing.T) {
+	type row = struct {
+		Version              string
+		Build                string
+		PrivateProfileSHA256 string
+	}
+	const (
+		retry  = "sha256:8ec2c6ae14e8281cb755b66c51eb144bd7094b1bd4504af09e339071e83c2e42"
+		engine = "sha256:99bc8d22cda320b392b109e69860196d1952718516dee9b5fe4c17422b2d7d77"
+		dead   = "sha256:4b23a76884c887eac3f3fa7eab61a93017754501af59e3b3d63b2445eb957d9b"
+	)
+	require.True(t, flowDailyBuild(retry) && flowDailyBuild(engine))
+	require.True(t, flowDailyBuild("sha256:1422ee82e1940cdafffed80a6ccd3db0395a2a21f292f8e30e64e7f87c78ab24"))
+	require.True(t, flowDailyBuild("sha256:e0f54c248bb4f800c96a9f137333c6f39974d5c79a17b424d1cf6d432f9bb988"))
+	require.True(t, flowDailyBuild("sha256:6a497e5acf0175a577c944f9ed4488cbee6eae717f9511c72b0d7f0a546273fc"))
+	require.False(t, flowDailyBuild(dead))
+	// The collector stores the digest of the profile and the corrections
+	// together (profileSHA), not the profile digest the version names.
+	named, corrections := strings.Repeat("c", 64), strings.Repeat("b", 64)
+	both, err := json.Marshal([]string{named, corrections})
+	require.NoError(t, err)
+	profile := privateSHA(both)
+	require.NotEqual(t, named[:12], profile[:12])
+	ver := func(day int) string {
+		return commissionDailyVersion(time.Date(2026, 12, day, 0, 0, 0, 0, time.UTC), named, corrections)
+	}
+	got := dailySources([]row{{ver(4), retry, profile}, {ver(5), engine, profile}, {ver(6), engine, profile}})
+	require.Len(t, got, 3)
+	require.Equal(t, []string{ver(6), ver(5), ver(4)}, []string{got[0].Version, got[1].Version, got[2].Version})
+	require.Equal(t, []string{engine, engine, retry}, []string{got[0].Build, got[1].Build, got[2].Build})
+
+	for name, rows := range map[string][]row{
+		"unknown build":        {{ver(5), dead, profile}},
+		"placeholder build":    {{ver(5), "sha256:b", profile}},
+		"two listed builds":    {{ver(5), retry, profile}, {ver(5), engine, profile}},
+		"listed and unlisted":  {{ver(5), engine, profile}, {ver(5), dead, profile}},
+		"unlisted then listed": {{ver(5), dead, profile}, {ver(5), engine, profile}},
+		"listed and malformed": {{ver(5), engine, profile}, {ver(5), dead, ""}},
+		"malformed profile":    {{ver(5), engine, "x"}},
+	} {
+		require.Empty(t, dailySources(rows), name)
+	}
+
+	// A row is served only from its own version's build.
+	run, rows := acceptedDailyFixture()
+	run.FromDay, run.AsOf = time.Date(2024, 3, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	src := dailySources([]row{{ver(5), engine, profile}})[0]
+	r, _ := json.Marshal(run)
+	f, _ := json.Marshal(rows)
+	stored := flowVersionRow{Version: ver(5), Chain: apiMainnet, Validator: "v", Build: engine, PrivateProfileSHA256: profile, RunJSON: string(r), RowsJSON: string(f)}
+	_, ok := acceptFlowVersion(src, stored, apiMainnet)
+	require.True(t, ok)
+	stored.Build = retry
+	_, ok = acceptFlowVersion(src, stored, apiMainnet)
+	require.False(t, ok, "a row stored by another build is not served under this version")
+
+	// A cached result is keyed by the older generations too.
+	recent := []string{ver(6)}
+	require.NotEqual(t, flowServingKey(recent, got[1:]), flowServingKey(recent, got[2:]))
+	require.NotEqual(t, flowServingKey(recent, nil), flowServingKey(append(recent, ver(5)), nil))
 }
 
 func acceptedDailyFixture() (CommissionFlowRun, []CommissionFlow) {
@@ -210,11 +278,11 @@ func TestAcceptFlowVersionDaily(t *testing.T) {
 		Version              string
 		Build                string
 		PrivateProfileSHA256 string
-	}{{v, "sha256:b", strings.Repeat("c", 64)}})[0]
+	}{{v, flowDailyBuilds[0], strings.Repeat("c", 64)}})[0]
 	row := func(run CommissionFlowRun) flowVersionRow {
 		r, _ := json.Marshal(run)
 		f, _ := json.Marshal(rows)
-		return flowVersionRow{Version: v, Chain: apiMainnet, Validator: "v", Build: "sha256:b", PrivateProfileSHA256: strings.Repeat("c", 64), RunJSON: string(r), RowsJSON: string(f)}
+		return flowVersionRow{Version: v, Chain: apiMainnet, Validator: "v", Build: flowDailyBuilds[0], PrivateProfileSHA256: strings.Repeat("c", 64), RunJSON: string(r), RowsJSON: string(f)}
 	}
 	served, ok := acceptFlowVersion(src, row(run), apiMainnet)
 	require.True(t, ok)
