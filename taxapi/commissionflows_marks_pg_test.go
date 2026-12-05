@@ -99,17 +99,27 @@ func TestFlowHistoryMarksPostgres(t *testing.T) {
 	require.Equal(t, os.FileMode(0o600), info.Mode().Perm())
 	saved := st.marks
 
-	var last *flowStateStore
 	check := func() string {
+		next, err := newFlowStateStore(s, apiMainnet, dir, "sha256:b", "rules", nil, time.Time{})
+		require.NoError(t, err)
+		next.setLabels(map[string]AddressLabel{"cosmos1x": {Address: "cosmos1x", Kind: "exchange"}})
+		reason, err := next.history(saved, from, prior)
+		require.NoError(t, err)
+		return reason
+	}
+	require.Equal(t, "", check())
+	// The journal checks run against an installed journal
+	// (commissionflows_journal_pg_test.go); tables without its triggers are
+	// never trusted, so no resume passes here.
+	full := func() string {
 		next, err := newFlowStateStore(s, apiMainnet, dir, "sha256:b", "rules", nil, time.Time{})
 		require.NoError(t, err)
 		next.setLabels(map[string]AddressLabel{"cosmos1x": {Address: "cosmos1x", Kind: "exchange"}})
 		reason, err := next.historyChanged(saved, from, prior)
 		require.NoError(t, err)
-		last = next
 		return reason
 	}
-	require.Equal(t, "", check())
+	require.Equal(t, "the change journal is not trusted", full())
 
 	// Rows after the saved as-of, or on another chain, are new days, not history.
 	for _, sql := range []string{
@@ -134,53 +144,6 @@ func TestFlowHistoryMarksPostgres(t *testing.T) {
 	require.Equal(t, "taxable rows were added before the saved as-of", check())
 	require.NoError(t, database.Exec("DELETE FROM taxable_events WHERE id = 4").Error)
 
-	// A rewrite or delete keeps the row ids, so only the change journal shows
-	// it. An entry the saved run could not see that names a block before the
-	// saved as-of refuses; one the saved run saw does not.
-	after := "pg_snapshot_xmax(pg_current_snapshot())::text::xid8"
-	require.NoError(t, database.Exec("INSERT INTO report_evidence_log VALUES ('1', 1)").Error)
-	require.Equal(t, "", check())
-	require.NoError(t, database.Exec("INSERT INTO report_evidence_log VALUES ("+after+", 1)").Error)
-	require.Equal(t, "the index changed rows before the saved as-of", check())
-	require.NoError(t, database.Exec("DELETE FROM report_evidence_log WHERE block_id = 1 AND xid <> '1'").Error)
-	require.NoError(t, database.Exec("INSERT INTO report_evidence_log VALUES ("+after+", 99)").Error)
-	require.Equal(t, "the index changed rows before the saved as-of", check(), "a block since removed")
-	require.NoError(t, database.Exec("DELETE FROM report_evidence_log WHERE block_id = 99").Error)
-	// A change in the new days makes its addresses active.
-	require.NoError(t, database.Exec("INSERT INTO report_evidence_log VALUES ("+after+", 2)").Error)
-	require.NoError(t, database.Exec("INSERT INTO report_evidence_link VALUES ("+after+", 'cosmos1new'), ('1', 'cosmos1seen')").Error)
-	require.Equal(t, "", check())
-	require.Equal(t, map[string]bool{"cosmos1new": true}, last.journalActive(saved, from, prior))
-	require.NoError(t, database.Exec("INSERT INTO report_evidence_link VALUES ("+after+", NULL)").Error)
-	require.Equal(t, "the index moved rows the change journal cannot name", check())
-	require.NoError(t, database.Exec("DELETE FROM report_evidence_link WHERE address IS NULL").Error)
-
-	// A trace saved before marks kept a snapshot counts every kept entry,
-	// when the journal reaches back to the rows its marks counted.
-	legacy := saved
-	legacy.Journal = ""
-	legacyCheck := func() string {
-		next, err := newFlowStateStore(s, apiMainnet, dir, "sha256:b", "rules", nil)
-		require.NoError(t, err)
-		next.setLabels(map[string]AddressLabel{"cosmos1x": {Address: "cosmos1x", Kind: "exchange"}})
-		reason, err := next.historyChanged(legacy, from, prior)
-		require.NoError(t, err)
-		last = next
-		return reason
-	}
-	require.Equal(t, "the index changed rows before the saved as-of", legacyCheck(), "the old block's entry counts")
-	require.NoError(t, database.Exec("DELETE FROM report_evidence_log WHERE block_id = 1").Error)
-	require.Equal(t, "", legacyCheck())
-	require.Equal(t, map[string]bool{"cosmos1new": true, "cosmos1seen": true}, last.journalActive(legacy, from, prior))
-	require.NoError(t, database.Exec("UPDATE report_evidence_pruned SET below = "+after).Error)
-	require.Equal(t, "the change journal does not reach back to the saved trace", legacyCheck())
-	require.Equal(t, "the change journal does not reach back to the saved trace", check())
-	require.NoError(t, database.Exec("UPDATE report_evidence_pruned SET below = '1'").Error)
-	require.NoError(t, database.Exec("UPDATE report_evidence_state SET trusted = false").Error)
-	require.Equal(t, "the change journal is not trusted", check())
-	require.NoError(t, database.Exec("UPDATE report_evidence_state SET trusted = true").Error)
-	require.NoError(t, database.Exec("DELETE FROM report_evidence_log; DELETE FROM report_evidence_link").Error)
-
 	require.NoError(t, database.Exec("INSERT INTO message_parser_errors VALUES (1)").Error)
 	require.Equal(t, "the index recorded a new parser error", check())
 	require.NoError(t, database.Exec("DELETE FROM message_parser_errors").Error)
@@ -196,7 +159,7 @@ func TestFlowHistoryMarksPostgres(t *testing.T) {
 	for _, table := range []string{"report_evidence_log", "report_evidence_link", "report_evidence_state", "report_evidence_pruned"} {
 		require.NoError(t, database.Exec("DROP TABLE "+table).Error)
 	}
-	require.Equal(t, "no change journal to check the saved history against", check())
+	require.Equal(t, "no change journal to check the saved history against", full())
 }
 
 // The busy cutoff counts event attribute rows naming an address on any
@@ -229,6 +192,8 @@ func TestFlowActiveAddressesAttributesPostgres(t *testing.T) {
 		"CREATE TEMP TABLE message_event_attributes (message_event_id bigint, value text)",
 		"CREATE TEMP TABLE block_events (id bigint, block_id bigint)",
 		"CREATE TEMP TABLE block_event_attributes (block_event_id bigint, value text)",
+		"CREATE TEMP TABLE tx_signer_addresses (tx_id bigint, address_id bigint)",
+		"CREATE TEMP TABLE tax_fee_grants (tx_id bigint, granter text)",
 		"INSERT INTO chains VALUES (1,'cosmoshub-4'),(2,'other-1')",
 		"INSERT INTO blocks VALUES (1,1,10,'2026-11-01'),(2,1,20,'2026-12-04 06:00'),(3,2,30,'2026-12-04 07:00')",
 		"INSERT INTO txes VALUES (1,1),(2,2),(3,3)",

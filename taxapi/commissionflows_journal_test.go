@@ -1,10 +1,9 @@
 package taxapi
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"os"
-	"path/filepath"
+	"errors"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -29,96 +28,88 @@ func TestPgSnapshotVisible(t *testing.T) {
 
 func TestFlowJournalCheck(t *testing.T) {
 	prior := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
+	saved := func(snap string) flowHistoryMarks { return flowHistoryMarks{Journal: snap, AsOfHeight: 100} }
 	j := &flowJournal{install: 10, below: 100, trusted: true,
-		blocks: []flowJournalBlock{{xid: 150, known: true, time: prior.Add(-time.Hour)}, {xid: 210, known: true, time: prior.Add(time.Hour)}},
+		blocks: []flowJournalBlock{{xid: 150, known: true, height: 90, time: prior.Add(-time.Hour)}, {xid: 210, known: true, height: 120, time: prior.Add(time.Hour)}},
 		links:  []flowJournalLink{{xid: 150, addr: "cosmos1old"}, {xid: 210, addr: "cosmos1new"}},
 	}
 	// The saved run saw the rewrite of an old block (150) and not the new
 	// block (210): nothing before the as-of changed, and the new block's
 	// address is active.
-	c := j.check(flowHistoryMarks{Journal: "200:205:"}, 0, prior)
+	c := j.check(saved("200:205:"), prior)
 	require.Empty(t, c.reason)
 	require.Equal(t, map[string]bool{"cosmos1new": true}, c.active)
 
 	// It did not see the rewrite of the old block: the index changed
 	// history the saved trace decided from.
-	c = j.check(flowHistoryMarks{Journal: "140:155:150"}, 0, prior)
+	c = j.check(saved("140:155:150"), prior)
 	require.Equal(t, "the index changed rows before the saved as-of", c.reason)
+
+	// A block below the saved as-of height refuses even when its time was
+	// since moved past the as-of, and one past the height whose time was
+	// moved before it refuses too.
+	moved := &flowJournal{install: 10, below: 100, trusted: true, blocks: []flowJournalBlock{{xid: 210, known: true, height: 99, time: prior.Add(48 * time.Hour)}}}
+	require.Equal(t, "the index changed rows before the saved as-of", moved.check(saved("200:205:"), prior).reason)
+	moved.blocks[0] = flowJournalBlock{xid: 210, known: true, height: 130, time: prior.Add(-time.Minute)}
+	require.Equal(t, "the index changed rows before the saved as-of", moved.check(saved("200:205:"), prior).reason)
 
 	// An entry with no block cannot be placed, so it refuses too.
 	nb := &flowJournal{install: 10, below: 100, trusted: true, blocks: []flowJournalBlock{{xid: 210}}}
-	require.Equal(t, "the index changed rows before the saved as-of", nb.check(flowHistoryMarks{Journal: "200:205:"}, 0, prior).reason)
+	require.Equal(t, "the index changed rows before the saved as-of", nb.check(saved("200:205:"), prior).reason)
 
 	// A change the journal could not tie to an address refuses.
 	nl := &flowJournal{install: 10, below: 100, trusted: true, links: []flowJournalLink{{xid: 210}}}
-	require.Equal(t, "the index moved rows the change journal cannot name", nl.check(flowHistoryMarks{Journal: "200:205:"}, 0, prior).reason)
+	require.Equal(t, "the index moved rows the change journal cannot name", nl.check(saved("200:205:"), prior).reason)
 
-	// The journal no longer reaches the saved run.
-	require.Equal(t, "the change journal does not reach back to the saved trace", j.check(flowHistoryMarks{Journal: "90:95:"}, 0, prior).reason)
-	require.Equal(t, "the change journal does not reach back to the saved trace", j.check(flowHistoryMarks{}, 90, prior).reason)
-	require.Equal(t, "the change journal does not reach back to the saved trace", j.check(flowHistoryMarks{}, 0, prior).reason)
+	// The journal no longer reaches the saved run, or was reinstalled since.
+	require.Equal(t, "the change journal does not reach back to the saved trace", j.check(saved("90:95:"), prior).reason)
+	require.Equal(t, "the change journal does not reach back to the saved trace", (&flowJournal{install: 300, below: 100, trusted: true}).check(saved("200:205:"), prior).reason)
 
-	// A trace saved without a snapshot counts every kept entry, so the old
-	// block's rewrite refuses it.
-	require.Equal(t, "the index changed rows before the saved as-of", j.check(flowHistoryMarks{}, 120, prior).reason)
-	ok := &flowJournal{install: 10, below: 100, trusted: true, blocks: j.blocks[1:], links: j.links}
-	c = ok.check(flowHistoryMarks{}, 120, prior)
-	require.Empty(t, c.reason)
-	require.Equal(t, map[string]bool{"cosmos1old": true, "cosmos1new": true}, c.active)
+	// A trace saved without its snapshot or its as-of height is traced in
+	// full, whatever the journal holds.
+	require.Equal(t, "saved trace has no journal snapshot", j.check(flowHistoryMarks{AsOfHeight: 100}, prior).reason)
+	require.Equal(t, "saved trace has no as-of height", j.check(flowHistoryMarks{Journal: "200:205:"}, prior).reason)
+	require.Equal(t, "saved trace journal snapshot unreadable", j.check(saved("x"), prior).reason)
 
-	require.Equal(t, "the change journal is not trusted", (&flowJournal{below: 1}).check(flowHistoryMarks{Journal: "200:205:"}, 0, prior).reason)
-	require.NotEmpty(t, (*flowJournal)(nil).check(flowHistoryMarks{Journal: "200:205:"}, 0, prior).reason)
+	require.Equal(t, "the change journal is not trusted", (&flowJournal{below: 1}).check(saved("200:205:"), prior).reason)
+	require.NotEmpty(t, (*flowJournal)(nil).check(saved("200:205:"), prior).reason)
 }
 
-func TestFlowJournalExport(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "export.private.tsv")
-	body := "meta\t300:310:305\t50\ttrue\t10\t2026-12-05T07:53:35Z\n" +
-		"log\t60\t7\t1\t2026-12-04T06:00:00Z\n" +
-		"log\t70\t\t\t\n" +
-		"link\t60\tcosmos1early\n"
-	require.NoError(t, os.WriteFile(path, []byte(body), 0o600))
-	h := sha256.Sum256([]byte(body))
-	sum := hex.EncodeToString(h[:])
-
-	e, err := readFlowJournalExport(path, sum)
-	require.NoError(t, err)
-	require.Equal(t, uint64(50), e.below)
-	require.Equal(t, uint64(10), e.install)
-	require.Equal(t, []flowJournalBlock{{xid: 60, known: true, time: time.Date(2026, 12, 4, 6, 0, 0, 0, time.UTC)}, {xid: 70}}, e.blocks)
-	require.Equal(t, []flowJournalLink{{xid: 60, addr: "cosmos1early"}}, e.links)
-
-	_, err = readFlowJournalExport(path, hex.EncodeToString(make([]byte, 32)))
-	require.ErrorContains(t, err, "digest mismatch")
-
-	// The live journal reaches the export's snapshot: together they reach
-	// the export's horizon.
-	live := &flowJournal{install: 10, below: 280, trusted: true}
-	require.Empty(t, live.extend(e))
-	require.Equal(t, uint64(50), live.below)
-	require.Len(t, live.blocks, 2)
-
-	// A gap between the export and the live journal, another install, or
-	// an untrusted export adds nothing; the journal keeps its own horizon.
-	gap := &flowJournal{install: 10, below: 301, trusted: true}
-	require.Equal(t, "the journal no longer reaches the export", gap.extend(e))
-	require.Equal(t, uint64(301), gap.below)
-	require.Empty(t, gap.blocks)
-	require.Equal(t, "the journal was reinstalled since the export", (&flowJournal{install: 11, below: 280, trusted: true}).extend(e))
-	e.trusted = false
-	require.Equal(t, "the export was taken while the journal was not trusted", (&flowJournal{install: 10, below: 280, trusted: true}).extend(e))
-	e.trusted = true
-
-	st := &flowStateStore{}
-	require.ErrorContains(t, st.addJournalExports([]string{path}, t.Logf), "path@sha256")
-	require.ErrorContains(t, st.addJournalExports([]string{path + "@" + sum}, t.Logf), "no journal")
-	st.journal = &flowJournal{install: 10, below: 280, trusted: true}
-	require.ErrorContains(t, st.addJournalExports([]string{path + "@" + hex.EncodeToString(make([]byte, 32))}, t.Logf), "digest mismatch")
-	require.NoError(t, st.addJournalExports([]string{path + "@" + sum}, t.Logf))
-	require.Equal(t, uint64(50), st.journal.below)
-	st.journal = &flowJournal{install: 10, below: 400, trusted: true}
-	require.NoError(t, st.addJournalExports([]string{path + "@" + sum}, t.Logf), "a journal past the export runs without it")
-	require.Equal(t, uint64(400), st.journal.below)
+// Every resume that asks gets a check that began after it asked; callers
+// that ask while one runs share the next one.
+func TestFlowSinceStartBeginsAfterTheAsk(t *testing.T) {
+	var c flowSinceStart
+	var runs atomic.Int64
+	release := make(chan struct{})
+	started := make(chan struct{}, 4)
+	check := func() (string, error) {
+		n := runs.Add(1)
+		started <- struct{}{}
+		if n == 1 {
+			<-release
+			return "first", nil
+		}
+		return "later", nil
+	}
+	first := make(chan string, 1)
+	go func() { r, _ := c.after(check); first <- r }()
+	<-started
+	// Asked while the first check runs: it must not take that result.
+	var wg sync.WaitGroup
+	got := make([]string, 3)
+	for i := range got {
+		wg.Add(1)
+		go func(i int) { defer wg.Done(); got[i], _ = c.after(check) }(i)
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	require.Equal(t, "first", <-first)
+	require.Equal(t, []string{"later", "later", "later"}, got)
+	require.Equal(t, int64(2), runs.Load(), "the waiters share one later check")
+	r, err := c.after(func() (string, error) { return "", errors.New("down") })
+	require.Error(t, err)
+	require.Empty(t, r)
 }
 
 // A saved index_gap stop records what tracing the wallet found after its

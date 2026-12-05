@@ -85,10 +85,6 @@ type CommissionFlowBuildOptions struct {
 	// StateAcceptBuilds are earlier builds whose saved traces this build may
 	// resume: builds whose rules are the same as this one's.
 	StateAcceptBuilds []string
-	// StateJournalExports are earlier copies of the change journal, each
-	// path@sha256, reaching resumes back to saved traces the journal no
-	// longer covers.
-	StateJournalExports []string
 	// Archive tunes how archive requests are sent. Results do not depend on
 	// it.
 	Archive CommissionArchiveOptions

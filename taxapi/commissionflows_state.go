@@ -1,7 +1,9 @@
 package taxapi
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -48,6 +50,11 @@ type flowStateStore struct {
 	// whether resumes are checked against it (every run with an index).
 	journal   *flowJournal
 	journalOn bool
+	// since rechecks, after a resume, what changed while this run went on.
+	since flowSinceStart
+	// run tells this store's shared answers from another run's in the
+	// same process.
+	run string
 
 	mu      sync.Mutex
 	active  map[[2]time.Time]*flowActiveSet
@@ -128,7 +135,7 @@ func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept
 	for _, b := range accept {
 		ok[b] = true
 	}
-	store := &flowStateStore{dir: dir, tag: flowStateTag{Build: build, Rules: rules}, accept: ok, s: s, chain: chain, active: map[[2]time.Time]*flowActiveSet{}, changed: map[flowMarksCheck]*flowMarksResult{}}
+	store := &flowStateStore{dir: dir, tag: flowStateTag{Build: build, Rules: rules}, accept: ok, s: s, chain: chain, active: map[[2]time.Time]*flowActiveSet{}, changed: map[flowMarksCheck]*flowMarksResult{}, run: flowRunID()}
 	if s == nil {
 		return store, nil
 	}
@@ -154,7 +161,7 @@ func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept
 			return err
 		}
 		var err error
-		if store.journal, err = readFlowJournal(tx); err != nil {
+		if store.journal, err = readFlowJournal(tx, nil); err != nil {
 			return err
 		}
 		if asOf.IsZero() {
@@ -211,14 +218,11 @@ func (st *flowStateStore) historyChanged(saved flowHistoryMarks, from, prior tim
 		if r.err != nil || r.reason != "" || !st.journalOn {
 			return
 		}
-		var legacy uint64
-		if saved.Journal == "" && st.journal != nil {
-			if legacy, r.err = st.s.flowLegacyJournalFloor(saved.TaxableID); r.err != nil {
-				return
-			}
-		}
-		c := st.journal.check(saved, legacy, prior)
+		c := st.journal.check(saved, prior)
 		r.reason, r.active = c.reason, c.active
+		if r.reason == "" {
+			r.reason, r.err = flowSideTablesChanged(st.s.db, saved.Journal, saved.AsOfHeight)
+		}
 	})
 	return r.reason, r.err
 }
@@ -230,34 +234,6 @@ func (st *flowStateStore) journalActive(saved flowHistoryMarks, from, prior time
 	defer st.mu.Unlock()
 	if r := st.changed[flowMarksCheck{saved, from, prior}]; r != nil {
 		return r.active
-	}
-	return nil
-}
-
-// addJournalExports reaches the journal back to earlier exports, each a
-// private file and its SHA-256. An export that cannot be joined to the
-// journal is logged and left out; an unreadable one, or one whose digest
-// differs, fails the run.
-func (st *flowStateStore) addJournalExports(exports []string, logf func(string, ...any)) error {
-	for _, e := range exports {
-		path, sum, ok := strings.Cut(e, "@")
-		if !ok || path == "" || len(sum) != 64 {
-			return fmt.Errorf("commission change journal export must be path@sha256")
-		}
-		if st.journal == nil {
-			return fmt.Errorf("commission change journal export given, but the index has no journal")
-		}
-		x, err := readFlowJournalExport(path, sum)
-		if err != nil {
-			return err
-		}
-		if why := st.journal.extend(x); why != "" {
-			if logf != nil {
-				logf("commission change journal export %s left out: %s", filepath.Base(path), why)
-			}
-		} else if logf != nil {
-			logf("commission change journal export %s joined: %d entries, %d links", filepath.Base(path), len(x.blocks), len(x.links))
-		}
 	}
 	return nil
 }
@@ -328,8 +304,9 @@ func (st *flowStateStore) latest(validator string, asOf time.Time) (string, time
 	return filepath.Join(st.validatorDir(validator), d.Format(time.DateOnly)+".state"), d, nil
 }
 
-// activeIn reports the addresses a taxable row or a fee names in
-// [start, end).
+// activeIn reports the addresses a taxable row, a fee, its grant, a signer
+// or an event attribute names in [start, end): every address a full trace
+// would read a row for there, so readiness and fees are decided again.
 func (st *flowStateStore) activeIn(start, end time.Time) (func(string) bool, error) {
 	st.mu.Lock()
 	a := st.active[[2]time.Time{start, end}]
@@ -364,6 +341,15 @@ UNION SELECT a.address FROM blocks b
   JOIN txes x ON x.block_id = b.id
   JOIN fees f ON f.tx_id = x.id
   JOIN addresses a ON a.id = f.payer_address_id
+  WHERE b.chain_id IN @ids AND b.time_stamp >= @start AND b.time_stamp < @end
+UNION SELECT a.address FROM blocks b
+  JOIN txes x ON x.block_id = b.id
+  JOIN tx_signer_addresses s ON s.tx_id = x.id
+  JOIN addresses a ON a.id = s.address_id
+  WHERE b.chain_id IN @ids AND b.time_stamp >= @start AND b.time_stamp < @end
+UNION SELECT g.granter FROM blocks b
+  JOIN txes x ON x.block_id = b.id
+  JOIN tax_fee_grants g ON g.tx_id = x.id
   WHERE b.chain_id IN @ids AND b.time_stamp >= @start AND b.time_stamp < @end
 UNION SELECT a.value FROM blocks b
   JOIN txes x ON x.block_id = b.id
@@ -498,7 +484,7 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 	// row-active addresses; the self-bond widening is for addresses' own
 	// holdings.
 	tr.rowActive = rowsActive
-	tr.activeSet = fmt.Sprintf("%d/%d/%d/%s/%s/%s/%s", marks.TaxableID, marks.FeeID, marks.ParserErrorID, marks.Journal, marks.Labels, st.marks.Labels, asOf.Format(time.RFC3339))
+	tr.activeSet = fmt.Sprintf("%s/%d/%d/%d/%s/%d/%s/%s/%s/%s", st.run, marks.TaxableID, marks.FeeID, marks.ParserErrorID, marks.Journal, marks.AsOfHeight, marks.Labels, st.marks.Labels, prior.Format(time.RFC3339), asOf.Format(time.RFC3339))
 	stats, err := tr.resume(asOf, group, active)
 	if errors.Is(err, errFlowResumeRefused) {
 		ev.Refused = strings.TrimPrefix(err.Error(), errFlowResumeRefused.Error()+": ")
@@ -506,6 +492,13 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 	}
 	if err != nil {
 		return nil, err
+	}
+	// The resumed trace read the new days live; a change to what it relied
+	// on while this run went on is a full trace's to decide.
+	if st.s != nil {
+		if ev.Refused, err = st.sinceStart(asOf); err != nil || ev.Refused != "" {
+			return nil, err
+		}
 	}
 	ev.LoadedWallets, ev.SlashedOnly, ev.Moved, ev.Rechecked, ev.DependentRechecked = stats.LoadedWallets, stats.SlashedOnly, stats.Moved, stats.Rechecked, stats.DependentRechecked
 	return tr, nil
@@ -599,4 +592,11 @@ func compareCommissionMonths(traced map[string]decimal.Decimal, indexed []struct
 		return fmt.Errorf("traced commission differs from indexed withdrawals in %d months", months)
 	}
 	return nil
+}
+
+// flowRunID names one state store for the answers shared across a process.
+func flowRunID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
 }

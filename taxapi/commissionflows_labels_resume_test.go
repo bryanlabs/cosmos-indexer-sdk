@@ -39,7 +39,7 @@ func (l soleReceiverLedger) soleReceiver(addr string, start, end time.Time) (str
 func TestFlowStateLabelsAddedAllowsOnlyNewOperatorAccounts(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	require.NoError(t, os.Mkdir(dir, 0o700))
-	saved, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil)
+	saved, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil, time.Time{})
 	require.NoError(t, err)
 	saved.setLabels(flowTestLabels())
 	require.NoError(t, saved.keepLabels())
@@ -61,7 +61,7 @@ func TestFlowStateLabelsAddedAllowsOnlyNewOperatorAccounts(t *testing.T) {
 		{"changed label", flowTestLabels(AddressLabel{Address: "cosmos1exchange", Kind: labelExchange, Name: "renamed", Source: "manual"}), nil, "labels changed"},
 		{"removed label", func() map[string]AddressLabel { m := flowTestLabels(); delete(m, "cosmos1oldop"); return m }(), nil, "labels changed"},
 	} {
-		now, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil)
+		now, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil, time.Time{})
 		require.NoError(t, err)
 		now.setLabels(c.labels)
 		added, reason := now.labelsAdded(saved.marks.Labels)
@@ -77,7 +77,7 @@ func TestFlowStateLabelsAddedAllowsOnlyNewOperatorAccounts(t *testing.T) {
 
 	// A digest with no kept label set, or one whose file does not hash to it,
 	// refuses.
-	now, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil)
+	now, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil, time.Time{})
 	require.NoError(t, err)
 	now.setLabels(flowTestLabels(flowTestOperatorLabel(flowTestOperator)))
 	_, reason := now.labelsAdded("0000")
@@ -149,7 +149,7 @@ func TestFlowStateStoreResumesAcrossNewOperatorLabel(t *testing.T) {
 			return "", nil
 		}
 	}
-	first, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil)
+	first, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil, time.Time{})
 	require.NoError(t, err)
 	first.setLabels(flowTestLabels())
 	first.history = history(first)
@@ -172,7 +172,7 @@ func TestFlowStateStoreResumesAcrossNewOperatorLabel(t *testing.T) {
 		{"two new operator accounts", flowTestLabels(flowTestOperatorLabel(flowTestOperator), flowTestOperatorLabel(flowTestOperator+"2")), ""},
 		{"other label change", flowTestLabels(AddressLabel{Address: "cosmos1x2", Kind: labelExchange, Name: "x", Source: "manual"}), "labels changed"},
 	} {
-		next, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil)
+		next, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil, time.Time{})
 		require.NoError(t, err)
 		next.setLabels(c.labels)
 		next.history = history(next)
