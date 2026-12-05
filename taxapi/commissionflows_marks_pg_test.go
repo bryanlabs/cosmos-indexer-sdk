@@ -64,7 +64,10 @@ func TestFlowHistoryMarksPostgres(t *testing.T) {
 	require.NoError(t, database.Raw("SELECT pg_snapshot_xmin(pg_current_snapshot()) >= pg_snapshot_xmin(?::pg_snapshot)", st.marks.Journal).Scan(&later).Error)
 	require.True(t, later, "a later snapshot starts no earlier")
 	require.NotZero(t, snap)
-	require.Equal(t, flowHistoryMarks{TaxableID: 1, FeeID: 1, Journal: st.marks.Journal}, st.marks)
+	// They carry the journal's metadata digest; with no side tables in this
+	// database the side marks stay empty, and a resume from them is refused.
+	require.NotEmpty(t, st.marks.JournalMeta)
+	require.Equal(t, flowHistoryMarks{TaxableID: 1, FeeID: 1, Journal: st.marks.Journal, JournalMeta: st.marks.JournalMeta}, st.marks)
 
 	// The as-of height is the first block on the chain at or after the
 	// as-of; another chain's blocks do not count, and none yet is 0.

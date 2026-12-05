@@ -78,6 +78,13 @@ type flowHistoryMarks struct {
 	// journal entry's block was before the saved as-of even if its time
 	// was corrected since.
 	AsOfHeight int64 `json:",omitempty"`
+	// JournalMeta digests the change journal's tables, triggers and
+	// functions as the run found them trusted, so a trigger disabled and
+	// enabled again between runs refuses the resume.
+	JournalMeta string `json:",omitempty" gorm:"-"`
+	// Sides is what the run saw of the inputs the change journal does not
+	// cover, read under the same snapshot.
+	Sides flowSideMarks `gorm:"-"`
 }
 
 type flowMarksCheck struct {
@@ -164,10 +171,17 @@ func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept
 		if store.journal, err = readFlowJournal(tx, nil); err != nil {
 			return err
 		}
-		if asOf.IsZero() {
-			return nil
+		if store.journal != nil {
+			store.marks.JournalMeta = store.journal.meta
 		}
-		store.marks.AsOfHeight, err = flowAsOfHeight(tx, ids, asOf)
+		if !asOf.IsZero() {
+			if store.marks.AsOfHeight, err = flowAsOfHeight(tx, ids, asOf); err != nil {
+				return err
+			}
+		}
+		// Last: it fixes the session's time zone and date style for the
+		// rest of the transaction.
+		store.marks.Sides, err = readFlowSideMarks(tx)
 		return err
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}); err != nil {
 		return nil, fmt.Errorf("commission history marks: %w", err)
@@ -222,6 +236,13 @@ func (st *flowStateStore) historyChanged(saved flowHistoryMarks, from, prior tim
 		r.reason, r.active = c.reason, c.active
 		if r.reason == "" {
 			r.reason, r.err = flowSideTablesChanged(st.s.db, saved.Journal, saved.AsOfHeight)
+		}
+		if r.err == nil && r.reason == "" {
+			r.err = st.s.db.Transaction(func(tx *gorm.DB) error {
+				var err error
+				r.reason, err = flowSidesChanged(tx, saved.Journal, saved.Sides)
+				return err
+			}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 		}
 	})
 	return r.reason, r.err

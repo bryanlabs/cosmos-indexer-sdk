@@ -16,7 +16,7 @@ import (
 // a run refuses a resume when such a change lands while it goes on.
 func TestFlowJournalResumeChecksPostgres(t *testing.T) {
 	h := newEvidenceHarness(t)
-	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &ValidatorRateSample{}, &IBCChannel{}))
+	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &IndexHoleClearance{}, &ValidatorRateSample{}, &IBCChannel{}))
 	from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	prior := time.Date(2025, 4, 15, 0, 0, 0, 0, time.UTC)
 	asOf := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
@@ -91,7 +91,7 @@ func TestFlowJournalResumeChecksPostgres(t *testing.T) {
 
 func TestFlowSinceStartPostgres(t *testing.T) {
 	h := newEvidenceHarness(t)
-	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &ValidatorRateSample{}, &IBCChannel{}))
+	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &IndexHoleClearance{}, &ValidatorRateSample{}, &IBCChannel{}))
 	asOf := time.Date(2025, 4, 15, 0, 0, 0, 0, time.UTC)
 	dir := filepath.Join(t.TempDir(), "state")
 	require.NoError(t, os.Mkdir(dir, 0o700))
@@ -156,4 +156,157 @@ func TestFlowActiveAddressesSignersAndGrantersPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, got[signer])
 	require.False(t, got[granter])
+}
+
+// The saved marks carry what the run saw of the inputs the journal does not
+// cover and the journal's own metadata, so a later run refuses a removed or
+// rewritten side row, any change to the holes or their clearances (at any
+// height: an opening's ledger range runs past the as-of), and a journal
+// trigger disabled and enabled again between runs.
+func TestFlowResumeSideMarksPostgres(t *testing.T) {
+	h := newEvidenceHarness(t)
+	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &IndexHoleClearance{}, &ValidatorRateSample{}, &IBCChannel{}))
+	from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	prior := time.Date(2025, 4, 15, 0, 0, 0, 0, time.UTC)
+	asOf := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+	dir := filepath.Join(t.TempDir(), "state")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	store := func(at time.Time) *flowStateStore {
+		st, err := newFlowStateStore(h.server, apiMainnet, dir, "sha256:b", "rules", nil, at)
+		require.NoError(t, err)
+		return st
+	}
+	h.exec(`INSERT INTO tax_fee_grants (tx_id, granter) VALUES (1, ?)`, evOther)
+	h.exec(`INSERT INTO tax_failed_tx_fees (tx_id, charged) VALUES (2, '')`)
+	h.exec(`INSERT INTO tax_validator_rates (chain, operator, height, tokens, shares) VALUES ('mainnet', ?, 200, 1, 1)`, evValoper)
+	h.exec(`INSERT INTO tax_index_holes (chain, height, chain_txs) VALUES ('mainnet', 75, 1)`)
+	h.exec(`INSERT INTO tax_ibc_channels (chain, port, channel, client_id, chain_id, fetched_at) VALUES ('mainnet', 'transfer', 'channel-0', '07-tendermint-0', 'osmosis-1', '2025-01-01T00:00:00Z')`)
+	saved := store(prior)
+	marks := saved.marks
+	require.NotEmpty(t, marks.JournalMeta)
+	require.Equal(t, int64(1), marks.Sides.FeeGrants)
+	require.NotEmpty(t, marks.Sides.Holes)
+	check := func() string {
+		reason, err := store(asOf).historyChanged(marks, from, prior)
+		require.NoError(t, err)
+		return reason
+	}
+	require.Empty(t, check(), "nothing changed")
+
+	h.exec(`DELETE FROM tax_fee_grants WHERE tx_id = 1`)
+	require.Equal(t, "fee grants the saved trace read were removed or rewritten", check())
+	h.exec(`INSERT INTO tax_fee_grants (tx_id, granter) VALUES (1, ?)`, evOther)
+	require.Equal(t, "fee grants were added before the as-of", check(), "put back, it is a new row in the saved period")
+	saved = store(prior)
+	marks = saved.marks
+	require.Empty(t, check())
+
+	h.exec(`DELETE FROM tax_failed_tx_fees`)
+	require.Equal(t, "failed transaction fees the saved trace read were removed or rewritten", check())
+	h.exec(`INSERT INTO tax_failed_tx_fees (tx_id, charged) VALUES (2, '')`)
+	marks = store(prior).marks
+	h.exec(`UPDATE tax_validator_rates SET tokens = 2 WHERE height = 200`)
+	require.Equal(t, "validator rates were added before the as-of", check())
+	h.exec(`UPDATE tax_validator_rates SET height = 900 WHERE height = 200`)
+	require.Equal(t, "validator rates the saved trace read were removed or rewritten", check(), "moved past the as-of")
+	h.exec(`UPDATE tax_validator_rates SET height = 200, tokens = 1 WHERE height = 900`)
+	marks = store(prior).marks
+	require.Empty(t, check())
+
+	// A hole recorded past the as-of, and a hole cleared, change the
+	// openings a full trace reads; their contents put back, nothing did.
+	h.exec(`INSERT INTO tax_index_holes (chain, height, chain_txs) VALUES ('mainnet', 400, 1)`)
+	require.Equal(t, "index holes, their addresses or clearances changed", check())
+	h.exec(`DELETE FROM tax_index_holes WHERE height = 400`)
+	require.Empty(t, check())
+	h.exec(`INSERT INTO tax_index_hole_clearances VALUES ('mainnet', 75, 1, 1, 1, '2025-05-01T00:00:00Z')`)
+	require.Equal(t, "index holes, their addresses or clearances changed", check())
+	h.exec(`DELETE FROM tax_index_hole_clearances`)
+	h.exec(`DELETE FROM tax_index_holes WHERE height = 75`)
+	require.Equal(t, "index holes, their addresses or clearances changed", check(), "a removed hole")
+	h.exec(`INSERT INTO tax_index_holes (chain, height, chain_txs) VALUES ('mainnet', 75, 1)`)
+	require.Equal(t, "index holes were recorded before the as-of", check(), "put back, it is a new row in the saved period")
+	marks = store(prior).marks
+	require.Empty(t, check())
+	// A rewritten channel is a newly recorded one; a removed channel only
+	// the digest sees.
+	h.exec(`UPDATE tax_ibc_channels SET chain_id = 'other-1'`)
+	require.Equal(t, "an IBC channel's chain was recorded", check())
+	h.exec(`UPDATE tax_ibc_channels SET chain_id = 'osmosis-1'`)
+	marks = store(prior).marks
+	require.Empty(t, check())
+	h.exec(`DELETE FROM tax_ibc_channels`)
+	require.Equal(t, "the IBC channels changed", check())
+	h.exec(`INSERT INTO tax_ibc_channels (chain, port, channel, client_id, chain_id, fetched_at) VALUES ('mainnet', 'transfer', 'channel-0', '07-tendermint-0', 'osmosis-1', '2025-01-01T00:00:00Z')`)
+	marks = store(prior).marks
+	require.Empty(t, check())
+
+	// A trace saved before the side marks existed is traced in full.
+	old := marks
+	old.Sides = flowSideMarks{}
+	reason, err := store(asOf).historyChanged(old, from, prior)
+	require.NoError(t, err)
+	require.Equal(t, "saved trace has no side-table marks", reason)
+
+	// A trigger disabled, a row rewritten unjournaled, the trigger enabled
+	// again: the journal is trusted again, but not the one the saved run saw.
+	h.exec(`ALTER TABLE taxable_events DISABLE TRIGGER report_evidence_upd`)
+	h.exec(`UPDATE taxable_events SET to_addr = ? WHERE message_id = 1`, evWallet)
+	h.exec(`ALTER TABLE taxable_events ENABLE ALWAYS TRIGGER report_evidence_upd`)
+	now := store(asOf)
+	require.True(t, now.journal.trusted)
+	require.Equal(t, "the change journal's tables or triggers changed since the saved trace", check())
+	old = marks
+	old.JournalMeta = ""
+	reason, err = now.historyChanged(old, from, prior)
+	require.NoError(t, err)
+	require.Equal(t, "saved trace has no journal metadata", reason)
+}
+
+// A run's recheck refuses when the journal was pruned past the run's own
+// snapshot, or a side row it read was removed, while it went on.
+func TestFlowSinceStartSideMarksPostgres(t *testing.T) {
+	h := newEvidenceHarness(t)
+	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &IndexHoleClearance{}, &ValidatorRateSample{}, &IBCChannel{}))
+	asOf := time.Date(2025, 4, 15, 0, 0, 0, 0, time.UTC)
+	dir := filepath.Join(t.TempDir(), "state")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	newStore := func() *flowStateStore {
+		st, err := newFlowStateStore(h.server, apiMainnet, dir, "sha256:b", "rules", nil, asOf)
+		require.NoError(t, err)
+		return st
+	}
+	since := func(st *flowStateStore) string {
+		reason, err := st.sinceStart(asOf)
+		require.NoError(t, err)
+		return reason
+	}
+	h.exec(`INSERT INTO tax_fee_grants (tx_id, granter) VALUES (1, ?)`, evOther)
+	run := newStore()
+	require.Empty(t, since(run))
+	h.exec(`DELETE FROM tax_fee_grants`)
+	require.Equal(t, "fee grants the saved trace read were removed or rewritten", since(run))
+
+	run = newStore()
+	h.exec(`INSERT INTO tax_index_holes (chain, height, chain_txs) VALUES ('mainnet', 900, 1)`)
+	require.Equal(t, "index holes, their addresses or clearances changed", since(run), "a hole past the as-of")
+	h.exec(`DELETE FROM tax_index_holes`)
+
+	run = newStore()
+	require.Empty(t, since(run))
+	// Entries from this run's own snapshot horizon on are all it needs; a
+	// prune up to that horizon loses none of them, one past it does.
+	h.exec(`UPDATE report_evidence_pruned SET below = pg_current_xact_id()`)
+	if snap, _ := parsePgSnapshot(run.marks.Journal); snap.xmin == pgCurrentBelow(t, h) {
+		require.Empty(t, since(run))
+	}
+	run.since = flowSinceStart{}
+	h.exec(`UPDATE report_evidence_pruned SET below = (pg_current_xact_id()::text::bigint + 1)::text::xid8`)
+	require.Equal(t, "the change journal was pruned past this run's start", since(run))
+}
+
+func pgCurrentBelow(t *testing.T, h *evidenceHarness) uint64 {
+	var below uint64
+	require.NoError(t, h.db.Raw(`SELECT below::text::bigint FROM report_evidence_pruned`).Row().Scan(&below))
+	return below
 }

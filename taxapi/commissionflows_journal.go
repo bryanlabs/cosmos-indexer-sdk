@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"database/sql"
 	"fmt"
 	"strconv"
 	"strings"
@@ -200,6 +201,12 @@ func (j *flowJournal) check(saved flowHistoryMarks, prior time.Time) flowJournal
 	if saved.AsOfHeight <= 0 {
 		return flowJournalCheck{reason: "saved trace has no as-of height"}
 	}
+	if saved.JournalMeta == "" {
+		return flowJournalCheck{reason: "saved trace has no journal metadata"}
+	}
+	if saved.JournalMeta != j.meta {
+		return flowJournalCheck{reason: "the change journal's tables or triggers changed since the saved trace"}
+	}
 	snap, err := parsePgSnapshot(saved.Journal)
 	if err != nil {
 		return flowJournalCheck{reason: "saved trace journal snapshot unreadable"}
@@ -330,6 +337,9 @@ func (st *flowStateStore) sinceStart(asOf time.Time) (string, error) {
 			case now.install != st.journal.install || now.meta != st.journal.meta:
 				reason = "the change journal changed during the run"
 				return nil
+			case snap.xmin < now.below:
+				reason = "the change journal was pruned past this run's start"
+				return nil
 			}
 			for _, b := range now.blocks {
 				if b.before(st.marks.AsOfHeight, asOf) {
@@ -337,9 +347,120 @@ func (st *flowStateStore) sinceStart(asOf time.Time) (string, error) {
 					return nil
 				}
 			}
-			reason, err = flowSideTablesChanged(tx, st.marks.Journal, st.marks.AsOfHeight)
+			if reason, err = flowSideTablesChanged(tx, st.marks.Journal, st.marks.AsOfHeight); err != nil || reason != "" {
+				return err
+			}
+			reason, err = flowSidesChanged(tx, st.marks.Journal, st.marks.Sides)
 			return err
-		})
+		}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 		return reason, err
 	})
+}
+
+// flowSideMarks is what a run saw of the inputs the change journal does not
+// cover. The ledger scans only add fee grants, failed fees and rates, so a
+// count of the rows its snapshot saw tells a later reader whether any of
+// them was since removed or rewritten; the added ones are checked by height
+// (flowSideTablesSQL). The index holes, their addresses and clearances, and
+// the IBC channels are small and change an opening or a destination at any
+// height, so their whole contents are digested and any change refuses.
+type flowSideMarks struct {
+	FeeGrants  int64  `json:",omitempty"`
+	FailedFees int64  `json:",omitempty"`
+	Rates      int64  `json:",omitempty"`
+	Holes      string `json:",omitempty"`
+	Channels   string `json:",omitempty"`
+}
+
+// flowSideMarkTables are the tables flowSideMarks reads.
+var flowSideMarkTables = []string{"tax_fee_grants", "tax_failed_tx_fees", "tax_validator_rates",
+	"tax_index_holes", "tax_index_hole_addresses", "tax_index_hole_clearances", "tax_ibc_channels"}
+
+// flowSideDigestSQL digests the hole tables and the channels. Rows are read
+// as text under a fixed time zone and date style so every session digests
+// the same contents alike.
+const flowSideDigestSQL = `encode(sha256(convert_to(
+    coalesce((SELECT string_agg(t::text, E'\n' ORDER BY t::text) FROM tax_index_holes t), '') || E'\x1e' ||
+    coalesce((SELECT string_agg(t::text, E'\n' ORDER BY t::text) FROM tax_index_hole_addresses t), '') || E'\x1e' ||
+    coalesce((SELECT string_agg(t::text, E'\n' ORDER BY t::text) FROM tax_index_hole_clearances t), ''), 'UTF8')), 'hex') AS holes,
+  encode(sha256(convert_to(
+    coalesce((SELECT string_agg(t::text, E'\n' ORDER BY t::text) FROM tax_ibc_channels t), ''), 'UTF8')), 'hex') AS channels`
+
+// flowSideSession fixes the text form of the rows digested in tx, for the
+// rest of tx: callers read the side marks last.
+func flowSideSession(tx *gorm.DB) (bool, error) {
+	var missing int
+	if err := tx.Raw(`SELECT count(*) FROM unnest(?::text[]) n WHERE to_regclass(n) IS NULL`, "{"+strings.Join(flowSideMarkTables, ",")+"}").Scan(&missing).Error; err != nil {
+		return false, fmt.Errorf("commission side tables: %w", err)
+	}
+	if missing > 0 {
+		return false, nil
+	}
+	for _, q := range []string{`SET LOCAL TimeZone = 'UTC'`, `SET LOCAL DateStyle = 'ISO, YMD'`, `SET LOCAL extra_float_digits = 3`} {
+		if err := tx.Exec(q).Error; err != nil {
+			return false, fmt.Errorf("commission side tables: %w", err)
+		}
+	}
+	return true, nil
+}
+
+// readFlowSideMarks reads the side marks in the caller's transaction, whose
+// snapshot the run's marks share. They are empty when a table is missing, and
+// a later resume from them is refused.
+func readFlowSideMarks(tx *gorm.DB) (flowSideMarks, error) {
+	var m flowSideMarks
+	ok, err := flowSideSession(tx)
+	if err != nil || !ok {
+		return flowSideMarks{}, err
+	}
+	if err := tx.Raw(`SELECT (SELECT count(*) FROM tax_fee_grants) AS fee_grants,
+  (SELECT count(*) FROM tax_failed_tx_fees) AS failed_fees,
+  (SELECT count(*) FROM tax_validator_rates) AS rates,
+  ` + flowSideDigestSQL).Scan(&m).Error; err != nil {
+		return flowSideMarks{}, fmt.Errorf("commission side marks: %w", err)
+	}
+	return m, nil
+}
+
+// flowSidesChanged says, in the caller's transaction, why the side inputs
+// are not what the snapshot snap saw as saved, or "": a row it saw removed or
+// rewritten, or any change to the holes or channels.
+func flowSidesChanged(tx *gorm.DB, snap string, saved flowSideMarks) (string, error) {
+	if saved.Holes == "" || saved.Channels == "" {
+		return "saved trace has no side-table marks", nil
+	}
+	ok, err := flowSideSession(tx)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "a side table the saved trace read is missing", nil
+	}
+	var r struct {
+		Wrapped                      bool
+		FeeGrants, FailedFees, Rates int64
+		Holes, Channels              string
+	}
+	if err := tx.Raw(`SELECT pg_snapshot_xmax(pg_current_snapshot()) >= '4294967296'::xid8 AS wrapped,
+  (SELECT count(*) FROM tax_fee_grants t WHERE pg_visible_in_snapshot(t.xmin::text::xid8, CAST(@snap AS pg_snapshot))) AS fee_grants,
+  (SELECT count(*) FROM tax_failed_tx_fees t WHERE pg_visible_in_snapshot(t.xmin::text::xid8, CAST(@snap AS pg_snapshot))) AS failed_fees,
+  (SELECT count(*) FROM tax_validator_rates t WHERE pg_visible_in_snapshot(t.xmin::text::xid8, CAST(@snap AS pg_snapshot))) AS rates,
+  `+flowSideDigestSQL, map[string]any{"snap": snap}).Scan(&r).Error; err != nil {
+		return "", fmt.Errorf("commission side marks: %w", err)
+	}
+	switch {
+	case r.Wrapped:
+		return "transaction ids wrapped, so removed rows cannot be told", nil
+	case r.FeeGrants != saved.FeeGrants:
+		return "fee grants the saved trace read were removed or rewritten", nil
+	case r.FailedFees != saved.FailedFees:
+		return "failed transaction fees the saved trace read were removed or rewritten", nil
+	case r.Rates != saved.Rates:
+		return "validator rates the saved trace read were removed or rewritten", nil
+	case r.Holes != saved.Holes:
+		return "index holes, their addresses or clearances changed", nil
+	case r.Channels != saved.Channels:
+		return "the IBC channels changed", nil
+	}
+	return "", nil
 }

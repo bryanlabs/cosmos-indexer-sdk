@@ -28,8 +28,10 @@ func TestPgSnapshotVisible(t *testing.T) {
 
 func TestFlowJournalCheck(t *testing.T) {
 	prior := time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
-	saved := func(snap string) flowHistoryMarks { return flowHistoryMarks{Journal: snap, AsOfHeight: 100} }
-	j := &flowJournal{install: 10, below: 100, trusted: true,
+	saved := func(snap string) flowHistoryMarks {
+		return flowHistoryMarks{Journal: snap, AsOfHeight: 100, JournalMeta: "M"}
+	}
+	j := &flowJournal{install: 10, below: 100, trusted: true, meta: "M",
 		blocks: []flowJournalBlock{{xid: 150, known: true, height: 90, time: prior.Add(-time.Hour)}, {xid: 210, known: true, height: 120, time: prior.Add(time.Hour)}},
 		links:  []flowJournalLink{{xid: 150, addr: "cosmos1old"}, {xid: 210, addr: "cosmos1new"}},
 	}
@@ -48,28 +50,34 @@ func TestFlowJournalCheck(t *testing.T) {
 	// A block below the saved as-of height refuses even when its time was
 	// since moved past the as-of, and one past the height whose time was
 	// moved before it refuses too.
-	moved := &flowJournal{install: 10, below: 100, trusted: true, blocks: []flowJournalBlock{{xid: 210, known: true, height: 99, time: prior.Add(48 * time.Hour)}}}
+	moved := &flowJournal{install: 10, below: 100, trusted: true, meta: "M", blocks: []flowJournalBlock{{xid: 210, known: true, height: 99, time: prior.Add(48 * time.Hour)}}}
 	require.Equal(t, "the index changed rows before the saved as-of", moved.check(saved("200:205:"), prior).reason)
 	moved.blocks[0] = flowJournalBlock{xid: 210, known: true, height: 130, time: prior.Add(-time.Minute)}
 	require.Equal(t, "the index changed rows before the saved as-of", moved.check(saved("200:205:"), prior).reason)
 
 	// An entry with no block cannot be placed, so it refuses too.
-	nb := &flowJournal{install: 10, below: 100, trusted: true, blocks: []flowJournalBlock{{xid: 210}}}
+	nb := &flowJournal{install: 10, below: 100, trusted: true, meta: "M", blocks: []flowJournalBlock{{xid: 210}}}
 	require.Equal(t, "the index changed rows before the saved as-of", nb.check(saved("200:205:"), prior).reason)
 
 	// A change the journal could not tie to an address refuses.
-	nl := &flowJournal{install: 10, below: 100, trusted: true, links: []flowJournalLink{{xid: 210}}}
+	nl := &flowJournal{install: 10, below: 100, trusted: true, meta: "M", links: []flowJournalLink{{xid: 210}}}
 	require.Equal(t, "the index moved rows the change journal cannot name", nl.check(saved("200:205:"), prior).reason)
 
 	// The journal no longer reaches the saved run, or was reinstalled since.
 	require.Equal(t, "the change journal does not reach back to the saved trace", j.check(saved("90:95:"), prior).reason)
-	require.Equal(t, "the change journal does not reach back to the saved trace", (&flowJournal{install: 300, below: 100, trusted: true}).check(saved("200:205:"), prior).reason)
+	require.Equal(t, "the change journal does not reach back to the saved trace", (&flowJournal{install: 300, below: 100, trusted: true, meta: "M"}).check(saved("200:205:"), prior).reason)
 
 	// A trace saved without its snapshot or its as-of height is traced in
 	// full, whatever the journal holds.
 	require.Equal(t, "saved trace has no journal snapshot", j.check(flowHistoryMarks{AsOfHeight: 100}, prior).reason)
 	require.Equal(t, "saved trace has no as-of height", j.check(flowHistoryMarks{Journal: "200:205:"}, prior).reason)
 	require.Equal(t, "saved trace journal snapshot unreadable", j.check(saved("x"), prior).reason)
+
+	// The journal's triggers or tables differ from what the saved run found
+	// trusted (a trigger disabled and enabled again between runs), or the
+	// saved trace never recorded them.
+	require.Equal(t, "the change journal's tables or triggers changed since the saved trace", (&flowJournal{install: 10, below: 100, trusted: true, meta: "N"}).check(saved("200:205:"), prior).reason)
+	require.Equal(t, "saved trace has no journal metadata", j.check(flowHistoryMarks{Journal: "200:205:", AsOfHeight: 100}, prior).reason)
 
 	require.Equal(t, "the change journal is not trusted", (&flowJournal{below: 1}).check(saved("200:205:"), prior).reason)
 	require.NotEmpty(t, (*flowJournal)(nil).check(saved("200:205:"), prior).reason)
