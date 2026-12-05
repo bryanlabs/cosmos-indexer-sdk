@@ -197,6 +197,15 @@ func main() {
 	if *flowsSharedMiB != 0 && (!*flows || strings.TrimSpace(*flowsVersion) == "" || *flowsSharedMiB < 0) {
 		log.Fatal("commission shared history requires private versioned commission collection and a positive size")
 	}
+	exceptSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "commission-validators-except" {
+			exceptSet = true
+		}
+	})
+	if exceptSet && strings.TrimSpace(*flowsExcept) == "" {
+		log.Fatal("--commission-validators-except names no shard list; an empty value would trace every validator")
+	}
 	if *flowsExcept != "" && (!*flows || *flowsOnly != "" || *flowsHopPlan != "") {
 		log.Fatal("--commission-validators-except takes the place of --commission-validators and --commission-hop-plan")
 	}
@@ -554,9 +563,15 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, except map[strin
 // listed" against it would retrace every validator.
 func readCommissionShardLists(paths string) (map[string]bool, error) {
 	out := map[string]bool{}
-	for _, p := range strings.Split(paths, ",") {
+	parts := strings.Split(paths, ",")
+	for i, p := range parts {
 		if p = strings.TrimSpace(p); p == "" {
-			continue
+			// One trailing comma is a list writer's habit; an empty slot
+			// anywhere else is a list that went missing.
+			if i > 0 && i == len(parts)-1 {
+				continue
+			}
+			return nil, fmt.Errorf("commission shard list %d of %d is empty", i+1, len(parts))
 		}
 		raw, err := os.ReadFile(p)
 		if err != nil {

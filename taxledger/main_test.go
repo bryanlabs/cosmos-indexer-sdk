@@ -84,7 +84,7 @@ func TestCommissionShardListsRest(t *testing.T) {
 	if err := os.WriteFile(empty, []byte("\n \n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got, err := readCommissionShardLists(a + "," + b)
+	got, err := readCommissionShardLists(a + "," + b + ",")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func TestCommissionShardListsRest(t *testing.T) {
 	if rest := commissionValidatorsOutside([]string{"v1", "v2"}, got); len(rest) != 0 {
 		t.Fatalf("every validator listed, rest = %v", rest)
 	}
-	for _, bad := range []string{empty, a + "," + empty, filepath.Join(dir, "missing.txt"), "", ","} {
+	for _, bad := range []string{empty, a + "," + empty, filepath.Join(dir, "missing.txt"), "", ",", a + ",," + b, "," + a, a + ", ," + b} {
 		if _, err := readCommissionShardLists(bad); err == nil {
 			t.Fatalf("%q accepted", bad)
 		}
