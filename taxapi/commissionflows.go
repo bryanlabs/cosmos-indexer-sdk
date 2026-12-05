@@ -1684,6 +1684,11 @@ func (s *Server) commissionUntracked(chain, validator string, from, to time.Time
 	return out, nil
 }
 
+// CommissionValidators lists every validator that paid commission on chain.
+func (s *Server) CommissionValidators(chain string) ([]string, error) {
+	return s.commissionValidators(chain)
+}
+
 // commissionValidators lists every validator that paid commission on chain.
 func (s *Server) commissionValidators(chain string) ([]string, error) {
 	var out []string

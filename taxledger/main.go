@@ -112,6 +112,7 @@ func main() {
 	flows := flag.Bool("commission-flows", false, "trace where each validator's commission went")
 	flowsFrom := flag.String("commission-flows-from", "2023-01-01", "first day of the commission trace")
 	flowsOnly := flag.String("commission-validators", "", "comma-separated valoper addresses to trace, default every validator")
+	flowsExcept := flag.String("commission-validators-except", "", "comma-separated files of valoper lists, one per line: trace every commission validator none of them lists (the rest of a sharded run)")
 	flowsWorkers := flag.Int("commission-workers", 1, "validators traced in parallel (every taxledger trace is versioned, so a job with more than one validator takes one)")
 	flowsVersion := flag.String("commission-output-version", "", "required immutable output version, leaves existing serving rows untouched")
 	flowsBuild := flag.String("commission-build", "", "required image digest or source build for this output version")
@@ -195,6 +196,9 @@ func main() {
 	}
 	if *flowsSharedMiB != 0 && (!*flows || strings.TrimSpace(*flowsVersion) == "" || *flowsSharedMiB < 0) {
 		log.Fatal("commission shared history requires private versioned commission collection and a positive size")
+	}
+	if *flowsExcept != "" && (!*flows || *flowsOnly != "" || *flowsHopPlan != "") {
+		log.Fatal("--commission-validators-except takes the place of --commission-validators and --commission-hop-plan")
 	}
 	if *flowsHopPlan != "" && (!*flows || !strings.Contains(*flowsVersion, "{hops}") || *flowsOnly != "" || *flowsMaxHops != 0) {
 		log.Fatal("commission hop plan requires private versioned commission collection, {hops} in the version, and no --commission-only or --commission-max-hops")
@@ -286,8 +290,14 @@ func main() {
 			}
 		}
 		var failed []string
+		var except map[string]bool
+		if *flowsExcept != "" {
+			if except, err = readCommissionShardLists(*flowsExcept); err != nil {
+				log.Fatal(err)
+			}
+		}
 		for _, r := range runs {
-			if err := commissionFlows(db, *chain, *flowsFrom, r.only, *flowsWorkers, r.version, *flowsBuild, *flowsAsOf, *flowsArchive, *flowsReadTimeout, profile, corrections, labels, r.hops, *flowsPrefetch, shared, *flowsDryRun, state, *flowsNodeRetry, taxapi.CommissionArchiveOptions{Rate: *flowsArchiveRate, Ahead: *flowsArchiveAhead, CacheDir: *flowsArchiveCache}); err != nil {
+			if err := commissionFlows(db, *chain, *flowsFrom, r.only, except, *flowsWorkers, r.version, *flowsBuild, *flowsAsOf, *flowsArchive, *flowsReadTimeout, profile, corrections, labels, r.hops, *flowsPrefetch, shared, *flowsDryRun, state, *flowsNodeRetry, taxapi.CommissionArchiveOptions{Rate: *flowsArchiveRate, Ahead: *flowsArchiveAhead, CacheDir: *flowsArchiveCache}); err != nil {
 				if taxapi.CommissionSourceDown(err) {
 					log.Fatalf("commission flows: %s: %v", r.version, err)
 				}
@@ -480,7 +490,7 @@ func appendDays(db *gorm.DB, chain string, workers int) {
 	}
 }
 
-func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, version, build, asOfText, archiveConfig string, readTimeout time.Duration, profile *taxapi.CommissionPrivateProfile, corrections *taxapi.CommissionSourceCorrections, labels *taxapi.CommissionLabelFile, maxHops, prefetch int, shared *taxapi.CommissionSharedHistory, dryRun string, state commissionState, nodeRetry time.Duration, archive taxapi.CommissionArchiveOptions) error {
+func commissionFlows(db *gorm.DB, chain, fromText, only string, except map[string]bool, workers int, version, build, asOfText, archiveConfig string, readTimeout time.Duration, profile *taxapi.CommissionPrivateProfile, corrections *taxapi.CommissionSourceCorrections, labels *taxapi.CommissionLabelFile, maxHops, prefetch int, shared *taxapi.CommissionSharedHistory, dryRun string, state commissionState, nodeRetry time.Duration, archive taxapi.CommissionArchiveOptions) error {
 	if strings.TrimSpace(version) == "" || strings.TrimSpace(build) == "" || asOfText == "" {
 		log.Fatal("commission flows require --commission-output-version, --commission-build and --commission-as-of; replacement of prior output is disabled")
 	}
@@ -522,10 +532,63 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, ver
 			validators = append(validators, v)
 		}
 	}
+	if except != nil {
+		all, err := srv.CommissionValidators(chain)
+		if err != nil {
+			return err
+		}
+		validators = commissionValidatorsOutside(all, except)
+		log.Printf("commission flows: %d of %d commission validators are in none of the shard lists", len(validators), len(all))
+		if len(validators) == 0 {
+			return nil
+		}
+	}
 	if err := srv.BuildCommissionFlows(chain, node, from, validators, workers, log.Printf, taxapi.CommissionFlowBuildOptions{Version: version, Build: build, AsOf: asOf, ArchiveRPC: archiveRPC, ReadSnapshotTimeout: readTimeout, WalletPrefetch: prefetch, PrivateProfile: profile, SourceCorrections: corrections, Labels: labels, MaxHops: maxHops, SharedHistory: shared, DryRunDir: dryRun, StateDir: state.dir, StateAcceptBuilds: state.accept, Archive: archive}); err != nil {
 		return err
 	}
 	return nil
+}
+
+// readCommissionShardLists reads the validators a sharded run's other parts
+// trace. A missing or empty list is refused: tracing "every validator not
+// listed" against it would retrace every validator.
+func readCommissionShardLists(paths string) (map[string]bool, error) {
+	out := map[string]bool{}
+	for _, p := range strings.Split(paths, ",") {
+		if p = strings.TrimSpace(p); p == "" {
+			continue
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("read commission shard list: %w", err)
+		}
+		n := 0
+		for _, line := range strings.Split(string(raw), "\n") {
+			if v := strings.TrimSpace(line); v != "" {
+				out[v] = true
+				n++
+			}
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("commission shard list %s lists no validator", p)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no commission shard list given")
+	}
+	return out, nil
+}
+
+// commissionValidatorsOutside keeps, in order, the validators no shard list
+// names.
+func commissionValidatorsOutside(all []string, except map[string]bool) []string {
+	var out []string
+	for _, v := range all {
+		if !except[v] {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // commissionState is where passing traces are kept for the next run, and
