@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -282,6 +284,10 @@ func newSegScenario(t *testing.T) *segScenario {
 	t.Cleanup(cancel)
 	database = database.WithContext(ctx)
 	for _, sql := range []string{
+		// The fixture tables carry no statistics or indexes, so plan costs
+		// pass the JIT threshold and each segment read spent about a second
+		// compiling. The deferred rebuild runs with JIT off as well.
+		"SET jit = off",
 		"DROP TABLE txes", "DROP TABLE message_events", "DROP TABLE block_events", "DROP TABLE fees",
 		"DELETE FROM block_event_types", "DELETE FROM block_event_attribute_keys", "DELETE FROM blocks", "DELETE FROM messages",
 		"CREATE TEMP TABLE txes (id bigint, block_id bigint, hash text, code bigint)",
@@ -516,6 +522,24 @@ func TestSegmentedHoldingsMatchesWalkBackPostgres(t *testing.T) {
 				}
 			}
 		}
+		// Segments read several at a time, ahead of the walk, give the same.
+		// The test database has one connection, so the reads queue for it.
+		for _, readers := range []int{2, 5} {
+			sc.s.SetSegmentReaders(readers)
+			for _, segment := range sweeps[pruned] {
+				got, anchor, failed, err := sc.s.segmentedHoldings(segChain, sc.ids, sc.node, sc.wallets, targets, segment, nil)
+				require.NoError(t, err)
+				require.Empty(t, failed)
+				require.Equal(t, int64(250), anchor)
+				for wi, a := range sc.wallets {
+					require.Len(t, got[a], len(targets))
+					for i := range targets {
+						require.Equal(t, segKey(want[a][i]), segKey(got[a][i]), "pruned %d segment %d readers %d wallet %d target %d", pruned, segment, readers, wi, targets[i].Height)
+					}
+				}
+			}
+		}
+		sc.s.SetSegmentReaders(0)
 		// One wallet alone gives the same as all of them together.
 		if pruned > 0 {
 			continue
@@ -715,4 +739,114 @@ func TestSegmentedHoldingsRefusesEarlyHubWindowPostgres(t *testing.T) {
 		require.Equal(t, balanceIncompleteS, got[sc.wallets[0]][i].Status)
 		require.Equal(t, segKey(want[i]), segKey(got[sc.wallets[0]][i]))
 	}
+}
+
+func TestSegmentSpans(t *testing.T) {
+	// Each span is at most segment blocks, they tile (lowest, tip] from the
+	// top, and no target height falls strictly inside one.
+	heights := []int64{95, 90, 61, 60, 33, 12}
+	spans := segmentSpans(100, 10, heights, 7)
+	require.Equal(t, int64(100), spans[0].hi)
+	require.Equal(t, int64(10), spans[len(spans)-1].lo)
+	for i, sp := range spans {
+		require.Less(t, sp.lo, sp.hi)
+		require.LessOrEqual(t, sp.hi-sp.lo, int64(7))
+		if i > 0 {
+			require.Equal(t, spans[i-1].lo, sp.hi)
+		}
+		for _, h := range heights {
+			require.False(t, h > sp.lo && h < sp.hi, "target %d inside (%d, %d]", h, sp.lo, sp.hi)
+		}
+	}
+	require.Empty(t, segmentSpans(10, 10, heights, 7))
+}
+
+func TestReadSegmentsStopWaitsForReads(t *testing.T) {
+	// A walk that returns early leaves no read running: stop waits for the
+	// reads under way, and none starts after it.
+	spans := segmentSpans(1000, 0, nil, 10)
+	var reads atomic.Int64
+	entered, release := make(chan struct{}, 100), make(chan struct{})
+	next, stop := readSegments(3, spans, func(segSpan) segRead {
+		reads.Add(1)
+		entered <- struct{}{}
+		<-release
+		return segRead{}
+	})
+	_ = next
+	<-entered
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("stop returned while a read was under way")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	after := reads.Load()
+	require.LessOrEqual(t, after, int64(6))
+	time.Sleep(20 * time.Millisecond)
+	require.Equal(t, after, reads.Load())
+	stop()
+}
+
+func TestWalkSegmentsStopsReadingWhenNoWalletIsLeft(t *testing.T) {
+	// The only wallet turns fatal at the first segment: the walk visits
+	// every span but reads only those already read ahead.
+	w := &segWallet{addr: "a", lowest: 0}
+	spans := segmentSpans(100, 0, nil, 1)
+	var reads atomic.Int64
+	visits := 0
+	err := walkSegments(1, spans, []*segWallet{w}, func(_ segSpan, ws []*segWallet) segRead {
+		reads.Add(1)
+		return segRead{wallets: ws}
+	}, func(i int, _ segSpan, got segRead) {
+		visits++
+		if i == 0 {
+			require.Equal(t, []*segWallet{w}, got.wallets)
+			w.fatal = errors.New("archive refused")
+		} else {
+			require.Empty(t, got.wallets)
+		}
+	})
+	require.NoError(t, err)
+	require.Equal(t, len(spans), visits)
+	require.LessOrEqual(t, reads.Load(), int64(3))
+}
+
+func TestWalkSegmentsRereadsForLiveWallets(t *testing.T) {
+	// A read ahead that covered a fatal wallet and failed is made again
+	// for the live wallets only; a failure there fails the walk.
+	a := &segWallet{addr: "a", lowest: 0}
+	b := &segWallet{addr: "b", lowest: 0, fatal: errors.New("x")}
+	spans := segmentSpans(50, 0, nil, 5)
+	read := func(_ segSpan, ws []*segWallet) segRead {
+		if len(ws) > 1 {
+			return segRead{err: errors.New("busy")}
+		}
+		return segRead{wallets: ws}
+	}
+	visits := 0
+	require.NoError(t, walkSegments(2, spans, []*segWallet{a, b}, read, func(_ int, _ segSpan, got segRead) {
+		visits++
+		require.Equal(t, []*segWallet{a}, got.wallets)
+	}))
+	require.Equal(t, len(spans), visits)
+	b.fatal = nil
+	err := walkSegments(2, spans, []*segWallet{a, b}, read, func(int, segSpan, segRead) {})
+	require.EqualError(t, err, "busy")
+}
+
+func TestLiveBelow(t *testing.T) {
+	a := &segWallet{addr: "a", lowest: 5}
+	b := &segWallet{addr: "b", lowest: 20, fatal: errors.New("x")}
+	c := &segWallet{addr: "c", lowest: 30}
+	ws := []*segWallet{a, b, c}
+	require.Equal(t, []*segWallet{a, b}, liveBelow(ws, 25, false))
+	require.Equal(t, []*segWallet{a}, liveBelow(ws, 25, true))
+	require.Empty(t, liveBelow(ws, 5, false))
 }

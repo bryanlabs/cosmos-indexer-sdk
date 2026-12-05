@@ -113,6 +113,9 @@ type Server struct {
 	// the wallet's attribute index, which module accounts fill with millions
 	// of rows.
 	blockReads bool
+	// segmentReaders is how many segments the segmented walk reads at once;
+	// 0 or 1 reads one at a time.
+	segmentReaders int
 	// earlyMessages, when set, is the first early-stop window's message
 	// count in place of earlyStopMessages.
 	earlyMessages int

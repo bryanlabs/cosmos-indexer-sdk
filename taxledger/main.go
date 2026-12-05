@@ -110,6 +110,7 @@ func main() {
 	daysRebuildAfter := flag.String("days-rebuild-expect-after-sha256", "", "with -days-rebuild, store nothing unless the after.jsonl it writes, anchor_height fields removed, has this digest")
 	daysDeferred := flag.Bool("days-deferred", false, "build the deferred heavy wallets over the stored balance build's span")
 	daysSegment := flag.Int64("days-segment", 2000, "blocks read at a time by -days-deferred")
+	daysReaders := flag.Int("days-readers", 1, "segments -days-deferred reads at once, each on its own connection")
 	daysOnly := flag.String("days-only", "", "comma-separated deferred wallets -days-deferred builds, default all")
 	daysWriteWait := flag.Duration("days-write-wait", time.Hour, "how long -days-deferred waits for a running append before it gives up without writing")
 	flag.StringVar(&absentPath, "absent-proofs", "", "file of operator|height lines at which archive reads proved the validator did not exist")
@@ -208,6 +209,12 @@ func main() {
 	// their settings.
 	runtime := commissionRuntimeParams(*flows, *flowsVersion)
 	if *repeated {
+		runtime = append(runtime, "jit=off")
+	}
+	// The deferred build's segment reads take 2 to 4 s; their row estimates
+	// are far off, so JIT compiled over 100 functions a read for about a
+	// second of the time.
+	if *daysDeferred {
 		runtime = append(runtime, "jit=off")
 	}
 	if *flowsDryRun != "" {
@@ -311,7 +318,7 @@ func main() {
 		return
 	}
 	if *daysDeferred {
-		deferredDays(db, *chain, *daysSegment, *daysOnly, *daysWriteWait)
+		deferredDays(db, *chain, *daysSegment, *daysReaders, *daysOnly, *daysWriteWait)
 		return
 	}
 	if *daysFrom != "" {
@@ -629,7 +636,7 @@ func heightList(v string) ([]int64, error) {
 	return out, nil
 }
 
-func deferredDays(db *gorm.DB, chain string, segment int64, only string, writeWait time.Duration) {
+func deferredDays(db *gorm.DB, chain string, segment int64, readers int, only string, writeWait time.Duration) {
 	if writeWait <= 0 {
 		log.Fatal("-days-write-wait must be above zero")
 	}
@@ -643,6 +650,7 @@ func deferredDays(db *gorm.DB, chain string, segment int64, only string, writeWa
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
 	srv.SetDeferredWriteWait(writeWait)
+	srv.SetSegmentReaders(readers)
 	var wallets []string
 	for _, w := range strings.Split(only, ",") {
 		if w = strings.TrimSpace(w); w != "" {
