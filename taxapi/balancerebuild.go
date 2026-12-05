@@ -257,11 +257,15 @@ func (e RebuildExpect) check(before, after []byte) error {
 		h := sha256.Sum256(b)
 		return hex.EncodeToString(h[:])
 	}
-	if e.Before != "" && sum(before) != e.Before {
-		return fmt.Errorf("the stored rows differ from the checked walk's (before digest %s)", sum(before))
+	if e.Before != "" {
+		if got := sum(before); got != e.Before {
+			return fmt.Errorf("the stored rows differ from the checked walk's (before digest %s)", got)
+		}
 	}
-	if got := sum(withoutAnchors(after)); e.After != "" && got != e.After {
-		return fmt.Errorf("the rebuilt rows differ from the checked walk's (after digest %s)", got)
+	if e.After != "" {
+		if got := sum(withoutAnchors(after)); got != e.After {
+			return fmt.Errorf("the rebuilt rows differ from the checked walk's (after digest %s)", got)
+		}
 	}
 	return nil
 }
