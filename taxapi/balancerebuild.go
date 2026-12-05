@@ -260,10 +260,25 @@ func (e RebuildExpect) check(before, after []byte) error {
 	if e.Before != "" && sum(before) != e.Before {
 		return fmt.Errorf("the stored rows differ from the checked walk's (before digest %s)", sum(before))
 	}
-	if got := sum(anchorField.ReplaceAll(after, nil)); e.After != "" && got != e.After {
+	if got := sum(withoutAnchors(after)); e.After != "" && got != e.After {
 		return fmt.Errorf("the rebuilt rows differ from the checked walk's (after digest %s)", got)
 	}
 	return nil
+}
+
+// withoutAnchors removes the first "anchor_height" field of each line, as
+// sed -E 's/"anchor_height":[0-9]+,//' does; the top-level field comes first.
+func withoutAnchors(lines []byte) []byte {
+	var out bytes.Buffer
+	for _, line := range bytes.SplitAfter(lines, []byte("\n")) {
+		if loc := anchorField.FindIndex(line); loc != nil {
+			out.Write(line[:loc[0]])
+			out.Write(line[loc[1]:])
+			continue
+		}
+		out.Write(line)
+	}
+	return out.Bytes()
 }
 
 // rebuildableBuild refuses a build that has no finished span or has a build

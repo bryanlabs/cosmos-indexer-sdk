@@ -13,7 +13,7 @@ func TestRebuildExpectPinsRows(t *testing.T) {
 	day := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	rows := func(anchor int64, amount string) []byte {
 		var b bytes.Buffer
-		r := BalanceDay{Chain: "cosmoshub-4", Address: "a", Day: day, Height: 10, AnchorHeight: anchor, Holdings: `{"liquid":{"uatom":"` + amount + `"}}`}
+		r := BalanceDay{Chain: "cosmoshub-4", Address: "a", Day: day, Height: 10, AnchorHeight: anchor, Holdings: `{"anchor_height":42,"liquid":{"uatom":"` + amount + `"}}`}
 		if err := writeDayLines(&b, []BalanceDay{r, r}); err != nil {
 			t.Fatal(err)
 		}
@@ -24,8 +24,12 @@ func TestRebuildExpectPinsRows(t *testing.T) {
 		return hex.EncodeToString(h[:])
 	}
 	checked := rows(500, "7")
-	// The precheck strips the field the way sed -E 's/"anchor_height":[0-9]+,//' does.
-	stripped := strings.ReplaceAll(string(checked), `"anchor_height":500,`, "")
+	// The precheck strips the field the way sed -E 's/"anchor_height":[0-9]+,//'
+	// does: the first on each line only, so a nested one stays.
+	stripped := strings.ReplaceAll(string(checked), `"day":"2026-12-01","height":10,"anchor_height":500,`, `"day":"2026-12-01","height":10,`)
+	if strings.Count(stripped, `"anchor_height":42,`) != 2 {
+		t.Fatal("fixture lost its nested field")
+	}
 	e := RebuildExpect{Before: sum(rows(50, "3")), After: sum([]byte(stripped))}
 
 	if err := e.check(rows(50, "3"), rows(900, "7")); err != nil {
