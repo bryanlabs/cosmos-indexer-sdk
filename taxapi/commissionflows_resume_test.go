@@ -7,6 +7,8 @@ import (
 	"math/rand"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -294,34 +296,34 @@ func TestFlowOpeningDigest(t *testing.T) {
 	require.NotEqual(t, d, flowOpeningDigest(base, false))
 }
 
-// An opening the archive answered is checked against the index alone: still
-// unanswered there, it stands; answered now, the index's opening must match.
+// An opening the archive answered is read again in full; answered by the
+// index now, the index's opening must match, and the wallet cites the
+// receipt this run read.
 type archiveOpeningLedger struct {
 	*fakeFlowLedger
-	index      map[string]flowHoldings
-	indexReads int
+	mu      sync.Mutex
+	index   map[string]flowHoldings
+	reads   atomic.Int64
+	receipt string
 }
 
 func (l *archiveOpeningLedger) opening(addr string, day time.Time) (flowHoldings, bool, error) {
+	l.reads.Add(1)
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if h, ok := l.index[addr]; ok {
 		return h, true, nil
 	}
 	h, _, _ := l.fakeFlowLedger.opening(addr, day)
-	h.Source = CommissionFlowHoldingSource{Kind: "archive_exact", Height: 1}
+	h.Source = CommissionFlowHoldingSource{Kind: "archive_exact", Height: 1, ReceiptHashes: []string{l.receipt}}
 	return h, true, nil
-}
-
-func (l *archiveOpeningLedger) openingIndex(addr string, day time.Time) (flowHoldings, bool, error) {
-	l.indexReads++
-	h, ok := l.index[addr]
-	return h, ok, nil
 }
 
 func (l *archiveOpeningLedger) openingWorkers() int { return 3 }
 
 func TestFlowResumeArchiveOpenings(t *testing.T) {
 	base, group := stakingFlowLedger(5, 40)
-	l := &archiveOpeningLedger{fakeFlowLedger: base, index: map[string]flowHoldings{}}
+	l := &archiveOpeningLedger{fakeFlowLedger: base, index: map[string]flowHoldings{}, receipt: "first"}
 	cut, end := flowTestStart.AddDate(0, 0, 30), flowTestStart.AddDate(0, 0, 40)
 	full := newFlowTrace(flowTestValidator, flowTestStart, end, l)
 	require.NoError(t, full.run(group))
@@ -332,18 +334,25 @@ func TestFlowResumeArchiveOpenings(t *testing.T) {
 	_, err := first.writeState(&buf)
 	require.NoError(t, err)
 
+	l.receipt = "second"
 	tr, err := readFlowState(bytes.NewReader(buf.Bytes()), l)
 	require.NoError(t, err)
+	l.reads.Store(0)
 	_, err = tr.resume(end, group, everyAddress)
 	require.NoError(t, err)
-	require.Equal(t, len(first.order), l.indexReads)
+	require.GreaterOrEqual(t, l.reads.Load(), int64(len(first.order)))
 	require.Equal(t, flowTraceSummary(full), flowTraceSummary(tr))
+	for _, w := range tr.order {
+		require.Equal(t, []string{"second"}, w.OpeningSource.ReceiptHashes, "cites this run's receipt")
+	}
 
 	// The index now answers one archive opening: a full trace would use it.
 	w := first.order[len(first.order)-1].Addr
 	h, _, _ := base.opening(w, cut)
 	h.Source = CommissionFlowHoldingSource{Kind: "ledger_exact", Height: 1}
+	l.mu.Lock()
 	l.index[w] = h
+	l.mu.Unlock()
 	tr, err = readFlowState(bytes.NewReader(buf.Bytes()), l)
 	require.NoError(t, err)
 	_, err = tr.resume(end, group, everyAddress)

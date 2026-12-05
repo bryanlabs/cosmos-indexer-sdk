@@ -491,22 +491,17 @@ func flowOpeningDigest(h flowHoldings, known bool) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// flowOpeningIndex is a loader that can read an opening from the index alone.
-// A saved opening the archive answered is checked that way: the archive's
-// exact state at a past height does not change, so a full trace reads the
-// same opening unless the index now answers it first.
-type flowOpeningIndex interface {
-	openingIndex(addr string, day time.Time) (flowHoldings, bool, error)
+// flowOpeningWorkers is a loader that can read several openings at once.
+type flowOpeningWorkers interface {
 	openingWorkers() int
 }
 
 // recheckOpenings reads every saved wallet's opening again and refuses when
 // one differs from what the saved trace used.
 func (t *flowTrace) recheckOpenings() error {
-	idx, _ := t.load.(flowOpeningIndex)
 	workers := 1
-	if idx != nil && idx.openingWorkers() > 1 {
-		workers = idx.openingWorkers()
+	if p, ok := t.load.(flowOpeningWorkers); ok && p.openingWorkers() > 1 {
+		workers = p.openingWorkers()
 	}
 	for _, w := range t.order {
 		if w.openingSHA == "" {
@@ -514,25 +509,20 @@ func (t *flowTrace) recheckOpenings() error {
 		}
 	}
 	type result struct {
-		same bool
-		err  error
+		same   bool
+		source CommissionFlowHoldingSource
+		err    error
 	}
 	results := make([]result, len(t.order))
 	check := func(i int) {
 		w := t.order[i]
 		day := w.Since.AddDate(0, 0, -1)
-		var h flowHoldings
-		var known bool
-		var err error
-		if idx != nil && w.Known && w.OpeningSource.Kind == "archive_exact" {
-			if h, known, err = idx.openingIndex(w.Addr, day); err == nil && !known {
-				results[i] = result{same: true}
-				return
-			}
-		} else {
-			h, known, err = t.load.opening(w.Addr, day)
-		}
-		results[i] = result{same: err == nil && flowOpeningDigest(h, known) == w.openingSHA, err: err}
+		// Every opening, the archive's too, is read exactly as a full trace
+		// reads it: a run without the archive, or one the index now answers
+		// first, must not keep an opening a full trace would not get, and the
+		// wallet's evidence cites this run's own archive receipts.
+		h, known, err := t.load.opening(w.Addr, day)
+		results[i] = result{same: err == nil && flowOpeningDigest(h, known) == w.openingSHA, source: h.Source, err: err}
 	}
 	if workers == 1 {
 		for i := range t.order {
@@ -568,6 +558,9 @@ func (t *flowTrace) recheckOpenings() error {
 		if !results[i].same {
 			return flowResumeRefusal("a traced wallet's opening changed")
 		}
+	}
+	for i, w := range t.order {
+		w.OpeningSource = results[i].source
 	}
 	return nil
 }
