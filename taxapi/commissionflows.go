@@ -1837,7 +1837,7 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 		if options[0].DryRunDir != "" {
 			return fmt.Errorf("commission trace state is kept only for stored versions")
 		}
-		loader.state, err = newFlowStateStore(reader, chain, options[0].StateDir, options[0].Build, commissionStateRules(options[0], from), options[0].StateAcceptBuilds)
+		loader.state, err = newFlowStateStore(reader, chain, options[0].StateDir, options[0].Build, commissionStateRules(options[0], from), options[0].StateAcceptBuilds, asOf)
 		if err != nil {
 			return err
 		}

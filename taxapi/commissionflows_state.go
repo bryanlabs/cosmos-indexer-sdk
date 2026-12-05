@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/shopspring/decimal"
+	"gorm.io/gorm"
 )
 
 // flowStateStore keeps each validator's resumable trace on a private volume,
@@ -29,6 +31,11 @@ type flowStateStore struct {
 	// marks is where the index stood when this run began; every trace it
 	// saves carries them.
 	marks flowHistoryMarks
+
+	// labelSet is the label set marks.Labels is the digest of; it is kept
+	// beside the saved traces once, before the first one is stored.
+	labelSet   []byte
+	labelsKept bool
 
 	// history says why the index's history before a saved as-of changed
 	// since the saved run began; with no index it refuses every resume.
@@ -48,6 +55,14 @@ type flowHistoryMarks struct {
 	FeeID         int64
 	ParserErrorID int64
 	Labels        string
+	// Journal is the snapshot the marks were read under: the change journal
+	// entries it could not see are the writes the run did not see.
+	Journal string `json:",omitempty"`
+	// AsOfHeight is the first height at or after the trace's as-of, as the
+	// index stood when the run began, so a later run can tell whether a
+	// journal entry's block was before the saved as-of even if its time
+	// was corrected since.
+	AsOfHeight int64 `json:",omitempty"`
 }
 
 type flowMarksCheck struct {
@@ -87,7 +102,7 @@ type CommissionFlowResumeEvidence struct {
 	StateSHA256   string `json:",omitempty"`
 }
 
-func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept []string) (*flowStateStore, error) {
+func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept []string, asOf time.Time) (*flowStateStore, error) {
 	if dir == "" {
 		return nil, nil
 	}
@@ -106,9 +121,30 @@ func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept
 	store.history = func(saved flowHistoryMarks, from, prior time.Time) (string, error) {
 		return s.flowHistoryChanged(chain, saved, store.marks, from, prior)
 	}
-	if err := s.db.Raw(`SELECT (SELECT coalesce(max(id), 0) FROM taxable_events) AS taxable_id,
+	// The row-id marks, the snapshot and the as-of height are read in one
+	// snapshot, so every later write is either counted by the marks or
+	// invisible to it.
+	var ids []int64
+	if !asOf.IsZero() {
+		var err error
+		if ids, err = s.chainRowIDs(chain); err != nil {
+			return nil, err
+		}
+	}
+	if err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Raw(`SELECT (SELECT coalesce(max(id), 0) FROM taxable_events) AS taxable_id,
   (SELECT coalesce(max(id), 0) FROM fees) AS fee_id,
-  (SELECT coalesce(max(id), 0) FROM message_parser_errors) AS parser_error_id`).Scan(&store.marks).Error; err != nil {
+  (SELECT coalesce(max(id), 0) FROM message_parser_errors) AS parser_error_id,
+  pg_current_snapshot()::text AS journal`).Scan(&store.marks).Error; err != nil {
+			return err
+		}
+		if asOf.IsZero() {
+			return nil
+		}
+		h, err := flowAsOfHeight(tx, ids, asOf)
+		store.marks.AsOfHeight = h
+		return err
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}); err != nil {
 		return nil, fmt.Errorf("commission history marks: %w", err)
 	}
 	return store, nil
@@ -124,6 +160,7 @@ func (st *flowStateStore) setLabels(labels map[string]AddressLabel) {
 	sort.Slice(list, func(i, j int) bool { return list[i].Address < list[j].Address })
 	b, _ := json.Marshal(list)
 	st.marks.Labels = privateSHA(b)
+	st.labelSet = b
 }
 
 // historyChanged says why the index's history in [from, prior) is not what
@@ -352,6 +389,12 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 // stage writes tr's state beside its final name and returns the temporary
 // path and digest; commit renames it into place once the result is stored.
 func (st *flowStateStore) stage(tr *flowTrace) (string, string, error) {
+	// The label set the trace's digest names is kept before its result is
+	// stored, so a stored result never names a checkpoint a later run could
+	// not compare labels against.
+	if err := st.keepLabels(); err != nil {
+		return "", "", err
+	}
 	dir := st.validatorDir(tr.Validator)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", "", err
