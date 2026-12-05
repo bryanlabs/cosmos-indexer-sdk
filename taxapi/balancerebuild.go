@@ -1,12 +1,16 @@
 package taxapi
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -28,6 +32,16 @@ type BalanceRebuild struct {
 	After     int
 	Written   bool
 }
+
+// RebuildExpect pins the rows a rebuild may store to a walk checked before
+// it. Before is the sha256 of the before lines as written; After is the
+// sha256 of the after lines with each "anchor_height" field removed, since
+// that is the tip the walk anchored at. An empty digest is not checked.
+type RebuildExpect struct {
+	Before, After string
+}
+
+var anchorField = regexp.MustCompile(`"anchor_height":[0-9]+,`)
 
 // balanceDayLine is a stored day as RebuildBalanceDaysFor writes it out.
 type balanceDayLine struct {
@@ -51,8 +65,9 @@ type balanceDayLine struct {
 // rebuild replaces and after each row it stores, as JSON lines, and rollback
 // a SQL script that puts the before rows back; all three are written ahead of
 // the commit. A wallet too heavy to rebuild stops it before anything is
-// written.
-func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, addressIDs []int64, listed []string, workers int, write bool, before, after, rollback io.Writer, logf func(string, ...any)) (BalanceRebuild, error) {
+// written. When expect names digests, rows that differ from them are not
+// stored: the files are still written and the transaction rolls back.
+func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, addressIDs []int64, listed []string, workers int, write bool, before, after, rollback io.Writer, expect RebuildExpect, logf func(string, ...any)) (BalanceRebuild, error) {
 	var out BalanceRebuild
 	if node == nil {
 		return out, errors.New("a balance rebuild reads the node, and none is configured")
@@ -171,7 +186,11 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 			return err
 		}
 		out.Before = len(old)
-		if err := writeDayLines(before, old); err != nil {
+		var beforeBuf, afterBuf bytes.Buffer
+		if err := writeDayLines(&beforeBuf, old); err != nil {
+			return fmt.Errorf("before rows: %w", err)
+		}
+		if _, err := before.Write(beforeBuf.Bytes()); err != nil {
 			return fmt.Errorf("before rows: %w", err)
 		}
 		var all []BalanceDay
@@ -179,7 +198,10 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 			all = append(all, r...)
 		}
 		out.After = len(all)
-		if err := writeDayLines(after, all); err != nil {
+		if err := writeDayLines(&afterBuf, all); err != nil {
+			return fmt.Errorf("after rows: %w", err)
+		}
+		if _, err := after.Write(afterBuf.Bytes()); err != nil {
 			return fmt.Errorf("after rows: %w", err)
 		}
 		if err := writeRollback(rollback, chain, addrs, from, to, old); err != nil {
@@ -191,6 +213,9 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 					return err
 				}
 			}
+		}
+		if err := expect.check(beforeBuf.Bytes(), afterBuf.Bytes()); err != nil {
+			return err
 		}
 		if !write {
 			return nil
@@ -224,6 +249,21 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 	out.Written = true
 	logf("balance rebuild: %d addresses, %s to %s, %d rows replaced by %d", len(addrs), from.Format(apiDateLayout), to.Format(apiDateLayout), out.Before, out.After)
 	return out, nil
+}
+
+// check refuses before and after lines that differ from the pinned digests.
+func (e RebuildExpect) check(before, after []byte) error {
+	sum := func(b []byte) string {
+		h := sha256.Sum256(b)
+		return hex.EncodeToString(h[:])
+	}
+	if e.Before != "" && sum(before) != e.Before {
+		return fmt.Errorf("the stored rows differ from the checked walk's (before digest %s)", sum(before))
+	}
+	if got := sum(anchorField.ReplaceAll(after, nil)); e.After != "" && got != e.After {
+		return fmt.Errorf("the rebuilt rows differ from the checked walk's (after digest %s)", got)
+	}
+	return nil
 }
 
 // rebuildableBuild refuses a build that has no finished span or has a build

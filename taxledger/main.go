@@ -106,6 +106,8 @@ func main() {
 	daysRebuildSHA := flag.String("days-rebuild-sha256", "", "exact digest of -days-rebuild")
 	daysRebuildOut := flag.String("days-rebuild-out", "", "new directory for the rebuild's before.jsonl, after.jsonl and rollback.sql")
 	daysRebuildWrite := flag.Bool("days-rebuild-write", false, "replace the rows; without it the rebuild only writes its files")
+	daysRebuildBefore := flag.String("days-rebuild-expect-before-sha256", "", "with -days-rebuild, store nothing unless the before.jsonl it writes has this digest")
+	daysRebuildAfter := flag.String("days-rebuild-expect-after-sha256", "", "with -days-rebuild, store nothing unless the after.jsonl it writes, anchor_height fields removed, has this digest")
 	daysDeferred := flag.Bool("days-deferred", false, "build the deferred heavy wallets over the stored balance build's span")
 	daysSegment := flag.Int64("days-segment", 2000, "blocks read at a time by -days-deferred")
 	daysOnly := flag.String("days-only", "", "comma-separated deferred wallets -days-deferred builds, default all")
@@ -305,7 +307,7 @@ func main() {
 		return
 	}
 	if *daysRebuild != "" {
-		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysWorkers, *daysRebuildWrite)
+		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysWorkers, *daysRebuildWrite, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter})
 		return
 	}
 	if *daysDeferred {
@@ -411,7 +413,7 @@ func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int) 
 	}
 }
 
-func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers int, write bool) {
+func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers int, write bool, expect taxapi.RebuildExpect) {
 	raw, err := os.ReadFile(idsPath)
 	if err != nil {
 		log.Fatal(err)
@@ -452,7 +454,7 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers in
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
-	r, err := srv.RebuildBalanceDaysFor(chain, "cosmos", node, ids, listed, workers, write, before, after, rollback, log.Printf)
+	r, err := srv.RebuildBalanceDaysFor(chain, "cosmos", node, ids, listed, workers, write, before, after, rollback, expect, log.Printf)
 	for _, f := range []*os.File{before, after, rollback} {
 		if cerr := f.Close(); cerr != nil && err == nil {
 			err = cerr
