@@ -241,6 +241,12 @@ func TestFlowResumeSideMarksPostgres(t *testing.T) {
 	marks = store(prior).marks
 	require.Empty(t, check())
 
+	// A side table gone refuses the resume; it does not fail the run.
+	h.exec(`ALTER TABLE tax_ibc_channels RENAME TO tax_ibc_channels_away`)
+	require.Equal(t, "a side table the saved trace read is missing", check())
+	h.exec(`ALTER TABLE tax_ibc_channels_away RENAME TO tax_ibc_channels`)
+	require.Empty(t, check())
+
 	// A trace saved before the side marks existed is traced in full.
 	old := marks
 	old.Sides = flowSideMarks{}

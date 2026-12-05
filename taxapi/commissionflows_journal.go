@@ -347,10 +347,7 @@ func (st *flowStateStore) sinceStart(asOf time.Time) (string, error) {
 					return nil
 				}
 			}
-			if reason, err = flowSideTablesChanged(tx, st.marks.Journal, st.marks.AsOfHeight); err != nil || reason != "" {
-				return err
-			}
-			reason, err = flowSidesChanged(tx, st.marks.Journal, st.marks.Sides)
+			reason, err = flowSidesChanged(tx, st.marks.Journal, st.marks.AsOfHeight, st.marks.Sides)
 			return err
 		}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 		return reason, err
@@ -425,16 +422,21 @@ func readFlowSideMarks(tx *gorm.DB) (flowSideMarks, error) {
 // flowSidesChanged says, in the caller's transaction, why the side inputs
 // are not what the snapshot snap saw as saved, or "": a row it saw removed or
 // rewritten, or any change to the holes or channels.
-func flowSidesChanged(tx *gorm.DB, snap string, saved flowSideMarks) (string, error) {
+func flowSidesChanged(tx *gorm.DB, snap string, height int64, saved flowSideMarks) (string, error) {
 	if saved.Holes == "" || saved.Channels == "" {
 		return "saved trace has no side-table marks", nil
 	}
+	// Presence first: a missing table refuses the resume, and the queries
+	// below would only fail on it.
 	ok, err := flowSideSession(tx)
 	if err != nil {
 		return "", err
 	}
 	if !ok {
 		return "a side table the saved trace read is missing", nil
+	}
+	if reason, err := flowSideTablesChanged(tx, snap, height); err != nil || reason != "" {
+		return reason, err
 	}
 	var r struct {
 		Wrapped                      bool

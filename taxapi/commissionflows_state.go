@@ -235,12 +235,9 @@ func (st *flowStateStore) historyChanged(saved flowHistoryMarks, from, prior tim
 		c := st.journal.check(saved, prior)
 		r.reason, r.active = c.reason, c.active
 		if r.reason == "" {
-			r.reason, r.err = flowSideTablesChanged(st.s.db, saved.Journal, saved.AsOfHeight)
-		}
-		if r.err == nil && r.reason == "" {
 			r.err = st.s.db.Transaction(func(tx *gorm.DB) error {
 				var err error
-				r.reason, err = flowSidesChanged(tx, saved.Journal, saved.Sides)
+				r.reason, err = flowSidesChanged(tx, saved.Journal, saved.AsOfHeight, saved.Sides)
 				return err
 			}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 		}

@@ -409,6 +409,9 @@ type flowWallet struct {
 	// eventsSHA is the digest of the events the trace loaded for w, which a
 	// resumed trace checks before it carries w further (flowEventsDigest).
 	eventsSHA string
+	// openingSHA is the digest of the opening the trace read for w, which a
+	// resumed trace reads again and compares (flowOpeningDigest).
+	openingSHA string
 	// closing is w's holdings total at the saved trace's closing read, and
 	// closed the read a resumed trace already made at its own as-of.
 	closing      decimal.Decimal
@@ -632,6 +635,7 @@ func (t *flowTrace) discover(addr string, hop int, at time.Time, cursor *flowKey
 	t.reportProgress("opening_complete", addr, -1)
 	w.Known = known
 	w.OpeningSource = h.Source
+	w.openingSHA = flowOpeningDigest(h, known)
 	if known {
 		for r := 0; r < flowRules; r++ {
 			p := w.pools[r]

@@ -551,6 +551,31 @@ func (l *dbFlowLoader) opening(addr string, day time.Time) (flowHoldings, bool, 
 	return l.holdingsAt(addr, day)
 }
 
+// openingIndex is holdingsWith without the archive fallback: the holdings
+// the archive already answered in this job, else the index's, with known
+// false when only the archive could answer.
+func (l *dbFlowLoader) openingIndex(addr string, day time.Time) (flowHoldings, bool, error) {
+	if l.sourceDown() {
+		return flowHoldings{}, false, &flowSourceUnavailableError{msg: "a source the commission trace reads was unavailable earlier in this job"}
+	}
+	if l.archive != nil && l.chain == apiMainnet {
+		if h, ok := l.archive.cachedHoldings(addr, day); ok {
+			if l.private && h.Source.Kind != "archive_exact" {
+				return h, false, fmt.Errorf("commission archive holding provenance missing")
+			}
+			return h, true, nil
+		}
+	}
+	h, source, err := l.flowHoldingsAt(addr, day)
+	if err != nil && l.archive != nil && l.chain == apiMainnet && nodeStateNotHeld(err) {
+		err = nil
+	}
+	h.Source = source
+	return h, err == nil && source.Kind != "", err
+}
+
+func (l *dbFlowLoader) openingWorkers() int { return l.prefetchN }
+
 func (l *dbFlowLoader) holdingsAt(addr string, day time.Time) (flowHoldings, bool, error) {
 	return l.holdingsWith(addr, day, nil)
 }

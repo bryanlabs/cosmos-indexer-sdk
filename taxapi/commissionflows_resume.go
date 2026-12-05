@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -87,6 +88,9 @@ type flowWalletState struct {
 	Overdraw      [flowRules]decimal.Decimal
 	Entries       []flowEntry
 	EventsSHA256  string
+	// OpeningSHA256 is the digest of the wallet's opening (flowOpeningDigest),
+	// empty in a state written before openings were kept.
+	OpeningSHA256 string
 	// ClosingTotal is the wallet's holdings total at the trace's closing
 	// read, empty when none was made.
 	ClosingTotal string
@@ -136,7 +140,7 @@ func (t *flowTrace) writeState(w io.Writer) (string, error) {
 		return "", err
 	}
 	for _, w := range t.order {
-		ws := flowWalletState{Addr: w.Addr, Hop: w.Hop, Since: w.Since, Known: w.Known, OpeningSource: w.OpeningSource, Overdraw: w.Overdraw, Entries: w.entries, EventsSHA256: w.eventsSHA}
+		ws := flowWalletState{Addr: w.Addr, Hop: w.Hop, Since: w.Since, Known: w.Known, OpeningSource: w.OpeningSource, Overdraw: w.Overdraw, Entries: w.entries, EventsSHA256: w.eventsSHA, OpeningSHA256: w.openingSHA}
 		if w.closingKnown {
 			ws.ClosingTotal = w.closing.String()
 		}
@@ -228,7 +232,7 @@ func readFlowState(r io.Reader, load flowLoader) (*flowTrace, error) {
 		if err := dec.Decode(&ws); err != nil {
 			return nil, fmt.Errorf("commission trace state truncated: %w", err)
 		}
-		w := &flowWallet{Addr: ws.Addr, Hop: ws.Hop, Since: ws.Since, Known: ws.Known, OpeningSource: ws.OpeningSource, Overdraw: ws.Overdraw, entries: ws.Entries, eventsSHA: ws.EventsSHA256}
+		w := &flowWallet{Addr: ws.Addr, Hop: ws.Hop, Since: ws.Since, Known: ws.Known, OpeningSource: ws.OpeningSource, Overdraw: ws.Overdraw, entries: ws.Entries, eventsSHA: ws.EventsSHA256, openingSHA: ws.OpeningSHA256}
 		if ws.ClosingTotal != "" {
 			if w.closing, err = decimal.NewFromString(ws.ClosingTotal); err != nil {
 				return nil, fmt.Errorf("commission trace state closing total invalid")
@@ -379,6 +383,13 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 			return stats, flowResumeRefusal("a distributor decision changed over the longer window")
 		}
 	}
+	// A wallet's opening is read again the way a full trace reads it. The
+	// index rebuilds it from stored balance days or walks it back from the
+	// ledger tip, so a rewritten day or a row added after the saved as-of
+	// can move it even when the wallet's own earlier events are unchanged.
+	if err := t.recheckOpenings(); err != nil {
+		return stats, err
+	}
 	slashes, err := t.load.slashes(prior, asOf)
 	if err != nil {
 		return stats, err
@@ -453,6 +464,112 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 		}
 	}
 	return stats, t.drain()
+}
+
+// flowOpeningDigest is the digest of an opening as the trace used it: whether
+// it was known, where it was read and every amount.
+func flowOpeningDigest(h flowHoldings, known bool) string {
+	type amounts map[string]string
+	d := struct {
+		Known             bool
+		Kind              string
+		Height            int64
+		Liquid            string
+		Staked, Unbonding amounts
+	}{Known: known, Kind: h.Source.Kind, Height: h.Source.Height, Staked: amounts{}, Unbonding: amounts{}}
+	if known {
+		d.Liquid = h.Liquid.String()
+		for v, a := range h.Staked {
+			d.Staked[v] = a.String()
+		}
+		for v, a := range h.Unbonding {
+			d.Unbonding[v] = a.String()
+		}
+	}
+	b, _ := json.Marshal(d)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// flowOpeningIndex is a loader that can read an opening from the index alone.
+// A saved opening the archive answered is checked that way: the archive's
+// exact state at a past height does not change, so a full trace reads the
+// same opening unless the index now answers it first.
+type flowOpeningIndex interface {
+	openingIndex(addr string, day time.Time) (flowHoldings, bool, error)
+	openingWorkers() int
+}
+
+// recheckOpenings reads every saved wallet's opening again and refuses when
+// one differs from what the saved trace used.
+func (t *flowTrace) recheckOpenings() error {
+	idx, _ := t.load.(flowOpeningIndex)
+	workers := 1
+	if idx != nil && idx.openingWorkers() > 1 {
+		workers = idx.openingWorkers()
+	}
+	for _, w := range t.order {
+		if w.openingSHA == "" {
+			return flowResumeRefusal("saved trace has no opening digest")
+		}
+	}
+	type result struct {
+		same bool
+		err  error
+	}
+	results := make([]result, len(t.order))
+	check := func(i int) {
+		w := t.order[i]
+		day := w.Since.AddDate(0, 0, -1)
+		var h flowHoldings
+		var known bool
+		var err error
+		if idx != nil && w.Known && w.OpeningSource.Kind == "archive_exact" {
+			if h, known, err = idx.openingIndex(w.Addr, day); err == nil && !known {
+				results[i] = result{same: true}
+				return
+			}
+		} else {
+			h, known, err = t.load.opening(w.Addr, day)
+		}
+		results[i] = result{same: err == nil && flowOpeningDigest(h, known) == w.openingSHA, err: err}
+	}
+	if workers == 1 {
+		for i := range t.order {
+			if check(i); results[i].err != nil || !results[i].same {
+				break
+			}
+		}
+	} else {
+		next := make(chan int)
+		var wg sync.WaitGroup
+		for k := 0; k < workers; k++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range next {
+					check(i)
+				}
+			}()
+		}
+		for i := range t.order {
+			next <- i
+		}
+		close(next)
+		wg.Wait()
+	}
+	for i := range t.order {
+		if results[i].err != nil {
+			if _, gap := flowIndexGapStop(results[i].err); gap {
+				return flowResumeRefusal("a traced wallet's opening is now refused")
+			}
+			return results[i].err
+		}
+		if !results[i].same {
+			return flowResumeRefusal("a traced wallet's opening changed")
+		}
+	}
+	return nil
 }
 
 func sortedStopKeys(m map[string]flowStop) []string {

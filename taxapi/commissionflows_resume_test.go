@@ -236,6 +236,30 @@ func TestFlowResumeRefusesChangedDecisions(t *testing.T) {
 	require.True(t, errors.Is(err, errFlowResumeRefused), "%v", err)
 	rows[i] = saved
 
+	// A traced wallet's opening reads differently now (a rewritten balance
+	// day, or a row after the saved as-of that moves its walk back), while
+	// its own events are unchanged.
+	tr, err = readFlowState(bytes.NewReader(buf.Bytes()), l)
+	require.NoError(t, err)
+	prevOpening, hadOpening := l.openings[followed]
+	l.openings[followed] = flowHoldings{Liquid: prevOpening.Liquid.Add(amt(20)), Staked: prevOpening.Staked}
+	_, err = tr.resume(end, group, everyAddress)
+	require.True(t, errors.Is(err, errFlowResumeRefused), "%v", err)
+	require.Contains(t, err.Error(), "opening changed")
+	if hadOpening {
+		l.openings[followed] = prevOpening
+	} else {
+		delete(l.openings, followed)
+	}
+
+	// A state written before openings were kept refuses.
+	tr, err = readFlowState(bytes.NewReader(buf.Bytes()), l)
+	require.NoError(t, err)
+	tr.order[0].openingSHA = ""
+	_, err = tr.resume(end, group, everyAddress)
+	require.True(t, errors.Is(err, errFlowResumeRefused), "%v", err)
+	require.Contains(t, err.Error(), "no opening digest")
+
 	// The receiving wallets changed.
 	tr, err = readFlowState(bytes.NewReader(buf.Bytes()), l)
 	require.NoError(t, err)
@@ -247,6 +271,84 @@ func TestFlowResumeRefusesChangedDecisions(t *testing.T) {
 	require.NoError(t, err)
 	_, err = tr.resume(end, group, everyAddress)
 	require.NoError(t, err)
+}
+
+// The opening digest covers whether the opening was known, its source and
+// every amount, and not the map order.
+func TestFlowOpeningDigest(t *testing.T) {
+	base := flowHoldings{Source: CommissionFlowHoldingSource{Kind: "ledger_exact", Height: 10}, Liquid: amt(5), Staked: map[string]decimal.Decimal{"a": amt(1), "b": amt(2)}, Unbonding: map[string]decimal.Decimal{}}
+	d := flowOpeningDigest(base, true)
+	same := base
+	same.Staked = map[string]decimal.Decimal{"b": amt(2), "a": amt(1)}
+	same.Source.ReceiptHashes = []string{"r"}
+	require.Equal(t, d, flowOpeningDigest(same, true))
+	for name, h := range map[string]flowHoldings{
+		"liquid":    {Source: base.Source, Liquid: amt(6), Staked: base.Staked},
+		"staked":    {Source: base.Source, Liquid: amt(5), Staked: map[string]decimal.Decimal{"a": amt(1), "b": amt(3)}},
+		"unbonding": {Source: base.Source, Liquid: amt(5), Staked: base.Staked, Unbonding: map[string]decimal.Decimal{"a": amt(1)}},
+		"kind":      {Source: CommissionFlowHoldingSource{Kind: "archive_exact", Height: 10}, Liquid: amt(5), Staked: base.Staked},
+		"height":    {Source: CommissionFlowHoldingSource{Kind: "ledger_exact", Height: 11}, Liquid: amt(5), Staked: base.Staked},
+	} {
+		require.NotEqual(t, d, flowOpeningDigest(h, true), name)
+	}
+	require.NotEqual(t, d, flowOpeningDigest(base, false))
+}
+
+// An opening the archive answered is checked against the index alone: still
+// unanswered there, it stands; answered now, the index's opening must match.
+type archiveOpeningLedger struct {
+	*fakeFlowLedger
+	index      map[string]flowHoldings
+	indexReads int
+}
+
+func (l *archiveOpeningLedger) opening(addr string, day time.Time) (flowHoldings, bool, error) {
+	if h, ok := l.index[addr]; ok {
+		return h, true, nil
+	}
+	h, _, _ := l.fakeFlowLedger.opening(addr, day)
+	h.Source = CommissionFlowHoldingSource{Kind: "archive_exact", Height: 1}
+	return h, true, nil
+}
+
+func (l *archiveOpeningLedger) openingIndex(addr string, day time.Time) (flowHoldings, bool, error) {
+	l.indexReads++
+	h, ok := l.index[addr]
+	return h, ok, nil
+}
+
+func (l *archiveOpeningLedger) openingWorkers() int { return 3 }
+
+func TestFlowResumeArchiveOpenings(t *testing.T) {
+	base, group := stakingFlowLedger(5, 40)
+	l := &archiveOpeningLedger{fakeFlowLedger: base, index: map[string]flowHoldings{}}
+	cut, end := flowTestStart.AddDate(0, 0, 30), flowTestStart.AddDate(0, 0, 40)
+	full := newFlowTrace(flowTestValidator, flowTestStart, end, l)
+	require.NoError(t, full.run(group))
+	first := newFlowTrace(flowTestValidator, flowTestStart, cut, l)
+	first.keepOpen = true
+	require.NoError(t, first.run(group))
+	var buf bytes.Buffer
+	_, err := first.writeState(&buf)
+	require.NoError(t, err)
+
+	tr, err := readFlowState(bytes.NewReader(buf.Bytes()), l)
+	require.NoError(t, err)
+	_, err = tr.resume(end, group, everyAddress)
+	require.NoError(t, err)
+	require.Equal(t, len(first.order), l.indexReads)
+	require.Equal(t, flowTraceSummary(full), flowTraceSummary(tr))
+
+	// The index now answers one archive opening: a full trace would use it.
+	w := first.order[len(first.order)-1].Addr
+	h, _, _ := base.opening(w, cut)
+	h.Source = CommissionFlowHoldingSource{Kind: "ledger_exact", Height: 1}
+	l.index[w] = h
+	tr, err = readFlowState(bytes.NewReader(buf.Bytes()), l)
+	require.NoError(t, err)
+	_, err = tr.resume(end, group, everyAddress)
+	require.True(t, errors.Is(err, errFlowResumeRefused), "%v", err)
+	require.Contains(t, err.Error(), "opening changed")
 }
 
 func TestFlowStateRejectsTruncation(t *testing.T) {
