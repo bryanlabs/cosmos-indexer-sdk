@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
@@ -127,14 +128,15 @@ func (s *Server) segmentedHoldings(chain string, ids []int64, node *ledgerNode, 
 		lo        int64
 	}
 	sampleCache := map[sampleKey][]rateSample{}
-	for _, w := range wallets {
+	paid := s.segmentFees(chain, ids, wallets, tip.Height, node)
+	for i, w := range wallets {
 		anchor, err := node.anchor(w.addr, tip.Height)
 		if err != nil {
 			return nil, 0, nil, fmt.Errorf("anchor state at height %d: %w", tip.Height, err)
 		}
 		anchor.Time = tip.TimeStamp
 		anchor.Rates = rates
-		fees, unknown, err := s.ledgerFees(chain, ids, w.addr, w.lowest, tip.Height, node)
+		fees, unknown, err := paid[i].fees, paid[i].unknown, paid[i].err
 		if err != nil {
 			return nil, 0, nil, err
 		}
@@ -174,7 +176,10 @@ func (s *Server) segmentedHoldings(chain string, ids []int64, node *ledgerNode, 
 				onAbsent = node.archive.noteAbsent
 			}
 		}
-		in := ledgerInput{Address: w.addr, Operator: w.operator, BondDenom: s.native.Denom, Anchor: anchor, Fees: fees, Slashes: slashes.above(w.lowest), FetchSamples: fetch, RateAt: rateAt, OnAbsent: onAbsent}
+		in := ledgerInput{Address: w.addr, Operator: w.operator, BondDenom: s.native.Denom, Anchor: anchor, Fees: fees, Slashes: slashes.above(w.lowest), FetchSamples: fetch, RateAt: rateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent}
+		if chainParam(chain) == apiMainnet {
+			in.RecordsNamedFrom = hubStakingDelegatorFrom
+		}
 		if w.walker, err = newLedgerWalker(in); err != nil {
 			w.walkErr, w.errAt = err, tip.Height
 		}
@@ -201,40 +206,32 @@ func (s *Server) segmentedHoldings(chain string, ids []int64, node *ledgerNode, 
 			w.held[h] = hold
 		}
 	}
-	hi := tip.Height
-	answer(hi)
-	next := 0
-	started, segments := time.Now(), 0
-	for hi > globalLowest {
-		for next < len(heights) && heights[next] >= hi {
-			next++
+	spans := segmentSpans(tip.Height, globalLowest, heights, segment)
+	answer(tip.Height)
+	started := time.Now()
+	read := func(sp segSpan, ws []*segWallet) segRead {
+		r := segRead{wallets: ws}
+		if len(ws) > 0 {
+			r.events, r.unmatched, r.err = s.segmentEvents(ids, ws, sp.lo, sp.hi)
 		}
-		// A segment never holds a target inside it, so it never straddles
-		// a wallet's lowest target either.
-		lo := max(hi-segment, globalLowest)
-		if next < len(heights) && heights[next] > lo {
-			lo = heights[next]
-		}
-		var active []*segWallet
-		for _, w := range wallets {
-			if w.lowest < hi && w.fatal == nil {
-				active = append(active, w)
+		return r
+	}
+	err = walkSegments(s.segmentReaders, spans, wallets, read, func(i int, sp segSpan, got segRead) {
+		// A wallet is fed as before: while its lowest target is below the
+		// segment and nothing has made it fatal. The read does not depend
+		// on which other wallets it covered.
+		for _, w := range got.wallets {
+			if w.fatal == nil {
+				w.feed(got.events[w.addr], got.unmatched[w.addr], sp.lo, sp.hi, s.native.Denom)
 			}
 		}
-		if len(active) > 0 {
-			events, unmatched, err := s.segmentEvents(ids, active, lo, hi)
-			if err != nil {
-				return nil, 0, nil, err
-			}
-			for _, w := range active {
-				w.feed(events[w.addr], unmatched[w.addr], lo, hi, s.native.Denom)
-			}
+		answer(sp.lo)
+		if n := i + 1; n%500 == 0 {
+			logf("balance segments: %d of %d segments read, at height %d of %d to %d, %s", n, len(spans), sp.lo, globalLowest, tip.Height, time.Since(started).Round(time.Second))
 		}
-		hi = lo
-		answer(hi)
-		if segments++; segments%500 == 0 {
-			logf("balance segments: %d segments read, at height %d of %d to %d, %s", segments, hi, globalLowest, tip.Height, time.Since(started).Round(time.Second))
-		}
+	})
+	if err != nil {
+		return nil, 0, nil, err
 	}
 
 	for _, w := range wallets {
@@ -247,6 +244,192 @@ func (s *Server) segmentedHoldings(chain string, ids []int64, node *ledgerNode, 
 		}
 	}
 	return result, tip.Height, failed, nil
+}
+
+// segSpan is one segment (lo, hi] of the segmented walk.
+type segSpan struct{ lo, hi int64 }
+
+type segFees struct {
+	fees    []ledgerFee
+	unknown int
+	err     error
+}
+
+// segmentFees reads each wallet's fees over its window, as many at once as
+// segments are read: the heavy wallets have paid 1.4 million fees between
+// them, and one after another their reads would delay the walk. The
+// parallel reads are the index only (ledgerFees without the node). A wallet
+// left with failed fees whose outcome is not recorded is read again on its
+// own with the node, one wallet at a time as before, so the node is never
+// asked for block results by two reads at once and a refusal it gives
+// parallel callers cannot turn a known fee into an unknown one.
+func (s *Server) segmentFees(chain string, ids []int64, wallets []*segWallet, tip int64, node *ledgerNode) []segFees {
+	out := make([]segFees, len(wallets))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range min(max(1, s.segmentReaders), len(wallets)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				w := wallets[i]
+				out[i].fees, out[i].unknown, out[i].err = s.ledgerFees(chain, ids, w.addr, w.lowest, tip, nil)
+			}
+		}()
+	}
+	for i := range wallets {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	for i, w := range wallets {
+		if out[i].err == nil && out[i].unknown > 0 && node != nil {
+			out[i].fees, out[i].unknown, out[i].err = s.ledgerFees(chain, ids, w.addr, w.lowest, tip, node)
+		}
+	}
+	return out
+}
+
+// segmentSpans is the segmented walk's segments, highest first, from tip
+// down to lowest: each at most segment blocks, and none holding a target
+// height (heights, descending) inside it, so none straddles a wallet's
+// lowest target either.
+func segmentSpans(tip, lowest int64, heights []int64, segment int64) []segSpan {
+	var out []segSpan
+	next := 0
+	for hi := tip; hi > lowest; {
+		for next < len(heights) && heights[next] >= hi {
+			next++
+		}
+		lo := max(hi-segment, lowest)
+		if next < len(heights) && heights[next] > lo {
+			lo = heights[next]
+		}
+		out = append(out, segSpan{lo, hi})
+		hi = lo
+	}
+	return out
+}
+
+// segRead is segmentEvents' answer for one segment and the wallets it read.
+type segRead struct {
+	wallets           []*segWallet
+	events, unmatched map[string][]ledgerEvent
+	err               error
+}
+
+// SetSegmentReaders sets how many segments the segmented walk reads at once.
+func (s *Server) SetSegmentReaders(n int) { s.segmentReaders = n }
+
+// walkSegments hands visit each span in order with its read, read ahead by
+// readSegments. A read made ahead covers the wallets live below the span
+// when it was made; if it failed it is made again for the wallets still
+// live, as one at a time the walk always read, and fails the walk only if
+// that read fails. Once no wallet is left to feed below a span, none is
+// below the spans after it either, so the reads ahead stop and the rest are
+// visited with nothing read.
+func walkSegments(readers int, spans []segSpan, wallets []*segWallet, read func(segSpan, []*segWallet) segRead, visit func(int, segSpan, segRead)) error {
+	next, stop := readSegments(readers, spans, func(sp segSpan) segRead {
+		return read(sp, liveBelow(wallets, sp.hi, false))
+	})
+	defer stop()
+	reading := true
+	for i, sp := range spans {
+		if reading && len(liveBelow(wallets, sp.hi, true)) == 0 {
+			stop()
+			reading = false
+		}
+		if !reading {
+			visit(i, sp, segRead{})
+			continue
+		}
+		got := next(i)
+		if got.err != nil {
+			if got = read(sp, liveBelow(wallets, sp.hi, true)); got.err != nil {
+				return got.err
+			}
+		}
+		visit(i, sp, got)
+	}
+	return nil
+}
+
+// readSegments calls read for the spans, up to readers at once (the walk's
+// read is segmentEvents, each on its own connection), no more than twice
+// that many segments ahead of the walk. next(i) waits for span i's answer;
+// the walk takes them in order. Each segment's read covers the wallets whose
+// lowest target is below it; what it gives a wallet depends only on that wallet, so reading a
+// segment early, or for a wallet that is fatal by the time it is fed,
+// changes nothing the walk decides. stop ends the reads and waits for those
+// under way; the walk calls it when it returns.
+func readSegments(readers int, spans []segSpan, read func(segSpan) segRead) (next func(int) segRead, stop func()) {
+	n := max(1, readers)
+	ahead := 2 * n
+	// Span i is read only once span i-ahead is taken, so its slot is free.
+	slots := make([]chan segRead, ahead)
+	for i := range slots {
+		slots[i] = make(chan segRead, 1)
+	}
+	done := make(chan struct{})
+	tokens := make(chan struct{}, ahead)
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(jobs)
+		for i := range spans {
+			select {
+			case tokens <- struct{}{}:
+			case <-done:
+				return
+			}
+			select {
+			case jobs <- i:
+			case <-done:
+				return
+			}
+		}
+	}()
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				select {
+				case <-done:
+					continue
+				default:
+				}
+				slots[i%ahead] <- read(spans[i])
+			}
+		}()
+	}
+	var once sync.Once
+	next = func(i int) segRead {
+		r := <-slots[i%ahead]
+		<-tokens
+		return r
+	}
+	return next, func() {
+		once.Do(func() {
+			close(done)
+			wg.Wait()
+		})
+	}
+}
+
+// liveBelow is the wallets whose lowest target is below hi, and with
+// unfatal only those nothing has made fatal: the wallets a segment ending at
+// hi is read for.
+func liveBelow(wallets []*segWallet, hi int64, unfatal bool) []*segWallet {
+	var out []*segWallet
+	for _, w := range wallets {
+		if w.lowest < hi && (!unfatal || w.fatal == nil) {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 // noteArchive makes an archive read that the call budget or the rate limit
@@ -287,12 +470,12 @@ func (w *segWallet) feed(events, unmatched []ledgerEvent, lo, hi int64, bondDeno
 	}
 	for _, e := range events {
 		for _, a := range e.Attrs {
-			if hrp, _, ok := strings.Cut(a.Value, "1"); ok && strings.HasSuffix(hrp, apiValoper) {
+			if isOperatorValue(a.Value) {
 				w.touched[a.Value] = true
 			}
 		}
 		switch e.Type {
-		case "delegate", "unbond", "redelegate", "cancel_unbonding_delegation", "tokenize_shares", "redeem_shares", "create_validator":
+		case "delegate", "unbond", "redelegate", "cancel_unbonding_delegation", "tokenize_shares", "redeem_shares", "create_validator", ledgerRecordTokenize, ledgerRecordRedeem:
 			w.needs = true
 		}
 	}
@@ -391,16 +574,7 @@ func (w *segWallet) shown(h ledgerHoldings) ledgerHoldings {
 // to each wallet as blockReadQueries matches it.
 func segmentMessageQuery(rel string) string {
 	return `
-WITH ev AS MATERIALIZED (
-  SELECT me.id, me.message_id, me.index, w.height, w.time_stamp, t.type FROM ` + windowTxs(rel) + ` w
-  JOIN messages m ON m.tx_id = w.tx_id
-  JOIN message_events me ON me.message_id = m.id
-  JOIN message_event_types t ON t.id = me.message_event_type_id
-  WHERE (t.type IN @types OR t.type = 'create_validator')
-), attrs AS MATERIALIZED (
-  SELECT ev.id, ev.type, a.index, a.message_event_attribute_key_id AS key_id, a.value FROM ev
-  JOIN message_event_attributes a ON a.message_event_id = ev.id
-), hit AS MATERIALIZED (
+WITH ` + segmentEventReads(rel, "(t.type IN @types OR t.type = 'create_validator')") + `, hit AS MATERIALIZED (
   SELECT id FROM attrs GROUP BY id HAVING bool_or(value IN @vals)
 )
 SELECT ev.id AS event_id, ev.message_id, ev.height, ev.time_stamp, 1 AS phase, ev.type, k.key, x.value
@@ -408,6 +582,31 @@ FROM ev JOIN hit ON hit.id = ev.id
 JOIN attrs x ON x.id = ev.id
 JOIN message_event_attribute_keys k ON k.id = x.key_id
 ORDER BY ev.height, ev.id, x.index`
+}
+
+// segmentEventReads are the ev and attrs steps of segmentMessageQuery and
+// segmentStakeQuery: the message events of the given types of the window's
+// transactions, then those events' attributes. They are the rows of the
+// plain joins wtx-messages-message_events and ev-message_event_attributes,
+// read by index one row at a time: each transaction's messages, each
+// message's events and each event's attributes are lateral reads. The
+// planner takes a transaction to have about 310 messages, a message about
+// 1,700 events and an event about 7,900 attributes (its distinct counts on
+// those columns are hundreds of times low), so with the plain joins it merged
+// the whole message_events index, 690M rows, into every 2,000 block segment:
+// 11 to 27 minutes a segment where these reads take about 3 seconds.
+func segmentEventReads(rel, types string) string {
+	return `wtx AS MATERIALIZED ` + windowTxs(rel) + `,
+ev AS MATERIALIZED (
+  SELECT me.id, me.message_id, me.index, w.height, w.time_stamp, t.type FROM wtx w
+  CROSS JOIN LATERAL (SELECT m.id FROM messages m WHERE m.tx_id = w.tx_id OFFSET 0) m
+  CROSS JOIN LATERAL (SELECT e.id, e.message_id, e.index, e.message_event_type_id FROM message_events e WHERE e.message_id = m.id OFFSET 0) me
+  JOIN message_event_types t ON t.id = me.message_event_type_id
+  WHERE ` + types + `
+), attrs AS MATERIALIZED (
+  SELECT ev.id, ev.type, a.index, a.key_id, a.value FROM ev
+  CROSS JOIN LATERAL (SELECT x.index, x.message_event_attribute_key_id AS key_id, x.value FROM message_event_attributes x WHERE x.message_event_id = ev.id OFFSET 0) a
+)`
 }
 
 func segmentBlockQuery() string {
@@ -431,22 +630,33 @@ ORDER BY ev.height, ev.id, x.index`
 }
 
 func segmentStakeQuery(rel string) string {
+	// cand0 is every (message, wallet) pair; cand keeps those whose message
+	// has a staking event that names no delegator, as unnamedStakingEvent
+	// does. Its test depends only on the message, so filtering after the
+	// DISTINCT keeps the same pairs.
 	return `
-WITH ev AS MATERIALIZED (
-  SELECT me.id, me.message_id, me.index, w.height, w.time_stamp, t.type FROM ` + windowTxs(rel) + ` w
-  JOIN messages m ON m.tx_id = w.tx_id
-  JOIN message_events me ON me.message_id = m.id
-  JOIN message_event_types t ON t.id = me.message_event_type_id
-  WHERE t.type IN ('withdraw_rewards', 'message')
-), attrs AS MATERIALIZED (
-  SELECT ev.id, ev.type, a.index, a.message_event_attribute_key_id AS key_id, a.value FROM ev
-  JOIN message_event_attributes a ON a.message_event_id = ev.id
-), cand AS MATERIALIZED (
+WITH ` + segmentEventReads(rel, "t.type IN ('withdraw_rewards', 'message')") + `, cand0 AS MATERIALIZED (
   SELECT DISTINCT ev.message_id, x.value AS addr FROM ev JOIN attrs x ON x.id = ev.id
   WHERE x.value IN @addrs
-  AND EXISTS (` + unnamedStakingEvent("ev.message_id") + `)
+), cand AS MATERIALIZED (
+  SELECT c0.message_id, c0.addr FROM cand0 c0 WHERE EXISTS (` + segmentUnnamedStakingEvent("c0.message_id") + `)
 )
 SELECT message_id, addr FROM cand c WHERE ` + strings.ReplaceAll(walletStakeMessage("c"), "@addr", "c.addr")
+}
+
+// segmentUnnamedStakingEvent is unnamedStakingEvent read by index: the
+// message's events, then each one's attributes, one row at a time. With the
+// plain joins the planner turned the delegator test into an anti join over
+// every attribute row, 1.1 billion, for each segment. OFFSET 0 keeps each
+// EXISTS a per-row test instead of a join.
+func segmentUnnamedStakingEvent(msg string) string {
+	return `SELECT 1 FROM (SELECT r.id, r.message_event_type_id FROM message_events r WHERE r.message_id = ` + msg + ` OFFSET 0) r
+            JOIN message_event_types rt ON rt.id = r.message_event_type_id
+            WHERE rt.type IN ('redelegate', 'delegate', 'unbond')
+            AND NOT EXISTS (SELECT 1 FROM (SELECT ra.message_event_attribute_key_id FROM message_event_attributes ra WHERE ra.message_event_id = r.id OFFSET 0) ra
+              JOIN message_event_attribute_keys rk ON rk.id = ra.message_event_attribute_key_id
+              WHERE rk.key = 'delegator' OFFSET 0)
+            OFFSET 0`
 }
 
 // segmentEvents reads the segment (lo, hi] for the wallets and gives each
@@ -474,6 +684,7 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 	}
 	var msgRows, blockRows []ledgerAttrRow
 	var cands []stakeCand
+	var records map[string][]ledgerEvent
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		// Every read here is driven from the segment's blocks by id; a
 		// sequential scan of an event table is never cheaper.
@@ -489,7 +700,9 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 		if err := tx.Raw(segmentStakeQuery(rel), params).Scan(&cands).Error; err != nil {
 			return fmt.Errorf("segment redelegation messages: %w", err)
 		}
-		return nil
+		var err error
+		records, err = windowShareRecordEvents(tx, rel, rp, ids, addrs, lo, hi)
+		return err
 	})
 	if err != nil {
 		return nil, nil, err
@@ -515,6 +728,11 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 				}
 			}
 		}
+	}
+	// In ledgerStakeEvents' order: message and block events, then the
+	// record's own share record events, then the staking records.
+	for w, got := range records {
+		events[w] = append(events[w], got...)
 	}
 	msgs := map[string][]uint64{}
 	for _, c := range cands {

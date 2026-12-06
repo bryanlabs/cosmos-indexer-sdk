@@ -761,7 +761,7 @@ func (s *Server) acceptedFlowVersions(chain, validator string) (map[string]serve
 		s.flowVerMu.Lock()
 		c, ok := s.flowVer[chain]
 		s.flowVerMu.Unlock()
-		if ok && c.stamp.equal(stamp) && c.sources == strings.Join(versions, ",") {
+		if ok && c.stamp.equal(stamp) && c.sources == flowServingKey(versions, older) {
 			return c.served, nil
 		}
 	}
@@ -814,10 +814,21 @@ func (s *Server) acceptedFlowVersions(chain, validator string) (map[string]serve
 		if s.flowVer == nil {
 			s.flowVer = map[string]flowVersionCache{}
 		}
-		s.flowVer[chain] = flowVersionCache{stamp: stamp, sources: strings.Join(versions, ","), served: out}
+		s.flowVer[chain] = flowVersionCache{stamp: stamp, sources: flowServingKey(versions, older), served: out}
 		s.flowVerMu.Unlock()
 	}
 	return out, nil
+}
+
+// flowServingKey names the generations a cached result was read from: the
+// recent ones and the older daily ones a validator may fall back to, so a
+// generation that stops being served, recent or older, is read afresh.
+func flowServingKey(versions []string, older []commissionServingSource) string {
+	key := strings.Join(versions, ",")
+	for _, src := range older {
+		key += "|" + src.Version
+	}
+	return key
 }
 
 // flowVersionsUnreadable lets the page keep serving the legacy runs, exactly

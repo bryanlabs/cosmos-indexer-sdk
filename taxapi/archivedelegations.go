@@ -144,7 +144,7 @@ func (n *ledgerNode) storeKey(store string, key []byte, height int64) ([]byte, e
 		} `json:"result"`
 	}
 	q := url.Values{"path": {`"/store/` + store + `/key"`}, "data": {"0x" + hex.EncodeToString(key)}, rpcHeightParam: {strconv.FormatInt(height, 10)}}
-	if err := n.rpc.GetJSON("/abci_query", q, &body); err != nil {
+	if err := n.note(n.rpc.GetJSON("/abci_query", q, &body)); err != nil {
 		return nil, fmt.Errorf("%s store: %w", store, err)
 	}
 	r := body.Result.Response

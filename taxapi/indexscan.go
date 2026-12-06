@@ -128,7 +128,7 @@ func preCoinEventsCharge(r failedTxResult) (charged string, ok bool) {
 // height's ten-thousand-block folder.
 func (n *ledgerNode) rpcResult(method string, height int64, out any) error {
 	if n.cache == "" {
-		return n.rpc.GetJSON("/"+method, url.Values{rpcHeightParam: {strconv.FormatInt(height, 10)}}, out)
+		return n.note(n.rpc.GetJSON("/"+method, url.Values{rpcHeightParam: {strconv.FormatInt(height, 10)}}, out))
 	}
 	f, err := os.Open(filepath.Join(n.cache, strconv.FormatInt(height/10000, 10), fmt.Sprintf("%d-%s.raw.gz", height, method)))
 	if err != nil {
@@ -228,7 +228,8 @@ func (n *ledgerNode) blockScan(height int64, decodeFees bool) (scannedBlock, err
 		return none, fmt.Errorf("block %d has %d txs and %d results", height, len(txs), len(results))
 	}
 	// SDK 0.44 and later emit coin events in every block's own events (the
-	// mint at least) and on every failed transaction that paid its fee.
+	// mint at least). A failed transaction that paid its fee carries the
+	// bank's coin_spent, or on Gaia v7 to v17 only the ante's tx fee event.
 	coinEvents := false
 	for _, e := range append(res.Result.BeginBlockEvents, res.Result.FinalizeBlockEvents...) {
 		if e.Type == ledgerCoinSpent || e.Type == ledgerCoinReceived || e.Type == "coinbase" {
@@ -255,7 +256,7 @@ func (n *ledgerNode) blockScan(height int64, decodeFees bool) (scannedBlock, err
 			found[string(m)] = true
 		}
 		var spent []string
-		granter := ""
+		granter, feeEvent := "", ""
 		for _, e := range t.Events {
 			for _, a := range e.Attributes {
 				vals := []string{a.Value}
@@ -272,6 +273,8 @@ func (n *ledgerNode) blockScan(height int64, decodeFees bool) (scannedBlock, err
 					spent = append(spent, v)
 				case e.Type == "use_feegrant" && k == "granter":
 					granter = v
+				case e.Type == "tx" && k == "fee" && feeEvent == "":
+					feeEvent = v
 				}
 			}
 		}
@@ -286,6 +289,13 @@ func (n *ledgerNode) blockScan(height int64, decodeFees bool) (scannedBlock, err
 		}
 		switch {
 		case t.Code == 0:
+		case len(spent) == 0 && feeEvent != "":
+			// The ante handler names the fee only once it has deducted it.
+			// Gaia v7 to v17 failed transactions carry that tx fee event
+			// without the bank's coin_spent, so the event settles it. A fee
+			// of only zero amounts is nothing charged; one that does not
+			// read as coins stays unsettled.
+			tx.Charged, tx.ChargeKnown = feeEventCharge(feeEvent)
 		case coinEvents || len(t.Events) > 0:
 			tx.Charged, tx.ChargeKnown = strings.Join(spent, ","), true
 		default:
@@ -542,4 +552,26 @@ func (s *Server) recordIndexHole(chain string, height int64, chainTxs int, accou
 		}
 		return tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(rows, 500).Error
 	})
+}
+
+var feeEventCoin = regexp.MustCompile(`^([0-9]+)([a-zA-Z][a-zA-Z0-9/:._-]*)$`)
+
+// feeEventCharge reads a tx fee event's value as the charge: the coins it
+// names, "" when every amount is zero, and not known when a part is not a
+// coin.
+func feeEventCharge(v string) (string, bool) {
+	paid := false
+	for _, c := range strings.Split(v, ",") {
+		m := feeEventCoin.FindStringSubmatch(strings.TrimSpace(c))
+		if m == nil {
+			return "", false
+		}
+		if strings.TrimLeft(m[1], "0") != "" {
+			paid = true
+		}
+	}
+	if !paid {
+		return "", true
+	}
+	return v, true
 }

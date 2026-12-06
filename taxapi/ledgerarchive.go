@@ -66,8 +66,14 @@ var (
 	errArchiveCeiling = errors.New("archive: call limit for this wallet reached")
 	errArchiveLimited = errors.New("archive: rate limited")
 	errArchiveFailed  = errors.New("archive: read failed")
-	errArchiveHeight  = errors.New("archive: answered at another height")
-	errArchiveAnswer  = errors.New("archive: unexpected answer")
+	// errArchiveUnreachable is a read that failed in transport; it is also
+	// errArchiveFailed.
+	errArchiveUnreachable = fmt.Errorf("%w in transport", errArchiveFailed)
+	// errArchiveUnconfirmed is a validator's absence the pacing left
+	// unconfirmed; it is also errArchiveFailed, never errArchiveLimited.
+	errArchiveUnconfirmed = fmt.Errorf("%w, absence unconfirmed under pacing", errArchiveFailed)
+	errArchiveHeight      = errors.New("archive: answered at another height")
+	errArchiveAnswer      = errors.New("archive: unexpected answer")
 	// errArchiveLostDenom is the delegation query failing where the archive's
 	// newer binary cannot price delegations at the height (lostBondDenom).
 	errArchiveLostDenom = errors.New("archive: delegations cannot be priced at the height")
@@ -197,7 +203,7 @@ func (n *ledgerNode) earliestHeight() (int64, error) {
 			} `json:"sync_info"`
 		} `json:"result"`
 	}
-	if err := n.rpc.GetJSON("/status", nil, &body); err != nil {
+	if err := n.note(n.rpc.GetJSON("/status", nil, &body)); err != nil {
 		return 0, err
 	}
 	h, err := strconv.ParseInt(body.Result.SyncInfo.EarliestBlockHeight, 10, 64)
@@ -247,6 +253,9 @@ func (a *ledgerArchive) abci(b *archiveBudget, path string, data []byte, height 
 	q := url.Values{"path": {strconv.Quote(path)}, "data": {"0x" + hex.EncodeToString(data)}, rpcHeightParam: {strconv.FormatInt(height, 10)}}
 	if err := a.rpc.GetJSON("/abci_query", q, &body); err != nil {
 		countArchive(archiveResultFailed)
+		if rebuildTransient(err) {
+			return nil, errArchiveUnreachable
+		}
 		return nil, errArchiveFailed
 	}
 	r := body.Result.Response
@@ -367,8 +376,16 @@ func (a *ledgerArchive) storeDelegations(b *archiveBudget, addr string, height i
 func (a *ledgerArchive) rate(b *archiveBudget, v string, height int64) (validatorRate, error) {
 	var r stakingtypes.QueryValidatorResponse
 	if err := a.query(b, validatorQuery, &stakingtypes.QueryValidatorRequest{ValidatorAddr: v}, &r, height); err != nil {
-		if errors.Is(err, errArchiveAbsent) && !a.servesValidators(b, height) {
-			return validatorRate{}, errArchiveFailed
+		if errors.Is(err, errArchiveAbsent) {
+			if serves, err := a.servesValidators(b, height); err != nil || !serves {
+				switch {
+				case errors.Is(err, errArchiveUnreachable):
+					return validatorRate{}, errArchiveUnreachable
+				case errors.Is(err, errArchiveLimited):
+					return validatorRate{}, errArchiveUnconfirmed
+				}
+				return validatorRate{}, errArchiveFailed
+			}
 		}
 		return validatorRate{}, err
 	}
@@ -384,19 +401,20 @@ func (a *ledgerArchive) rate(b *archiveBudget, v string, height int64) (validato
 
 // servesValidators says whether the archive holds the staking state at
 // height: it answers for that height with a validator of the set.
-func (a *ledgerArchive) servesValidators(b *archiveBudget, height int64) bool {
+func (a *ledgerArchive) servesValidators(b *archiveBudget, height int64) (bool, error) {
 	var r stakingtypes.QueryValidatorsResponse
 	if err := a.query(b, "/cosmos.staking.v1beta1.Query/Validators", &stakingtypes.QueryValidatorsRequest{Pagination: &query.PageRequest{Limit: 1}}, &r, height); err != nil {
-		return false
+		return false, err
 	}
-	return len(r.Validators) == 1 && r.Validators[0].OperatorAddress != ""
+	return len(r.Validators) == 1 && r.Validators[0].OperatorAddress != "", nil
 }
 
 // delegationsAt reads addr's delegations at height from the node, or from
 // the archive below the lowest height the node holds, spending b.
 func (n *ledgerNode) delegationsAt(addr string, height int64, b *archiveBudget) (map[string]*big.Int, error) {
 	if a := n.archive; a != nil && a.below(height) {
-		return a.delegations(b, addr, height)
+		d, err := a.delegations(b, addr, height)
+		return d, n.note(err)
 	}
 	d, _, err := n.delegations(addr, height)
 	if a := n.archive; a != nil && nodeStateNotHeld(err) {
@@ -410,7 +428,8 @@ func (n *ledgerNode) delegationsAt(addr string, height int64, b *archiveBudget) 
 // archive below the lowest height the node holds, spending b.
 func (n *ledgerNode) rateAtHeight(v string, height int64, b *archiveBudget) (validatorRate, error) {
 	if a := n.archive; a != nil && a.below(height) {
-		return a.rate(b, v, height)
+		r, err := a.rate(b, v, height)
+		return r, n.note(err)
 	}
 	r, err := n.rateAt(v, height)
 	if a := n.archive; a != nil && nodeStateNotHeld(err) {

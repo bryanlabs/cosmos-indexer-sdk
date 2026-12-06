@@ -38,6 +38,11 @@ type Server struct {
 	native NativeAsset
 	// Private trace readers may derive fee outcomes but never persist ledger data.
 	readOnlyLedger bool
+	// ledgerAbsent holds the proved heights at which a validator did not exist.
+	ledgerAbsent map[AbsentAt]bool
+	// deferredWriteWait is how long the deferred build waits for appends to
+	// finish before it writes; zero waits an hour.
+	deferredWriteWait time.Duration
 	// reportRowCap is the largest wallet history a report reads on request;
 	// zero reads every row.
 	reportRowCap int64
@@ -100,6 +105,12 @@ type Server struct {
 	// shapes; off, those dates are refused.
 	earlyHub earlyHubLedger
 
+	// rebuildStrict, set only on a balance rebuild's reader, fails an
+	// address's walk on a node read that failed in transport, so the walk is
+	// repeated rather than a fee outcome left unknown, and holds the highest
+	// tip the rebuild has walked from.
+	rebuildStrict *rebuildStrict
+
 	// preview, set only on a repair run's own Server, stands in for the
 	// inclusion and clearance tables.
 	preview *inclusionPreview
@@ -108,6 +119,9 @@ type Server struct {
 	// the wallet's attribute index, which module accounts fill with millions
 	// of rows.
 	blockReads bool
+	// segmentReaders is how many segments the segmented walk reads at once;
+	// 0 or 1 reads one at a time.
+	segmentReaders int
 	// earlyMessages, when set, is the first early-stop window's message
 	// count in place of earlyStopMessages.
 	earlyMessages int

@@ -1,15 +1,24 @@
 package taxapi
 
 import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
+	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
 	"github.com/cosmos/cosmos-sdk/types/bech32"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -23,6 +32,16 @@ type BalanceRebuild struct {
 	After     int
 	Written   bool
 }
+
+// RebuildExpect pins the rows a rebuild may store to a walk checked before
+// it. Before is the sha256 of the before lines as written; After is the
+// sha256 of the after lines with each "anchor_height" field removed, since
+// that is the tip the walk anchored at. An empty digest is not checked.
+type RebuildExpect struct {
+	Before, After string
+}
+
+var anchorField = regexp.MustCompile(`"anchor_height":[0-9]+,`)
 
 // balanceDayLine is a stored day as RebuildBalanceDaysFor writes it out.
 type balanceDayLine struct {
@@ -46,9 +65,13 @@ type balanceDayLine struct {
 // rebuild replaces and after each row it stores, as JSON lines, and rollback
 // a SQL script that puts the before rows back; all three are written ahead of
 // the commit. A wallet too heavy to rebuild stops it before anything is
-// written.
-func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, addressIDs []int64, listed []string, workers int, write bool, before, after, rollback io.Writer, logf func(string, ...any)) (BalanceRebuild, error) {
+// written. When expect names digests, rows that differ from them are not
+// stored: the files are still written and the transaction rolls back.
+func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, addressIDs []int64, listed []string, workers int, write bool, before, after, rollback io.Writer, expect RebuildExpect, logf func(string, ...any)) (BalanceRebuild, error) {
 	var out BalanceRebuild
+	if node == nil {
+		return out, errors.New("a balance rebuild reads the node, and none is configured")
+	}
 	addrs, err := s.rebuildAddresses(chain, prefix, addressIDs, listed)
 	if err != nil {
 		return out, err
@@ -81,12 +104,22 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 		days, ends = append(days, d), append(ends, ht)
 	}
 
-	reader := NewServer(s.db, s.oracle, s.native)
-	reader.readOnlyLedger = true
+	reader := s.balanceReader()
+	reader.rebuildStrict = &rebuildStrict{}
+	// Every day of the span has ended below the tip any walk anchors at.
+	if len(ends) > 0 {
+		reader.rebuildStrict.tipFloor.Store(ends[len(ends)-1].Height)
+	}
 	rows := make([][]BalanceDay, len(addrs))
 	var mu sync.Mutex
 	var firstErr error
 	work := make(chan int)
+	// stop closes on the first address that fails for good: the batch can no
+	// longer be written, so the rest is not walked.
+	stop := make(chan struct{})
+	quit := make(chan struct{})
+	defer close(quit)
+	frozen := rebuildFreezes(quit)
 	var wg sync.WaitGroup
 	done := 0
 	for w := 0; w < max(workers, 1); w++ {
@@ -94,18 +127,40 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 		go func() {
 			defer wg.Done()
 			for i := range work {
+				select {
+				case <-stop:
+					continue
+				default:
+				}
 				a := addrs[i]
-				n, err := reader.walletRows(a, ledgerHeavyRows)
-				if err == nil && n > ledgerHeavyRows {
-					err = fmt.Errorf("names %d event attribute rows, too many to rebuild", n)
+				walk := func() ([]BalanceDay, error) {
+					n, err := reader.heavyRows(chain, a)
+					if err != nil {
+						return nil, err
+					}
+					if n > ledgerHeavyRows {
+						return nil, fmt.Errorf("names %d event attribute rows, too many to rebuild", n)
+					}
+					// A walk that went on past a read the node failed to
+					// serve may have left a day unknown that a clean walk
+					// answers, so it counts as failed in transport.
+					wn := *node
+					wn.transient = new(atomic.Int64)
+					r, err := reader.walletDayRows(chain, ids, &wn, a, days, ends)
+					if err == nil && wn.transient.Load() > 0 {
+						return nil, walkInterrupted{wn.transient.Load()}
+					}
+					return r, err
 				}
-				var r []BalanceDay
-				if err == nil {
-					r, err = reader.walletDayRows(chain, ids, node, a, days, ends)
-				}
+				r, err := rebuildWalk(walk, frozen, stop, func(format string, a ...any) {
+					mu.Lock()
+					defer mu.Unlock()
+					logf("balance rebuild: address %d of %d "+format, append([]any{i + 1, len(addrs)}, a...)...)
+				})
 				mu.Lock()
 				if err != nil && firstErr == nil {
 					firstErr = fmt.Errorf("%s: %w", a, err)
+					close(stop)
 				}
 				rows[i] = r
 				done++
@@ -131,7 +186,11 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 			return err
 		}
 		out.Before = len(old)
-		if err := writeDayLines(before, old); err != nil {
+		var beforeBuf, afterBuf bytes.Buffer
+		if err := writeDayLines(&beforeBuf, old); err != nil {
+			return fmt.Errorf("before rows: %w", err)
+		}
+		if _, err := before.Write(beforeBuf.Bytes()); err != nil {
 			return fmt.Errorf("before rows: %w", err)
 		}
 		var all []BalanceDay
@@ -139,7 +198,10 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 			all = append(all, r...)
 		}
 		out.After = len(all)
-		if err := writeDayLines(after, all); err != nil {
+		if err := writeDayLines(&afterBuf, all); err != nil {
+			return fmt.Errorf("after rows: %w", err)
+		}
+		if _, err := after.Write(afterBuf.Bytes()); err != nil {
 			return fmt.Errorf("after rows: %w", err)
 		}
 		if err := writeRollback(rollback, chain, addrs, from, to, old); err != nil {
@@ -151,6 +213,9 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 					return err
 				}
 			}
+		}
+		if err := expect.check(beforeBuf.Bytes(), afterBuf.Bytes()); err != nil {
+			return err
 		}
 		if !write {
 			return nil
@@ -184,6 +249,40 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 	out.Written = true
 	logf("balance rebuild: %d addresses, %s to %s, %d rows replaced by %d", len(addrs), from.Format(apiDateLayout), to.Format(apiDateLayout), out.Before, out.After)
 	return out, nil
+}
+
+// check refuses before and after lines that differ from the pinned digests.
+func (e RebuildExpect) check(before, after []byte) error {
+	sum := func(b []byte) string {
+		h := sha256.Sum256(b)
+		return hex.EncodeToString(h[:])
+	}
+	if e.Before != "" {
+		if got := sum(before); got != e.Before {
+			return fmt.Errorf("the stored rows differ from the checked walk's (before digest %s)", got)
+		}
+	}
+	if e.After != "" {
+		if got := sum(withoutAnchors(after)); got != e.After {
+			return fmt.Errorf("the rebuilt rows differ from the checked walk's (after digest %s)", got)
+		}
+	}
+	return nil
+}
+
+// withoutAnchors removes the first "anchor_height" field of each line, as
+// sed -E 's/"anchor_height":[0-9]+,//' does; the top-level field comes first.
+func withoutAnchors(lines []byte) []byte {
+	var out bytes.Buffer
+	for _, line := range bytes.SplitAfter(lines, []byte("\n")) {
+		if loc := anchorField.FindIndex(line); loc != nil {
+			out.Write(line[:loc[0]])
+			out.Write(line[loc[1]:])
+			continue
+		}
+		out.Write(line)
+	}
+	return out.Bytes()
 }
 
 // rebuildableBuild refuses a build that has no finished span or has a build
@@ -288,4 +387,190 @@ func writeRollback(w io.Writer, chain string, addrs []string, from, to time.Time
 	b.WriteString("COMMIT;\n")
 	_, err := io.WriteString(w, b.String())
 	return err
+}
+
+// rebuildRetryDelays are the pauses before each repeated walk of an address
+// whose walk failed on a transient read error, about 15 minutes in all, long
+// enough to outlast a fullnode restart.
+var rebuildRetryDelays = []time.Duration{10 * time.Second, 30 * time.Second, 90 * time.Second, 180 * time.Second, 300 * time.Second, 300 * time.Second}
+
+// rebuildFrozenRetries bounds the walks of one address repeated because the
+// process was stopped under them.
+const rebuildFrozenRetries = 200
+
+// rebuildWalk walks one address, repeating a read-only walk whole when the
+// node or the network failed under it instead of losing the batch to one
+// timed-out read. A walk that failed while this process was stopped (a
+// SIGSTOP pause holds a read in flight past its wall-clock timeout) is
+// repeated without using up a try: the failure says nothing about the node.
+func rebuildWalk(walk func() ([]BalanceDay, error), frozen *atomic.Int64, stop <-chan struct{}, logf func(format string, a ...any)) ([]BalanceDay, error) {
+	try, excused := 0, 0
+	for {
+		before := frozen.Load()
+		r, err := walk()
+		if err == nil || !rebuildTransient(err) {
+			return r, err
+		}
+		// On a resume the timed-out read and the freeze tick fire together,
+		// so the tick gets a moment to land before the failure is judged.
+		if rebuildFreezeSettle > 0 {
+			t := time.NewTimer(rebuildFreezeSettle)
+			select {
+			case <-t.C:
+			case <-stop:
+				t.Stop()
+				return r, err
+			}
+		}
+		if frozen.Load() != before && excused < rebuildFrozenRetries {
+			excused++
+			logf("failed a read while this process was paused, walking it again (%d of %d)", excused, rebuildFrozenRetries)
+			select {
+			case <-stop:
+				return r, err
+			default:
+			}
+			continue
+		}
+		if try >= len(rebuildRetryDelays) {
+			return r, err
+		}
+		logf("hit a transient read error, walking it again in %s (try %d of %d)", rebuildRetryDelays[try], try+2, len(rebuildRetryDelays)+1)
+		if !rebuildSleep(rebuildRetryDelays[try], stop) {
+			return r, err
+		}
+		try++
+	}
+}
+
+// rebuildFreezeGap is how far apart two one-second ticks must land for the
+// process to count as having been stopped between them.
+const rebuildFreezeGap = 5 * time.Second
+
+// rebuildFreezeSettle is how long a transient failure waits for the freeze
+// counter before it is judged, longer than the counter's one-second tick.
+var rebuildFreezeSettle = 2 * time.Second
+
+// rebuildFreezes counts the times this process was stopped for longer than
+// rebuildFreezeGap, until quit closes.
+var rebuildFreezes = func(quit <-chan struct{}) *atomic.Int64 {
+	n := new(atomic.Int64)
+	// Started before the first walk, so a stop under it is seen.
+	t := time.NewTicker(time.Second)
+	last := time.Now()
+	go func() {
+		defer t.Stop()
+		for {
+			select {
+			case <-quit:
+				return
+			case <-t.C:
+				now := time.Now()
+				if now.Sub(last) > rebuildFreezeGap {
+					n.Add(1)
+				}
+				last = now
+			}
+		}
+	}()
+	return n
+}
+
+// rebuildSleep waits d, reporting false when stop closed first.
+var rebuildSleep = func(d time.Duration, stop <-chan struct{}) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-stop:
+		return false
+	}
+}
+
+// rebuildStrict is a balance rebuild's hold on its node reads.
+type rebuildStrict struct {
+	tipFloor atomic.Int64
+}
+
+// holdTip refuses a tip below one the rebuild already walked from, as when
+// the node restarted from an older state, so no wallet is walked to a lower
+// anchor than the rest; the refusal is transient, since the node catches up.
+func (g *rebuildStrict) holdTip(tip int64) error {
+	for {
+		f := g.tipFloor.Load()
+		if tip < f {
+			return nodeBehind{tip: tip, floor: f}
+		}
+		if tip == f || g.tipFloor.CompareAndSwap(f, tip) {
+			return nil
+		}
+	}
+}
+
+// walkInterrupted is a walk that finished past reads the node failed to
+// serve.
+type walkInterrupted struct{ reads int64 }
+
+func (e walkInterrupted) Error() string {
+	return fmt.Sprintf("%d node reads failed in transport during the walk", e.reads)
+}
+
+type nodeBehind struct{ tip, floor int64 }
+
+func (e nodeBehind) Error() string {
+	return fmt.Sprintf("the node answers to height %d, below height %d this rebuild already walked from", e.tip, e.floor)
+}
+
+// rebuildTransient reports a read that failed in transport (a timeout, a
+// refused or dropped connection, an overloaded or restarting node, a node
+// behind the rebuild's tip) rather than on what the data says, so walking the
+// address again can succeed. A misconfigured endpoint is not transient.
+func rebuildTransient(err error) bool {
+	var behind nodeBehind
+	var interrupted walkInterrupted
+	if errors.As(err, &behind) || errors.As(err, &interrupted) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	// An archive call the local pacing turned away is retried too: the
+	// failed call before it may have spent the token.
+	if errors.Is(err, errArchiveUnreachable) || errors.Is(err, errArchiveUnconfirmed) || errors.Is(err, errArchiveLimited) || h2Reset(err) {
+		return true
+	}
+	var dns *net.DNSError
+	if errors.As(err, &dns) && (dns.IsTemporary || dns.IsTimeout) {
+		return true
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) {
+		return true
+	}
+	var se *servicehttp.StatusError
+	if errors.As(err, &se) {
+		switch se.Code {
+		case 429, 502, 503, 504:
+			return true
+		}
+	}
+	return false
+}
+
+// h2Reset reports an HTTP/2 stream the peer reset or a connection it shut
+// down mid-read. net/http keeps those error types unexported, so their text
+// is matched.
+func h2Reset(err error) bool {
+	m := err.Error()
+	if strings.Contains(m, "stream error: ") {
+		for _, code := range []string{"INTERNAL_ERROR", "REFUSED_STREAM", "CANCEL", "ENHANCE_YOUR_CALM"} {
+			if strings.Contains(m, "; "+code) {
+				return true
+			}
+		}
+	}
+	return strings.Contains(m, "http2: server sent GOAWAY") || strings.Contains(m, "http2: client connection lost")
 }

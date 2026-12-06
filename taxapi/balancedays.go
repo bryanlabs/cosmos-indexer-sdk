@@ -124,11 +124,22 @@ SELECT (SELECT count(*) FROM (SELECT 1 FROM message_event_attributes a
 // ledgerHeavyRows attribute rows, and removes any rows stored for it, so no
 // day is served from a row that later days were not appended to.
 func (s *Server) deferHeavyWallet(chain, addr string) (bool, error) {
-	n, err := s.walletRows(addr, ledgerHeavyRows)
+	n, err := s.heavyRows(chain, addr)
 	if err != nil || n <= ledgerHeavyRows {
 		return false, err
 	}
 	return true, s.deferWallet(chain, addr, n)
+}
+
+// heavyRows is walletRows up to ledgerHeavyRows for the balance build. A
+// module account whose block movements the index leaves out counts as light:
+// its walk refuses every day as incomplete without reading its events, so it
+// is never deferred to a build that would rebuild it a segment at a time.
+func (s *Server) heavyRows(chain, addr string) (int64, error) {
+	if filteredModuleAccount(chain, addr) != "" {
+		return 0, nil
+	}
+	return s.walletRows(addr, ledgerHeavyRows)
 }
 
 // deferWallet records addr, naming n attribute rows, as deferred and removes
@@ -259,7 +270,7 @@ func NewLedgerNode() (*ledgerNode, error) { return newLedgerNode() }
 // whole is built a segment of blocks at a time once BuildDeferredBalanceDays
 // has stored it, and deferred until then.
 func (s *Server) buildWalletDays(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime) (int, error) {
-	n, err := s.walletRows(addr, ledgerHeavyRows)
+	n, err := s.heavyRows(chain, addr)
 	if err != nil {
 		return 0, err
 	}
@@ -359,6 +370,10 @@ func replaceWalletDays(tx *gorm.DB, chain, addr string, days []time.Time, rows [
 	return tx.CreateInBatches(rows, 1000).Error
 }
 
+// SetDeferredWriteWait sets how long, in all, BuildDeferredBalanceDays waits
+// for running appends to finish before it gives up without writing.
+func (s *Server) SetDeferredWriteWait(d time.Duration) { s.deferredWriteWait = d }
+
 // BuildDeferredBalanceDays stores the deferred wallets' holdings over the
 // built span, walking them back together a segment of blocks at a time, and
 // clears their deferral, so /balance serves them from stored rows and later
@@ -437,10 +452,13 @@ func (s *Server) BuildDeferredBalanceDays(chain string, node *ledgerNode, segmen
 	if err := walk(from, to); err != nil {
 		return err
 	}
-	for attempt := 0; ; attempt++ {
-		if attempt == 120 {
-			return errors.New("the build stayed busy with appends; nothing was written")
-		}
+	// waitLeft is the time left to wait for running appends; walking the
+	// days they added does not use it.
+	waitLeft := s.deferredWriteWait
+	if waitLeft <= 0 {
+		waitLeft = time.Hour
+	}
+	for {
 		var busy bool
 		var newTo time.Time
 		stored, written := 0, 0
@@ -481,8 +499,13 @@ func (s *Server) BuildDeferredBalanceDays(chain string, node *ledgerNode, segmen
 		}
 		switch {
 		case busy:
+			if waitLeft <= 0 {
+				return errors.New("the build stayed busy with appends; nothing was written")
+			}
 			logf("balance days: an append is running; waiting to write")
-			time.Sleep(30 * time.Second)
+			nap := min(30*time.Second, waitLeft)
+			time.Sleep(nap)
+			waitLeft -= nap
 		case !newTo.IsZero():
 			if err := walk(to.AddDate(0, 0, 1), newTo); err != nil {
 				return err

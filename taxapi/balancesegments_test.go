@@ -5,12 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -282,6 +284,10 @@ func newSegScenario(t *testing.T) *segScenario {
 	t.Cleanup(cancel)
 	database = database.WithContext(ctx)
 	for _, sql := range []string{
+		// The fixture tables carry no statistics or indexes, so plan costs
+		// pass the JIT threshold and each segment read spent about a second
+		// compiling. The deferred rebuild runs with JIT off as well.
+		"SET jit = off",
 		"DROP TABLE txes", "DROP TABLE message_events", "DROP TABLE block_events", "DROP TABLE fees",
 		"DELETE FROM block_event_types", "DELETE FROM block_event_attribute_keys", "DELETE FROM blocks", "DELETE FROM messages",
 		"CREATE TEMP TABLE txes (id bigint, block_id bigint, hash text, code bigint)",
@@ -404,6 +410,48 @@ func newSegScenario(t *testing.T) *segScenario {
 	f.move(w[3], "uatom", 200)
 	f.fee(235, w[3], 15, true)
 
+	// Two liquid staking share records, whose module accounts are wallets
+	// too: each tokenize and redemption names the wallet that made it, and
+	// the record's account only in its coin moves and its reward
+	// withdrawal. Record 7 on v2 is still open at the tip, record 8 on v1
+	// was redeemed whole before it.
+	rec7, err := shareRecordAccount("cosmos", "7")
+	require.NoError(t, err)
+	rec8, err := shareRecordAccount("cosmos", "8")
+	require.NoError(t, err)
+	tok7, tok8 := v2+"/7", v1+"/8"
+	f.msg(180, fxe("coin_received", "receiver", w[3], "amount", "950uatom"), fxe("coin_received", "receiver", w[3], "amount", "1000"+tok7),
+		fxe("coin_spent", "spender", w[3], "amount", "950uatom"), fxe("coin_received", "receiver", rec7, "amount", "950uatom"),
+		fxe("coin_spent", "spender", rec7, "amount", "950uatom"),
+		fxe("tokenize_shares", "delegator", w[3], "validator", v2, "share_owner", w[3], "share_record_id", "7", "amount", "950uatom", "tokenized_shares", "1000"+tok7))
+	f.move(w[3], tok7, 1000)
+	f.share(w[3], v2, decimal.NewFromInt(-1000))
+	f.share(rec7, v2, decimal.NewFromInt(1000))
+	f.msg(185, fxe("coin_received", "receiver", w[5], "amount", "1000uatom"), fxe("coin_received", "receiver", w[5], "amount", "1000"+tok8),
+		fxe("coin_spent", "spender", w[5], "amount", "1000uatom"), fxe("coin_received", "receiver", rec8, "amount", "1000uatom"),
+		fxe("coin_spent", "spender", rec8, "amount", "1000uatom"),
+		fxe("tokenize_shares", "delegator", w[5], "validator", v1, "share_owner", w[5], "share_record_id", "8", "amount", "1000uatom", "tokenized_shares", "1000"+tok8))
+	f.move(w[5], tok8, 1000)
+	f.share(w[5], v1, decimal.NewFromInt(-1000))
+	f.share(rec8, v1, decimal.NewFromInt(1000))
+	// Redemptions with no rewards to withdraw name the record only in the
+	// zero withdrawal.
+	f.msg(205, fxe("withdraw_rewards", "amount", "", "validator", v2, "delegator", rec7),
+		fxe("coin_spent", "spender", w[3], "amount", "300"+tok7), fxe("coin_received", "receiver", w[3], "amount", "285uatom"),
+		fxe("coin_spent", "spender", w[3], "amount", "285uatom"),
+		fxe("redeem_shares", "delegator", w[3], "validator", v2, "amount", "300"+tok7))
+	f.move(w[3], tok7, -300)
+	f.share(w[3], v2, decimal.NewFromInt(300))
+	f.share(rec7, v2, decimal.NewFromInt(-300))
+	f.msg(215, fxe("withdraw_rewards", "amount", "", "validator", v1, "delegator", rec8),
+		fxe("coin_spent", "spender", w[5], "amount", "1000"+tok8), fxe("coin_received", "receiver", w[5], "amount", "1000uatom"),
+		fxe("coin_spent", "spender", w[5], "amount", "1000uatom"),
+		fxe("redeem_shares", "delegator", w[5], "validator", v1, "amount", "1000"+tok8))
+	f.move(w[5], tok8, -1000)
+	f.share(w[5], v1, decimal.NewFromInt(1000))
+	f.share(rec8, v1, decimal.NewFromInt(-1000))
+	w = append(w, rec7, rec8)
+
 	s := &Server{db: database, native: DefaultNativeAsset, readOnlyLedger: true}
 	return &segScenario{f: f, s: s, node: f.serve(), wallets: w, ids: []int64{1}}
 }
@@ -474,6 +522,24 @@ func TestSegmentedHoldingsMatchesWalkBackPostgres(t *testing.T) {
 				}
 			}
 		}
+		// Segments read several at a time, ahead of the walk, give the same.
+		// The test database has one connection, so the reads queue for it.
+		for _, readers := range []int{2, 5} {
+			sc.s.SetSegmentReaders(readers)
+			for _, segment := range sweeps[pruned] {
+				got, anchor, failed, err := sc.s.segmentedHoldings(segChain, sc.ids, sc.node, sc.wallets, targets, segment, nil)
+				require.NoError(t, err)
+				require.Empty(t, failed)
+				require.Equal(t, int64(250), anchor)
+				for wi, a := range sc.wallets {
+					require.Len(t, got[a], len(targets))
+					for i := range targets {
+						require.Equal(t, segKey(want[a][i]), segKey(got[a][i]), "pruned %d segment %d readers %d wallet %d target %d", pruned, segment, readers, wi, targets[i].Height)
+					}
+				}
+			}
+		}
+		sc.s.SetSegmentReaders(0)
 		// One wallet alone gives the same as all of them together.
 		if pruned > 0 {
 			continue
@@ -485,6 +551,39 @@ func TestSegmentedHoldingsMatchesWalkBackPostgres(t *testing.T) {
 			for i := range targets {
 				require.Equal(t, segKey(want[a][i]), segKey(got[a][i]), "pruned %d wallet %d alone target %d", pruned, wi, targets[i].Height)
 			}
+		}
+	}
+}
+
+func TestShareRecordAccountsRebuiltPostgres(t *testing.T) {
+	sc := newSegScenario(t)
+	rec7, rec8 := sc.wallets[6], sc.wallets[7]
+	v1, v2 := testValoper(t, 21), testValoper(t, 22)
+	var targets []heightTime
+	// Days before the unmatched slash at 175 are refused for every staker.
+	for _, h := range []int64{176, 179, 180, 184, 185, 200, 204, 205, 214, 215, 250} {
+		targets = append(targets, heightTime{Height: h})
+	}
+	want := map[string]map[int64]map[string]int64{
+		// 1000 shares on v2 at 0.95 tokens a share, 700 after the
+		// redemption of 300.
+		rec7: {176: {}, 179: {}, 180: {v2: 950}, 184: {v2: 950}, 200: {v2: 950}, 204: {v2: 950}, 205: {v2: 665}, 250: {v2: 665}},
+		rec8: {176: {}, 184: {}, 185: {v1: 1000}, 214: {v1: 1000}, 215: {}, 250: {}},
+	}
+	for _, a := range []string{rec7, rec8} {
+		days, _, err := sc.s.rebuildHoldings(segChain, sc.ids, sc.node, a, targets)
+		require.NoError(t, err)
+		for i, tg := range targets {
+			exp, ok := want[a][tg.Height]
+			if !ok {
+				continue
+			}
+			require.Empty(t, days[i].Status, "height %d: %s", tg.Height, days[i].Reason)
+			got := map[string]int64{}
+			for v, n := range days[i].Holdings.Delegations {
+				got[v] = n.Int64()
+			}
+			require.Equal(t, exp, got, "record %s height %d", a == rec7, tg.Height)
 		}
 	}
 }
@@ -564,6 +663,13 @@ func TestBuildDeferredBalanceDaysPostgres(t *testing.T) {
 	case <-time.After(2 * time.Second):
 	}
 	_ = done
+
+	// Past its write wait it gives up and writes nothing.
+	impatient := &Server{db: db, native: DefaultNativeAsset, readOnlyLedger: true}
+	impatient.SetDeferredWriteWait(time.Nanosecond)
+	err := impatient.BuildDeferredBalanceDays(segChain, sc.node, 4, nil, func(string, ...any) {})
+	require.ErrorContains(t, err, "stayed busy with appends")
+	require.Empty(t, storedDays(t, db, sc.wallets[5]), "nothing is written past the wait")
 }
 
 func TestHeavyWalletBuiltSegmentedPostgres(t *testing.T) {
@@ -633,4 +739,114 @@ func TestSegmentedHoldingsRefusesEarlyHubWindowPostgres(t *testing.T) {
 		require.Equal(t, balanceIncompleteS, got[sc.wallets[0]][i].Status)
 		require.Equal(t, segKey(want[i]), segKey(got[sc.wallets[0]][i]))
 	}
+}
+
+func TestSegmentSpans(t *testing.T) {
+	// Each span is at most segment blocks, they tile (lowest, tip] from the
+	// top, and no target height falls strictly inside one.
+	heights := []int64{95, 90, 61, 60, 33, 12}
+	spans := segmentSpans(100, 10, heights, 7)
+	require.Equal(t, int64(100), spans[0].hi)
+	require.Equal(t, int64(10), spans[len(spans)-1].lo)
+	for i, sp := range spans {
+		require.Less(t, sp.lo, sp.hi)
+		require.LessOrEqual(t, sp.hi-sp.lo, int64(7))
+		if i > 0 {
+			require.Equal(t, spans[i-1].lo, sp.hi)
+		}
+		for _, h := range heights {
+			require.False(t, h > sp.lo && h < sp.hi, "target %d inside (%d, %d]", h, sp.lo, sp.hi)
+		}
+	}
+	require.Empty(t, segmentSpans(10, 10, heights, 7))
+}
+
+func TestReadSegmentsStopWaitsForReads(t *testing.T) {
+	// A walk that returns early leaves no read running: stop waits for the
+	// reads under way, and none starts after it.
+	spans := segmentSpans(1000, 0, nil, 10)
+	var reads atomic.Int64
+	entered, release := make(chan struct{}, 100), make(chan struct{})
+	next, stop := readSegments(3, spans, func(segSpan) segRead {
+		reads.Add(1)
+		entered <- struct{}{}
+		<-release
+		return segRead{}
+	})
+	_ = next
+	<-entered
+	stopped := make(chan struct{})
+	go func() {
+		stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		t.Fatal("stop returned while a read was under way")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	after := reads.Load()
+	require.LessOrEqual(t, after, int64(6))
+	time.Sleep(20 * time.Millisecond)
+	require.Equal(t, after, reads.Load())
+	stop()
+}
+
+func TestWalkSegmentsStopsReadingWhenNoWalletIsLeft(t *testing.T) {
+	// The only wallet turns fatal at the first segment: the walk visits
+	// every span but reads only those already read ahead.
+	w := &segWallet{addr: "a", lowest: 0}
+	spans := segmentSpans(100, 0, nil, 1)
+	var reads atomic.Int64
+	visits := 0
+	err := walkSegments(1, spans, []*segWallet{w}, func(_ segSpan, ws []*segWallet) segRead {
+		reads.Add(1)
+		return segRead{wallets: ws}
+	}, func(i int, _ segSpan, got segRead) {
+		visits++
+		if i == 0 {
+			require.Equal(t, []*segWallet{w}, got.wallets)
+			w.fatal = errors.New("archive refused")
+		} else {
+			require.Empty(t, got.wallets)
+		}
+	})
+	require.NoError(t, err)
+	require.Equal(t, len(spans), visits)
+	require.LessOrEqual(t, reads.Load(), int64(3))
+}
+
+func TestWalkSegmentsRereadsForLiveWallets(t *testing.T) {
+	// A read ahead that covered a fatal wallet and failed is made again
+	// for the live wallets only; a failure there fails the walk.
+	a := &segWallet{addr: "a", lowest: 0}
+	b := &segWallet{addr: "b", lowest: 0, fatal: errors.New("x")}
+	spans := segmentSpans(50, 0, nil, 5)
+	read := func(_ segSpan, ws []*segWallet) segRead {
+		if len(ws) > 1 {
+			return segRead{err: errors.New("busy")}
+		}
+		return segRead{wallets: ws}
+	}
+	visits := 0
+	require.NoError(t, walkSegments(2, spans, []*segWallet{a, b}, read, func(_ int, _ segSpan, got segRead) {
+		visits++
+		require.Equal(t, []*segWallet{a}, got.wallets)
+	}))
+	require.Equal(t, len(spans), visits)
+	b.fatal = nil
+	err := walkSegments(2, spans, []*segWallet{a, b}, read, func(int, segSpan, segRead) {})
+	require.EqualError(t, err, "busy")
+}
+
+func TestLiveBelow(t *testing.T) {
+	a := &segWallet{addr: "a", lowest: 5}
+	b := &segWallet{addr: "b", lowest: 20, fatal: errors.New("x")}
+	c := &segWallet{addr: "c", lowest: 30}
+	ws := []*segWallet{a, b, c}
+	require.Equal(t, []*segWallet{a, b}, liveBelow(ws, 25, false))
+	require.Equal(t, []*segWallet{a}, liveBelow(ws, 25, true))
+	require.Empty(t, liveBelow(ws, 5, false))
 }

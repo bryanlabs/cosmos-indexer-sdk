@@ -45,6 +45,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -102,13 +103,19 @@ func main() {
 	daysBatch := flag.Int("days-batch", 2000, "addresses read per batch of the build")
 	daysWorkers := flag.Int("days-workers", 8, "addresses built in parallel")
 	daysAppend := flag.Bool("days-append", false, "append the finished days after the stored balance build")
-	daysRebuild := flag.String("days-rebuild", "", "file of address ids or account addresses, one per line, whose stored balance days are rebuilt over the built span")
+	daysRebuild := flag.String("days-rebuild", "", "file of address ids, account addresses or module:<name> lines for filtered module accounts, one per line, whose stored balance days are rebuilt over the built span")
 	daysRebuildSHA := flag.String("days-rebuild-sha256", "", "exact digest of -days-rebuild")
 	daysRebuildOut := flag.String("days-rebuild-out", "", "new directory for the rebuild's before.jsonl, after.jsonl and rollback.sql")
 	daysRebuildWrite := flag.Bool("days-rebuild-write", false, "replace the rows; without it the rebuild only writes its files")
+	daysRebuildBefore := flag.String("days-rebuild-expect-before-sha256", "", "with -days-rebuild, store nothing unless the before.jsonl it writes has this digest")
+	daysRebuildAfter := flag.String("days-rebuild-expect-after-sha256", "", "with -days-rebuild, store nothing unless the after.jsonl it writes, anchor_height fields removed, has this digest")
 	daysDeferred := flag.Bool("days-deferred", false, "build the deferred heavy wallets over the stored balance build's span")
 	daysSegment := flag.Int64("days-segment", 2000, "blocks read at a time by -days-deferred")
+	daysReaders := flag.Int("days-readers", 1, "segments -days-deferred reads at once, each on its own connection")
 	daysOnly := flag.String("days-only", "", "comma-separated deferred wallets -days-deferred builds, default all")
+	daysWriteWait := flag.Duration("days-write-wait", time.Hour, "how long -days-deferred waits for a running append before it gives up without writing")
+	flag.StringVar(&absentPath, "absent-proofs", "", "file of operator|height lines at which archive reads proved the validator did not exist")
+	flag.StringVar(&absentSHA, "absent-proofs-sha256", "", "exact digest of -absent-proofs")
 	flows := flag.Bool("commission-flows", false, "trace where each validator's commission went")
 	flowsFrom := flag.String("commission-flows-from", "2023-01-01", "first day of the commission trace")
 	flowsOnly := flag.String("commission-validators", "", "comma-separated valoper addresses to trace, default every validator")
@@ -141,6 +148,12 @@ func main() {
 	flowsReadTimeout := flag.Duration("commission-read-snapshot-timeout", 0, "opt-in private versioned read snapshot deadline (0 keeps 30s; does not change public API reads)")
 	failedTo := flag.Int64("failed-fees-to", 0, "record failed-tx fee outcomes from -floor below this height, then stop")
 	failedWrite := flag.Bool("failed-fees-write", false, "write the outcomes -failed-fees-to settles; without it the run only counts them")
+	feeFix := flag.String("failed-fees-correct", "", "file of failed transaction ids, one per line, whose stored \"charged nothing\" outcomes are reread from the cached block their row is dated at and corrected when it shows a charge")
+	feeFixSHA := flag.String("failed-fees-correct-sha256", "", "exact digest of -failed-fees-correct")
+	feeFixOut := flag.String("failed-fees-correct-out", "", "new directory for the correction's before.jsonl, after.jsonl and rollback.sql")
+	feeFixWrite := flag.Bool("failed-fees-correct-write", false, "update the rows; without it the correction only writes its files")
+	feeFixBefore := flag.String("failed-fees-correct-expect-before-sha256", "", "store nothing unless the correction's before.jsonl has this digest")
+	feeFixAfter := flag.String("failed-fees-correct-expect-after-sha256", "", "store nothing unless the correction's after.jsonl has this digest")
 	recheck := flag.Bool("recheck-holes", false, "recheck recorded index holes against cached blocks (dry run unless --apply)")
 	apply := flag.Bool("apply", false, "apply an index-hole recheck or a ledger scan back, requires --backup")
 	backup := flag.String("backup", "", "new private JSONL backup file on durable storage for an index-hole recheck or a ledger scan back")
@@ -181,7 +194,10 @@ func main() {
 	if *flowsPrefetch != 0 && (!*flows || strings.TrimSpace(*flowsVersion) == "") {
 		log.Fatal("commission wallet prefetch requires private versioned commission collection")
 	}
-	otherOp := *flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != ""
+	otherOp := *flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *feeFix != ""
+	if *feeFix != "" && (*flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *daysRebuild != "" || *daysDeferred) {
+		log.Fatal("-failed-fees-correct cannot be combined with another ledger operation")
+	}
 	if *repeated && (otherOp || *recheck) {
 		log.Fatal("--repeated-inclusions cannot be combined with another ledger operation")
 	}
@@ -222,6 +238,12 @@ func main() {
 	if *repeated {
 		runtime = append(runtime, "jit=off")
 	}
+	// The deferred build's segment reads take 2 to 4 s; their row estimates
+	// are far off, so JIT compiled over 100 functions a read for about a
+	// second of the time.
+	if *daysDeferred {
+		runtime = append(runtime, "jit=off")
+	}
 	if *flowsDryRun != "" {
 		if !*flows || strings.TrimSpace(*flowsVersion) == "" {
 			log.Fatal("a dry run requires versioned commission collection")
@@ -232,6 +254,9 @@ func main() {
 		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", deriveTimeout.Milliseconds()), "plan_cache_mode=force_custom_plan")
 	}
 	if *daysRebuild != "" && !*daysRebuildWrite {
+		runtime = append(runtime, "default_transaction_read_only=on")
+	}
+	if *feeFix != "" && !*feeFixWrite {
 		runtime = append(runtime, "default_transaction_read_only=on")
 	}
 	db, err := indexerDB.PostgresDbConnect(
@@ -328,11 +353,11 @@ func main() {
 		return
 	}
 	if *daysRebuild != "" {
-		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysWorkers, *daysRebuildWrite)
+		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysWorkers, *daysRebuildWrite, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter})
 		return
 	}
 	if *daysDeferred {
-		deferredDays(db, *chain, *daysSegment, *daysOnly)
+		deferredDays(db, *chain, *daysSegment, *daysReaders, *daysOnly, *daysWriteWait)
 		return
 	}
 	if *daysFrom != "" {
@@ -349,6 +374,13 @@ func main() {
 		}
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	if *feeFix != "" {
+		expect := taxapi.RebuildExpect{Before: *feeFixBefore, After: *feeFixAfter}
+		correctFailedFees(*feeFix, *feeFixSHA, *feeFixOut, *feeFixWrite, expect, func(ids []uint, before, after, rollback io.Writer) (taxapi.FailedFeeCorrection, error) {
+			return srv.CorrectFailedTxFees(*chain, node, ids, *feeFixWrite, before, after, rollback, expect, log.Printf)
+		})
+		return
+	}
 	if *failedTo > 0 {
 		n, err := srv.RecordFailedTxFees(*chain, node, *floor, *failedTo, *chunk, *workers, *failedWrite, log.Printf)
 		if err != nil {
@@ -358,6 +390,7 @@ func main() {
 		return
 	}
 	if *repeated {
+		useAbsent(srv)
 		hs, err := heightList(*repeatedHeights)
 		if err != nil {
 			log.Fatal(err)
@@ -427,12 +460,13 @@ func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int) 
 		log.Fatal(err)
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
 	if err := srv.BuildBalanceDays(chain, "cosmos", node, from, to, batch, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
 	}
 }
 
-func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers int, write bool) {
+func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers int, write bool, expect taxapi.RebuildExpect) {
 	raw, err := os.ReadFile(idsPath)
 	if err != nil {
 		log.Fatal(err)
@@ -445,6 +479,14 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers in
 	for n, line := range strings.Fields(string(raw)) {
 		if strings.HasPrefix(line, "cosmos1") {
 			listed = append(listed, line)
+			continue
+		}
+		if name, ok := strings.CutPrefix(line, "module:"); ok {
+			a := taxapi.FilteredModuleAddress(chain, name)
+			if a == "" {
+				log.Fatalf("-days-rebuild: line %d names no module account the index filters", n+1)
+			}
+			listed = append(listed, a)
 			continue
 		}
 		id, err := strconv.ParseInt(line, 10, 64)
@@ -472,7 +514,8 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers in
 		log.Fatal(err)
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
-	r, err := srv.RebuildBalanceDaysFor(chain, "cosmos", node, ids, listed, workers, write, before, after, rollback, log.Printf)
+	useAbsent(srv)
+	r, err := srv.RebuildBalanceDaysFor(chain, "cosmos", node, ids, listed, workers, write, before, after, rollback, expect, log.Printf)
 	for _, f := range []*os.File{before, after, rollback} {
 		if cerr := f.Close(); cerr != nil && err == nil {
 			err = cerr
@@ -484,6 +527,77 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers in
 	log.Printf("balance rebuild: %d addresses, %s to %s, %d rows before, %d after, written=%v", r.Addresses, r.From.Format(time.DateOnly), r.To.Format(time.DateOnly), r.Before, r.After, r.Written)
 }
 
+// correctFailedFees reads the listed failed transaction ids and corrects
+// their stored fee outcomes (taxapi.CorrectFailedTxFees).
+func correctFailedFees(idsPath, wantSHA, outDir string, write bool, expect taxapi.RebuildExpect, run func(ids []uint, before, after, rollback io.Writer) (taxapi.FailedFeeCorrection, error)) {
+	raw, err := os.ReadFile(idsPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sum := fmt.Sprintf("%x", sha256.Sum256(raw)); wantSHA == "" || sum != wantSHA {
+		log.Fatalf("-failed-fees-correct digest %s does not match -failed-fees-correct-sha256", sum)
+	}
+	var ids []uint
+	for n, line := range strings.Fields(string(raw)) {
+		id, err := strconv.ParseUint(line, 10, 64)
+		if err != nil || id == 0 {
+			log.Fatalf("-failed-fees-correct: line %d is not a transaction id", n+1)
+		}
+		ids = append(ids, uint(id))
+	}
+	if outDir == "" {
+		log.Fatal("-failed-fees-correct requires -failed-fees-correct-out")
+	}
+	if write && (expect.Before == "" || expect.After == "") {
+		log.Fatal("-failed-fees-correct-write requires both expect digests")
+	}
+	if err := os.Mkdir(outDir, 0o700); err != nil {
+		log.Fatal(err)
+	}
+	create := func(name string) *os.File {
+		f, err := os.OpenFile(filepath.Join(outDir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			log.Fatal(err)
+		}
+		return f
+	}
+	before, after, rollback := create("before.jsonl"), create("after.jsonl"), create("rollback.sql")
+	r, err := run(ids, before, after, rollback)
+	for _, f := range []*os.File{before, after, rollback} {
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}
+	if err != nil {
+		log.Fatalf("failed-fee correction: %v", err)
+	}
+	walk := create("wallets.txt")
+	for _, a := range r.Walk {
+		if _, err := fmt.Fprintln(walk, a); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if err := walk.Close(); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("failed-fee correction: %d listed, %d corrected, %d wallets to walk again, %d ready reports marked stale, written=%v", r.Listed, r.Corrected, r.Wallets, r.StaleMarked, r.Written)
+}
+
+var absentPath, absentSHA string
+
+// useAbsent hands srv the proved validator absences named by -absent-proofs.
+func useAbsent(srv *taxapi.Server) {
+	if absentPath == "" && absentSHA == "" {
+		return
+	}
+	absent, err := taxapi.LoadAbsentProofs(absentPath, absentSHA)
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv.UseAbsentProofs(absent)
+	log.Printf("absent proofs: %d validator heights", len(absent))
+}
+
 func appendDays(db *gorm.DB, chain string, workers int) {
 	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
 		log.Fatalf("migrate: %v", err)
@@ -493,6 +607,7 @@ func appendDays(db *gorm.DB, chain string, workers int) {
 		log.Fatal(err)
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
 	through := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
 	if err := srv.AppendBalanceDays(chain, "cosmos", node, through, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
@@ -696,7 +811,10 @@ func heightList(v string) ([]int64, error) {
 	return out, nil
 }
 
-func deferredDays(db *gorm.DB, chain string, segment int64, only string) {
+func deferredDays(db *gorm.DB, chain string, segment int64, readers int, only string, writeWait time.Duration) {
+	if writeWait <= 0 {
+		log.Fatal("-days-write-wait must be above zero")
+	}
 	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}
@@ -705,6 +823,9 @@ func deferredDays(db *gorm.DB, chain string, segment int64, only string) {
 		log.Fatal(err)
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
+	srv.SetDeferredWriteWait(writeWait)
+	srv.SetSegmentReaders(readers)
 	var wallets []string
 	for _, w := range strings.Split(only, ",") {
 		if w = strings.TrimSpace(w); w != "" {
