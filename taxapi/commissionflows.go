@@ -488,6 +488,11 @@ type dbFlowLoader struct {
 	// They are never stored as address labels, since they depend on the
 	// trace window.
 	wide map[string]AddressLabel
+	// labelsSince and labelsAt fix a private run's evidence: a label made
+	// at or after labelsSince (inferred or derived by this run, never one
+	// read from the index or a label file) carries labelsAt there, the run's
+	// as-of, instead of the moment it was made.
+	labelsSince, labelsAt time.Time
 	// fanoutLimit overrides flowFanoutMaxReceivers in tests.
 	fanoutLimit int
 	chans       map[string]string
@@ -1787,6 +1792,7 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 	if err != nil {
 		return err
 	}
+	labelsSince := nowUTC()
 	derived := derivedFlowLabels(chain, validators)
 	if len(options) == 0 {
 		if err := s.seedAddressLabels(chain, validators); err != nil {
@@ -1819,6 +1825,7 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 	if len(options) == 1 {
 		loader.maxHops = options[0].MaxHops
 		loader.prefetchN = options[0].WalletPrefetch
+		loader.labelsSince, loader.labelsAt = labelsSince, options[0].AsOf
 	}
 	var progressSink *commissionProgressSink
 	if root := os.Getenv("COSMOS_TAX_COMMISSION_CAPTURE_DIR"); loader.private && root != "" {
@@ -2152,12 +2159,30 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	b, _ = json.Marshal(untracked)
 	run.Untracked = string(b)
 
-	rows := make([]CommissionFlow, 0, len(tr.Fates))
+	keys := make([]FlowFateKey, 0, len(tr.Fates))
 	for k, v := range tr.Fates {
-		if !v.IsPositive() {
-			continue
+		if v.IsPositive() {
+			keys = append(keys, k)
 		}
-		rows = append(rows, CommissionFlow{Chain: chain, Validator: validator, Rule: flowRuleNames[k.Rule], Month: k.Month, Class: k.Class, Detail: k.Detail, ViaUnbonding: k.ViaUnbonding, AmountBase: v.String()})
+	}
+	// In fate key order, so the same fates always make the same rows.
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		switch {
+		case a.Rule != b.Rule:
+			return a.Rule < b.Rule
+		case a.Month != b.Month:
+			return a.Month < b.Month
+		case a.Class != b.Class:
+			return a.Class < b.Class
+		case a.Detail != b.Detail:
+			return a.Detail < b.Detail
+		}
+		return !a.ViaUnbonding && b.ViaUnbonding
+	})
+	rows := make([]CommissionFlow, 0, len(keys))
+	for _, k := range keys {
+		rows = append(rows, CommissionFlow{Chain: chain, Validator: validator, Rule: flowRuleNames[k.Rule], Month: k.Month, Class: k.Class, Detail: k.Detail, ViaUnbonding: k.ViaUnbonding, AmountBase: tr.Fates[k].String()})
 	}
 	evidence := loader.evidence()
 	evidence.Wallets = walletEvidence

@@ -347,7 +347,7 @@ func (st *flowStateStore) sinceStart(asOf time.Time) (string, error) {
 					return nil
 				}
 			}
-			reason, err = flowSidesChanged(tx, st.marks.Journal, st.marks.AsOfHeight, st.marks.Sides)
+			reason, err = flowSidesChanged(tx, st.marks.Journal, st.rowIDs, st.marks.AsOfHeight, st.marks.Sides)
 			return err
 		}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 		return reason, err
@@ -365,11 +365,14 @@ func (st *flowStateStore) sinceStart(asOf time.Time) (string, error) {
 // The block events and their attributes are wallet history (unbonding
 // completions, slashes, begin and end block transfers) the journal does not
 // cover, and the indexer upserts them in place when it indexes a block again.
-// Their counts are the rows of blocks before the as-of height the snapshot
-// saw, so a rewritten or removed one lowers the count a later reader sees
-// under that snapshot, and one added there is found by the same read
-// (flowBlockEventsChanged). Rows of later blocks are the new days a resume
-// reads again, so rewriting them refuses nothing. Their types and
+// Their counts are the rows the snapshot saw, less those of the traced
+// chain's blocks at or after the as-of height, so a rewritten or removed one
+// lowers the count a later reader sees under that snapshot, and one added
+// there is found by the same read (flowBlockEventsChanged). Rows of the
+// traced chain's later blocks are the new days a resume reads again, so
+// rewriting them refuses nothing. Rows of any other chain count at every
+// height: the busy-wallet read takes attributes of every chain by time, so
+// another chain's heights say nothing about the as-of. Their types and
 // attribute keys, and the transaction inclusions the ledger reads decide which
 // copy of a transaction took effect, are small and digested whole.
 type flowSideMarks struct {
@@ -424,7 +427,7 @@ func flowSideSession(tx *gorm.DB) (bool, error) {
 // readFlowSideMarks reads the side marks in the caller's transaction, whose
 // snapshot the run's marks share. They are empty when a table is missing, and
 // a later resume from them is refused.
-func readFlowSideMarks(tx *gorm.DB, height int64) (flowSideMarks, error) {
+func readFlowSideMarks(tx *gorm.DB, ids []int64, height int64) (flowSideMarks, error) {
 	var m flowSideMarks
 	ok, err := flowSideSession(tx)
 	if err != nil || !ok {
@@ -438,8 +441,8 @@ func readFlowSideMarks(tx *gorm.DB, height int64) (flowSideMarks, error) {
 	}
 	// Without an as-of height the block event counts stay zero; a resume
 	// needs that height and refuses before it reads them.
-	if height > 0 {
-		if err := tx.Raw(flowBlockEventCountsSQL, map[string]any{"height": height}).Scan(&m).Error; err != nil {
+	if height > 0 && len(ids) > 0 {
+		if err := tx.Raw(flowBlockEventCountsSQL, map[string]any{"height": height, "ids": ids}).Scan(&m).Error; err != nil {
 			return flowSideMarks{}, fmt.Errorf("commission block event marks: %w", err)
 		}
 	}
@@ -449,7 +452,7 @@ func readFlowSideMarks(tx *gorm.DB, height int64) (flowSideMarks, error) {
 // flowSidesChanged says, in the caller's transaction, why the side inputs
 // are not what the snapshot snap saw as saved, or "": a row it saw removed or
 // rewritten, or any change to the holes or channels.
-func flowSidesChanged(tx *gorm.DB, snap string, height int64, saved flowSideMarks) (string, error) {
+func flowSidesChanged(tx *gorm.DB, snap string, ids []int64, height int64, saved flowSideMarks) (string, error) {
 	if saved.Holes == "" || saved.Channels == "" || saved.Kinds == "" {
 		return "saved trace has no side-table marks", nil
 	}
@@ -493,22 +496,22 @@ func flowSidesChanged(tx *gorm.DB, snap string, height int64, saved flowSideMark
 	case r.Kinds != saved.Kinds:
 		return "block event types, attribute keys or transaction inclusions changed", nil
 	}
-	return flowBlockEventsChanged(tx, snap, height, saved)
+	return flowBlockEventsChanged(tx, snap, ids, height, saved)
 }
 
 // The block event tables are the largest the index keeps, and a join of
 // every row to its block would hash all of them. So each table is read once
-// in full on its own, and the rows of blocks at or after height (the days
-// since the as-of, a few) are read through the block height index and taken
-// off. A row whose block is gone counts as before height.
+// in full on its own, and the rows of the traced chain's blocks at or after
+// height (the days since the as-of, a few) are read through the block height
+// index and taken off. A row whose block is gone counts as before height.
 
 // flowBlockEventCountsSQL counts the block event rows of blocks before
 // height, as the caller's snapshot sees them.
 const flowBlockEventCountsSQL = `SELECT
   (SELECT count(*) FROM block_events) - (SELECT count(*) FROM blocks b JOIN block_events t ON t.block_id = b.id
-    WHERE b.height >= @height) AS block_events,
+    WHERE b.chain_id IN @ids AND b.height >= @height) AS block_events,
   (SELECT count(*) FROM block_event_attributes) - (SELECT count(*) FROM blocks b JOIN block_events e ON e.block_id = b.id
-    JOIN block_event_attributes t ON t.block_event_id = e.id WHERE b.height >= @height) AS block_event_attrs`
+    JOIN block_event_attributes t ON t.block_event_id = e.id WHERE b.chain_id IN @ids AND b.height >= @height) AS block_event_attrs`
 
 // flowBlockEventsSQL reads, for each block event table, how many of the rows
 // of blocks before height the snapshot snap saw are still there unchanged,
@@ -521,22 +524,25 @@ const flowBlockEventsSQL = `SELECT
       FROM (SELECT pg_visible_in_snapshot(t.xmin::text::xid8, CAST(@snap AS pg_snapshot)) AS v FROM block_events t) x) a,
     (SELECT count(*) FILTER (WHERE v) AS seen, count(*) FILTER (WHERE NOT v) AS unseen
       FROM (SELECT pg_visible_in_snapshot(t.xmin::text::xid8, CAST(@snap AS pg_snapshot)) AS v
-        FROM blocks b JOIN block_events t ON t.block_id = b.id WHERE b.height >= @height) x) b,
+        FROM blocks b JOIN block_events t ON t.block_id = b.id WHERE b.chain_id IN @ids AND b.height >= @height) x) b,
     (SELECT count(*) FILTER (WHERE v) AS seen, count(*) FILTER (WHERE NOT v) AS unseen
       FROM (SELECT pg_visible_in_snapshot(t.xmin::text::xid8, CAST(@snap AS pg_snapshot)) AS v FROM block_event_attributes t) x) c,
     (SELECT count(*) FILTER (WHERE v) AS seen, count(*) FILTER (WHERE NOT v) AS unseen
       FROM (SELECT pg_visible_in_snapshot(t.xmin::text::xid8, CAST(@snap AS pg_snapshot)) AS v
         FROM blocks b JOIN block_events e ON e.block_id = b.id JOIN block_event_attributes t ON t.block_event_id = e.id
-        WHERE b.height >= @height) x) d`
+        WHERE b.chain_id IN @ids AND b.height >= @height) x) d`
 
 // flowBlockEventsChanged says why the block events the snapshot snap saw
 // before height are not what a full trace now reads, or "".
-func flowBlockEventsChanged(tx *gorm.DB, snap string, height int64, saved flowSideMarks) (string, error) {
+func flowBlockEventsChanged(tx *gorm.DB, snap string, ids []int64, height int64, saved flowSideMarks) (string, error) {
 	var r struct {
 		BlockEvents, BlockEventAttrs             int64
 		BlockEventsUnseen, BlockEventAttrsUnseen int64
 	}
-	if err := tx.Raw(flowBlockEventsSQL, map[string]any{"snap": snap, "height": height}).Scan(&r).Error; err != nil {
+	if len(ids) == 0 {
+		return "this run has no chain rows to bound the block events by", nil
+	}
+	if err := tx.Raw(flowBlockEventsSQL, map[string]any{"snap": snap, "height": height, "ids": ids}).Scan(&r).Error; err != nil {
 		return "", fmt.Errorf("commission block event marks: %w", err)
 	}
 	switch {

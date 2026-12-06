@@ -357,6 +357,21 @@ func TestFlowResumeInPlaceRewritesPostgres(t *testing.T) {
 	h.exec(`INSERT INTO block_events (id, index, lifecycle_position, block_id, block_event_type_id) VALUES (4, 0, 1, 4, 1)`)
 	h.exec(`INSERT INTO block_event_attributes (id, block_event_id, value, index, block_event_attribute_key_id) VALUES (4, 4, ?, 0, 1)`, evWallet)
 	require.Empty(t, check(), "events past the as-of")
+	// Another chain's heights say nothing about the as-of: the busy-wallet
+	// read takes every chain's attributes by time, so its rows count at any
+	// height.
+	h.exec(`INSERT INTO chains (id, chain_id) VALUES (2, 'other-1')`)
+	h.exec(`INSERT INTO blocks (id, time_stamp, height, chain_id, tx_indexed, block_events_indexed) VALUES (5, '2025-03-01T00:00:00Z', 900, 2, true, true)`)
+	h.exec(`INSERT INTO block_events (id, index, lifecycle_position, block_id, block_event_type_id) VALUES (5, 0, 1, 5, 1)`)
+	h.exec(`INSERT INTO block_event_attributes (id, block_event_id, value, index, block_event_attribute_key_id) VALUES (6, 5, ?, 0, 1)`, evWallet)
+	require.Equal(t, "the index changed rows before the saved as-of", check(), "the journal sees the new block")
+	again()
+	h.exec(`INSERT INTO block_event_attributes (id, block_event_id, value, index, block_event_attribute_key_id) VALUES (7, 5, '3uatom', 1, 2)`)
+	require.Equal(t, "block event attributes were added before the as-of", check())
+	again()
+	h.exec(`UPDATE block_event_attributes SET value = ? WHERE id = 6`, evOther)
+	require.Equal(t, "block event attributes the saved trace read were removed or rewritten", check())
+	again()
 
 	// Types, keys and inclusions are digested whole.
 	h.exec(`UPDATE block_event_attribute_keys SET key = 'delegator2' WHERE id = 1`)

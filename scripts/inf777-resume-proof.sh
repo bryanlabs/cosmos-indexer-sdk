@@ -125,6 +125,8 @@ for pick in "large|$big" "fee|$fee" "small|$small"; do
   mkdir "$p/state-resume-$n" "$p/state-full-$n" "$p/dry-resume-$n" "$p/dry-full-$n" "$p/inputs-resume-$n" "$p/inputs-full-$n"
   cp -a "$src/$3" "$p/state-resume-$n/"
   [ ! -d "$src/labels" ] || cp -a "$src/labels" "$p/state-resume-$n/"
+  sha256sum "$src/$3/$DAY.state" | cut -c1-64 > "$p/prior$n"
+  (cd "$p" && find "state-resume-$n" "state-full-$n" -type f | LC_ALL=C sort | xargs -r sha256sum) > "$p/before$n"
   echo "pick $n $role state=$3 trace_bytes=$1 fee_wallets=$2"
 done
 rm "$cand"
@@ -204,15 +206,20 @@ for n in (1, 2, 3):
     if len(runs) != 2:
         continue
     (rr, rcut, rres, rdoc), (fr, fcut, fres, fdoc) = runs["resume"], runs["full"]
-    resumed = bool(rres) and not rres.get("Refused") and rres.get("PriorAsOf", "").startswith(os.environ["DAY"]) and rres.get("LoadedWallets", 0) > 0
+    prior = open(f"{p}/prior{n}").read().strip()
+    resumed = (bool(rres) and not rres.get("Refused") and rres.get("PriorAsOf") == os.environ["DAY"]
+               and rres.get("PriorSHA256") == prior)
+    full = not (fres or {}).get("PriorAsOf") and not (fres or {}).get("PriorSHA256")
     same = rcut == fcut
     rs, fs = rdoc["Run"]["Status"], fdoc["Run"]["Status"]
     rn, fn = len(rdoc["Rows"] or []), len(fdoc["Rows"] or [])
     shown = json.dumps({k: v for k, v in (rres or {}).items() if k != "PriorSHA256"})
     print(f"pick {n} {role}: status={rs}/{fs} rows={rn}/{fn}"
           f" bytes={len(rr)}/{len(fr)} masked_sha256={hashlib.sha256(rcut).hexdigest()[:16]}/{hashlib.sha256(fcut).hexdigest()[:16]}"
-          f" identical={same} resumed={resumed}")
+          f" identical={same} resumed={resumed} full_traced={full}")
     print(f"  resume evidence: {shown}")
+    if not full:
+        print("  the full run resumed a saved trace")
     if not same:
         for i, (a, b) in enumerate(zip(rcut, fcut)):
             if a != b:
@@ -220,11 +227,19 @@ for n in (1, 2, 3):
                 break
         else:
             print(f"  one is a prefix of the other")
-    kept = [os.path.join(r, f) for mode in ("resume", "full") for r, _, fs in os.walk(f"{p}/state-{mode}-{n}")
-            for f in fs if f.endswith(".state") and not f.startswith(os.environ["DAY"])]
-    if kept:
-        print(f"  a dry run kept {len(kept)} trace files")
-    ok = ok and same and resumed and not kept
+    now = []
+    for mode in ("resume", "full"):
+        for r, _, fs in os.walk(f"{p}/state-{mode}-{n}"):
+            for f in fs:
+                path = os.path.join(r, f)
+                with open(path, "rb") as fh:
+                    sum = hashlib.file_digest(fh, "sha256").hexdigest()
+                now.append(sum + "  " + os.path.relpath(path, p))
+    before = open(f"{p}/before{n}").read().split("\n")
+    untouched = sorted(now, key=lambda l: l[66:].encode()) == [l for l in before if l]
+    if not untouched:
+        print("  a dry run changed its state directory")
+    ok = ok and same and resumed and full and untouched
 print("PROOF PASSED" if ok else "PROOF FAILED")
 sys.exit(0 if ok else 1)'
 
@@ -294,8 +309,9 @@ compare() {
 		"$(jq -n --arg py "$COMPARE_PY" --arg proof "$PROOF" '[{name: "COMPARE_PY", value: $py}, {name: "PROOF", value: $proof}]')"
 }
 
-testdb() {
-	local pod=inf777-proof-testpg-$(date -u +%H%M%S) port pf
+testdb() (
+	pod=inf777-proof-testpg-$(date -u +%H%M%S)
+	pf=""
 	port=$((20000 + RANDOM % 20000))
 	cat <<EOF | k create -f - >/dev/null # rule-exempt: throwaway test Postgres for the INF-777 refusal test, deleted on exit
 apiVersion: v1
@@ -314,7 +330,7 @@ spec:
     volumeMounts: [{name: data, mountPath: /data}, {name: run, mountPath: /var/run/postgresql}]
   volumes: [{name: data, emptyDir: {sizeLimit: 4Gi}}, {name: run, emptyDir: {}}]
 EOF
-	trap 'kill "$pf" 2>/dev/null || true; k -n agents delete pod "$pod" --wait=false >/dev/null' EXIT
+	trap '[ -z "$pf" ] || kill "$pf" 2>/dev/null || true; k -n agents delete pod "$pod" --wait=false >/dev/null' EXIT
 	k -n agents wait --for=condition=Ready "pod/$pod" --timeout=180s >/dev/null
 	timeout 900 kubectl --context "$CTX" -n agents port-forward "pod/$pod" "$port:5432" >/dev/null 2>&1 &
 	pf=$!
@@ -322,7 +338,7 @@ EOF
 	(cd "$REPO" && COSMOS_TAX_TEST_DSN="postgres://test:test@127.0.0.1:$port/test?sslmode=disable" CGO_ENABLED=0 \
 		timeout 600 go test ./taxapi/ -count=1 -v -run 'TestFlowResumeInPlaceRewritesPostgres$') 2>&1 |
 		grep -v 'abci_query attempt' | mask
-}
+)
 
 case ${1:-} in
 start) start ;;

@@ -292,6 +292,16 @@ func (e *CommissionFlowEvidence) retainReadFailure(err error, order []*flowWalle
 	}
 }
 
+// evidenceLabel is label as a private run's evidence keeps it: one this run
+// made carries the run's as-of, so two runs of the same inputs keep the same
+// evidence.
+func (l *dbFlowLoader) evidenceLabel(label AddressLabel) AddressLabel {
+	if !l.labelsAt.IsZero() && !label.CreatedAt.Before(l.labelsSince) {
+		label.CreatedAt = l.labelsAt
+	}
+	return label
+}
+
 func (l *dbFlowLoader) evidence() CommissionFlowEvidence {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -303,10 +313,10 @@ func (l *dbFlowLoader) evidence() CommissionFlowEvidence {
 		e.SourceCorrectionReads = l.s.sourceCorrectionReceipts.receipts()
 	}
 	for _, label := range l.labels {
-		e.Labels = append(e.Labels, label)
+		e.Labels = append(e.Labels, l.evidenceLabel(label))
 	}
 	for _, label := range l.wide {
-		e.Labels = append(e.Labels, label)
+		e.Labels = append(e.Labels, l.evidenceLabel(label))
 	}
 	for key, chain := range l.chans {
 		e.Channels[key] = chain

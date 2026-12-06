@@ -29,6 +29,8 @@ type flowStateStore struct {
 	accept map[string]bool
 	s      *Server
 	chain  string
+	// rowIDs are the chains rows of chain, read when the run has an as-of.
+	rowIDs []int64
 
 	// marks is where the index stood when this run began; every trace it
 	// saves carries them.
@@ -162,6 +164,7 @@ func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept
 			return nil, err
 		}
 	}
+	store.rowIDs = ids
 	store.journalOn = true
 	if err := s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Raw(`SELECT (SELECT coalesce(max(id), 0) FROM taxable_events) AS taxable_id,
@@ -184,7 +187,7 @@ func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept
 		}
 		// Last: it fixes the session's time zone and date style for the
 		// rest of the transaction.
-		store.marks.Sides, err = readFlowSideMarks(tx, store.marks.AsOfHeight)
+		store.marks.Sides, err = readFlowSideMarks(tx, ids, store.marks.AsOfHeight)
 		return err
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}); err != nil {
 		return nil, fmt.Errorf("commission history marks: %w", err)
@@ -240,7 +243,7 @@ func (st *flowStateStore) historyChanged(saved flowHistoryMarks, from, prior tim
 		if r.reason == "" {
 			r.err = st.s.db.Transaction(func(tx *gorm.DB) error {
 				var err error
-				r.reason, err = flowSidesChanged(tx, saved.Journal, saved.AsOfHeight, saved.Sides)
+				r.reason, err = flowSidesChanged(tx, saved.Journal, st.rowIDs, saved.AsOfHeight, saved.Sides)
 				return err
 			}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 		}
