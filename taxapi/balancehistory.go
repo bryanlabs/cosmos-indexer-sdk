@@ -1748,7 +1748,7 @@ func (s *Server) HistoricalBalances(chain, addr string, days []time.Time) ([]His
 		if err != nil {
 			return nil, err
 		}
-		if ok && row.Status == "" {
+		if ok && storedDayServed(chain, addr, row) {
 			h, err := decodeHoldings(ht.Height, row.Holdings)
 			if err != nil {
 				return nil, fmt.Errorf("stored balance of %s: %w", row.Day.Format(apiDateLayout), err)
@@ -1989,6 +1989,16 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 // lowest of them.
 func (s *Server) ledgerTargets(chain string, ids []int64, addr string, targets []heightTime, scan LedgerScan, tip heightTime) ([]walletDay, []int, int64, error) {
 	out := make([]walletDay, len(targets))
+	if name := filteredModuleAccount(chain, addr); name != "" {
+		for i, t := range targets {
+			if t.Height > tip.Height {
+				out[i].Status, out[i].Reason = balanceNotReached, "the index has not reached the end of this day yet"
+				continue
+			}
+			out[i].Status, out[i].Reason = balanceIncompleteS, filteredModuleReason(name)
+		}
+		return out, nil, tip.Height, nil
+	}
 	grantsFrom := scan.FeeGrantsFrom
 	lowest := tip.Height
 	for _, t := range targets {
