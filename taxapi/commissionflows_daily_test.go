@@ -183,9 +183,10 @@ func TestDailySourcesAcrossCollectorBuilds(t *testing.T) {
 	const (
 		fulltrace = "sha256:2deef8a4dd88f6a911b26b340ba5b25ef8657625fa54c351b60e095a0569d3b2"
 		sharded   = "sha256:9cd23655d606a2b1ec7cf53c55f8c9c1d910237663e01679fefa802a93a49868"
+		hardened  = "sha256:47c6c5b21ee34ff1e6d1cb4ab6456c67f8c9e0f4a74913ef9943c864f1c5a636"
 		dead      = "sha256:4b23a76884c887eac3f3fa7eab61a93017754501af59e3b3d63b2445eb957d9b"
 	)
-	require.True(t, flowDailyBuild(fulltrace) && flowDailyBuild(sharded))
+	require.True(t, flowDailyBuild(fulltrace) && flowDailyBuild(sharded) && flowDailyBuild(hardened))
 	for _, never := range []string{
 		"sha256:6a497e5acf0175a577c944f9ed4488cbee6eae717f9511c72b0d7f0a546273fc",
 		"sha256:d34effb8f5e61b029f12715cda1cea74b02ba9decfdea1e9bceef11d1ab8c707",
@@ -205,10 +206,10 @@ func TestDailySourcesAcrossCollectorBuilds(t *testing.T) {
 	ver := func(day int) string {
 		return commissionDailyVersion(time.Date(2026, 12, day, 0, 0, 0, 0, time.UTC), named, corrections)
 	}
-	got := dailySources([]row{{ver(4), fulltrace, profile}, {ver(5), sharded, profile}, {ver(6), sharded, profile}})
-	require.Len(t, got, 3)
-	require.Equal(t, []string{ver(6), ver(5), ver(4)}, []string{got[0].Version, got[1].Version, got[2].Version})
-	require.Equal(t, []string{sharded, sharded, fulltrace}, []string{got[0].Build, got[1].Build, got[2].Build})
+	got := dailySources([]row{{ver(4), fulltrace, profile}, {ver(5), sharded, profile}, {ver(6), sharded, profile}, {ver(7), hardened, profile}})
+	require.Len(t, got, 4)
+	require.Equal(t, []string{ver(7), ver(6), ver(5), ver(4)}, []string{got[0].Version, got[1].Version, got[2].Version, got[3].Version})
+	require.Equal(t, []string{hardened, sharded, sharded, fulltrace}, []string{got[0].Build, got[1].Build, got[2].Build, got[3].Build})
 
 	for name, rows := range map[string][]row{
 		"unknown build":        {{ver(5), dead, profile}},
