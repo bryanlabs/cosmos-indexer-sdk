@@ -52,6 +52,9 @@ type flowStateStore struct {
 	journalOn bool
 	// since rechecks, after a resume, what changed while this run went on.
 	since flowSinceStart
+	// readOnly resumes from the directory but never writes to it: a dry run
+	// measures a resume against a full trace without keeping either.
+	readOnly bool
 	// run tells this store's shared answers from another run's in the
 	// same process.
 	run string
@@ -181,7 +184,7 @@ func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept
 		}
 		// Last: it fixes the session's time zone and date style for the
 		// rest of the transaction.
-		store.marks.Sides, err = readFlowSideMarks(tx)
+		store.marks.Sides, err = readFlowSideMarks(tx, store.marks.AsOfHeight)
 		return err
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true}); err != nil {
 		return nil, fmt.Errorf("commission history marks: %w", err)

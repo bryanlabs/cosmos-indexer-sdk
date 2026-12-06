@@ -361,19 +361,35 @@ func (st *flowStateStore) sinceStart(asOf time.Time) (string, error) {
 // (flowSideTablesSQL). The index holes, their addresses and clearances, and
 // the IBC channels are small and change an opening or a destination at any
 // height, so their whole contents are digested and any change refuses.
+//
+// The block events and their attributes are wallet history (unbonding
+// completions, slashes, begin and end block transfers) the journal does not
+// cover, and the indexer upserts them in place when it indexes a block again.
+// Their counts are the rows of blocks before the as-of height the snapshot
+// saw, so a rewritten or removed one lowers the count a later reader sees
+// under that snapshot, and one added there is found by the same read
+// (flowBlockEventsChanged). Rows of later blocks are the new days a resume
+// reads again, so rewriting them refuses nothing. Their types and
+// attribute keys, and the transaction inclusions the ledger reads decide which
+// copy of a transaction took effect, are small and digested whole.
 type flowSideMarks struct {
-	FeeGrants  int64  `json:",omitempty"`
-	FailedFees int64  `json:",omitempty"`
-	Rates      int64  `json:",omitempty"`
-	Holes      string `json:",omitempty"`
-	Channels   string `json:",omitempty"`
+	FeeGrants       int64  `json:",omitempty"`
+	FailedFees      int64  `json:",omitempty"`
+	Rates           int64  `json:",omitempty"`
+	BlockEvents     int64  `json:",omitempty"`
+	BlockEventAttrs int64  `json:",omitempty"`
+	Holes           string `json:",omitempty"`
+	Channels        string `json:",omitempty"`
+	Kinds           string `json:",omitempty"`
 }
 
 // flowSideMarkTables are the tables flowSideMarks reads.
 var flowSideMarkTables = []string{"tax_fee_grants", "tax_failed_tx_fees", "tax_validator_rates",
-	"tax_index_holes", "tax_index_hole_addresses", "tax_index_hole_clearances", "tax_ibc_channels"}
+	"tax_index_holes", "tax_index_hole_addresses", "tax_index_hole_clearances", "tax_ibc_channels",
+	"block_events", "block_event_attributes", "block_event_types", "block_event_attribute_keys", "tax_tx_inclusions"}
 
-// flowSideDigestSQL digests the hole tables and the channels. Rows are read
+// flowSideDigestSQL digests the hole tables, the channels, and the block
+// event types, attribute keys and transaction inclusions. Rows are read
 // as text under a fixed time zone and date style so every session digests
 // the same contents alike.
 const flowSideDigestSQL = `encode(sha256(convert_to(
@@ -381,7 +397,11 @@ const flowSideDigestSQL = `encode(sha256(convert_to(
     coalesce((SELECT string_agg(t::text, E'\n' ORDER BY t::text) FROM tax_index_hole_addresses t), '') || E'\x1e' ||
     coalesce((SELECT string_agg(t::text, E'\n' ORDER BY t::text) FROM tax_index_hole_clearances t), ''), 'UTF8')), 'hex') AS holes,
   encode(sha256(convert_to(
-    coalesce((SELECT string_agg(t::text, E'\n' ORDER BY t::text) FROM tax_ibc_channels t), ''), 'UTF8')), 'hex') AS channels`
+    coalesce((SELECT string_agg(t::text, E'\n' ORDER BY t::text) FROM tax_ibc_channels t), ''), 'UTF8')), 'hex') AS channels,
+  encode(sha256(convert_to(
+    coalesce((SELECT string_agg(t::text, E'\n' ORDER BY t::text) FROM block_event_types t), '') || E'\x1e' ||
+    coalesce((SELECT string_agg(t::text, E'\n' ORDER BY t::text) FROM block_event_attribute_keys t), '') || E'\x1e' ||
+    coalesce((SELECT string_agg(t::text, E'\n' ORDER BY t::text) FROM tax_tx_inclusions t), ''), 'UTF8')), 'hex') AS kinds`
 
 // flowSideSession fixes the text form of the rows digested in tx, for the
 // rest of tx: callers read the side marks last.
@@ -404,7 +424,7 @@ func flowSideSession(tx *gorm.DB) (bool, error) {
 // readFlowSideMarks reads the side marks in the caller's transaction, whose
 // snapshot the run's marks share. They are empty when a table is missing, and
 // a later resume from them is refused.
-func readFlowSideMarks(tx *gorm.DB) (flowSideMarks, error) {
+func readFlowSideMarks(tx *gorm.DB, height int64) (flowSideMarks, error) {
 	var m flowSideMarks
 	ok, err := flowSideSession(tx)
 	if err != nil || !ok {
@@ -416,6 +436,13 @@ func readFlowSideMarks(tx *gorm.DB) (flowSideMarks, error) {
   ` + flowSideDigestSQL).Scan(&m).Error; err != nil {
 		return flowSideMarks{}, fmt.Errorf("commission side marks: %w", err)
 	}
+	// Without an as-of height the block event counts stay zero; a resume
+	// needs that height and refuses before it reads them.
+	if height > 0 {
+		if err := tx.Raw(flowBlockEventCountsSQL, map[string]any{"height": height}).Scan(&m).Error; err != nil {
+			return flowSideMarks{}, fmt.Errorf("commission block event marks: %w", err)
+		}
+	}
 	return m, nil
 }
 
@@ -423,7 +450,7 @@ func readFlowSideMarks(tx *gorm.DB) (flowSideMarks, error) {
 // are not what the snapshot snap saw as saved, or "": a row it saw removed or
 // rewritten, or any change to the holes or channels.
 func flowSidesChanged(tx *gorm.DB, snap string, height int64, saved flowSideMarks) (string, error) {
-	if saved.Holes == "" || saved.Channels == "" {
+	if saved.Holes == "" || saved.Channels == "" || saved.Kinds == "" {
 		return "saved trace has no side-table marks", nil
 	}
 	// Presence first: a missing table refuses the resume, and the queries
@@ -441,7 +468,7 @@ func flowSidesChanged(tx *gorm.DB, snap string, height int64, saved flowSideMark
 	var r struct {
 		Wrapped                      bool
 		FeeGrants, FailedFees, Rates int64
-		Holes, Channels              string
+		Holes, Channels, Kinds       string
 	}
 	if err := tx.Raw(`SELECT pg_snapshot_xmax(pg_current_snapshot()) >= '4294967296'::xid8 AS wrapped,
   (SELECT count(*) FROM tax_fee_grants t WHERE pg_visible_in_snapshot(t.xmin::text::xid8, CAST(@snap AS pg_snapshot))) AS fee_grants,
@@ -463,6 +490,64 @@ func flowSidesChanged(tx *gorm.DB, snap string, height int64, saved flowSideMark
 		return "index holes, their addresses or clearances changed", nil
 	case r.Channels != saved.Channels:
 		return "the IBC channels changed", nil
+	case r.Kinds != saved.Kinds:
+		return "block event types, attribute keys or transaction inclusions changed", nil
+	}
+	return flowBlockEventsChanged(tx, snap, height, saved)
+}
+
+// The block event tables are the largest the index keeps, and a join of
+// every row to its block would hash all of them. So each table is read once
+// in full on its own, and the rows of blocks at or after height (the days
+// since the as-of, a few) are read through the block height index and taken
+// off. A row whose block is gone counts as before height.
+
+// flowBlockEventCountsSQL counts the block event rows of blocks before
+// height, as the caller's snapshot sees them.
+const flowBlockEventCountsSQL = `SELECT
+  (SELECT count(*) FROM block_events) - (SELECT count(*) FROM blocks b JOIN block_events t ON t.block_id = b.id
+    WHERE b.height >= @height) AS block_events,
+  (SELECT count(*) FROM block_event_attributes) - (SELECT count(*) FROM blocks b JOIN block_events e ON e.block_id = b.id
+    JOIN block_event_attributes t ON t.block_event_id = e.id WHERE b.height >= @height) AS block_event_attrs`
+
+// flowBlockEventsSQL reads, for each block event table, how many of the rows
+// of blocks before height the snapshot snap saw are still there unchanged,
+// and how many it did not see. The counts cannot be kept any cheaper without
+// journaling the indexer's block event writes.
+const flowBlockEventsSQL = `SELECT
+  a.seen - b.seen AS block_events, a.unseen - b.unseen AS block_events_unseen,
+  c.seen - d.seen AS block_event_attrs, c.unseen - d.unseen AS block_event_attrs_unseen
+  FROM (SELECT count(*) FILTER (WHERE v) AS seen, count(*) FILTER (WHERE NOT v) AS unseen
+      FROM (SELECT pg_visible_in_snapshot(t.xmin::text::xid8, CAST(@snap AS pg_snapshot)) AS v FROM block_events t) x) a,
+    (SELECT count(*) FILTER (WHERE v) AS seen, count(*) FILTER (WHERE NOT v) AS unseen
+      FROM (SELECT pg_visible_in_snapshot(t.xmin::text::xid8, CAST(@snap AS pg_snapshot)) AS v
+        FROM blocks b JOIN block_events t ON t.block_id = b.id WHERE b.height >= @height) x) b,
+    (SELECT count(*) FILTER (WHERE v) AS seen, count(*) FILTER (WHERE NOT v) AS unseen
+      FROM (SELECT pg_visible_in_snapshot(t.xmin::text::xid8, CAST(@snap AS pg_snapshot)) AS v FROM block_event_attributes t) x) c,
+    (SELECT count(*) FILTER (WHERE v) AS seen, count(*) FILTER (WHERE NOT v) AS unseen
+      FROM (SELECT pg_visible_in_snapshot(t.xmin::text::xid8, CAST(@snap AS pg_snapshot)) AS v
+        FROM blocks b JOIN block_events e ON e.block_id = b.id JOIN block_event_attributes t ON t.block_event_id = e.id
+        WHERE b.height >= @height) x) d`
+
+// flowBlockEventsChanged says why the block events the snapshot snap saw
+// before height are not what a full trace now reads, or "".
+func flowBlockEventsChanged(tx *gorm.DB, snap string, height int64, saved flowSideMarks) (string, error) {
+	var r struct {
+		BlockEvents, BlockEventAttrs             int64
+		BlockEventsUnseen, BlockEventAttrsUnseen int64
+	}
+	if err := tx.Raw(flowBlockEventsSQL, map[string]any{"snap": snap, "height": height}).Scan(&r).Error; err != nil {
+		return "", fmt.Errorf("commission block event marks: %w", err)
+	}
+	switch {
+	case r.BlockEvents != saved.BlockEvents:
+		return "block events the saved trace read were removed or rewritten", nil
+	case r.BlockEventAttrs != saved.BlockEventAttrs:
+		return "block event attributes the saved trace read were removed or rewritten", nil
+	case r.BlockEventsUnseen != 0:
+		return "block events were added before the as-of", nil
+	case r.BlockEventAttrsUnseen != 0:
+		return "block event attributes were added before the as-of", nil
 	}
 	return "", nil
 }

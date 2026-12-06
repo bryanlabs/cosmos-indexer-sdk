@@ -138,10 +138,12 @@ func (o CommissionFlowBuildOptions) validate() error {
 	}
 	// The daily prefix is the API's to serve on release acceptance, so only a
 	// run on inputs derived from the served ones, keeping its trace and so
-	// checking its commission against the withdrawals, may write it.
+	// checking its commission against the withdrawals, may write it. A dry
+	// run writes no version and keeps no trace, so it may take the daily
+	// name to measure a run exactly as the daily job makes it.
 	if strings.HasPrefix(o.Version, flowDailyPrefix) {
 		day, ok := dailyVersionDay(o.Version)
-		if !ok || !day.Equal(o.AsOf) || o.StateDir == "" || o.DryRunDir != "" || o.Labels != nil || o.MaxHops != flowDailyHops ||
+		if !ok || !day.Equal(o.AsOf) || o.StateDir == "" || o.Labels != nil || o.MaxHops != flowDailyHops ||
 			o.PrivateProfile == nil || !o.PrivateProfile.daily || o.SourceCorrections == nil || !o.SourceCorrections.daily {
 			return fmt.Errorf("a daily commission generation is written only from derived daily inputs with its trace kept")
 		}

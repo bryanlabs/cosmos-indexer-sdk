@@ -1841,13 +1841,14 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 		}
 	}
 	if len(options) == 1 && options[0].StateDir != "" {
-		if options[0].DryRunDir != "" {
-			return fmt.Errorf("commission trace state is kept only for stored versions")
-		}
 		loader.state, err = newFlowStateStore(reader, chain, options[0].StateDir, options[0].Build, commissionStateRules(options[0], from), options[0].StateAcceptBuilds, asOf)
 		if err != nil {
 			return err
 		}
+		// A dry run may resume from saved traces, so a resume can be
+		// compared with a full trace, but keeps nothing: trace state is
+		// kept only for stored versions.
+		loader.state.readOnly = options[0].DryRunDir != ""
 	}
 	if len(options) == 1 && options[0].ArchiveRPC != "" {
 		var err error
@@ -2174,7 +2175,7 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	stateTmp := ""
 	if resumeEvidence != nil {
 		evidence.Resume = resumeEvidence
-		if run.Status == flowStatusReconciled || run.Status == flowStatusOK {
+		if (run.Status == flowStatusReconciled || run.Status == flowStatusOK) && !loader.state.readOnly {
 			tmp, sum, err := loader.state.stage(tr)
 			if err != nil {
 				return fail(fmt.Errorf("commission trace state: %w", err))

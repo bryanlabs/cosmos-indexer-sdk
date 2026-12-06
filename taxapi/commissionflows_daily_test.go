@@ -52,6 +52,13 @@ func TestDeriveCommissionDailyInputs(t *testing.T) {
 	noState := o
 	noState.StateDir = ""
 	require.Error(t, noState.validate())
+	// A dry run of the daily generation is measured with its state read
+	// but not kept; without a state directory it is refused alike.
+	dry := o
+	dry.DryRunDir = t.TempDir()
+	require.NoError(t, dry.validate())
+	dry.StateDir = ""
+	require.Error(t, dry.validate())
 	manual := o
 	manual.PrivateProfile, err = LoadCommissionPrivateProfile(filepath.Join(out, "profile-2026-12-03.json"), d.Profile.digest)
 	require.NoError(t, err)

@@ -16,7 +16,7 @@ import (
 // a run refuses a resume when such a change lands while it goes on.
 func TestFlowJournalResumeChecksPostgres(t *testing.T) {
 	h := newEvidenceHarness(t)
-	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &IndexHoleClearance{}, &ValidatorRateSample{}, &IBCChannel{}))
+	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &IndexHoleClearance{}, &ValidatorRateSample{}, &IBCChannel{}, &TxInclusion{}))
 	from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	prior := time.Date(2025, 4, 15, 0, 0, 0, 0, time.UTC)
 	asOf := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
@@ -91,7 +91,7 @@ func TestFlowJournalResumeChecksPostgres(t *testing.T) {
 
 func TestFlowSinceStartPostgres(t *testing.T) {
 	h := newEvidenceHarness(t)
-	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &IndexHoleClearance{}, &ValidatorRateSample{}, &IBCChannel{}))
+	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &IndexHoleClearance{}, &ValidatorRateSample{}, &IBCChannel{}, &TxInclusion{}))
 	asOf := time.Date(2025, 4, 15, 0, 0, 0, 0, time.UTC)
 	dir := filepath.Join(t.TempDir(), "state")
 	require.NoError(t, os.Mkdir(dir, 0o700))
@@ -165,7 +165,7 @@ func TestFlowActiveAddressesSignersAndGrantersPostgres(t *testing.T) {
 // trigger disabled and enabled again between runs.
 func TestFlowResumeSideMarksPostgres(t *testing.T) {
 	h := newEvidenceHarness(t)
-	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &IndexHoleClearance{}, &ValidatorRateSample{}, &IBCChannel{}))
+	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &IndexHoleClearance{}, &ValidatorRateSample{}, &IBCChannel{}, &TxInclusion{}))
 	from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
 	prior := time.Date(2025, 4, 15, 0, 0, 0, 0, time.UTC)
 	asOf := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
@@ -269,11 +269,135 @@ func TestFlowResumeSideMarksPostgres(t *testing.T) {
 	require.Equal(t, "saved trace has no journal metadata", reason)
 }
 
+// A fee the INF-781 correction rewrites in place, a block event or attribute
+// the indexer upserts again, a block event type, attribute key or transaction
+// inclusion changed: each refuses a resume from marks saved before it, and the
+// run's own recheck refuses one made while it went on.
+func TestFlowResumeInPlaceRewritesPostgres(t *testing.T) {
+	h := newEvidenceHarness(t)
+	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &IndexHoleClearance{}, &ValidatorRateSample{}, &IBCChannel{}, &TxInclusion{}))
+	from := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	prior := time.Date(2025, 4, 15, 0, 0, 0, 0, time.UTC)
+	asOf := time.Date(2025, 6, 1, 0, 0, 0, 0, time.UTC)
+	dir := filepath.Join(t.TempDir(), "state")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	store := func(at time.Time) *flowStateStore {
+		st, err := newFlowStateStore(h.server, apiMainnet, dir, "sha256:b", "rules", nil, at)
+		require.NoError(t, err)
+		return st
+	}
+	h.exec(`INSERT INTO tax_failed_tx_fees (tx_id, charged) VALUES (2, '4000uatom')`)
+	h.exec(`INSERT INTO block_events (id, index, lifecycle_position, block_id, block_event_type_id) VALUES (1, 0, 1, 1, 1), (2, 0, 1, 3, 1)`)
+	h.exec(`INSERT INTO block_event_attributes (id, block_event_id, value, index, block_event_attribute_key_id) VALUES
+	 (1, 1, ?, 0, 1), (2, 1, '7uatom', 1, 2), (3, 2, ?, 0, 1)`, evWallet, evOther)
+	h.exec(`INSERT INTO tax_tx_inclusions (chain, height, tx_index, hash, tx_id, block_id, code, effective, recorded_at) VALUES ('mainnet', 200, 0, 'AA02', 2, 2, 0, true, '2025-04-01T00:00:00Z')`)
+	marks := store(prior).marks
+	// Only the rows of blocks before the as-of block (height 300) count.
+	require.Equal(t, int64(1), marks.Sides.BlockEvents)
+	require.Equal(t, int64(2), marks.Sides.BlockEventAttrs)
+	require.NotEmpty(t, marks.Sides.Kinds)
+	check := func() string {
+		reason, err := store(asOf).historyChanged(marks, from, prior)
+		require.NoError(t, err)
+		return reason
+	}
+	require.Empty(t, check(), "nothing changed")
+	again := func() {
+		marks = store(prior).marks
+		require.Empty(t, check())
+	}
+
+	// The fee correction rewrites what a failed transaction charged, in place.
+	h.exec(`UPDATE tax_failed_tx_fees SET charged = '2500uatom' WHERE tx_id = 2`)
+	require.Equal(t, "failed transaction fees were added before the as-of", check())
+	again()
+	// The same rewrite of a fee past the as-of only lowers the count.
+	h.exec(`INSERT INTO blocks (id, time_stamp, height, chain_id, tx_indexed, block_events_indexed) VALUES (4, '2025-05-20T00:00:00Z', 350, 1, true, true)`)
+	h.exec(`INSERT INTO txes (id, hash, code, block_id, memo) VALUES (9, 'CC09', 5, 4, '')`)
+	again()
+	h.exec(`INSERT INTO tax_failed_tx_fees (tx_id, charged) VALUES (9, '1uatom')`)
+	require.Empty(t, check(), "a fee past the as-of")
+	again()
+	h.exec(`UPDATE tax_failed_tx_fees SET charged = '2uatom' WHERE tx_id = 9`)
+	require.Equal(t, "failed transaction fees the saved trace read were removed or rewritten", check())
+	again()
+
+	// The indexer's upsert rewrites an attribute's value in place.
+	h.exec(`UPDATE block_event_attributes SET value = '8uatom' WHERE id = 2`)
+	require.Equal(t, "block event attributes the saved trace read were removed or rewritten", check())
+	again()
+	// Even with the same value: the row is new, and a full trace reads it.
+	h.exec(`UPDATE block_event_attributes SET value = value WHERE id = 2`)
+	require.Equal(t, "block event attributes the saved trace read were removed or rewritten", check())
+	again()
+	h.exec(`DELETE FROM block_event_attributes WHERE id = 2`)
+	require.Equal(t, "block event attributes the saved trace read were removed or rewritten", check())
+	again()
+	h.exec(`INSERT INTO block_event_attributes (id, block_event_id, value, index, block_event_attribute_key_id) VALUES (2, 1, '7uatom', 1, 2)`)
+	require.Equal(t, "block event attributes were added before the as-of", check())
+	again()
+	// Block 3 is the as-of block itself: its events are the new period's,
+	// which a resume reads again, so rewriting them refuses nothing.
+	h.exec(`DELETE FROM block_event_attributes WHERE id = 3`)
+	require.Empty(t, check(), "an attribute removed at the as-of block")
+	h.exec(`INSERT INTO block_event_attributes (id, block_event_id, value, index, block_event_attribute_key_id) VALUES (3, 2, ?, 0, 1)`, evOther)
+	require.Empty(t, check(), "an attribute added at the as-of block")
+	h.exec(`UPDATE block_events SET block_event_type_id = 1 WHERE id = 2`)
+	require.Empty(t, check(), "an event rewritten at the as-of block")
+	h.exec(`INSERT INTO block_event_attributes (id, block_event_id, value, index, block_event_attribute_key_id) VALUES (5, 1, '1', 2, 3)`)
+	require.Equal(t, "block event attributes were added before the as-of", check())
+	again()
+	h.exec(`UPDATE block_events SET block_event_type_id = 1 WHERE id = 1`)
+	require.Equal(t, "block events the saved trace read were removed or rewritten", check())
+	again()
+	// Events added for a block before the as-of, and past it.
+	h.exec(`INSERT INTO block_events (id, index, lifecycle_position, block_id, block_event_type_id) VALUES (3, 1, 1, 2, 1)`)
+	require.Equal(t, "block events were added before the as-of", check())
+	again()
+	h.exec(`INSERT INTO block_events (id, index, lifecycle_position, block_id, block_event_type_id) VALUES (4, 0, 1, 4, 1)`)
+	h.exec(`INSERT INTO block_event_attributes (id, block_event_id, value, index, block_event_attribute_key_id) VALUES (4, 4, ?, 0, 1)`, evWallet)
+	require.Empty(t, check(), "events past the as-of")
+
+	// Types, keys and inclusions are digested whole.
+	h.exec(`UPDATE block_event_attribute_keys SET key = 'delegator2' WHERE id = 1`)
+	require.Equal(t, "block event types, attribute keys or transaction inclusions changed", check())
+	h.exec(`UPDATE block_event_attribute_keys SET key = 'delegator' WHERE id = 1`)
+	require.Empty(t, check(), "the same contents")
+	h.exec(`UPDATE tax_tx_inclusions SET effective = false`)
+	require.Equal(t, "block event types, attribute keys or transaction inclusions changed", check())
+	h.exec(`UPDATE tax_tx_inclusions SET effective = true`)
+	h.exec(`INSERT INTO block_event_types (id, type) VALUES (2, 'slash')`)
+	require.Equal(t, "block event types, attribute keys or transaction inclusions changed", check())
+	again()
+
+	// A trace saved before these marks existed is traced in full.
+	old := marks
+	old.Sides.Kinds = ""
+	reason, err := store(asOf).historyChanged(old, from, prior)
+	require.NoError(t, err)
+	require.Equal(t, "saved trace has no side-table marks", reason)
+
+	// The run's own recheck sees a rewrite made while it went on.
+	run := store(prior)
+	since := func() string {
+		reason, err := run.sinceStart(prior)
+		require.NoError(t, err)
+		return reason
+	}
+	require.Empty(t, since())
+	h.exec(`UPDATE tax_failed_tx_fees SET charged = '3000uatom' WHERE tx_id = 2`)
+	require.Equal(t, "failed transaction fees were added before the as-of", since())
+	run = store(prior)
+	require.Empty(t, since())
+	h.exec(`UPDATE block_event_attributes SET value = '9uatom' WHERE id = 2`)
+	require.Equal(t, "block event attributes the saved trace read were removed or rewritten", since())
+}
+
 // A run's recheck refuses when the journal was pruned past the run's own
 // snapshot, or a side row it read was removed, while it went on.
 func TestFlowSinceStartSideMarksPostgres(t *testing.T) {
 	h := newEvidenceHarness(t)
-	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &IndexHoleClearance{}, &ValidatorRateSample{}, &IBCChannel{}))
+	require.NoError(t, h.db.AutoMigrate(&FeeGrantUse{}, &IndexHole{}, &IndexHoleAddress{}, &IndexHoleClearance{}, &ValidatorRateSample{}, &IBCChannel{}, &TxInclusion{}))
 	asOf := time.Date(2025, 4, 15, 0, 0, 0, 0, time.UTC)
 	dir := filepath.Join(t.TempDir(), "state")
 	require.NoError(t, os.Mkdir(dir, 0o700))
