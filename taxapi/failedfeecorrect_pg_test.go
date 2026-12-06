@@ -72,6 +72,8 @@ func TestCorrectFailedTxFeesPostgres(t *testing.T) {
 		"CREATE TEMP TABLE fees (tx_id bigint, payer_address_id bigint)",
 		"CREATE TEMP TABLE tx_signer_addresses (tx_id bigint, address_id bigint)",
 		"CREATE TEMP TABLE report_jobs (key text, addresses text, status text, computed_through timestamptz)",
+		"CREATE TEMP TABLE report_evidence_log (xid xid8 NOT NULL, block_id bigint, UNIQUE NULLS NOT DISTINCT (xid, block_id))",
+		"CREATE TEMP TABLE report_evidence_link (xid xid8 NOT NULL, address text, UNIQUE NULLS NOT DISTINCT (address, xid))",
 		tempHubChainRow,
 		"INSERT INTO blocks VALUES (1,1,20000000)",
 		"INSERT INTO txes VALUES (1,1,'" + txHash(string(feeOnly)) + "',11),(2,1,'" + txHash(string(stale)) + "',11),(3,1,'" + txHash(string(rejected)) + "',11)," +
@@ -109,6 +111,15 @@ func TestCorrectFailedTxFeesPostgres(t *testing.T) {
 	require.ErrorContains(t, err, "differ from the pinned ones")
 	require.Equal(t, original, stored())
 
+	// A row no longer the failed inclusion that was read stops the write.
+	failedFeeBeforeWrite = func(tx *gorm.DB) {
+		require.NoError(t, tx.Exec("UPDATE txes SET hash = 'MOVED' WHERE id = 1").Error)
+	}
+	_, _, err = run(true, RebuildExpect{Before: dry.BeforeSHA, After: dry.AfterSHA})
+	failedFeeBeforeWrite = nil
+	require.ErrorContains(t, err, "no longer the failed inclusion")
+	require.Equal(t, original, stored())
+
 	done, rollback, err := run(true, RebuildExpect{Before: dry.BeforeSHA, After: dry.AfterSHA})
 	require.NoError(t, err)
 	require.True(t, done.Written)
@@ -117,13 +128,28 @@ func TestCorrectFailedTxFeesPostgres(t *testing.T) {
 	var fresh []string
 	require.NoError(t, database.Raw("SELECT key FROM report_jobs WHERE computed_through > '1970-01-01' ORDER BY key").Scan(&fresh).Error)
 	require.Equal(t, []string{"rejected"}, fresh)
+	journaled := func() string {
+		var blocks, links []string
+		require.NoError(t, database.Raw("SELECT DISTINCT coalesce(block_id::text, 'all') FROM report_evidence_log ORDER BY 1").Scan(&blocks).Error)
+		require.NoError(t, database.Raw("SELECT DISTINCT address FROM report_evidence_link ORDER BY 1").Scan(&links).Error)
+		return strings.Join(blocks, ",") + " / " + strings.Join(links, ",")
+	}
+	require.Equal(t, "1 / "+strings.Join([]string{backTestGranter, "payer-a", "payer-b", "signer-a"}, ","), journaled())
 
 	again, _, err := run(true, RebuildExpect{Before: dry.BeforeSHA, After: dry.AfterSHA})
 	require.ErrorContains(t, err, "differ from the pinned ones")
 	require.Equal(t, 0, again.Corrected)
 
+	require.NoError(t, database.Exec("UPDATE report_jobs SET computed_through = '2026-02-01'").Error)
+	var logged int
+	require.NoError(t, database.Raw("SELECT count(DISTINCT xid) FROM report_evidence_log").Scan(&logged).Error)
 	require.NoError(t, database.Exec(rollback).Error)
 	require.Equal(t, original, stored())
+	require.NoError(t, database.Raw("SELECT key FROM report_jobs WHERE computed_through > '1970-01-01' ORDER BY key").Scan(&fresh).Error)
+	require.Equal(t, []string{"rejected"}, fresh, "the rollback marks the same reports stale")
+	var after int
+	require.NoError(t, database.Raw("SELECT count(DISTINCT xid) FROM report_evidence_log").Scan(&after).Error)
+	require.Equal(t, logged+1, after, "the rollback is journaled")
 
 	_, _, err = func() (FailedFeeCorrection, string, error) {
 		var b bytes.Buffer

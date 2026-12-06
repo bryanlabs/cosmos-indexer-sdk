@@ -49,3 +49,10 @@ func FilteredModuleAddress(chain, name string) string {
 	}
 	return a
 }
+
+// storedDayServed reports whether a stored balance day is served as the
+// rebuilt balance. A filtered module account's stored day can predate the
+// refusal, so it is walked again, and ledgerTargets marks it incomplete.
+func storedDayServed(chain, addr string, row BalanceDay) bool {
+	return row.Status == "" && filteredModuleAccount(chain, addr) == ""
+}

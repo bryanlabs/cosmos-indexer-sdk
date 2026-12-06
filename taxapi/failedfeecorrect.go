@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 
 	"gorm.io/gorm"
@@ -111,6 +112,7 @@ WHERE x.id IN @tx AND b.chain_id IN @ids AND x.code <> 0`, map[string]any{"tx": 
 		byHeight[r.Height] = charges
 	}
 	var fixes []failedFeeCheck
+	var undo []string
 	bh, ah := sha256.New(), sha256.New()
 	bw, aw := io.MultiWriter(before, bh), io.MultiWriter(after, ah)
 	for _, r := range rows {
@@ -141,9 +143,7 @@ WHERE x.id IN @tx AND b.chain_id IN @ids AND x.code <> 0`, map[string]any{"tx": 
 				return out, err
 			}
 		}
-		if _, err := fmt.Fprintf(rollback, "UPDATE tax_failed_tx_fees SET charged = '' WHERE tx_id = %d AND charged = %s;\n", r.TxID, quoteLiteral(now)); err != nil {
-			return out, err
-		}
+		undo = append(undo, fmt.Sprintf("UPDATE tax_failed_tx_fees SET charged = '' WHERE tx_id = %d AND charged = %s;", r.TxID, quoteLiteral(now)))
 		fixes = append(fixes, failedFeeCheck{TxID: r.TxID, Hash: r.Hash, Height: r.Height, Charged: now})
 	}
 	out.Corrected = len(fixes)
@@ -161,6 +161,15 @@ WHERE x.id IN @tx AND b.chain_id IN @ids AND x.code <> 0`, map[string]any{"tx": 
 		return out, err
 	}
 	out.Wallets, out.Reported, out.Walk = len(payers), len(wallets), payers
+	journal, stale := failedFeeJournalSQL(fixIDs, wallets), failedFeeStaleSQL(wallets)
+	if len(fixes) > 0 {
+		// The rollback puts the outcomes back the way the correction stored
+		// them: journaled, with the same wallets' ready reports marked stale.
+		script := append(append([]string{"BEGIN;", "SET LOCAL lock_timeout = '10s';"}, undo...), journal, stale, "COMMIT;")
+		if _, err := io.WriteString(rollback, strings.Join(script, "\n")+"\n"); err != nil {
+			return out, err
+		}
+	}
 	logf("failed-fee correction: %d listed, %d corrected, %d unchanged, %d unsettled, %d refused, %d wallets to walk again, %d wallets with reports, before %s, after %s",
 		out.Listed, out.Corrected, out.Unchanged, out.Unsettled, out.Refused, out.Wallets, out.Reported, out.BeforeSHA, out.AfterSHA)
 	if (expect.Before != "" && expect.Before != out.BeforeSHA) || (expect.After != "" && expect.After != out.AfterSHA) {
@@ -173,6 +182,32 @@ WHERE x.id IN @tx AND b.chain_id IN @ids AND x.code <> 0`, map[string]any{"tx": 
 		if err := tx.Exec("SET LOCAL lock_timeout = '10s'").Error; err != nil {
 			return err
 		}
+		if failedFeeBeforeWrite != nil {
+			failedFeeBeforeWrite(tx)
+		}
+		// Each transaction row must still be the failed inclusion whose
+		// block was read; the share lock holds it there until commit.
+		for i := 0; i < len(fixes); i += 5000 {
+			part := fixes[i:min(len(fixes), i+5000)]
+			var held []failedFeeCheck
+			if err := tx.Raw(`
+SELECT x.id AS tx_id, x.hash, b.height
+FROM txes x
+JOIN blocks b ON b.id = x.block_id
+WHERE x.id IN @tx AND b.chain_id IN @ids AND x.code <> 0
+FOR SHARE OF x`, map[string]any{"tx": fixIDs[i:min(len(fixIDs), i+5000)], "ids": ids}).Scan(&held).Error; err != nil {
+				return err
+			}
+			now := make(map[uint]failedFeeCheck, len(held))
+			for _, h := range held {
+				now[h.TxID] = h
+			}
+			for _, f := range part {
+				if h, ok := now[f.TxID]; !ok || h.Hash != f.Hash || h.Height != f.Height {
+					return fmt.Errorf("tx %d is no longer the failed inclusion read at block %d", f.TxID, f.Height)
+				}
+			}
+		}
 		for _, f := range fixes {
 			res := tx.Exec("UPDATE tax_failed_tx_fees SET charged = ? WHERE tx_id = ? AND charged = ''", f.Charged, f.TxID)
 			if res.Error != nil {
@@ -182,8 +217,13 @@ WHERE x.id IN @tx AND b.chain_id IN @ids AND x.code <> 0`, map[string]any{"tx": 
 				return fmt.Errorf("tx %d changed since it was read", f.TxID)
 			}
 		}
-		res := tx.Exec(`UPDATE report_jobs SET computed_through = '1970-01-01T00:00:00Z'
-WHERE status = 'ready' AND computed_through > '1970-01-01T00:00:00Z' AND string_to_array(addresses, ',') && ?::text[]`, "{"+strings.Join(wallets, ",")+"}")
+		// The fee outcome table is not journaled: name the corrected
+		// transactions' blocks and wallets so a report checked against an
+		// earlier snapshot runs its full check.
+		if err := tx.Exec(journal).Error; err != nil {
+			return err
+		}
+		res := tx.Exec(stale)
 		if res.Error != nil {
 			return res.Error
 		}
@@ -225,3 +265,35 @@ UNION SELECT a.address FROM tx_signer_addresses t JOIN addresses a ON a.id = t.a
 	sort.Strings(out)
 	return out, nil
 }
+
+// failedFeeJournalSQL records, when the evidence journal is installed, the
+// blocks of txIDs and the wallets in the current transaction.
+func failedFeeJournalSQL(txIDs []uint, wallets []string) string {
+	ids := make([]string, len(txIDs))
+	for i, id := range txIDs {
+		ids[i] = strconv.FormatUint(uint64(id), 10)
+	}
+	addrs := make([]string, len(wallets))
+	for i, a := range wallets {
+		addrs[i] = quoteLiteral(a)
+	}
+	link := ""
+	if len(addrs) > 0 {
+		link = "INSERT INTO report_evidence_link (xid, address) SELECT DISTINCT pg_current_xact_id(), a FROM unnest(ARRAY[" + strings.Join(addrs, ",") + "]::text[]) a ON CONFLICT DO NOTHING; "
+	}
+	return "DO $journal$ BEGIN IF to_regclass('report_evidence_log') IS NOT NULL THEN " +
+		"INSERT INTO report_evidence_log (xid, block_id) SELECT DISTINCT pg_current_xact_id(), x.block_id FROM txes x WHERE x.id = ANY('{" + strings.Join(ids, ",") + "}'::bigint[]) ON CONFLICT DO NOTHING; " +
+		link + "END IF; END $journal$;"
+}
+
+// failedFeeStaleSQL marks stale every ready report naming one of wallets.
+func failedFeeStaleSQL(wallets []string) string {
+	addrs := make([]string, len(wallets))
+	for i, a := range wallets {
+		addrs[i] = quoteLiteral(a)
+	}
+	return "UPDATE report_jobs SET computed_through = '1970-01-01T00:00:00Z' WHERE status = 'ready' AND computed_through > '1970-01-01T00:00:00Z' AND string_to_array(addresses, ',') && ARRAY[" + strings.Join(addrs, ",") + "]::text[];"
+}
+
+// failedFeeBeforeWrite runs, in tests, between the read and the write.
+var failedFeeBeforeWrite func(*gorm.DB)

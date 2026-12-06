@@ -14,12 +14,12 @@ import (
 func TestFailedTxChargedFromFeeEvent(t *testing.T) {
 	dir := t.TempDir()
 	const height = 10351000
-	paid, plainPaid, rejected, zero, undeducted, spent := "tx-paid", "tx-plain-paid", "tx-rejected", "tx-zero", "tx-undeducted", "tx-spent"
+	paid, plainPaid, rejected, zero, undeducted, spent, zeroCoin, garbled := "tx-paid", "tx-plain-paid", "tx-rejected", "tx-zero", "tx-undeducted", "tx-spent", "tx-zero-coin", "tx-garbled"
 	h := strconv.FormatInt(height, 10)
 	writeCached(t, dir, height, "block", map[string]any{
 		"block": map[string]any{
 			"header": map[string]any{"height": h},
-			"data":   map[string]any{"txs": []string{b64(paid), b64(plainPaid), b64(rejected), b64(zero), b64(undeducted), b64(spent)}},
+			"data":   map[string]any{"txs": []string{b64(paid), b64(plainPaid), b64(rejected), b64(zero), b64(undeducted), b64(spent), b64(zeroCoin), b64(garbled)}},
 		},
 	})
 	sigEvents := []event{
@@ -40,6 +40,8 @@ func TestFailedTxChargedFromFeeEvent(t *testing.T) {
 			{"code": 11, "codespace": "sdk", "events": append(sigEvents,
 				event{Type: "coin_spent", Attributes: []attr{{"spender", backTestSigner}, {"amount", "900uatom"}}},
 				event{Type: "tx", Attributes: []attr{{"fee", "1000uatom"}}})},
+			{"code": 11, "codespace": "sdk", "events": append([]event{{Type: "tx", Attributes: []attr{{"fee", "0uatom"}}}}, sigEvents...)},
+			{"code": 11, "codespace": "sdk", "events": append([]event{{Type: "tx", Attributes: []attr{{"fee", "some uatom"}}}}, sigEvents...)},
 		},
 	})
 	node := &ledgerNode{cache: dir}
@@ -54,6 +56,10 @@ func TestFailedTxChargedFromFeeEvent(t *testing.T) {
 		zero:       "",
 		undeducted: "",
 		spent:      "900uatom",
+	}
+	want[zeroCoin] = ""
+	if got, ok := charges[txHash(garbled)]; ok {
+		t.Errorf("unreadable fee event settled as %q", got)
 	}
 	for raw, w := range want {
 		got, ok := charges[txHash(raw)]
@@ -103,5 +109,18 @@ func TestLedgerTargetsRefuseFilteredModule(t *testing.T) {
 	}
 	if out[1].Status != balanceNotReached {
 		t.Fatalf("day after tip: %+v", out[1])
+	}
+}
+
+func TestStoredDayOfFilteredModuleNotServed(t *testing.T) {
+	clean := BalanceDay{Holdings: `{"liquid":{"uatom":"1"}}`}
+	if storedDayServed("mainnet", moduleAccount("distribution"), clean) {
+		t.Fatal("a stored distribution account day served as rebuilt")
+	}
+	if !storedDayServed("mainnet", backTestSigner, clean) || !storedDayServed("testnet", moduleAccount("distribution"), clean) {
+		t.Fatal("an ordinary stored day not served")
+	}
+	if storedDayServed("mainnet", backTestSigner, BalanceDay{Status: balanceIncompleteS}) {
+		t.Fatal("an incomplete stored day served")
 	}
 }

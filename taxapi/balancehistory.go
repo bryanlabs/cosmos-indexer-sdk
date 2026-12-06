@@ -1825,7 +1825,7 @@ func (s *Server) HistoricalBalances(chain, addr string, days []time.Time) ([]His
 		if err != nil {
 			return nil, err
 		}
-		if ok && row.Status == "" {
+		if ok && storedDayServed(chain, addr, row) {
 			h, err := decodeHoldings(ht.Height, row.Holdings)
 			if err != nil {
 				return nil, fmt.Errorf("stored balance of %s: %w", row.Day.Format(apiDateLayout), err)
