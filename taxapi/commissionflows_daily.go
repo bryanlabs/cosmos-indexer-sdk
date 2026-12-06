@@ -153,8 +153,28 @@ func writePrivateFile(path string, b []byte) error {
 }
 
 // flowDailyBuilds are the collector builds whose daily generations the API
-// serves.
-var flowDailyBuilds = []string{}
+// serves: 2deef8a4, the INF-777 sharded full trace that wrote the
+// 2026-12-04 generation for every commission validator, and 9cd23655, the
+// sharded full trace the cosmos-tax-sdk-flows-daily CronJob runs from
+// 2026-12-06. The boot and resume builds are not listed: their 2026-12-03
+// generation holds only an error row, and 9ae78a1 (6a497e5a) wrote a
+// 2026-12-05 generation from an unproven resume that must never be served.
+// Each daily version is written by exactly one build.
+var flowDailyBuilds = []string{
+	"sha256:2deef8a4dd88f6a911b26b340ba5b25ef8657625fa54c351b60e095a0569d3b2",
+	"sha256:9cd23655d606a2b1ec7cf53c55f8c9c1d910237663e01679fefa802a93a49868",
+}
+
+// flowDailyBuild reports whether build is one whose daily generations are
+// served.
+func flowDailyBuild(build string) bool {
+	for _, b := range flowDailyBuilds {
+		if b == build {
+			return true
+		}
+	}
+	return false
+}
 
 // flowDailyServed is how many of the latest daily generations are read
 // whole, newest first, so a validator whose latest day failed keeps its last
@@ -226,8 +246,10 @@ func (s *Server) acceptOlderDaily(chain, validator string, older []commissionSer
 }
 
 // dailyServingSources lists every daily generation, newest first.
-// Each version is written by one build under one profile (the generation
-// registry refuses another), read here from its rows.
+// Each version is written by one listed build under one profile (the
+// generation registry refuses another), read here from its rows. A version
+// whose rows name an unlisted build, two builds or two profiles is not
+// served.
 func (s *Server) dailyServingSources(chain string) ([]commissionServingSource, error) {
 	if len(flowDailyBuilds) == 0 {
 		return nil, nil
@@ -238,7 +260,7 @@ func (s *Server) dailyServingSources(chain string) ([]commissionServingSource, e
 		PrivateProfileSHA256 string
 	}
 	if err := s.db.Table(flowVersionsTable).Distinct("version", "build", "private_profile_sha256").
-		Where("version >= ? AND version < ? AND chain = ? AND build IN ?", flowDailyPrefix, strings.TrimSuffix(flowDailyPrefix, "-")+".", chain, flowDailyBuilds).
+		Where("version >= ? AND version < ? AND chain = ?", flowDailyPrefix, strings.TrimSuffix(flowDailyPrefix, "-")+".", chain).
 		Scan(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -251,26 +273,33 @@ func dailySources(rows []struct {
 	PrivateProfileSHA256 string
 }) []commissionServingSource {
 	type gen struct {
-		src  commissionServingSource
-		day  time.Time
-		seen int
+		src    commissionServingSource
+		day    time.Time
+		seen   int
+		usable bool
 	}
 	byVersion := map[string]*gen{}
 	for _, r := range rows {
 		day, ok := dailyVersionDay(r.Version)
-		if !ok || !correctionHash(r.PrivateProfileSHA256) || !strings.Contains(r.Version, "-profile"+r.PrivateProfileSHA256[:12]+"-") {
+		if !ok {
 			continue
 		}
+		// Every (build, profile) a version's rows name counts, well formed
+		// or not, so a stray tuple withholds the version rather than hiding
+		// behind the good one. The stored profile digest covers the profile
+		// and the source corrections together (profileSHA), so it is not
+		// the profile digest the version name carries.
 		g := byVersion[r.Version]
 		if g == nil {
 			g = &gen{day: day, src: commissionServingSource{Version: r.Version, Build: r.Build, Profile: r.PrivateProfileSHA256, FromDay: flowCorrectedFrom, AsOf: flowDateText(day.AddDate(0, 0, -1)), Hops: flowServedHops, Ops847: true, HotWallet: true, Daily: true}}
 			byVersion[r.Version] = g
 		}
 		g.seen++
+		g.usable = correctionHash(r.PrivateProfileSHA256) && flowDailyBuild(r.Build)
 	}
 	var gens []*gen
 	for _, g := range byVersion {
-		if g.seen == 1 {
+		if g.seen == 1 && g.usable {
 			gens = append(gens, g)
 		}
 	}
