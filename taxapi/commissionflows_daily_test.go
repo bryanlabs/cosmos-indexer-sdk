@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,6 +53,13 @@ func TestDeriveCommissionDailyInputs(t *testing.T) {
 	noState := o
 	noState.StateDir = ""
 	require.Error(t, noState.validate())
+	// A dry run of the daily generation is measured with its state read
+	// but not kept; without a state directory it is refused alike.
+	dry := o
+	dry.DryRunDir = t.TempDir()
+	require.NoError(t, dry.validate())
+	dry.StateDir = ""
+	require.Error(t, dry.validate())
 	manual := o
 	manual.PrivateProfile, err = LoadCommissionPrivateProfile(filepath.Join(out, "profile-2026-12-03.json"), d.Profile.digest)
 	require.NoError(t, err)
@@ -317,4 +325,27 @@ func TestCompareCommissionMonths(t *testing.T) {
 	require.Error(t, compareCommissionMonths(traced, []m{{"2026-11", decimal.NewFromInt(100)}, {"2026-12", decimal.NewFromInt(51)}}))
 	require.Error(t, compareCommissionMonths(traced, []m{{"2026-11", decimal.NewFromInt(100)}}))
 	require.Error(t, compareCommissionMonths(traced, []m{{"2026-11", decimal.NewFromInt(100)}, {"2026-12", decimal.NewFromInt(50)}, {"2026-10", decimal.NewFromInt(1)}}))
+}
+
+// A private run's evidence stamps the labels it made with its as-of, so two
+// runs of the same inputs keep the same bytes; labels read from the index
+// keep their own time.
+func TestFlowEvidenceLabelTimes(t *testing.T) {
+	since := time.Date(2026, 12, 8, 3, 0, 0, 0, time.UTC)
+	asOf := time.Date(2026, 12, 8, 0, 0, 0, 0, time.UTC)
+	stored := time.Date(2025, 2, 1, 0, 0, 0, 0, time.UTC)
+	l := &dbFlowLoader{s: &Server{}, mu: &sync.Mutex{}, labelsSince: since, labelsAt: asOf,
+		labels: map[string]AddressLabel{"a": {Address: "a", CreatedAt: stored}, "b": {Address: "b", CreatedAt: since.Add(time.Hour)}},
+		wide:   map[string]AddressLabel{"c": {Address: "c", CreatedAt: since}}}
+	got := map[string]time.Time{}
+	for _, lab := range l.evidence().Labels {
+		got[lab.Address] = lab.CreatedAt
+	}
+	require.Equal(t, map[string]time.Time{"a": stored, "b": asOf, "c": asOf}, got)
+	l.labelsAt = time.Time{}
+	for _, lab := range l.evidence().Labels {
+		if lab.Address == "b" {
+			require.Equal(t, since.Add(time.Hour), lab.CreatedAt, "a public run keeps the time")
+		}
+	}
 }

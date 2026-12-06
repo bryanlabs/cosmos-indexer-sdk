@@ -119,7 +119,8 @@ func main() {
 	flows := flag.Bool("commission-flows", false, "trace where each validator's commission went")
 	flowsFrom := flag.String("commission-flows-from", "2023-01-01", "first day of the commission trace")
 	flowsOnly := flag.String("commission-validators", "", "comma-separated valoper addresses to trace, default every validator")
-	flowsWorkers := flag.Int("commission-workers", 4, "validators traced in parallel")
+	flowsExcept := flag.String("commission-validators-except", "", "comma-separated files of valoper lists, one per line: trace every commission validator none of them lists (the rest of a sharded run)")
+	flowsWorkers := flag.Int("commission-workers", 1, "validators traced in parallel (every taxledger trace is versioned, so a job with more than one validator takes one)")
 	flowsVersion := flag.String("commission-output-version", "", "required immutable output version, leaves existing serving rows untouched")
 	flowsBuild := flag.String("commission-build", "", "required image digest or source build for this output version")
 	flowsAsOf := flag.String("commission-as-of", "", "required exclusive end date (YYYY-MM-DD UTC) for this output version")
@@ -134,10 +135,14 @@ func main() {
 	deriveLabels := flag.String("commission-derive-follow-labels", "", "read only: write the deposit-follow label file for --commission-flows-from to --commission-as-of to this path and exit")
 	deriveTimeout := flag.Duration("commission-derive-statement-timeout", 2*time.Minute, "read only: per-query limit while deriving labels; a condition whose query hits it is recorded unmeasured")
 	flowsPrefetch := flag.Int("commission-wallet-prefetch", 0, "opt-in private versioned wallets one trace reads from the index ahead of its queue, each on its own connection (0 reads each wallet only when asked; results do not depend on it)")
+	flowsNodeRetry := flag.Duration("commission-node-retry", 40*time.Minute, "how long a commission flows read keeps retrying when our own node refuses, resets, times out or answers 5xx, before the job exits with nothing stored for that root (0 gives up on the first such error)")
+	flowsArchiveRate := flag.Float64("commission-archive-rate", 0, "most archive requests a second this job sends, ahead or not (0 does not pace; results do not depend on it)")
+	flowsArchiveAhead := flag.Int("commission-archive-ahead", 0, "archive requests this job may have in flight ahead of the trace (0 sends each only when the trace asks; results do not depend on it)")
+	flowsArchiveCache := flag.String("commission-archive-cache-dir", "", "existing private directory that keeps every complete archive answer and answers a repeated request, so a rerun does not ask the archive again (empty keeps nothing; results do not depend on it)")
 	flowsSharedMiB := flag.Int("commission-shared-history-mib", 0, "opt-in private versioned: share index reads across this process's traces, keeping up to this many MiB (0 shares nothing; results do not depend on it)")
 	flowsHopPlan := flag.String("commission-hop-plan", "", "private versioned runs only: a file of '<hop limit> <validator>' lines, run hop limit by hop limit in file order in this process; --commission-output-version names each run with {hops}")
 	flowsDryRun := flag.String("commission-dry-run-dir", "", "read only: write each versioned trace's run, rows and evidence here as <validator>.json.gz instead of saving it")
-	flowsStateDir := flag.String("commission-state-dir", "", "private versioned runs only: keep each passing trace in this private directory and resume from the latest earlier one (results do not depend on it)")
+	flowsStateDir := flag.String("commission-state-dir", "", "private versioned runs only: keep each passing trace in this private directory and resume from the latest earlier one; with --commission-dry-run-dir it resumes and keeps nothing (results do not depend on it)")
 	flowsStateAccept := flag.String("commission-state-accept-builds", "", "comma-separated earlier builds whose saved traces this build may resume (their rules must match this build's)")
 	flowsDaily := flag.String("commission-daily-inputs-dir", "", "daily generation: derive the --commission-as-of profile and source corrections from the served base files into this private directory and name the version from them (needs --commission-state-dir, no --commission-output-version)")
 	flowsReadTimeout := flag.Duration("commission-read-snapshot-timeout", 0, "opt-in private versioned read snapshot deadline (0 keeps 30s; does not change public API reads)")
@@ -207,6 +212,18 @@ func main() {
 	}
 	if *flowsSharedMiB != 0 && (!*flows || strings.TrimSpace(*flowsVersion) == "" || *flowsSharedMiB < 0) {
 		log.Fatal("commission shared history requires private versioned commission collection and a positive size")
+	}
+	exceptSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "commission-validators-except" {
+			exceptSet = true
+		}
+	})
+	if exceptSet && strings.TrimSpace(*flowsExcept) == "" {
+		log.Fatal("--commission-validators-except names no shard list; an empty value would trace every validator")
+	}
+	if *flowsExcept != "" && (!*flows || *flowsOnly != "" || *flowsHopPlan != "") {
+		log.Fatal("--commission-validators-except takes the place of --commission-validators and --commission-hop-plan")
 	}
 	if *flowsHopPlan != "" && (!*flows || !strings.Contains(*flowsVersion, "{hops}") || *flowsOnly != "" || *flowsMaxHops != 0) {
 		log.Fatal("commission hop plan requires private versioned commission collection, {hops} in the version, and no --commission-only or --commission-max-hops")
@@ -298,7 +315,7 @@ func main() {
 			}
 		}
 		state := commissionState{dir: *flowsStateDir}
-		if *flowsStateDir != "" && (profile == nil || *flowsDryRun != "") {
+		if *flowsStateDir != "" && profile == nil {
 			log.Fatal("commission trace state requires private versioned commission collection")
 		}
 		for _, b := range strings.Split(*flowsStateAccept, ",") {
@@ -307,8 +324,17 @@ func main() {
 			}
 		}
 		var failed []string
+		var except map[string]bool
+		if *flowsExcept != "" {
+			if except, err = readCommissionShardLists(*flowsExcept); err != nil {
+				log.Fatal(err)
+			}
+		}
 		for _, r := range runs {
-			if err := commissionFlows(db, *chain, *flowsFrom, r.only, *flowsWorkers, r.version, *flowsBuild, *flowsAsOf, *flowsArchive, *flowsReadTimeout, profile, corrections, labels, r.hops, *flowsPrefetch, shared, *flowsDryRun, state); err != nil {
+			if err := commissionFlows(db, *chain, *flowsFrom, r.only, except, *flowsWorkers, r.version, *flowsBuild, *flowsAsOf, *flowsArchive, *flowsReadTimeout, profile, corrections, labels, r.hops, *flowsPrefetch, shared, *flowsDryRun, state, *flowsNodeRetry, taxapi.CommissionArchiveOptions{Rate: *flowsArchiveRate, Ahead: *flowsArchiveAhead, CacheDir: *flowsArchiveCache}); err != nil {
+				if taxapi.CommissionSourceDown(err) {
+					log.Fatalf("commission flows: %s: %v", r.version, err)
+				}
 				log.Printf("commission flows: %s: %v", r.version, err)
 				failed = append(failed, r.version)
 			}
@@ -588,7 +614,7 @@ func appendDays(db *gorm.DB, chain string, workers int) {
 	}
 }
 
-func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, version, build, asOfText, archiveConfig string, readTimeout time.Duration, profile *taxapi.CommissionPrivateProfile, corrections *taxapi.CommissionSourceCorrections, labels *taxapi.CommissionLabelFile, maxHops, prefetch int, shared *taxapi.CommissionSharedHistory, dryRun string, state commissionState) error {
+func commissionFlows(db *gorm.DB, chain, fromText, only string, except map[string]bool, workers int, version, build, asOfText, archiveConfig string, readTimeout time.Duration, profile *taxapi.CommissionPrivateProfile, corrections *taxapi.CommissionSourceCorrections, labels *taxapi.CommissionLabelFile, maxHops, prefetch int, shared *taxapi.CommissionSharedHistory, dryRun string, state commissionState, nodeRetry time.Duration, archive taxapi.CommissionArchiveOptions) error {
 	if strings.TrimSpace(version) == "" || strings.TrimSpace(build) == "" || asOfText == "" {
 		log.Fatal("commission flows require --commission-output-version, --commission-build and --commission-as-of; replacement of prior output is disabled")
 	}
@@ -599,18 +625,6 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, ver
 	from, err := time.Parse(time.DateOnly, fromText)
 	if err != nil {
 		log.Fatalf("-commission-flows-from: %v", err)
-	}
-	node, err := taxapi.NewLedgerNode()
-	if err != nil {
-		log.Fatal(err)
-	}
-	oracle := taxapi.NewOracle(env("ORACLE_URL", "http://wasm-indexer:8080"), os.Getenv("NODE_REST_API"))
-	srv := taxapi.NewServer(db, oracle, taxapi.DefaultNativeAsset)
-	var validators []string
-	for _, v := range strings.Split(only, ",") {
-		if v = strings.TrimSpace(v); v != "" {
-			validators = append(validators, v)
-		}
 	}
 	archiveRPC := ""
 	if archiveConfig != "" {
@@ -623,11 +637,88 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, ver
 		if archiveRPC == "" {
 			log.Fatal("commission archive configuration has no RPC endpoint")
 		}
+		// The ledger archive is deliberately not started here. A balance our
+		// node pruned comes back unread, and the wallet's holding is then read
+		// from the commission archive, which keeps a receipt for every answer.
+		// The ledger archive keeps none, so a holding it answered would lose
+		// that evidence.
 	}
-	if err := srv.BuildCommissionFlows(chain, node, from, validators, workers, log.Printf, taxapi.CommissionFlowBuildOptions{Version: version, Build: build, AsOf: asOf, ArchiveRPC: archiveRPC, ReadSnapshotTimeout: readTimeout, WalletPrefetch: prefetch, PrivateProfile: profile, SourceCorrections: corrections, Labels: labels, MaxHops: maxHops, SharedHistory: shared, DryRunDir: dryRun, StateDir: state.dir, StateAcceptBuilds: state.accept}); err != nil {
+	taxapi.SetLedgerNodeRetry(nodeRetry, log.Printf)
+	node, err := taxapi.NewLedgerNode()
+	if err != nil {
+		log.Fatal(err)
+	}
+	oracle := taxapi.NewOracle(env("ORACLE_URL", "http://wasm-indexer:8080"), os.Getenv("NODE_REST_API"))
+	srv := taxapi.NewServer(db, oracle, taxapi.DefaultNativeAsset)
+	var validators []string
+	for _, v := range strings.Split(only, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			validators = append(validators, v)
+		}
+	}
+	if except != nil {
+		all, err := srv.CommissionValidators(chain)
+		if err != nil {
+			return err
+		}
+		validators = commissionValidatorsOutside(all, except)
+		log.Printf("commission flows: %d of %d commission validators are in none of the shard lists", len(validators), len(all))
+		if len(validators) == 0 {
+			return nil
+		}
+	}
+	if err := srv.BuildCommissionFlows(chain, node, from, validators, workers, log.Printf, taxapi.CommissionFlowBuildOptions{Version: version, Build: build, AsOf: asOf, ArchiveRPC: archiveRPC, ReadSnapshotTimeout: readTimeout, WalletPrefetch: prefetch, PrivateProfile: profile, SourceCorrections: corrections, Labels: labels, MaxHops: maxHops, SharedHistory: shared, DryRunDir: dryRun, StateDir: state.dir, StateAcceptBuilds: state.accept, Archive: archive}); err != nil {
 		return err
 	}
 	return nil
+}
+
+// readCommissionShardLists reads the validators a sharded run's other parts
+// trace. A missing or empty list is refused: tracing "every validator not
+// listed" against it would retrace every validator.
+func readCommissionShardLists(paths string) (map[string]bool, error) {
+	out := map[string]bool{}
+	parts := strings.Split(paths, ",")
+	for i, p := range parts {
+		if p = strings.TrimSpace(p); p == "" {
+			// One trailing comma is a list writer's habit; an empty slot
+			// anywhere else is a list that went missing.
+			if i > 0 && i == len(parts)-1 {
+				continue
+			}
+			return nil, fmt.Errorf("commission shard list %d of %d is empty", i+1, len(parts))
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("read commission shard list: %w", err)
+		}
+		n := 0
+		for _, line := range strings.Split(string(raw), "\n") {
+			if v := strings.TrimSpace(line); v != "" {
+				out[v] = true
+				n++
+			}
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("commission shard list %s lists no validator", p)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no commission shard list given")
+	}
+	return out, nil
+}
+
+// commissionValidatorsOutside keeps, in order, the validators no shard list
+// names.
+func commissionValidatorsOutside(all []string, except map[string]bool) []string {
+	var out []string
+	for _, v := range all {
+		if !except[v] {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // commissionState is where passing traces are kept for the next run, and

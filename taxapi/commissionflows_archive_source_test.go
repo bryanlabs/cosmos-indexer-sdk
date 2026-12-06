@@ -1,0 +1,422 @@
+package taxapi
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"cosmossdk.io/math"
+	sdk "github.com/cosmos/cosmos-sdk/types"
+	querytypes "github.com/cosmos/cosmos-sdk/types/query"
+	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
+	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
+	"github.com/stretchr/testify/require"
+)
+
+// fakeFlowArchive answers block and state requests the way an archive node
+// does, from the request alone, so the same request always gets the same
+// bytes. It can be slow, refuse the first try of some requests and count.
+type fakeFlowArchive struct {
+	hits     atomic.Int64
+	flaky    bool
+	seen     sync.Map
+	inFlight atomic.Int64
+	peak     atomic.Int64
+}
+
+var fakeArchiveDay0 = time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+
+// fakeArchiveLast is the last indexed block of day d.
+func fakeArchiveLast(d int) (time.Time, heightTime) {
+	day := fakeArchiveDay0.AddDate(0, 0, d)
+	at := day.AddDate(0, 0, 1).Add(-time.Second).Add(123456789 * time.Nanosecond)
+	return day, heightTime{Height: int64(1000 + 10*d), TimeStamp: at.Truncate(time.Microsecond)}
+}
+
+func fakeArchiveSeed(parts ...string) uint64 {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "|")))
+	return binary.BigEndian.Uint64(sum[:8])
+}
+
+func (f *fakeFlowArchive) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.hits.Add(1)
+	now := f.inFlight.Add(1)
+	defer f.inFlight.Add(-1)
+	for {
+		p := f.peak.Load()
+		if now <= p || f.peak.CompareAndSwap(p, now) {
+			break
+		}
+	}
+	q := r.URL.Query()
+	id := r.URL.Path + "?" + q.Encode()
+	seed := fakeArchiveSeed(id)
+	time.Sleep(time.Duration(seed%4) * time.Millisecond)
+	if _, again := f.seen.LoadOrStore(id, true); f.flaky && !again && seed%7 == 0 {
+		http.Error(w, "busy", http.StatusServiceUnavailable)
+		return
+	}
+	height, _ := strconv.ParseInt(q.Get("height"), 10, 64)
+	if r.URL.Path == "/block" {
+		d := int(height-1000) / 10
+		_, last := fakeArchiveLast(d)
+		at := last.TimeStamp.Add(789 * time.Nanosecond)
+		if height%10 == 1 {
+			at = fakeArchiveDay0.AddDate(0, 0, d+1).Add(5 * time.Second)
+		}
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":-1,"result":{"block":{"header":{"chain_id":"cosmoshub-4","height":"%d","time":%q},"data":{"txs":["%x"]}}}}`, height, at.Format(time.RFC3339Nano), seed)
+		return
+	}
+	path, _ := strconv.Unquote(q.Get("path"))
+	data, _ := hex.DecodeString(strings.TrimPrefix(q.Get("data"), "0x"))
+	// A wallet whose seed is a multiple of three answers in two pages.
+	page := func(addr string, key []byte) (first, more bool) {
+		paged := fakeArchiveSeed(addr, path)%3 == 0
+		return len(key) == 0, paged && len(key) == 0
+	}
+	next := func(more bool) *querytypes.PageResponse {
+		if more {
+			return &querytypes.PageResponse{NextKey: []byte("second")}
+		}
+		return &querytypes.PageResponse{}
+	}
+	var raw []byte
+	switch path {
+	case flowArchiveBalancesPath:
+		var req banktypes.QueryAllBalancesRequest
+		_ = req.Unmarshal(data)
+		first, more := page(req.Address, req.Pagination.Key)
+		res := banktypes.QueryAllBalancesResponse{Pagination: next(more)}
+		if first {
+			res.Balances = sdk.NewCoins(sdk.NewInt64Coin("uatom", int64(fakeArchiveSeed(req.Address, q.Get("height"))%1e9)), sdk.NewInt64Coin("ibc/other", 7))
+		} else {
+			res.Balances = sdk.NewCoins(sdk.NewInt64Coin("uatom", 11))
+		}
+		raw, _ = res.Marshal()
+	case flowArchiveDelegationsPath:
+		var req stakingtypes.QueryDelegatorDelegationsRequest
+		_ = req.Unmarshal(data)
+		first, more := page(req.DelegatorAddr, req.Pagination.Key)
+		res := stakingtypes.QueryDelegatorDelegationsResponse{Pagination: next(more)}
+		n := int(fakeArchiveSeed(req.DelegatorAddr, "delegations") % 3)
+		if !first {
+			n = 1
+		}
+		for i := 0; i < n; i++ {
+			v := fmt.Sprintf("validator-%d-%t", i, first)
+			amount := int64(fakeArchiveSeed(req.DelegatorAddr, v, q.Get("height"))%1e8) + 1
+			res.DelegationResponses = append(res.DelegationResponses, stakingtypes.DelegationResponse{
+				Delegation: stakingtypes.Delegation{DelegatorAddress: req.DelegatorAddr, ValidatorAddress: v, Shares: math.LegacyNewDec(amount)},
+				Balance:    sdk.NewInt64Coin("uatom", amount),
+			})
+		}
+		raw, _ = res.Marshal()
+	case flowArchiveUnbondingsPath:
+		var req stakingtypes.QueryDelegatorUnbondingDelegationsRequest
+		_ = req.Unmarshal(data)
+		first, more := page(req.DelegatorAddr, req.Pagination.Key)
+		res := stakingtypes.QueryDelegatorUnbondingDelegationsResponse{Pagination: next(more)}
+		if first && fakeArchiveSeed(req.DelegatorAddr, "unbonding")%2 == 0 {
+			amount := math.NewInt(int64(fakeArchiveSeed(req.DelegatorAddr, "unbonding", q.Get("height"))%1e7) + 1)
+			res.UnbondingResponses = append(res.UnbondingResponses, stakingtypes.UnbondingDelegation{
+				DelegatorAddress: req.DelegatorAddr, ValidatorAddress: "validator-0-true",
+				Entries: []stakingtypes.UnbondingDelegationEntry{{CreationHeight: 5, CompletionTime: fakeArchiveDay0, InitialBalance: amount, Balance: amount}},
+			})
+		}
+		raw, _ = res.Marshal()
+	default:
+		http.Error(w, "unknown path", http.StatusBadRequest)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": -1, "result": map[string]any{"response": map[string]any{"code": 0, "height": q.Get("height"), "value": base64.StdEncoding.EncodeToString(raw)}}})
+}
+
+type fakeArchiveRead struct {
+	addr string
+	day  int
+}
+
+// fakeArchivePlan is the order a trace opens wallets in: many wallets over
+// more days than the header cache holds, the days not in order, so headers
+// are fetched, reused, dropped and fetched again.
+func fakeArchivePlan(n int) []fakeArchiveRead {
+	var plan []fakeArchiveRead
+	for i := 0; i < n; i++ {
+		plan = append(plan, fakeArchiveRead{addr: fmt.Sprintf("wallet-%03d", i), day: int(fakeArchiveSeed("day", strconv.Itoa(i)) % 23)})
+	}
+	return plan
+}
+
+// readFakeArchivePlan makes the plan's reads in order, as the trace does. With
+// ahead above zero the requests of the next wallets are sent first, as the
+// read-ahead does, and every fifth of them is released unread.
+func readFakeArchivePlan(t *testing.T, a *flowArchive, plan []fakeArchiveRead, ahead int) (string, string) {
+	t.Helper()
+	var holdings []string
+	for i, r := range plan {
+		for j := i + 1; j <= i+ahead && j < len(plan); j++ {
+			_, last := fakeArchiveLast(plan[j].day)
+			keys := a.warmHoldingsAt(plan[j].addr, last.Height)
+			if j%5 == 0 {
+				a.forget(keys)
+			}
+		}
+		day, last := fakeArchiveLast(r.day)
+		h, err := a.holdingsAtBlock(r.addr, day, last, "uatom")
+		require.NoError(t, err, "wallet %d", i)
+		require.Equal(t, "archive_exact", h.Source.Kind)
+		holdings = append(holdings, fmt.Sprintf("%s %s %v %v %+v", r.addr, h.Liquid, h.Staked, h.Unbonding, h.Source))
+	}
+	evidence, err := json.Marshal(a.evidence(nil))
+	require.NoError(t, err)
+	return strings.Join(holdings, "\n"), string(evidence)
+}
+
+func noArchiveBackoff(t *testing.T) {
+	t.Helper()
+	prev := flowArchiveBackoff
+	flowArchiveBackoff = func(int) time.Duration { return 0 }
+	t.Cleanup(func() { flowArchiveBackoff = prev })
+}
+
+func privateDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	require.NoError(t, os.Chmod(dir, 0o700))
+	return dir
+}
+
+// The trace's archive reads return the same holdings and retain the same
+// receipts, byte for byte and in the same order, whether each request is
+// sent only when the trace asks (the path before this change), sent ahead
+// and concurrently, or answered from the answers kept on disk.
+func TestFlowArchiveAheadAndDiskLeaveHoldingsAndEvidenceUnchanged(t *testing.T) {
+	noArchiveBackoff(t)
+	plan := fakeArchivePlan(120)
+	for _, flaky := range []bool{false, true} {
+		fake := &fakeFlowArchive{flaky: flaky}
+		server := httptest.NewServer(fake)
+		serial, err := newFlowArchive(server.URL)
+		require.NoError(t, err)
+		wantHoldings, wantEvidence := readFakeArchivePlan(t, serial, plan, 0)
+		require.EqualValues(t, 1, fake.peak.Load(), "the old path asks one request at a time")
+		serialHits := fake.hits.Load()
+		server.Close()
+
+		dir := privateDir(t)
+		// The answers kept on disk belong to one endpoint, so the run that
+		// keeps them and the runs that reuse them ask the same address.
+		var cur atomic.Pointer[fakeFlowArchive]
+		shared := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { cur.Load().ServeHTTP(w, r) }))
+		for _, ahead := range []int{1, 8, 64} {
+			fake := &fakeFlowArchive{flaky: flaky}
+			server := httptest.NewServer(fake)
+			url := server.URL
+			if ahead == 64 {
+				cur.Store(fake)
+				url = shared.URL
+			}
+			a, err := newFlowArchive(url)
+			require.NoError(t, err)
+			o := CommissionArchiveOptions{Ahead: ahead, Rate: 5000}
+			if ahead == 64 {
+				o.CacheDir = dir
+			}
+			require.NoError(t, a.configure(o))
+			holdings, evidence := readFakeArchivePlan(t, a, plan, 6)
+			require.Equal(t, wantHoldings, holdings, "flaky %t ahead %d", flaky, ahead)
+			require.Equal(t, wantEvidence, evidence, "flaky %t ahead %d", flaky, ahead)
+			require.Equal(t, serial.headerReuses.Load(), a.headerReuses.Load(), "the header cache is hit and missed exactly as before")
+			require.Positive(t, a.stats.aheadUsed.Load())
+			if ahead > 1 {
+				require.Greater(t, fake.peak.Load(), int64(1), "requests overlap")
+			}
+			require.LessOrEqual(t, fake.peak.Load(), int64(ahead+1), "never more in flight than allowed ahead plus the trace's own")
+			a.ahead.mu.Lock()
+			held := len(a.ahead.jobs)
+			a.ahead.mu.Unlock()
+			require.LessOrEqual(t, held, 2*23+6*3, "answers the trace took or released are not kept")
+			server.Close()
+		}
+
+		// A second run over the kept answers asks the archive nothing.
+		fake = &fakeFlowArchive{}
+		cur.Store(fake)
+		server = shared
+		for _, ahead := range []int{0, 8} {
+			a, err := newFlowArchive(server.URL)
+			require.NoError(t, err)
+			require.NoError(t, a.configure(CommissionArchiveOptions{Ahead: ahead, CacheDir: dir}))
+			holdings, evidence := readFakeArchivePlan(t, a, plan, 6)
+			require.Equal(t, wantHoldings, holdings)
+			require.Equal(t, wantEvidence, evidence)
+			require.Zero(t, fake.hits.Load(), "flaky %t ahead %d: every answer came from disk", flaky, ahead)
+			require.Zero(t, a.callAttempts.Load())
+			require.Positive(t, a.stats.diskHits.Load())
+		}
+		server.Close()
+		require.Positive(t, serialHits)
+	}
+}
+
+func TestFlowArchiveDiskKeepsOnlyCompleteAnswersAndChecksThem(t *testing.T) {
+	noArchiveBackoff(t)
+	dir := privateDir(t)
+	good := json.RawMessage(`{"result":{"response":{"code":0,"height":"123","value":"AA=="}}}`)
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write(good)
+	}))
+	defer server.Close()
+	d, err := newFlowArchiveDisk(dir, server.URL)
+	require.NoError(t, err)
+	q := url64("abci", 123)
+	key := flowArchiveKey("abci_query", q)
+	for name, bad := range map[string]string{
+		"error answer":   `{"error":{"code":-32603,"message":"unavailable"},"result":{"response":{"code":0,"height":"123","value":"AA=="}}}`,
+		"failed query":   `{"result":{"response":{"code":38,"height":"123","value":"AA=="}}}`,
+		"another height": `{"result":{"response":{"code":0,"height":"124","value":"AA=="}}}`,
+		"no state":       `{"result":{"response":{"code":0,"height":"123","value":""}}}`,
+		"not base64":     `{"result":{"response":{"code":0,"height":"123","value":"!"}}}`,
+		"not an answer":  `<html>busy</html>`,
+	} {
+		require.False(t, d.put(key, "abci_query", q, json.RawMessage(bad)), name)
+		require.False(t, d.has(key), name)
+	}
+	require.True(t, d.put(key, "abci_query", q, good))
+	raw, ok := d.get(key, "abci_query", q)
+	require.True(t, ok)
+	require.Equal(t, string(good), string(raw))
+	// The same bytes under another request's name are not that request's answer.
+	other := url64("abci", 124)
+	otherKey := flowArchiveKey("abci_query", other)
+	require.NoError(t, os.MkdirAll(filepath.Dir(d.path(otherKey)), 0o700))
+	body, err := os.ReadFile(d.path(key))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(d.path(otherKey), body, 0o600))
+	_, ok = d.get(otherKey, "abci_query", other)
+	require.False(t, ok)
+	require.False(t, d.has(otherKey), "a file that is not its request's answer is removed")
+	// A damaged file is removed and the request goes to the archive again.
+	require.NoError(t, os.WriteFile(d.path(key), body[:len(body)/2], 0o600))
+	a, err := newFlowArchive(server.URL)
+	require.NoError(t, err)
+	require.NoError(t, a.configure(CommissionArchiveOptions{CacheDir: dir}))
+	var out json.RawMessage
+	require.NoError(t, a.getJSON("abci_query", q, &out))
+	require.Equal(t, string(good), string(out))
+	require.EqualValues(t, 1, hits.Load())
+	require.NoError(t, a.getJSON("abci_query", q, &out))
+	require.EqualValues(t, 1, hits.Load(), "the rewritten answer is used")
+	// Another endpoint never reads this one's answers.
+	other2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write(good)
+	}))
+	defer other2.Close()
+	b, err := newFlowArchive(other2.URL)
+	require.NoError(t, err)
+	require.NoError(t, b.configure(CommissionArchiveOptions{CacheDir: dir}))
+	require.NoError(t, b.getJSON("abci_query", q, &out))
+	require.EqualValues(t, 2, hits.Load(), "a second endpoint asks its own archive")
+	names, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, names, 2)
+	for _, n := range names {
+		require.NotContains(t, n.Name(), "127.0.0.1", "the endpoint is never written")
+	}
+
+	_, err = newFlowArchiveDisk(filepath.Join(dir, "missing"), server.URL)
+	require.Error(t, err)
+	open := t.TempDir()
+	require.NoError(t, os.Chmod(open, 0o755))
+	_, err = newFlowArchiveDisk(open, server.URL)
+	require.Error(t, err, "a directory others can read is refused")
+}
+
+func url64(kind string, height int64) map[string][]string {
+	return map[string][]string{"path": {strconv.Quote("/" + kind)}, "height": {strconv.FormatInt(height, 10)}, "data": {"0x00"}}
+}
+
+// An answer that is not a complete answer at the height asked is never taken
+// from a request sent ahead: the trace asks for it itself and judges it.
+func TestFlowArchiveAheadLeavesBadAnswersToTheTrace(t *testing.T) {
+	noArchiveBackoff(t)
+	var hits atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		_, _ = w.Write([]byte(`{"result":{"response":{"code":38,"height":"123","value":""}}}`))
+	}))
+	defer server.Close()
+	a, err := newFlowArchive(server.URL)
+	require.NoError(t, err)
+	require.NoError(t, a.configure(CommissionArchiveOptions{Ahead: 4, CacheDir: privateDir(t)}))
+	q := url64("abci", 123)
+	key := a.warm("abci_query", q)
+	require.Eventually(t, func() bool { return a.stats.aheadFailed.Load() == 1 }, 5*time.Second, time.Millisecond)
+	_, ok := a.taken(key)
+	require.False(t, ok)
+	require.False(t, a.disk.has(key))
+	var out json.RawMessage
+	require.NoError(t, a.getJSON("abci_query", q, &out))
+	require.Contains(t, string(out), `"code":38`)
+	require.EqualValues(t, 2, hits.Load())
+	require.False(t, a.disk.has(key), "a failed query is not kept")
+}
+
+func TestFlowArchivePacesEveryRequest(t *testing.T) {
+	fake := &fakeFlowArchive{}
+	server := httptest.NewServer(fake)
+	defer server.Close()
+	a, err := newFlowArchive(server.URL)
+	require.NoError(t, err)
+	require.NoError(t, a.configure(CommissionArchiveOptions{Rate: 40, Ahead: 32}))
+	began := time.Now()
+	const n = 60
+	for i := 0; i < n; i++ {
+		_, last := fakeArchiveLast(0)
+		a.warm("abci_query", mustStateQuery(t, fmt.Sprintf("wallet-%d", i), last.Height))
+	}
+	require.Eventually(t, func() bool {
+		return a.stats.aheadSent.Load() == n && fake.inFlight.Load() == 0 && fake.hits.Load() == n
+	}, 10*time.Second, 5*time.Millisecond)
+	// Sixty requests at forty a second with thirty-two allowed at once: the
+	// first thirty-two may go together, the rest wait their turn.
+	require.GreaterOrEqual(t, time.Since(began), time.Duration(float64(n-32)/40*float64(time.Second))-50*time.Millisecond)
+	require.Positive(t, a.stats.paceNanos.Load())
+}
+
+func mustStateQuery(t *testing.T, addr string, height int64) map[string][]string {
+	t.Helper()
+	q, err := flowArchiveStateQuery(flowArchiveBalancesPath, height, flowArchiveBalancesRequest(addr, nil))
+	require.NoError(t, err)
+	return q
+}
+
+func TestCommissionArchiveOptionBounds(t *testing.T) {
+	o := CommissionFlowBuildOptions{Version: "v", Build: "b", AsOf: flowTestStart, ArchiveRPC: "http://archive.invalid"}
+	require.NoError(t, o.validate())
+	o.Archive = CommissionArchiveOptions{Rate: 2.5, Ahead: maxCommissionArchiveAhead}
+	require.NoError(t, o.validate())
+	o.Archive.Ahead++
+	require.Error(t, o.validate())
+	o.Archive = CommissionArchiveOptions{Rate: -1}
+	require.Error(t, o.validate())
+	o.Archive = CommissionArchiveOptions{Ahead: 4}
+	o.ArchiveRPC = ""
+	require.Error(t, o.validate(), "archive tuning without an archive is a mistake in the command")
+}

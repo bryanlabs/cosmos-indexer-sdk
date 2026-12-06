@@ -23,10 +23,10 @@ func everyAddressStore(st *flowStateStore, start, end time.Time, addrs []string)
 func TestFlowStateStoreResumesLatestAcceptedTrace(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	require.NoError(t, os.Mkdir(dir, 0o755))
-	_, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil)
+	_, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil, time.Time{})
 	require.Error(t, err, "a shared directory is refused")
 	require.NoError(t, os.Chmod(dir, 0o700))
-	st, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", []string{"sha256:a"})
+	st, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", []string{"sha256:a"}, time.Time{})
 	require.NoError(t, err)
 	var ev CommissionFlowResumeEvidence
 	got, err := st.resumeTrace(newFlowTrace(flowTestValidator, flowTestStart, flowTestStart, nil), nil, &ev)
@@ -139,7 +139,7 @@ func TestFlowStateStoreResumesAcrossCollectorBuilds(t *testing.T) {
 	}{{retry, true}, {engine, true}, {daily, true}, {dead, false}, {"sha256:b", false}} {
 		dir := filepath.Join(t.TempDir(), "state")
 		require.NoError(t, os.Mkdir(dir, 0o700))
-		st, err := newFlowStateStore(nil, apiMainnet, dir, engine, "rules", []string{daily, retry})
+		st, err := newFlowStateStore(nil, apiMainnet, dir, engine, "rules", []string{daily, retry}, time.Time{})
 		require.NoError(t, err)
 		st.history = unchanged
 		l, group := stakingFlowLedger(9, 40)
@@ -177,7 +177,7 @@ func TestFlowStateStoreResumesAcrossCollectorBuilds(t *testing.T) {
 func TestFlowStateStoreRefusesRepairedIndexGap(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	require.NoError(t, os.Mkdir(dir, 0o700))
-	st, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil)
+	st, err := newFlowStateStore(nil, apiMainnet, dir, "sha256:b", "rules", nil, time.Time{})
 	require.NoError(t, err)
 	st.history = func(flowHistoryMarks, time.Time, time.Time) (string, error) { return "", nil }
 	l, group := stakingFlowLedger(9, 40)

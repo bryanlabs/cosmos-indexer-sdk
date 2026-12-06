@@ -2,7 +2,9 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -64,6 +66,41 @@ func TestReadCommissionHopPlan(t *testing.T) {
 		}
 		if _, err := readCommissionHopPlan(path, "v-hops{hops}"); err == nil {
 			t.Fatalf("plan %q accepted", bad)
+		}
+	}
+}
+
+func TestCommissionShardListsRest(t *testing.T) {
+	dir := t.TempDir()
+	a := filepath.Join(dir, "a.txt")
+	b := filepath.Join(dir, "b.txt")
+	empty := filepath.Join(dir, "empty.txt")
+	if err := os.WriteFile(a, []byte("v1\nv2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(b, []byte(" v4 \n\nv5"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(empty, []byte("\n \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readCommissionShardLists(a + "," + b + ",")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 4 || !got["v4"] || !got["v5"] {
+		t.Fatalf("lists read as %v", got)
+	}
+	rest := commissionValidatorsOutside([]string{"v1", "v2", "v3", "v4", "v5", "v6"}, got)
+	if strings.Join(rest, ",") != "v3,v6" {
+		t.Fatalf("rest = %v", rest)
+	}
+	if rest := commissionValidatorsOutside([]string{"v1", "v2"}, got); len(rest) != 0 {
+		t.Fatalf("every validator listed, rest = %v", rest)
+	}
+	for _, bad := range []string{empty, a + "," + empty, filepath.Join(dir, "missing.txt"), "", ",", a + ",," + b, "," + a, a + ", ," + b} {
+		if _, err := readCommissionShardLists(bad); err == nil {
+			t.Fatalf("%q accepted", bad)
 		}
 	}
 }

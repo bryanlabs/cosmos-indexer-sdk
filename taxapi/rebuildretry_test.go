@@ -104,12 +104,17 @@ func TestRebuildFailedFeeReadIsRetried(t *testing.T) {
 	node := &ledgerNode{rpc: rpc}
 	rows := []ledgerFeeRow{{TxID: 7, Hash: "AB", Height: 30000000}}
 	s := &Server{readOnlyLedger: true}
-	got, err := s.resolveFailedFees("cosmoshub", rows, node)
+	got, outage, err := s.resolveFailedFees("cosmoshub", rows, node)
 	if err != nil || len(got) != 0 {
 		t.Fatalf("outside a rebuild: %v %v", got, err)
 	}
+	// Outside a rebuild the unanswered read is the node's outage, which the
+	// fee reader turns into an outage rather than an unknown fee.
+	if outage == nil || !nodeOutage(outage) {
+		t.Fatalf("outside a rebuild the outage is returned: %v", outage)
+	}
 	s.rebuildStrict = &rebuildStrict{}
-	_, err = s.resolveFailedFees("cosmoshub", rows, node)
+	_, _, err = s.resolveFailedFees("cosmoshub", rows, node)
 	if err == nil || !rebuildTransient(err) {
 		t.Fatalf("rebuild reader: %v", err)
 	}

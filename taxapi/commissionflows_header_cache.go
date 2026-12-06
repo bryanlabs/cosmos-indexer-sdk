@@ -68,3 +68,11 @@ func (c *flowHeaderCache) get(height int64, fetch func() (string, error)) (strin
 		return raw, false, err
 	}
 }
+
+// has reports whether height's header is held or being fetched.
+func (c *flowHeaderCache) has(height int64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	_, held := c.entries[height]
+	return held || c.flights[height] != nil
+}

@@ -41,6 +41,7 @@ type FlowArchiveReceipt struct {
 
 type flowArchive struct {
 	rpc          *servicehttp.Endpoint
+	origin       string
 	mu           sync.Mutex
 	receipts     []FlowArchiveReceipt
 	holdings     map[string]flowHoldings
@@ -50,14 +51,24 @@ type flowArchive struct {
 	causeMu      sync.Mutex
 	causes       map[string]int64
 	headerReuses atomic.Int64
+	// pace, ahead and disk change only when a request is sent, never what
+	// the trace reads or retains.
+	pace  *tokenBucket
+	ahead *flowArchiveAhead
+	disk  *flowArchiveDisk
+	stats flowArchiveStats
+	// gaveUp is set once a request got no answer after every attempt.
+	gaveUp atomic.Bool
 }
 
 func newFlowArchive(origin string) (*flowArchive, error) {
-	rpc, err := servicehttp.New(&http.Client{Timeout: 30 * time.Second}, origin)
+	// The archive has slow spells of several minutes in which a block takes
+	// longer than 30 seconds; a request abandoned early only adds to its load.
+	rpc, err := servicehttp.New(&http.Client{Timeout: 120 * time.Second}, origin)
 	if err != nil {
 		return nil, fmt.Errorf("invalid commission archive configuration")
 	}
-	return &flowArchive{rpc: rpc, holdings: map[string]flowHoldings{}}, nil
+	return &flowArchive{rpc: rpc, origin: origin, holdings: map[string]flowHoldings{}}, nil
 }
 
 func (a *flowArchive) response(addr string, height int64, method string, q url.Values, out any, local ...*[]FlowArchiveReceipt) error {
@@ -80,23 +91,45 @@ func (a *flowArchive) response(addr string, height int64, method string, q url.V
 // request that got no usable body is sent again: the archive answers a fixed
 // height, so a later answer is the same bytes, and only the answer that is
 // used is retained as evidence. A JSON-RPC error inside a 200 body is an
-// answer, not a failed request, and is never retried here. Eight attempts
-// with backoff up to a minute ride out the archive's slow spells (five in a
-// row timed out on Dec 3, 2026) for about seven minutes before the trace
-// stores an error row.
-var flowArchiveAttempts = 8
+// answer, not a failed request, and is never retried here.
+//
+// Forty attempts of up to two minutes each, with the wait between them capped
+// at a minute, wait out more than half an hour of a slow or refusing archive.
+// Five attempts covered under three minutes, and an eight minute slow spell
+// on Dec 3, 2026 failed two roots hours into their traces. A request that
+// still has no answer is an outage, not a finding: the trace that asked
+// stores nothing.
+var flowArchiveAttempts = 40
 
 var flowArchiveBackoff = func(attempt int) time.Duration {
-	return min(time.Duration(1<<attempt)*time.Second, time.Minute)
+	if attempt >= 6 {
+		return time.Minute
+	}
+	return time.Duration(1<<attempt) * time.Second
 }
 
 func (a *flowArchive) getJSON(method string, q url.Values, out *json.RawMessage) error {
+	began := time.Now()
+	defer func() { a.stats.inlineNanos.Add(int64(time.Since(began))) }()
+	key := flowArchiveKey(method, q)
+	if raw, ok := a.taken(key); ok {
+		*out = raw
+		return nil
+	}
+	if a.disk != nil {
+		if raw, ok := a.disk.get(key, method, q); ok {
+			a.stats.diskHits.Add(1)
+			*out = raw
+			return nil
+		}
+	}
 	var cause string
 	for attempt := 1; attempt <= flowArchiveAttempts; attempt++ {
-		a.callAttempts.Add(1)
-		*out = nil
-		err := a.rpc.GetJSON(method, q, out)
+		err := a.send(method, q, out)
 		if err == nil {
+			if a.disk != nil && a.disk.put(key, method, q, *out) {
+				a.stats.diskWrites.Add(1)
+			}
 			return nil
 		}
 		cause = flowArchiveCause(err)
@@ -106,10 +139,12 @@ func (a *flowArchive) getJSON(method string, q url.Values, out *json.RawMessage)
 			wait := flowArchiveBackoff(attempt)
 			log.Printf("commission archive %s attempt %d of %d failed: %s; retrying in %s", method, attempt, flowArchiveAttempts, cause, wait)
 			time.Sleep(wait)
+			a.stats.retryNanos.Add(int64(wait))
 		}
 	}
 	log.Printf("commission archive %s failed after %d attempts: %s", method, flowArchiveAttempts, cause)
-	return fmt.Errorf("commission archive %s request failed after %d attempts: %s", method, flowArchiveAttempts, cause)
+	a.gaveUp.Store(true)
+	return &flowSourceUnavailableError{msg: fmt.Sprintf("commission archive %s request failed after %d attempts: %s", method, flowArchiveAttempts, cause)}
 }
 
 // flowArchiveCause names why one archive request got no usable body, without
@@ -165,7 +200,7 @@ func (a *flowArchive) retainResponse(addr string, height int64, method string, q
 }
 
 func (a *flowArchive) header(addr string, height int64, local ...*[]FlowArchiveReceipt) (time.Time, error) {
-	q := url.Values{"height": {strconv.FormatInt(height, 10)}}
+	q := flowArchiveHeaderQuery(height)
 	raw, reused, err := a.headers.get(height, func() (string, error) {
 		var body json.RawMessage
 		if err := a.getJSON("block", q, &body); err != nil {
@@ -215,7 +250,7 @@ type flowProtoRequest interface{ Marshal() ([]byte, error) }
 type flowProtoResponse interface{ Unmarshal([]byte) error }
 
 func (a *flowArchive) query(addr string, height int64, path string, request flowProtoRequest, response flowProtoResponse, local ...*[]FlowArchiveReceipt) error {
-	data, err := request.Marshal()
+	q, err := flowArchiveStateQuery(path, height, request)
 	if err != nil {
 		return err
 	}
@@ -228,7 +263,6 @@ func (a *flowArchive) query(addr string, height int64, path string, request flow
 			} `json:"response"`
 		} `json:"result"`
 	}
-	q := url.Values{"path": {strconv.Quote(path)}, "height": {strconv.FormatInt(height, 10)}, "data": {"0x" + hex.EncodeToString(data)}}
 	if err := a.response(addr, height, "abci_query", q, &body, local...); err != nil {
 		return err
 	}
@@ -266,16 +300,25 @@ func (a *flowArchive) holdingsAt(s *Server, chain, addr string, day time.Time) (
 	if h, ok := a.cachedHoldings(addr, day); ok {
 		return h, nil
 	}
-	h := flowHoldings{Liquid: decimal.Zero, Staked: map[string]decimal.Decimal{}, Unbonding: map[string]decimal.Decimal{}}
 	ids, err := s.chainRowIDs(chain)
 	if err != nil {
-		return h, err
+		return flowHoldings{Liquid: decimal.Zero, Staked: map[string]decimal.Decimal{}, Unbonding: map[string]decimal.Decimal{}}, err
 	}
 	last, err := s.dayEndBlock(ids, day)
 	if err != nil {
-		return h, err
+		return flowHoldings{Liquid: decimal.Zero, Staked: map[string]decimal.Decimal{}, Unbonding: map[string]decimal.Decimal{}}, err
 	}
+	return a.holdingsAtBlock(addr, day, last, s.native.Denom)
+}
+
+// holdingsAtBlock reads addr's holdings from the archive at the day's last
+// indexed block.
+func (a *flowArchive) holdingsAtBlock(addr string, day time.Time, last heightTime, denom string) (flowHoldings, error) {
+	h := flowHoldings{Liquid: decimal.Zero, Staked: map[string]decimal.Decimal{}, Unbonding: map[string]decimal.Decimal{}}
 	end := flowDay(day).AddDate(0, 0, 1)
+	// This wallet's first requests are sent together; they are still read
+	// below one at a time, in the same order, each exactly as it was asked.
+	defer a.forget(a.warmHoldingsAt(addr, last.Height))
 	var localReceipts []FlowArchiveReceipt
 	at, err := a.header(addr, last.Height, &localReceipts)
 	if err != nil {
@@ -295,11 +338,11 @@ func (a *flowArchive) holdingsAt(s *Server, chain, addr string, day time.Time) (
 	var key []byte
 	for page := 0; page < 1000; page++ {
 		var response banktypes.QueryAllBalancesResponse
-		if err := a.query(addr, last.Height, "/cosmos.bank.v1beta1.Query/AllBalances", &banktypes.QueryAllBalancesRequest{Address: addr, Pagination: &querytypes.PageRequest{Key: key, Limit: 1000}}, &response, &localReceipts); err != nil {
+		if err := a.query(addr, last.Height, flowArchiveBalancesPath, flowArchiveBalancesRequest(addr, key), &response, &localReceipts); err != nil {
 			return h, err
 		}
 		for _, coin := range response.Balances {
-			if coin.Denom == s.native.Denom {
+			if coin.Denom == denom {
 				h.Liquid = h.Liquid.Add(decimal.RequireFromString(coin.Amount.String()))
 			}
 		}
@@ -316,11 +359,11 @@ func (a *flowArchive) holdingsAt(s *Server, chain, addr string, day time.Time) (
 	}
 	for page := 0; page < 1000; page++ {
 		var response stakingtypes.QueryDelegatorDelegationsResponse
-		if err := a.query(addr, last.Height, "/cosmos.staking.v1beta1.Query/DelegatorDelegations", &stakingtypes.QueryDelegatorDelegationsRequest{DelegatorAddr: addr, Pagination: &querytypes.PageRequest{Key: key, Limit: 1000}}, &response, &localReceipts); err != nil {
+		if err := a.query(addr, last.Height, flowArchiveDelegationsPath, flowArchiveDelegationsRequest(addr, key), &response, &localReceipts); err != nil {
 			return h, err
 		}
 		for _, d := range response.DelegationResponses {
-			if d.Balance.Denom != s.native.Denom {
+			if d.Balance.Denom != denom {
 				return h, fmt.Errorf("commission archive delegation denomination mismatch")
 			}
 			h.Staked[d.Delegation.ValidatorAddress] = h.Staked[d.Delegation.ValidatorAddress].Add(decimal.RequireFromString(d.Balance.Amount.String()))
@@ -338,7 +381,7 @@ func (a *flowArchive) holdingsAt(s *Server, chain, addr string, day time.Time) (
 	}
 	for page := 0; page < 1000; page++ {
 		var response stakingtypes.QueryDelegatorUnbondingDelegationsResponse
-		if err := a.query(addr, last.Height, "/cosmos.staking.v1beta1.Query/DelegatorUnbondingDelegations", &stakingtypes.QueryDelegatorUnbondingDelegationsRequest{DelegatorAddr: addr, Pagination: &querytypes.PageRequest{Key: key, Limit: 1000}}, &response, &localReceipts); err != nil {
+		if err := a.query(addr, last.Height, flowArchiveUnbondingsPath, flowArchiveUnbondingsRequest(addr, key), &response, &localReceipts); err != nil {
 			return h, err
 		}
 		for _, d := range response.UnbondingResponses {
