@@ -162,10 +162,10 @@ func TestDailySourcesNewestFirst(t *testing.T) {
 	}
 }
 
-// The 2026-12-04 daily version is written by the archive-retry collector and
-// later days by the faster engine: each is served under its own build, newest
-// first. A version naming an unlisted build (the dead first 712ef71 image) or
-// two builds is not served.
+// The 2026-12-04 daily version is written by the INF-777 full trace and later
+// days by the sharded CronJob build: each is served under its own build,
+// newest first. A version naming an unlisted build (the dead first 712ef71
+// image, the unproven 9ae78a1 resume) or two builds is not served.
 func TestDailySourcesAcrossCollectorBuilds(t *testing.T) {
 	type row = struct {
 		Version              string
@@ -173,14 +173,19 @@ func TestDailySourcesAcrossCollectorBuilds(t *testing.T) {
 		PrivateProfileSHA256 string
 	}
 	const (
-		retry  = "sha256:8ec2c6ae14e8281cb755b66c51eb144bd7094b1bd4504af09e339071e83c2e42"
-		engine = "sha256:99bc8d22cda320b392b109e69860196d1952718516dee9b5fe4c17422b2d7d77"
-		dead   = "sha256:4b23a76884c887eac3f3fa7eab61a93017754501af59e3b3d63b2445eb957d9b"
+		fulltrace = "sha256:2deef8a4dd88f6a911b26b340ba5b25ef8657625fa54c351b60e095a0569d3b2"
+		sharded   = "sha256:9cd23655d606a2b1ec7cf53c55f8c9c1d910237663e01679fefa802a93a49868"
+		dead      = "sha256:4b23a76884c887eac3f3fa7eab61a93017754501af59e3b3d63b2445eb957d9b"
 	)
-	require.True(t, flowDailyBuild(retry) && flowDailyBuild(engine))
-	require.True(t, flowDailyBuild("sha256:1422ee82e1940cdafffed80a6ccd3db0395a2a21f292f8e30e64e7f87c78ab24"))
-	require.True(t, flowDailyBuild("sha256:e0f54c248bb4f800c96a9f137333c6f39974d5c79a17b424d1cf6d432f9bb988"))
-	require.True(t, flowDailyBuild("sha256:6a497e5acf0175a577c944f9ed4488cbee6eae717f9511c72b0d7f0a546273fc"))
+	require.True(t, flowDailyBuild(fulltrace) && flowDailyBuild(sharded))
+	for _, never := range []string{
+		"sha256:6a497e5acf0175a577c944f9ed4488cbee6eae717f9511c72b0d7f0a546273fc",
+		"sha256:d34effb8f5e61b029f12715cda1cea74b02ba9decfdea1e9bceef11d1ab8c707",
+		"sha256:796551388f8341ce4b0d3036d7dd150f13591649a6de9a45921fd6dbe9783d6e",
+		"sha256:e0f54c248bb4f800c96a9f137333c6f39974d5c79a17b424d1cf6d432f9bb988",
+	} {
+		require.False(t, flowDailyBuild(never), never)
+	}
 	require.False(t, flowDailyBuild(dead))
 	// The collector stores the digest of the profile and the corrections
 	// together (profileSHA), not the profile digest the version names.
@@ -192,19 +197,19 @@ func TestDailySourcesAcrossCollectorBuilds(t *testing.T) {
 	ver := func(day int) string {
 		return commissionDailyVersion(time.Date(2026, 12, day, 0, 0, 0, 0, time.UTC), named, corrections)
 	}
-	got := dailySources([]row{{ver(4), retry, profile}, {ver(5), engine, profile}, {ver(6), engine, profile}})
+	got := dailySources([]row{{ver(4), fulltrace, profile}, {ver(5), sharded, profile}, {ver(6), sharded, profile}})
 	require.Len(t, got, 3)
 	require.Equal(t, []string{ver(6), ver(5), ver(4)}, []string{got[0].Version, got[1].Version, got[2].Version})
-	require.Equal(t, []string{engine, engine, retry}, []string{got[0].Build, got[1].Build, got[2].Build})
+	require.Equal(t, []string{sharded, sharded, fulltrace}, []string{got[0].Build, got[1].Build, got[2].Build})
 
 	for name, rows := range map[string][]row{
 		"unknown build":        {{ver(5), dead, profile}},
 		"placeholder build":    {{ver(5), "sha256:b", profile}},
-		"two listed builds":    {{ver(5), retry, profile}, {ver(5), engine, profile}},
-		"listed and unlisted":  {{ver(5), engine, profile}, {ver(5), dead, profile}},
-		"unlisted then listed": {{ver(5), dead, profile}, {ver(5), engine, profile}},
-		"listed and malformed": {{ver(5), engine, profile}, {ver(5), dead, ""}},
-		"malformed profile":    {{ver(5), engine, "x"}},
+		"two listed builds":    {{ver(5), fulltrace, profile}, {ver(5), sharded, profile}},
+		"listed and unlisted":  {{ver(5), sharded, profile}, {ver(5), dead, profile}},
+		"unlisted then listed": {{ver(5), dead, profile}, {ver(5), sharded, profile}},
+		"listed and malformed": {{ver(5), sharded, profile}, {ver(5), dead, ""}},
+		"malformed profile":    {{ver(5), sharded, "x"}},
 	} {
 		require.Empty(t, dailySources(rows), name)
 	}
@@ -212,13 +217,13 @@ func TestDailySourcesAcrossCollectorBuilds(t *testing.T) {
 	// A row is served only from its own version's build.
 	run, rows := acceptedDailyFixture()
 	run.FromDay, run.AsOf = time.Date(2024, 3, 21, 0, 0, 0, 0, time.UTC), time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC)
-	src := dailySources([]row{{ver(5), engine, profile}})[0]
+	src := dailySources([]row{{ver(5), sharded, profile}})[0]
 	r, _ := json.Marshal(run)
 	f, _ := json.Marshal(rows)
-	stored := flowVersionRow{Version: ver(5), Chain: apiMainnet, Validator: "v", Build: engine, PrivateProfileSHA256: profile, RunJSON: string(r), RowsJSON: string(f)}
+	stored := flowVersionRow{Version: ver(5), Chain: apiMainnet, Validator: "v", Build: sharded, PrivateProfileSHA256: profile, RunJSON: string(r), RowsJSON: string(f)}
 	_, ok := acceptFlowVersion(src, stored, apiMainnet)
 	require.True(t, ok)
-	stored.Build = retry
+	stored.Build = fulltrace
 	_, ok = acceptFlowVersion(src, stored, apiMainnet)
 	require.False(t, ok, "a row stored by another build is not served under this version")
 
