@@ -134,7 +134,7 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 				}
 				a := addrs[i]
 				walk := func() ([]BalanceDay, error) {
-					n, err := reader.walletRows(a, ledgerHeavyRows)
+					n, err := reader.heavyRows(chain, a)
 					if err != nil {
 						return nil, err
 					}

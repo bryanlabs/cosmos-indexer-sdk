@@ -124,11 +124,22 @@ SELECT (SELECT count(*) FROM (SELECT 1 FROM message_event_attributes a
 // ledgerHeavyRows attribute rows, and removes any rows stored for it, so no
 // day is served from a row that later days were not appended to.
 func (s *Server) deferHeavyWallet(chain, addr string) (bool, error) {
-	n, err := s.walletRows(addr, ledgerHeavyRows)
+	n, err := s.heavyRows(chain, addr)
 	if err != nil || n <= ledgerHeavyRows {
 		return false, err
 	}
 	return true, s.deferWallet(chain, addr, n)
+}
+
+// heavyRows is walletRows up to ledgerHeavyRows for the balance build. A
+// module account whose block movements the index leaves out counts as light:
+// its walk refuses every day as incomplete without reading its events, so it
+// is never deferred to a build that would rebuild it a segment at a time.
+func (s *Server) heavyRows(chain, addr string) (int64, error) {
+	if filteredModuleAccount(chain, addr) != "" {
+		return 0, nil
+	}
+	return s.walletRows(addr, ledgerHeavyRows)
 }
 
 // deferWallet records addr, naming n attribute rows, as deferred and removes
@@ -259,7 +270,7 @@ func NewLedgerNode() (*ledgerNode, error) { return newLedgerNode() }
 // whole is built a segment of blocks at a time once BuildDeferredBalanceDays
 // has stored it, and deferred until then.
 func (s *Server) buildWalletDays(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime) (int, error) {
-	n, err := s.walletRows(addr, ledgerHeavyRows)
+	n, err := s.heavyRows(chain, addr)
 	if err != nil {
 		return 0, err
 	}

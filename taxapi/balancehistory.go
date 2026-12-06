@@ -502,7 +502,7 @@ func (a rpcAttr) decoded() (string, string) {
 	}
 	k, err1 := base64.StdEncoding.DecodeString(a.Key)
 	v, err2 := base64.StdEncoding.DecodeString(a.Value)
-	if err1 == nil && err2 == nil && (string(k) == "amount" || string(k) == "spender" || string(k) == "granter") {
+	if err1 == nil && err2 == nil && (string(k) == "amount" || string(k) == "spender" || string(k) == "granter" || string(k) == "fee") {
 		return string(k), string(v)
 	}
 	return a.Key, a.Value
@@ -2080,6 +2080,16 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 // lowest of them.
 func (s *Server) ledgerTargets(chain string, ids []int64, addr string, targets []heightTime, scan LedgerScan, tip heightTime) ([]walletDay, []int, int64, error) {
 	out := make([]walletDay, len(targets))
+	if name := filteredModuleAccount(chain, addr); name != "" {
+		for i, t := range targets {
+			if t.Height > tip.Height {
+				out[i].Status, out[i].Reason = balanceNotReached, "the index has not reached the end of this day yet"
+				continue
+			}
+			out[i].Status, out[i].Reason = balanceIncompleteS, filteredModuleReason(name)
+		}
+		return out, nil, tip.Height, nil
+	}
 	grantsFrom := scan.FeeGrantsFrom
 	lowest := tip.Height
 	for _, t := range targets {
