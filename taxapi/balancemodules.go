@@ -39,3 +39,13 @@ func filteredModuleAccount(chain, addr string) string {
 func filteredModuleReason(name string) string {
 	return fmt.Sprintf("this is the %s module account; the index leaves out its block-level coin movements (every block's mint, fee and reward flows), so its balance cannot be rebuilt from indexed events", name)
 }
+
+// FilteredModuleAddress is the address of the named module account when the
+// index filters its block movements on chain, or "".
+func FilteredModuleAddress(chain, name string) string {
+	a := moduleAccount(name)
+	if a == "" || filteredModuleAccount(chain, a) != name {
+		return ""
+	}
+	return a
+}

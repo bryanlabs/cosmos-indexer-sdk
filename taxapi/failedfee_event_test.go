@@ -76,6 +76,9 @@ func TestFilteredModuleAccountsRefused(t *testing.T) {
 			t.Fatalf("reason %q does not name %s", r, name)
 		}
 	}
+	if FilteredModuleAddress("mainnet", "distribution") != moduleAccount("distribution") || FilteredModuleAddress("mainnet", "not_bonded_tokens_pool") != "" || FilteredModuleAddress("testnet", "mint") != "" {
+		t.Fatal("module names resolve to the wrong filtered accounts")
+	}
 	if got := filteredModuleAccount("mainnet", moduleAccount("not_bonded_tokens_pool")); got != "" {
 		t.Fatalf("not_bonded_tokens_pool movements are indexed, refused as %q", got)
 	}

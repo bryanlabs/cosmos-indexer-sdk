@@ -103,7 +103,7 @@ func main() {
 	daysBatch := flag.Int("days-batch", 2000, "addresses read per batch of the build")
 	daysWorkers := flag.Int("days-workers", 8, "addresses built in parallel")
 	daysAppend := flag.Bool("days-append", false, "append the finished days after the stored balance build")
-	daysRebuild := flag.String("days-rebuild", "", "file of address ids or account addresses, one per line, whose stored balance days are rebuilt over the built span")
+	daysRebuild := flag.String("days-rebuild", "", "file of address ids, account addresses or module:<name> lines for filtered module accounts, one per line, whose stored balance days are rebuilt over the built span")
 	daysRebuildSHA := flag.String("days-rebuild-sha256", "", "exact digest of -days-rebuild")
 	daysRebuildOut := flag.String("days-rebuild-out", "", "new directory for the rebuild's before.jsonl, after.jsonl and rollback.sql")
 	daysRebuildWrite := flag.Bool("days-rebuild-write", false, "replace the rows; without it the rebuild only writes its files")
@@ -453,6 +453,14 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers in
 	for n, line := range strings.Fields(string(raw)) {
 		if strings.HasPrefix(line, "cosmos1") {
 			listed = append(listed, line)
+			continue
+		}
+		if name, ok := strings.CutPrefix(line, "module:"); ok {
+			a := taxapi.FilteredModuleAddress(chain, name)
+			if a == "" {
+				log.Fatalf("-days-rebuild: line %d names no module account the index filters", n+1)
+			}
+			listed = append(listed, a)
 			continue
 		}
 		id, err := strconv.ParseInt(line, 10, 64)
