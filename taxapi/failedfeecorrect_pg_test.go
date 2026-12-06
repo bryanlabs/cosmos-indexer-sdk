@@ -101,7 +101,8 @@ func TestCorrectFailedTxFeesPostgres(t *testing.T) {
 
 	dry, _, err := run(false, RebuildExpect{})
 	require.NoError(t, err)
-	require.Equal(t, FailedFeeCorrection{Listed: 5, Unchanged: 2, Corrected: 2, Refused: 1, Wallets: 3, Reported: 4, BeforeSHA: dry.BeforeSHA, AfterSHA: dry.AfterSHA}, dry)
+	require.Equal(t, []string{backTestGranter, "payer-a", "payer-b"}, dry.Walk)
+	require.Equal(t, FailedFeeCorrection{Listed: 5, Unchanged: 2, Corrected: 2, Refused: 1, Wallets: 3, Reported: 4, Walk: dry.Walk, BeforeSHA: dry.BeforeSHA, AfterSHA: dry.AfterSHA}, dry)
 	require.Equal(t, original, stored())
 
 	_, _, err = run(true, RebuildExpect{Before: dry.BeforeSHA, After: strings.Repeat("0", 64)})

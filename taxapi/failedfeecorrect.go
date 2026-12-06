@@ -27,7 +27,9 @@ type FailedFeeCorrection struct {
 	Wallets int
 	// Reported counts those and the signers: every wallet whose ready
 	// reports are marked stale.
-	Reported    int
+	Reported int
+	// Walk lists the Wallets addresses, sorted, for the balance days walk.
+	Walk        []string `json:"-"`
 	BeforeSHA   string
 	AfterSHA    string
 	StaleMarked int64
@@ -158,7 +160,7 @@ WHERE x.id IN @tx AND b.chain_id IN @ids AND x.code <> 0`, map[string]any{"tx": 
 	if err != nil {
 		return out, err
 	}
-	out.Wallets, out.Reported = len(payers), len(wallets)
+	out.Wallets, out.Reported, out.Walk = len(payers), len(wallets), payers
 	logf("failed-fee correction: %d listed, %d corrected, %d unchanged, %d unsettled, %d refused, %d wallets to walk again, %d wallets with reports, before %s, after %s",
 		out.Listed, out.Corrected, out.Unchanged, out.Unsettled, out.Refused, out.Wallets, out.Reported, out.BeforeSHA, out.AfterSHA)
 	if (expect.Before != "" && expect.Before != out.BeforeSHA) || (expect.After != "" && expect.After != out.AfterSHA) {

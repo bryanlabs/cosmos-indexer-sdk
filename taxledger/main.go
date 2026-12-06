@@ -545,6 +545,15 @@ func correctFailedFees(idsPath, wantSHA, outDir string, write bool, expect taxap
 	if err != nil {
 		log.Fatalf("failed-fee correction: %v", err)
 	}
+	walk := create("wallets.txt")
+	for _, a := range r.Walk {
+		if _, err := fmt.Fprintln(walk, a); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if err := walk.Close(); err != nil {
+		log.Fatal(err)
+	}
 	log.Printf("failed-fee correction: %d listed, %d corrected, %d wallets to walk again, %d ready reports marked stale, written=%v", r.Listed, r.Corrected, r.Wallets, r.StaleMarked, r.Written)
 }
 
