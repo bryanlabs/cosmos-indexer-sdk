@@ -3,7 +3,9 @@
 # the daily job keeps its state from day to day.
 #
 #   inf777-resume-proof.sh start     pick three validators, copy their saved
-#                                    traces and start the dry runs
+#                                    traces and start the dry runs (launch)
+#   inf777-resume-proof.sh launch    create the six dry-run Jobs one at a time
+#                                    as the flows memory budget allows
 #   inf777-resume-proof.sh compare   compare each resumed run with its full run
 #   inf777-resume-proof.sh testdb    on a throwaway Postgres, show an in-place
 #                                    tax_failed_tx_fees rewrite refuses a resume
@@ -15,6 +17,15 @@
 # the full one an empty state directory. Neither writes a version, a trace or
 # anything in the database. They differ only in Run.ComputedAt and
 # Evidence.Resume; compare checks every other byte.
+#
+# Memory: every proof pod carries the daily job's memory gate and budget
+# label, so the daily shards and the proof together never hold more than the
+# gate's 90 GiB of limits. Each dry run is its own Job with memory request
+# equal to limit, sized to the cap of the daily shard whose list holds its
+# validator (about 1.3 times that shard's measured peak), and GOMEMLIMIT at
+# 80% of it. A pod waiting in the gate still holds its request on the node,
+# so launch creates a run only when its cap fits beside every flows pod that
+# exists, waiting ones included, and never queues one behind them.
 #
 # Validators: the one of the two largest (first line of shard lists 1 and 2)
 # with the smaller saved trace, the smallest trace whose traced wallets include
@@ -29,49 +40,79 @@ DAY=${DAY:-2026-12-07}
 AS_OF=${AS_OF:-$(date -u -d "$DAY +1 day" +%F)}
 SHARDS=${SHARDS:-/flows/shards-20261205}
 FEE_FIX=${FEE_FIX:-fee-outcome-correct-write-20261206}
-PARALLEL=${PARALLEL:-6}
+BUDGET_GIB=${BUDGET_GIB:-90}
+RERUN_OF=${RERUN_OF:-cosmos-tax-sdk-flows-daily-29943870}
+LAUNCH_HOURS=${LAUNCH_HOURS:-30}
 PY_IMAGE=python:3.12-alpine@sha256:dbb1970cc04ce7d381c65efe8309c0c03d463e5b35c88f14d721796ad24cfbfd
 PG_IMAGE=postgres:16-alpine@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229
 OLD_DIGEST=sha256:9cd23655d606a2b1ec7cf53c55f8c9c1d910237663e01679fefa802a93a49868
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 MARK=${XDG_CACHE_HOME:-$HOME/.cache}/inf777-proof-dir
+PLAN=${XDG_CACHE_HOME:-$HOME/.cache}/inf777-proof-plan
 k() { kubectl --context "$CTX" "$@"; }
 mask() { sed -E 's/cosmos(valoper)?1[a-z0-9]{20,}/ADDR/g'; }
 die() { echo "inf777-proof: $*" >&2; exit 1; }
 
 cronjob() { k -n "$NS" get cronjob cosmos-tax-sdk-flows-daily -o json; }
 
+# The gate's pieces of the pod template: its init container, ServiceAccount
+# token volume, script and scratch space, kept on every proof pod.
+GATE_VOLS='["flows", "gate-script", "gate-api", "gate-tmp"]'
+
 # podspec NAME IMAGE SCRIPT [volumes] [mounts] [env] (JSON lists): a one-shot
-# pod with the daily job's identity, node, volumes and security context.
+# pod with the daily job's identity, node, volumes, security context and
+# memory gate, holding POD_MEM (default 1Gi) as request and limit.
 podspec() {
-	cronjob | jq --arg name "$1" --arg image "$2" --arg script "$3" \
-		--argjson vols "${4:-[]}" --argjson mounts "${5:-[]}" --argjson env "${6:-[]}" --arg day "$DAY" --arg asof "$AS_OF" '
+	cronjob | jq --arg name "$1" --arg image "$2" --arg script "$3" --arg mem "${POD_MEM:-1Gi}" \
+		--argjson vols "${4:-[]}" --argjson mounts "${5:-[]}" --argjson env "${6:-[]}" --arg day "$DAY" --arg asof "$AS_OF" \
+		--argjson keep "$GATE_VOLS" '
 	  .spec.jobTemplate.spec.template as $t |
 	  {apiVersion: "v1", kind: "Pod",
 	   metadata: {name: $name, namespace: "apps",
 	     labels: ($t.metadata.labels + {"cosmos-tax.bryanlabs.net/job": "flows-proof", "cosmos-tax.bryanlabs.net/ticket": "INF-777"})},
-	   spec: ($t.spec | .restartPolicy = "Never" | .volumes = ([.volumes[] | select(.name == "flows")] + $vols) |
+	   spec: ($t.spec | .restartPolicy = "Never" | .volumes = ([.volumes[] | select(.name as $v | $keep | index($v))] + $vols) |
 	     .containers = [(.containers[0] | .name = "proof" | .image = $image |
 	       .command = ["/bin/sh", "-c", $script] | .args = [] |
 	       .env = ([{name: "DAY", value: $day}, {name: "AS_OF", value: $asof}] + $env) |
-	       .resources = {requests: {cpu: "100m", memory: "256Mi"}, limits: {cpu: "2", memory: "8Gi"}} |
+	       .resources = {requests: {cpu: "100m", memory: $mem}, limits: {cpu: "2", memory: $mem}} |
 	       .volumeMounts = ([.volumeMounts[] | select(.name == "flows")] + $mounts))])}'
 }
 
 # runpod NAME IMAGE SCRIPT [volumes] [mounts] [env]: run a one-shot pod, print its log
-# masked, delete it, and fail when it failed.
+# masked, delete it when it succeeded, and fail (keeping the pod) when it did not.
 runpod() {
 	local name=$1
-	podspec "$@" | k create -f - >/dev/null # rule-exempt: INF-777 resume proof one-shot pod, deleted below
+	podspec "$@" | k create -f - >/dev/null # rule-exempt: INF-777 resume proof one-shot pod, deleted below when it succeeds
 	local phase=""
-	for _ in $(seq 1 720); do
+	for _ in $(seq 1 "${RUNPOD_POLLS:-720}"); do
 		phase=$(k -n "$NS" get pod "$name" -o jsonpath='{.status.phase}' 2>/dev/null || true)
 		case $phase in Succeeded|Failed) break ;; esac
 		sleep 5
 	done
-	k -n "$NS" logs "$name" 2>&1 | mask
+	k -n "$NS" logs "$name" -c proof 2>&1 | mask
+	[ "$phase" = Succeeded ] || die "pod $name ended ${phase:-unknown}; kept for its log"
 	k -n "$NS" delete pod "$name" --wait=false >/dev/null
-	[ "$phase" = Succeeded ] || die "pod $name ended $phase"
+}
+
+# gib QUANTITY: a whole-Gi memory quantity as a number of GiB.
+gib() { [[ $1 =~ ^[0-9]+Gi$ ]] || die "memory $1 is not whole Gi"; echo "${1%Gi}"; }
+
+# budget_used: GiB of memory limits held by the pods the gate counts (every
+# Running or Pending flows-budget pod, waiting ones included, and the reruns).
+budget_used() {
+	{
+		k -n "$NS" get pods -l cosmos-tax.bryanlabs.net/flows-budget=daily -o json
+		k -n "$NS" get pods -l "cosmos-tax.bryanlabs.net/rerun-of=$RERUN_OF" -o json
+	} | jq -s '
+	  def b: if . == null then 0
+	    elif test("^[0-9]+Gi$") then (.[:-2] | tonumber) * 1073741824
+	    elif test("^[0-9]+Mi$") then (.[:-2] | tonumber) * 1048576
+	    elif test("^[0-9]+$") then tonumber
+	    else error("unknown quantity \(.)") end;
+	  [.[].items[]] | unique_by(.metadata.uid) |
+	  map(select(.status.phase == "Running" or .status.phase == "Pending") |
+	    [.spec.containers[] | (.resources.limits.memory // .resources.requests.memory) | b] | add) |
+	  (add // 0) / 1073741824 | ceil'
 }
 
 # The pod side of start: pick, copy, lay out the proof directory. Prints the
@@ -122,31 +163,38 @@ for pick in "large|$big" "fee|$fee" "small|$small"; do
   set -- $l
   echo "$role" > "$p/role$n"
   printf %s "$4" > "$p/v$n"
+  s=10
+  for k in 1 2 3 4 5 6 7 8 9; do
+    if grep -qxF "$4" "$SHARDS/s$k.txt"; then s=$k; break; fi
+  done
+  echo "$s" > "$p/shard$n"
   mkdir "$p/state-resume-$n" "$p/state-full-$n" "$p/dry-resume-$n" "$p/dry-full-$n" "$p/inputs-resume-$n" "$p/inputs-full-$n"
   cp -a "$src/$3" "$p/state-resume-$n/"
   [ ! -d "$src/labels" ] || cp -a "$src/labels" "$p/state-resume-$n/"
   sha256sum "$src/$3/$DAY.state" | cut -c1-64 > "$p/prior$n"
   (cd "$p" && find "state-resume-$n" "state-full-$n" -type f | LC_ALL=C sort | xargs -r sha256sum) > "$p/before$n"
-  echo "pick $n $role state=$3 trace_bytes=$1 fee_wallets=$2"
+  echo "pick $n $role shard=$s state=$3 trace_bytes=$1 fee_wallets=$2"
 done
 rm "$cand"
 echo "proof_dir $p"'
 
-# The pod side of one dry run: index i runs pick (i/2)+1, even indexes resume.
+# The pod side of one dry run: run index i runs pick (i/2)+1, even indexes
+# resume. GOMEMLIMIT comes from the Job, at 80% of the pod's memory limit.
 RUN_SH='set -eu
 umask 077
-i=$JOB_COMPLETION_INDEX
+i=$RUN_INDEX
 n=$((i / 2 + 1))
 if [ $((i % 2)) -eq 0 ]; then mode=resume; else mode=full; fi
 p=$PROOF
 case $(cat "$p/role$n") in
-  large) cpu=4; prefetch=16; gomem=60 ;;
-  *) cpu=2; prefetch=8; gomem=36 ;;
+  large) cpu=4; prefetch=16 ;;
+  *) cpu=2; prefetch=8 ;;
 esac
 for d in "$p/state-$mode-$n" "$p/dry-$mode-$n" "$p/inputs-$mode-$n"; do
   case $(stat -c %a "$d") in 700|2700) ;; *) echo "$d is not private"; exit 1 ;; esac
 done
-export GOMAXPROCS=$cpu GOMEMLIMIT=${gomem}GiB PGAPPNAME=cosmos-tax-sdk-flows-proof-$mode-$n
+echo "GOMEMLIMIT=$GOMEMLIMIT"
+export GOMAXPROCS=$cpu PGAPPNAME=cosmos-tax-sdk-flows-proof-$mode-$n
 export PGOPTIONS="-c max_parallel_workers_per_gather=0 -c work_mem=32MB -c lock_timeout=1000 -c statement_timeout=900000 -c client_connection_check_interval=1000"
 echo "pick $n $mode as-of $AS_OF"
 exec nice -n 15 /usr/local/bin/taxledger --commission-flows --chain=mainnet \
@@ -243,21 +291,24 @@ for n in (1, 2, 3):
 print("PROOF PASSED" if ok else "PROOF FAILED")
 sys.exit(0 if ok else 1)'
 
-# jobspec NAME PROOF BUILD < cronjob: the dry runs as one indexed Job with the
-# daily job's pod template, image, node and limits.
+# jobspec NAME PROOF BUILD INDEX MEM_GI CPU < cronjob: one dry run as its own
+# Job with the daily job's pod template, image, node and memory gate, memory
+# request equal to limit (MEM_GI) and GOMEMLIMIT at 80% of it.
 jobspec() {
 	jq --arg name "$1" --arg script "$RUN_SH" --arg proof "$2" --arg build "$3" \
-		--arg asof "$AS_OF" --argjson par "$PARALLEL" '
+		--arg asof "$AS_OF" --arg idx "$4" --argjson mem "$5" --arg cpu "$6" '
 	  .spec.jobTemplate.spec as $j |
 	  {apiVersion: "batch/v1", kind: "Job",
 	   metadata: {name: $name, namespace: "apps",
 	     labels: {"cosmos-tax.bryanlabs.net/job": "flows-proof", "cosmos-tax.bryanlabs.net/ticket": "INF-777"}},
-	   spec: ($j | .completions = 6 | .parallelism = $par | .completionMode = "Indexed" |
+	   spec: ($j | .completions = 1 | .parallelism = 1 | .completionMode = "Indexed" | .backoffLimitPerIndex = 0 |
 	     .template.metadata.labels += {"cosmos-tax.bryanlabs.net/job": "flows-proof", "cosmos-tax.bryanlabs.net/ticket": "INF-777"} |
 	     .template.spec.containers[0].command = ["/bin/sh", "-c", $script] |
 	     .template.spec.containers[0].args = [] |
-	     .template.spec.containers[0].env = ([.template.spec.containers[0].env[] | select(.name != "JOB_NAME")] +
-	       [{name: "PROOF", value: $proof}, {name: "BUILD", value: $build}, {name: "AS_OF", value: $asof}]) |
+	     .template.spec.containers[0].env = ([.template.spec.containers[0].env[] | select(.name != "JOB_NAME" and .name != "INDEX_OFFSET" and .name != "GOMEMLIMIT")] +
+	       [{name: "PROOF", value: $proof}, {name: "BUILD", value: $build}, {name: "AS_OF", value: $asof},
+	        {name: "RUN_INDEX", value: $idx}, {name: "GOMEMLIMIT", value: "\($mem * 1024 * 8 / 10 | floor)MiB"}]) |
+	     .template.spec.containers[0].resources = {requests: {cpu: "500m", memory: "\($mem)Gi"}, limits: {cpu: $cpu, memory: "\($mem)Gi"}} |
 	     .template.spec.volumes = [.template.spec.volumes[] | select(.name != "lists")] |
 	     .template.spec.containers[0].volumeMounts = [.template.spec.containers[0].volumeMounts[] | select(.name != "lists")])}'
 }
@@ -267,19 +318,37 @@ proofdir() {
 	[ -n "$PROOF" ] || die "set PROOF to the proof_dir start printed"
 }
 
+# shardcap I: the memory limit, in GiB, of the daily CronJob that runs shard I
+# (1 to 9 their own CronJobs, 10 the original name).
+shardcap() {
+	local cj=cosmos-tax-sdk-flows-daily
+	[ "$1" = 10 ] || cj=$cj-s$1
+	gib "$(k -n "$NS" get cronjob "$cj" -o jsonpath='{.spec.jobTemplate.spec.template.spec.containers[0].resources.limits.memory}')"
+}
+
 start() {
-	local cj image build daily minute
+	local cj image build minute st j
 	cj=$(cronjob)
 	image=$(jq -r '.spec.jobTemplate.spec.template.spec.containers[0].image' <<<"$cj")
 	build=${image##*@}
 	[ "$build" != "$OLD_DIGEST" ] || die "the CronJob still runs the 12123ed image, whose saved traces lack the hardened marks"
+	# DAY's traces come from ten Jobs named by DAY's 08:30 minute: shards 1 to
+	# 9 from their own CronJobs (or reruns under those names) and shard 10 from
+	# the original, whose shard 10 index must have finished.
 	minute=$(($(date -u -d "$DAY 08:30" +%s) / 60))
-	daily=cosmos-tax-sdk-flows-daily-$minute
-	local st
-	st=$(k -n "$NS" get job "$daily" -o json 2>/dev/null) || die "Job $daily for $DAY does not exist yet"
-	[ "$(jq -r '.spec.template.spec.containers[0].image' <<<"$st")" = "$image" ] || die "Job $daily did not run the CronJob's current image"
-	[ "$(jq -r '.status.active // 0' <<<"$st")" = 0 ] || die "Job $daily is still running"
-	echo "daily $daily: succeeded=$(jq -r '.status.succeeded // 0' <<<"$st") failed=$(jq -r '.status.failed // 0' <<<"$st")"
+	for j in s1 s2 s3 s4 s5 s6 s7 s8 s9 ""; do
+		local daily=cosmos-tax-sdk-flows-daily${j:+-$j}-$minute
+		st=$(k -n "$NS" get job "$daily" -o json 2>/dev/null) || die "Job $daily for $DAY does not exist yet"
+		[ "$(jq -r '.spec.template.spec.containers[0].image' <<<"$st")" = "$image" ] || die "Job $daily did not run the CronJob's current image"
+		[ "$(jq -r '.status.active // 0' <<<"$st")" = 0 ] || die "Job $daily is still running"
+		if [ -n "$j" ]; then
+			[ "$(jq -r '.status.succeeded // 0' <<<"$st")" -ge 1 ] || die "Job $daily did not succeed"
+		else
+			jq -e '(.status.completedIndexes // "") | split(",") | any(. == "9" or (test("-") and (split("-") | (.[0] | tonumber) <= 9 and (.[1] | tonumber) >= 9)))' <<<"$st" >/dev/null ||
+				die "Job $daily did not finish shard 10"
+		fi
+		echo "daily $daily: succeeded=$(jq -r '.status.succeeded // 0' <<<"$st") failed=$(jq -r '.status.failed // 0' <<<"$st")"
+	done
 	[ "$(date -u +%s)" -ge "$(($(date -u -d "$AS_OF" +%s) + 3600))" ] || die "the index has not passed $AS_OF by an hour yet"
 	if k -n "$NS" get jobs -l cosmos-tax.bryanlabs.net/job=flows-proof -o json | jq -e '[.items[] | select((.status.active // 0) > 0)] | length > 0' >/dev/null; then
 		die "a proof Job is already running"
@@ -295,17 +364,66 @@ start() {
 	[ -n "$PROOF" ] || die "select printed no proof directory"
 	mkdir -p "$(dirname "$MARK")"
 	echo "$PROOF" > "$MARK"
-	local name=cosmos-tax-sdk-flows-proof-${STAMP:4:8}
-	jobspec "$name" "$PROOF" "$build" <<<"$cj" | k create -f - # rule-exempt: INF-777 resume proof dry runs, write nothing to the database
-	echo "started Job $name; proof directory $PROOF"
-	echo "next: $0 compare (after kubectl -n apps wait --for=condition=complete job/$name)"
+	# The plan: one line per dry run (Job name, run index, memory GiB, CPU),
+	# the longest first: each pick's full run, then its resumed run, large
+	# pick first.
+	local n role shard mem cpu name=cosmos-tax-sdk-flows-proof-${STAMP:4:8}
+	{
+		echo "proof $PROOF"
+		echo "build $build"
+		for n in 1 2 3; do
+			read -r role shard < <(sed -n "s/^pick $n \([a-z]*\) shard=\([0-9]*\) .*/\1 \2/p" <<<"$out")
+			[ -n "$shard" ] || die "select printed no shard for pick $n"
+			mem=$(shardcap "$shard")
+			cpu=2
+			[ "$role" != large ] || cpu=4
+			echo "run $name-${n}f $((2 * (n - 1) + 1)) $mem $cpu"
+			echo "run $name-${n}r $((2 * (n - 1))) $mem $cpu"
+		done
+	} > "$PLAN"
+	grep '^run ' "$PLAN"
+	launch
+}
+
+# launch: create the plan's dry-run Jobs that do not exist yet, each only when
+# its memory fits under the budget beside every flows pod that exists now
+# (running or waiting in the gate), so no proof pod sits in the gate holding
+# its request. Gives up after LAUNCH_HOURS.
+launch() {
+	[ -s "$PLAN" ] || die "no plan at $PLAN; run start"
+	local cj proof build end used pending name idx mem cpu
+	cj=$(cronjob)
+	proof=$(sed -n 's/^proof //p' "$PLAN")
+	build=$(sed -n 's/^build //p' "$PLAN")
+	end=$(($(date -u +%s) + LAUNCH_HOURS * 3600))
+	while :; do
+		pending=0
+		used=$(budget_used)
+		while read -r _ name idx mem cpu; do
+			k -n "$NS" get job "$name" >/dev/null 2>&1 && continue
+			if [ $((used + mem)) -le "$BUDGET_GIB" ]; then
+				jobspec "$name" "$proof" "$build" "$idx" "$mem" "$cpu" <<<"$cj" | k create -f - >/dev/null # rule-exempt: INF-777 resume proof dry run, writes nothing to the database
+				used=$((used + mem))
+				echo "$(date -u +%FT%TZ) created Job $name (run $idx, ${mem}Gi); flows budget now ${used} of ${BUDGET_GIB} GiB"
+			else
+				pending=$((pending + 1))
+			fi
+		done < <(grep '^run ' "$PLAN")
+		if [ "$pending" = 0 ]; then
+			echo "all dry runs created; proof directory $proof"
+			echo "next: $0 compare once every Job named in $PLAN has completed"
+			return 0
+		fi
+		[ "$(date -u +%s)" -lt "$end" ] || die "$pending dry runs still wait for memory budget after $LAUNCH_HOURS hours"
+		sleep 60
+	done
 }
 
 compare() {
 	proofdir
 	local image
 	image=$PY_IMAGE
-	runpod "inf777-proof-compare-$(date -u +%H%M%S)" "$image" 'exec python3 -I -c "$COMPARE_PY"' '[]' '[]' \
+	POD_MEM=${COMPARE_MEM:-4Gi} RUNPOD_POLLS=${RUNPOD_POLLS:-8640} runpod "inf777-proof-compare-$(date -u +%H%M%S)" "$image" 'exec python3 -I -c "$COMPARE_PY"' '[]' '[]' \
 		"$(jq -n --arg py "$COMPARE_PY" --arg proof "$PROOF" '[{name: "COMPARE_PY", value: $py}, {name: "PROOF", value: $proof}]')"
 }
 
@@ -342,7 +460,8 @@ EOF
 
 case ${1:-} in
 start) start ;;
+launch) launch ;;
 compare) compare ;;
 testdb) testdb ;;
-*) sed -n '2,24p' "$0"; exit 2 ;;
+*) sed -n '2,34p' "$0"; exit 2 ;;
 esac
