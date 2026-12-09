@@ -358,7 +358,9 @@ start() {
 	vols='[{"name":"repair","persistentVolumeClaim":{"claimName":"cosmos-tax-sdk-repair-backup"}}]'
 	mounts='[{"name":"repair","mountPath":"/repair","readOnly":true}]'
 	script="STAMP=$STAMP SHARDS=$SHARDS FEE_FIX=$FEE_FIX; $SELECT_SH"
-	out=$(runpod "inf777-proof-select-$STAMP" "$image" "$script" "$vols" "$mounts")
+	# Its grep holds a whole evidence line, which runs to gigabytes, so it keeps
+	# the old one-shot limit.
+	out=$(POD_MEM=${SELECT_MEM:-8Gi} runpod "inf777-proof-select-$STAMP" "$image" "$script" "$vols" "$mounts")
 	echo "$out"
 	PROOF=$(sed -n 's/^proof_dir //p' <<<"$out")
 	[ -n "$PROOF" ] || die "select printed no proof directory"
