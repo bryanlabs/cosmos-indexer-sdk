@@ -25,7 +25,13 @@ import (
 // differently; when something would, resume refuses and the caller traces in
 // full. It never rewrites what the saved trace decided.
 
-const flowStateSchema = "commission-flow-trace-state-v2"
+// v3 keeps the trace's IBC channels, the labels its rules made and the
+// deposit receivers it classified, which its evidence names. A v2 state has
+// none of them, so it is refused and the trace runs in full.
+const flowStateSchema = "commission-flow-trace-state-v3"
+
+// errFlowStateSchema is a saved state written under another schema.
+var errFlowStateSchema = errors.New("commission trace state schema mismatch")
 
 // errFlowResumeRefused is resume's refusal: the saved trace no longer
 // matches what a full trace to the new as-of would decide.
@@ -64,6 +70,14 @@ type flowStateHeader struct {
 	// the digest of every slash in [From, AsOf) it applied.
 	Marks   flowHistoryMarks
 	Slashes string
+	// Channels, Labels and Probes are the trace's evidence that a resume
+	// does not read again: the IBC channels its sends crossed with the
+	// chain each resolved to, the labels its rules made, and the wallets
+	// whose stop decisions classified a receiver for the deposit-address
+	// rule.
+	Channels []flowSavedChannel
+	Labels   []flowSavedLabel
+	Probes   []flowSavedProbe
 }
 
 // flowStateTag names the build and the rule inputs a saved trace ran under.
@@ -136,6 +150,7 @@ func (t *flowTrace) writeState(w io.Writer) (string, error) {
 		Fates: t.openFates, Commission: t.Commission, StopSums: t.Stops, Unresolved: t.Unresolved, Tag: t.stateTag,
 		Marks: t.marks, Slashes: flowEventsDigest(slashes),
 	}
+	hdr.Channels, hdr.Labels, hdr.Probes = t.savedEvidence()
 	if err := enc.Encode(&hdr); err != nil {
 		return "", err
 	}
@@ -204,11 +219,15 @@ func readFlowState(r io.Reader, load flowLoader) (*flowTrace, error) {
 	if err := dec.Decode(&hdr); err != nil {
 		return nil, err
 	}
-	if hdr.Schema != flowStateSchema || hdr.Validator == "" || !hdr.From.Before(hdr.AsOf) {
-		return nil, fmt.Errorf("commission trace state schema or window mismatch")
+	if hdr.Schema != flowStateSchema {
+		return nil, errFlowStateSchema
+	}
+	if hdr.Validator == "" || !hdr.From.Before(hdr.AsOf) {
+		return nil, fmt.Errorf("commission trace state window mismatch")
 	}
 	t := newFlowTrace(hdr.Validator, hdr.From, hdr.AsOf, load)
 	t.maxHops, t.group, t.Unresolved, t.stateTag, t.marks, t.savedSlashes = hdr.MaxHops, hdr.Group, hdr.Unresolved, hdr.Tag, hdr.Marks, hdr.Slashes
+	t.savedChannels, t.savedLabels, t.probes = hdr.Channels, hdr.Labels, hdr.Probes
 	if hdr.Stops != nil {
 		t.stops = hdr.Stops
 	}
@@ -351,6 +370,7 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 	// An index_gap or unresolved stop records what tracing the wallet
 	// found after its rules made no stop, so the rules must still make none.
 	addrs := sortedStopKeys(t.stops)
+	stopRechecked, sourceRechecked := map[string]bool{}, map[string]bool{}
 	for _, r := range t.recheckStops(addrs, asOf, active, prior) {
 		if r.err != nil {
 			return stats, r.err
@@ -358,6 +378,7 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 		if !r.need {
 			continue
 		}
+		stopRechecked[r.addr] = true
 		stats.Rechecked++
 		if r.dependent {
 			stats.DependentRechecked++
@@ -375,6 +396,7 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 			continue
 		}
 		stats.Rechecked++
+		sourceRechecked[addr] = true
 		now, err := t.load.distributor(addr, t.From, asOf)
 		if err != nil {
 			return stats, err
@@ -382,6 +404,11 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 		if now != t.sources[addr] {
 			return stats, flowResumeRefusal("a distributor decision changed over the longer window")
 		}
+	}
+	// The channels the saved days' sends crossed and the labels their
+	// decisions made are the full trace's evidence too.
+	if err := t.resumeEvidence(prior, asOf, stopRechecked, sourceRechecked, active); err != nil {
+		return stats, err
 	}
 	// A wallet's opening is read again the way a full trace reads it. The
 	// index rebuilds it from stored balance days or walks it back from the

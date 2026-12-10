@@ -515,6 +515,14 @@ type flowTrace struct {
 	// savedSlashes is a restored trace's slash digest over [From, AsOf).
 	savedSlashes string
 	openFates    map[FlowFateKey]decimal.Decimal
+	// channels is every IBC channel the trace's sends crossed, and probes
+	// every wallet whose stop decision classified a receiver for the
+	// deposit-address rule, both kept with its state. savedChannels and savedLabels are a
+	// restored trace's channels and the labels its rules made.
+	channels      map[[2]string]bool
+	probes        []flowSavedProbe
+	savedChannels []flowSavedChannel
+	savedLabels   []flowSavedLabel
 }
 
 func newFlowTrace(validator string, from, asOf time.Time, load flowLoader) *flowTrace {
@@ -926,6 +934,7 @@ func (t *flowTrace) apply(w *flowWallet, e flowEvent, live bool) error {
 			return nil
 		}
 		dest := t.load.ibcDestination(e)
+		t.noteChannel(e)
 		t.each(w, func(r int, p *flowPools) { t.record(r, t.takeFrom(w, r, p.liquid, amt, true), flowIBCOut, dest) })
 	case apiFee:
 		t.each(w, func(r int, p *flowPools) { t.record(r, t.takeFrom(w, r, p.liquid, amt, true), flowFees, "") })

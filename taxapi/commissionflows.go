@@ -488,6 +488,15 @@ type dbFlowLoader struct {
 	// They are never stored as address labels, since they depend on the
 	// trace window.
 	wide map[string]AddressLabel
+	// made names the addresses whose label in labels one of this loader's
+	// rules made.
+	made map[string]bool
+	// probes are the deposit-address rule's parent and receiver pairs, by
+	// window.
+	probes map[string]flowSavedProbe
+	// ownEvidence is whether this loader's labels, channels and probes are
+	// this trace's alone.
+	ownEvidence bool
 	// labelsSince and labelsAt fix a private run's evidence: a label made
 	// at or after labelsSince (inferred or derived by this run, never one
 	// read from the index or a label file) carries labelsAt there, the run's
@@ -1388,9 +1397,7 @@ func (l *dbFlowLoader) classify(addr string, start, end time.Time, deposit bool)
 				return flowStop{}, err
 			}
 		}
-		l.mu.Lock()
-		l.labels[addr] = lab
-		l.mu.Unlock()
+		l.keepMade(lab)
 		return flowStop{Class: flowExchangeLike, Detail: flowMemoHeuristic}, nil
 	}
 	var rows int64
@@ -1424,9 +1431,7 @@ func (l *dbFlowLoader) classify(addr string, start, end time.Time, deposit bool)
 // rule depends on the run's window, so a stored label could carry one
 // window's answer into another run.
 func (l *dbFlowLoader) inferred(lab AddressLabel) (flowStop, error) {
-	l.mu.Lock()
-	l.labels[lab.Address] = lab
-	l.mu.Unlock()
+	l.keepMade(lab)
 	return flowStop{Class: flowExchangeLike, Detail: lab.Source}, nil
 }
 
@@ -1465,6 +1470,7 @@ func (l *dbFlowLoader) depositAddress(addr string, start, end time.Time) (flowSt
 	if err != nil || to == "" {
 		return flowStop{}, err
 	}
+	l.keepProbe(addr, to, start, end)
 	target, err := l.target(to, start, end)
 	if err != nil || target.Class != flowExchangeLike || target.Detail != flowHotHeuristic {
 		return flowStop{}, err
@@ -1484,7 +1490,7 @@ func (l *dbFlowLoader) depositAddress(addr string, start, end time.Time) (flowSt
 // target is the stop of a deposit address's one receiver, without the
 // deposit-address rule, cached for the run.
 func (l *dbFlowLoader) target(addr string, start, end time.Time) (flowStop, error) {
-	key := addr + "|" + start.Format(time.RFC3339) + "|" + end.Format(time.RFC3339)
+	key := flowTargetKey(addr, start, end)
 	l.mu.Lock()
 	s, ok := l.targets[key]
 	l.mu.Unlock()
@@ -1527,9 +1533,7 @@ func (l *dbFlowLoader) busy(addr string, rows int64, start, end time.Time) (flow
 				return flowStop{}, err
 			}
 		}
-		l.mu.Lock()
-		l.labels[addr] = lab
-		l.mu.Unlock()
+		l.keepMade(lab)
 		return flowStop{Class: flowExchangeLike, Detail: flowSweepHeuristic}, nil
 	}
 	stop, err := l.distributor(addr, start, end)
@@ -2051,6 +2055,7 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	if loader.state != nil {
 		resumeEvidence = &CommissionFlowResumeEvidence{}
 		kept := s.receiptJournals()
+		restoreEvidence := loader.evidenceSnapshot()
 		resumed, err := loader.state.resumeTrace(tr, group, resumeEvidence)
 		if err != nil {
 			return fail(err)
@@ -2061,6 +2066,8 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 			// A refused resume's reads are not the full trace's: its
 			// receipts go, and the full trace keeps its own.
 			s.restoreReceiptJournals(kept)
+			// Nor its channels and labels: the full trace makes its own.
+			restoreEvidence()
 			tr.keepOpen = true
 			tr.stateTag, tr.marks = loader.state.tag, loader.state.marks
 		}

@@ -408,6 +408,10 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 	}
 	ev.PriorAsOf = prior.Format(time.DateOnly)
 	tr, sum, err := loadFlowState(path, load)
+	if errors.Is(err, errFlowStateSchema) {
+		ev.Refused = "saved trace schema changed"
+		return nil, nil
+	}
 	if err != nil {
 		ev.Refused = "saved trace unreadable"
 		return nil, nil
