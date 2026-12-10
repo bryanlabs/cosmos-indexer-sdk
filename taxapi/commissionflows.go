@@ -1853,9 +1853,10 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 			return err
 		}
 		// A dry run may resume from saved traces, so a resume can be
-		// compared with a full trace, but keeps nothing: trace state is
-		// kept only for stored versions.
-		loader.state.readOnly = options[0].DryRunDir != ""
+		// compared with a full trace, but keeps nothing (trace state is
+		// kept only for stored versions) unless it is asked to make a
+		// proof's prior trace on its own private directory.
+		loader.state.readOnly = options[0].DryRunDir != "" && !options[0].DryRunKeepState
 	}
 	if len(options) == 1 && options[0].ArchiveRPC != "" {
 		var err error

@@ -58,6 +58,13 @@ func TestDeriveCommissionDailyInputs(t *testing.T) {
 	dry := o
 	dry.DryRunDir = t.TempDir()
 	require.NoError(t, dry.validate())
+	// A proof's own prior keeps its state, only as a dry run with a state
+	// directory.
+	keep := dry
+	keep.DryRunKeepState = true
+	require.NoError(t, keep.validate())
+	keep.DryRunDir = ""
+	require.Error(t, keep.validate())
 	dry.StateDir = ""
 	require.Error(t, dry.validate())
 	manual := o

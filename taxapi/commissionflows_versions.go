@@ -82,6 +82,10 @@ type CommissionFlowBuildOptions struct {
 	// directory and resumes the next run from the latest earlier one, so a
 	// daily run reads only the new days. Results do not depend on it.
 	StateDir string
+	// DryRunKeepState, with DryRunDir and StateDir, keeps each passing
+	// trace's state as a stored run would, so a resume proof can make its
+	// own prior trace. The dry run still writes nothing to the database.
+	DryRunKeepState bool
 	// StateAcceptBuilds are earlier builds whose saved traces this build may
 	// resume: builds whose rules are the same as this one's.
 	StateAcceptBuilds []string
@@ -106,6 +110,9 @@ const maxCommissionWalletPrefetch = 64
 func (o CommissionFlowBuildOptions) validate() error {
 	if o.ReadSnapshotTimeout < 0 {
 		return fmt.Errorf("commission read snapshot timeout must not be negative")
+	}
+	if o.DryRunKeepState && (o.DryRunDir == "" || o.StateDir == "") {
+		return fmt.Errorf("keeping a dry run's trace state needs a dry-run directory and a state directory")
 	}
 	if o.WalletPrefetch < 0 || o.WalletPrefetch > maxCommissionWalletPrefetch {
 		return fmt.Errorf("commission wallet prefetch must be 0 to %d", maxCommissionWalletPrefetch)
