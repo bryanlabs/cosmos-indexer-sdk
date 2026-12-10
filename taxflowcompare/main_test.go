@@ -208,9 +208,21 @@ func TestDifferencePathsRedactAddressKeys(t *testing.T) {
 	if strings.Contains(string(out), "cosmos1") {
 		t.Fatalf("values report leaks an address: %s", out)
 	}
-	bad := gz(t, dir, "c.json.gz", `{"Run":{"Status":"ok"},"Evidence":{"Map":{"`+k+`" 1}}}`)
-	if _, err := compare(a, bad); err == nil || strings.Contains(err.Error(), "cosmos1") {
+	bad := gz(t, dir, "c.json.gz", `{"Run":{"Status":"ok"},"Evidence":{"Map":{"`+k+`":tru}}}`)
+	if _, err := compare(a, bad); err == nil || strings.Contains(err.Error(), "cosmos1") || !strings.Contains(err.Error(), "Evidence.Map.ADDR") {
 		t.Fatalf("syntax error %v", err)
+	}
+	named := gz(t, dir, k+".json.gz", `{"Run":{"Status":"ok"},"Evidence":{"Map":{"`+k+`":"1"}}}`)
+	v, err = compare(named, b)
+	out, _ = json.Marshal(v)
+	if err != nil || strings.Contains(string(out), "cosmos1") {
+		t.Fatalf("file name leaks: %s %v", out, err)
+	}
+	one := gz(t, dir, "d.json.gz", `{"Run":{"Status":"ok"},"Evidence":{"`+k+`":1}}`)
+	r, err = valueDiff(one, gz(t, dir, "e.json.gz", `{"Run":{"Status":"ok"},"Evidence":{}}`))
+	out, _ = json.Marshal(r)
+	if err != nil || strings.Contains(string(out), "cosmos1") || r.ValueDiffs != 1 {
+		t.Fatalf("one-sided key: %s %v", out, err)
 	}
 }
 
@@ -254,13 +266,46 @@ func TestValueDiffRealignsAfterAnExtraMember(t *testing.T) {
 	dir := t.TempDir()
 	for _, c := range []struct{ a, b string }{
 		{`{"Evidence":{"X":1,"Y":2}}`, `{"Evidence":{"X":1,"Resume":{},"Y":2}}`},
-		{`{"Evidence":{"Resume":{},"Wallets":[{"A":"1"}],"Z":3}}`, `{"Evidence":{"Wallets":[{"A":"1"}],"Z":3}}`},
-		{`{"Evidence":{"Wallets":[{"A":"1"}],"Z":3}}`, `{"Evidence":{"Resume":{},"Wallets":[{"A":"1"}],"Z":3}}`},
+		{`{"Evidence":{"Wallets":[{"A":"1"}],"Resume":{},"Stops":[{"B":"2"}]}}`, `{"Evidence":{"Wallets":[{"A":"1"}],"Stops":[{"B":"2"}]}}`},
+		{`{"Evidence":{"Wallets":[{"A":"1"}],"Stops":[{"B":"2"}]}}`, `{"Evidence":{"Wallets":[{"A":"1"}],"Resume":{},"Stops":[{"B":"2"}]}}`},
 		{`{"Evidence":{"Wallets":[],"Z":3,"Resume":1}}`, `{"Evidence":{"Wallets":[],"Z":3}}`},
 	} {
 		r, err := valueDiff(gz(t, dir, "a.json.gz", c.a), gz(t, dir, "b.json.gz", c.b))
 		if err != nil || r.ValueDiffs != 0 || r.ProvenanceDiffs != 1 || len(r.Paths) != 1 || r.Paths[0].Path != "Evidence.Resume" {
 			t.Fatalf("%s / %s: %+v %v", c.a, c.b, r, err)
 		}
+	}
+}
+
+func TestReviewEdgeCases(t *testing.T) {
+	dir := t.TempDir()
+	for _, c := range []struct{ a, b string }{
+		{`{"Run":{"Status":"ok",xN":2}}`, `{"Run":{"Status":"ok","N":2}}`},
+		{`{"Run":{"ComputedAt":"bad\q"}}`, `{"Run":{"ComputedAt":null}}`},
+		{`{"Run":{"ComputedAt":"bad\u12"}}`, `{"Run":{"ComputedAt":null}}`},
+	} {
+		if v, err := compare(gz(t, dir, "a.json.gz", c.a), gz(t, dir, "b.json.gz", c.b)); err == nil {
+			t.Fatalf("accepted %s: %+v", c.a, v)
+		}
+	}
+	v, err := compare(gz(t, dir, "a.json.gz", `{"Evidence.Resume":1}`), gz(t, dir, "b.json.gz", `{"Evidence.Resume":2}`))
+	if err != nil || v.Identical {
+		t.Fatalf("literal dotted key masked: %+v %v", v, err)
+	}
+	v, err = compare(gz(t, dir, "a.json.gz", "{\"Evidence\":{\n  \"Resume\": {}\n}}"), gz(t, dir, "b.json.gz", `{"Evidence":{}}`))
+	if err != nil || !v.Identical {
+		t.Fatalf("pretty sole member: %+v %v", v, err)
+	}
+	r, err := valueDiff(gz(t, dir, "a.json.gz", `{"Evidence":{"Labels":[]}}`), gz(t, dir, "b.json.gz", `{"Evidence":{"ReadPrefix":[{}],"Labels":null}}`))
+	if err != nil || r.ValueDiffs != 1 || r.Paths[0].Path != "Evidence.ReadPrefix" {
+		t.Fatalf("null list after a one-sided member: %+v %v", r, err)
+	}
+	r, err = valueDiff(gz(t, dir, "a.json.gz", `{"Rows":[{"Memo":null}]}`), gz(t, dir, "b.json.gz", `{"Rows":[{}]}`))
+	if err != nil || r.ValueDiffs != 1 {
+		t.Fatalf("null vs absent member: %+v %v", r, err)
+	}
+	r, err = valueDiff(gz(t, dir, "a.json.gz", `{"Evidence":{"Wallets":[{"H":1},{"H":1}]}}`), gz(t, dir, "b.json.gz", `{"Evidence":{"ReadPrefix":[{}],"Wallets":[{"H":1},{"H":1}]}}`))
+	if err != nil || r.ValueDiffs != 1 || r.Elements["Evidence.Wallets"] != [2]int{2, 2} {
+		t.Fatalf("one-sided list before a shared one: %+v %v", r, err)
 	}
 }

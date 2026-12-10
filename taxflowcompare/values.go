@@ -56,7 +56,11 @@ type valueDiffer struct {
 	multi    map[string]string
 }
 
+// generalize replaces every address in a path with {addr}.
+func generalize(p string) string { return addrRe.ReplaceAllString(p, "{addr}") }
+
 func (d *valueDiffer) note(general, exact string) {
+	general, exact = generalize(general), redact([]byte(exact))
 	c := d.counts[general]
 	if c == nil {
 		c = &PathCount{Path: general, Provenance: provenance(general)}
@@ -89,7 +93,14 @@ func (d *valueDiffer) diff(general, exact string, a, b any) {
 			if addrRe.MatchString(k) {
 				g = "{addr}"
 			}
-			d.diff(general+"."+g, exact+"."+redact([]byte(k)), x[k], y[k])
+			e := exact + "." + redact([]byte(k))
+			vx, okx := x[k]
+			vy, oky := y[k]
+			if okx != oky {
+				d.note(general+"."+g, e+" (present in one file only)")
+				continue
+			}
+			d.diff(general+"."+g, e, vx, vy)
 		}
 	case []any:
 		y, ok := b.([]any)
@@ -293,11 +304,91 @@ func openList(dec *json.Decoder) (bool, error) {
 	return false, nil
 }
 
+// skipValue reads past one value token by token, holding none of it.
+func skipValue(dec *json.Decoder) error {
+	depth := 0
+	for {
+		t, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if dl, ok := t.(json.Delim); ok {
+			if dl == '{' || dl == '[' {
+				depth++
+			} else {
+				depth--
+			}
+		}
+		if depth == 0 {
+			return nil
+		}
+	}
+}
+
+// fieldOrder is the order the encoder writes the members of each object
+// whose members may be omitted (omitempty), so a member found in one file
+// only is recognised without reading ahead.
+var fieldOrder = map[string][]string{
+	"": {"Run", "Rows", "Evidence"},
+	"Evidence": {"ReadFailure", "ReadPrefix", "Wallets", "Labels", "Channels", "Archive",
+		"PrivateProjections", "PrivateProfile", "SourceCorrectionReads", "SourceCorrectionProfile",
+		"MaxHops", "LabelFile", "Resume", "Stops"},
+}
+
+func orderOf(path, k string) int {
+	for i, f := range fieldOrder[path] {
+		if f == k {
+			return i
+		}
+	}
+	return -1
+}
+
+// decodedList compares two decoded lists as elements2 compares streamed ones:
+// null counts as empty, multiset lists ignore order and Snapshot.
+func (d *valueDiffer) decodedList(path string, x, y any) {
+	xs, okx := x.([]any)
+	ys, oky := y.([]any)
+	if (!okx && x != nil) || (!oky && y != nil) {
+		d.note(path+"[]", path+"[]")
+		return
+	}
+	d.elements[path] = [2]int{len(xs), len(ys)}
+	if len(xs) != len(ys) {
+		d.note(path+".length", path+".length")
+	}
+	if multisetArrays[path] {
+		set := map[[32]byte]int{}
+		for j, l := range [][]any{xs, ys} {
+			for _, v := range l {
+				if m, ok := v.(map[string]any); ok {
+					delete(m, "Snapshot")
+				}
+				raw, _ := json.Marshal(v)
+				set[sha256.Sum256(raw)] += 1 - 2*j
+			}
+		}
+		extra := 0
+		for _, n := range set {
+			extra += max(n, -n)
+		}
+		d.multi[path] = fmt.Sprintf("%d elements in one file but not the other (Snapshot blanked)", extra)
+		if extra > 0 {
+			d.note(path+"[]", path+"[]")
+		}
+		return
+	}
+	for i := range min(len(xs), len(ys)) {
+		d.diff(path+"[]", path+"["+strconv.Itoa(i)+"]", xs[i], ys[i])
+	}
+}
+
 // object compares one object key by key, arrays inside it element-wise and
-// objects named in objects streamed the same way. Members come in the same
-// order from the same encoder; one present in a single file (an omitted
-// empty field) or out of order is decoded whole and compared at the end,
-// counted as a difference when the other file lacks it.
+// objects named in objects streamed the same way. A member present in one
+// file only (an omitted empty field) is found by the encoder's field order,
+// read past without holding it and counted as a difference. Members of an
+// object without a known order that do not line up are decoded whole and
+// compared at the end.
 func (d *valueDiffer) object(path string, a, b *json.Decoder, arrays, objects, skip map[string]bool) error {
 	if err := expectDelim(a, '{'); err != nil {
 		return err
@@ -307,26 +398,46 @@ func (d *valueDiffer) object(path string, a, b *json.Decoder, arrays, objects, s
 	}
 	join := func(k string) string { return strings.TrimPrefix(path+"."+k, ".") }
 	big := func(k string) bool { return arrays[join(k)] || objects[join(k)] }
+	wrap := func(p string, err error) error { return fmt.Errorf("%s: %w", redact([]byte(p)), err) }
 	decs := [2]*json.Decoder{a, b}
 	pend := [2]map[string]any{{}, {}}
 	var held [2]*string
 	var done [2]bool
+	compareDecoded := func(p string, x, y any) {
+		switch {
+		case skip[p]:
+		case arrays[p]:
+			d.decodedList(p, x, y)
+		default:
+			d.diff(p, p, x, y)
+		}
+	}
+	// oneSided reads past side i's held member, known to be in that file only.
+	oneSided := func(i int) error {
+		k := *held[i]
+		held[i] = nil
+		if err := skipValue(decs[i]); err != nil {
+			return wrap(join(k), err)
+		}
+		if !skip[join(k)] {
+			d.note(join(k), join(k)+" (present in one file only)")
+		}
+		return nil
+	}
 	// park decodes side i's held member whole and keeps it for later.
 	park := func(i int) error {
 		k := *held[i]
 		held[i] = nil
 		var x any
 		if err := decs[i].Decode(&x); err != nil {
-			return fmt.Errorf("%s: %w", redact([]byte(join(k))), err)
+			return wrap(join(k), err)
 		}
 		if y, ok := pend[1-i][k]; ok {
 			delete(pend[1-i], k)
-			if !skip[join(k)] {
-				if i == 0 {
-					d.diff(join(k), join(k), x, y)
-				} else {
-					d.diff(join(k), join(k), y, x)
-				}
+			if i == 0 {
+				compareDecoded(join(k), x, y)
+			} else {
+				compareDecoded(join(k), y, x)
 			}
 			return nil
 		}
@@ -362,27 +473,62 @@ func (d *valueDiffer) object(path string, a, b *json.Decoder, arrays, objects, s
 			default:
 				var x, y any
 				if err = a.Decode(&x); err == nil {
-					if err = b.Decode(&y); err == nil && !skip[p] {
-						d.diff(p, p, x, y)
+					if err = b.Decode(&y); err == nil {
+						compareDecoded(p, x, y)
 					}
 				}
 			}
 			if err != nil {
-				return fmt.Errorf("%s: %w", redact([]byte(p)), err)
+				return wrap(p, err)
 			}
 			continue
 		}
-		// The members differ: park the one the other file already parked,
-		// else the one that is not a large list or object, else A's.
+		// A member the other file already parked is matched with it.
+		if parked := func() int {
+			for i := range held {
+				if held[i] != nil && pendHas(pend[1-i], *held[i]) {
+					return i
+				}
+			}
+			return -1
+		}(); parked >= 0 {
+			if err := park(parked); err != nil {
+				return err
+			}
+			continue
+		}
+		// The members differ. When the field order knows both (or only one
+		// is left), the earlier one is in one file only.
+		if _, known := fieldOrder[path]; known {
+			i := -1
+			switch {
+			case held[0] == nil:
+				i = 1
+			case held[1] == nil:
+				i = 0
+			default:
+				oa, ob := orderOf(path, *held[0]), orderOf(path, *held[1])
+				if oa >= 0 && ob >= 0 {
+					i = 0
+					if ob < oa {
+						i = 1
+					}
+				}
+			}
+			if i >= 0 {
+				if err := oneSided(i); err != nil {
+					return err
+				}
+				continue
+			}
+		}
+		// Otherwise park the one the other file already parked, else the one
+		// that is not a large list or object, else A's.
 		i := 0
 		switch {
 		case held[0] == nil:
 			i = 1
 		case held[1] == nil:
-			i = 0
-		case pendHas(pend[0], *held[1]):
-			i = 1
-		case pendHas(pend[1], *held[0]):
 			i = 0
 		case big(*held[0]) && !big(*held[1]):
 			i = 1
@@ -400,7 +546,7 @@ func (d *valueDiffer) object(path string, a, b *json.Decoder, arrays, objects, s
 	for k := range keys {
 		p := join(k)
 		if !skip[p] {
-			d.note(p, redact([]byte(p))+" (present in one file only)")
+			d.note(p, p+" (present in one file only)")
 		}
 	}
 	return nil
@@ -442,10 +588,10 @@ func valueDiff(fa, fb string) (ValueReport, error) {
 		return rep(), err
 	}
 	if err := a.finish(); err != nil {
-		return rep(), fmt.Errorf("%s: %w", fa, err)
+		return rep(), fmt.Errorf("%s: %w", redact([]byte(fa)), err)
 	}
 	if err := b.finish(); err != nil {
-		return rep(), fmt.Errorf("%s: %w", fb, err)
+		return rep(), fmt.Errorf("%s: %w", redact([]byte(fb)), err)
 	}
 	return rep(), nil
 }

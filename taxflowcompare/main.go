@@ -125,9 +125,7 @@ func (s *scanner) emit(p []byte) error {
 		return nil
 	}
 	if s.mute {
-		if s.capture != nil && len(*s.capture) < resumeCap {
-			*s.capture = append(*s.capture, p[:min(len(p), resumeCap-len(*s.capture))]...)
-		}
+		*s.capture = append(*s.capture, p...)
 		return nil
 	}
 	end := s.out + int64(len(p))
@@ -360,13 +358,24 @@ func (s *scanner) str(emit bool, keep *[]byte, limit int) error {
 }
 
 // skip parses a masked value whose first byte c has been read with the same
-// parser as any other value, sending its raw bytes to keep when set instead
-// of the output.
+// parser as any other value, then checks its raw bytes are valid JSON (string
+// escapes included), copying up to resumeCap of them to keep when set.
+// Masked values are small: times, snapshots and the resume note.
 func (s *scanner) skip(c byte, keep *[]byte) error {
-	s.mute, s.capture = true, keep
+	raw := []byte{}
+	s.mute, s.capture = true, &raw
 	err := s.value(c)
 	s.mute, s.capture = false, nil
-	return err
+	if err != nil {
+		return err
+	}
+	if !json.Valid(raw) {
+		return fmt.Errorf("input byte %d at %s: masked value is not valid JSON", s.in, s.path())
+	}
+	if keep != nil {
+		*keep = append(*keep, raw[:min(len(raw), resumeCap)]...)
+	}
+	return nil
 }
 
 // wsRaw reads whitespace without emitting it and returns it with the first
@@ -411,20 +420,17 @@ func (s *scanner) object() error {
 		if err := s.str(false, &key, -1); err != nil {
 			return err
 		}
-		c, mid, err := s.wsRaw()
-		if err != nil {
+		var mid, mid2 []byte
+		if c, mid, err = s.wsRaw(); err != nil {
 			return err
 		}
 		if c != ':' {
 			return s.syntax("':'", c)
 		}
-		c, mid2, err := s.wsRaw()
-		if err != nil {
+		if c, mid2, err = s.wsRaw(); err != nil {
 			return err
 		}
-		s.stack = append(s.stack, frame{key: string(key)})
-		drop := !s.mute && ruleName(s.stackRule()) == dropRule
-		s.stack = s.stack[:len(s.stack)-1]
+		drop := !s.mute && len(s.stack) == 1 && !s.stack[0].arr && s.stack[0].key == "Evidence" && string(key) == "Resume"
 		if drop {
 			s.masked[dropRule]++
 			s.resume = []byte{}
@@ -450,12 +456,16 @@ func (s *scanner) object() error {
 			return err
 		}
 		s.stack = s.stack[:len(s.stack)-1]
-		c, after, err := s.wsRaw()
-		if err != nil {
+		var after []byte
+		if c, after, err = s.wsRaw(); err != nil {
 			return err
 		}
 		switch c {
 		case '}':
+			if !wrote {
+				// Every member was dropped: close as an empty object.
+				return s.emit([]byte{c})
+			}
 			return s.emit(append(after, c))
 		case ',':
 			if !drop {
@@ -468,19 +478,6 @@ func (s *scanner) object() error {
 			return err
 		}
 	}
-}
-
-// stackRule is the current path in rule form, "[]" for array elements.
-func (s *scanner) stackRule() []string {
-	r := make([]string, len(s.stack))
-	for i, f := range s.stack {
-		if f.arr {
-			r[i] = "[]"
-		} else {
-			r[i] = f.key
-		}
-	}
-	return r
 }
 
 func (s *scanner) array() error {
@@ -581,7 +578,7 @@ func (w hashWriter) Write(p []byte) (int, error) {
 
 // scanFile runs one scanner over path, writing its masked bytes to next.
 func scanFile(path string, next io.Writer, stopAt int64) (FileResult, *scanner, error) {
-	res := FileResult{File: path}
+	res := FileResult{File: redact([]byte(path))}
 	rc, err := open(path)
 	if err != nil {
 		return res, nil, err
@@ -655,13 +652,13 @@ func compare(a, b string) (Verdict, error) {
 	da, db := <-ca, <-cb
 	v := Verdict{A: da.r, B: db.r}
 	if da.err != nil {
-		v.A.Error = da.err.Error()
+		v.A.Error = redact([]byte(da.err.Error()))
 	}
 	if db.err != nil {
-		v.B.Error = db.err.Error()
+		v.B.Error = redact([]byte(db.err.Error()))
 	}
 	if da.err != nil || db.err != nil {
-		return v, fmt.Errorf("a file did not scan: %v %v", da.err, db.err)
+		return v, fmt.Errorf("a file did not scan: %s %s", v.A.Error, v.B.Error)
 	}
 	v.Identical = diff < 0 && v.A.SHA256 == v.B.SHA256
 	if diff < 0 && !v.Identical {
@@ -672,7 +669,7 @@ func compare(a, b string) (Verdict, error) {
 		for i, f := range []string{a, b} {
 			_, s, err := scanFile(f, nil, diff)
 			if err != nil {
-				return v, err
+				return v, errors.New(redact([]byte(err.Error())))
 			}
 			p, c := s.atPath, redact(s.ctx)
 			if p == "" {
@@ -716,7 +713,7 @@ func main() {
 		out, _ := json.Marshal(rep)
 		fmt.Println(string(out))
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "taxflowcompare:", err)
+			fmt.Fprintln(os.Stderr, "taxflowcompare:", redact([]byte(err.Error())))
 			os.Exit(1)
 		}
 		if rep.ValueDiffs > 0 {
@@ -728,7 +725,7 @@ func main() {
 	out, _ := json.Marshal(v)
 	fmt.Println(string(out))
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "taxflowcompare:", err)
+		fmt.Fprintln(os.Stderr, "taxflowcompare:", redact([]byte(err.Error())))
 		os.Exit(1)
 	}
 	if !v.Identical {
