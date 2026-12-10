@@ -157,8 +157,8 @@ func writePrivateFile(path string, b []byte) error {
 // 2026-12-04 generation for every commission validator, and 9cd23655, the
 // sharded full trace the cosmos-tax-sdk-flows-daily CronJob ran on
 // 2026-12-05 and 2026-12-06, and 47c6c5b2, the hardened sharded full trace
-// (3caf4bc) it runs from 2026-12-07, and 17dfe003, the resume-ready build
-// (268338d) it runs from 2026-12-11. The boot and resume builds are not listed: their 2026-12-03
+// (3caf4bc) it runs from 2026-12-07, and 560a11b1, the resume-ready build
+// (d39a06b) it runs from 2026-12-11. The boot and resume builds are not listed: their 2026-12-03
 // generation holds only an error row, and 9ae78a1 (6a497e5a) wrote a
 // 2026-12-05 generation from an unproven resume that must never be served.
 // Each daily version is written by exactly one build.
@@ -166,7 +166,7 @@ var flowDailyBuilds = []string{
 	"sha256:2deef8a4dd88f6a911b26b340ba5b25ef8657625fa54c351b60e095a0569d3b2",
 	"sha256:9cd23655d606a2b1ec7cf53c55f8c9c1d910237663e01679fefa802a93a49868",
 	"sha256:47c6c5b21ee34ff1e6d1cb4ab6456c67f8c9e0f4a74913ef9943c864f1c5a636",
-	"sha256:17dfe003dd49ddb00979471d4acdcc27db49509fb17294b0ca935700165ee196",
+	"sha256:560a11b15e77f6011451d3b0f546665b599e33f123ac7f3d35440d9c1161a7e3",
 }
 
 // flowDailyBuild reports whether build is one whose daily generations are
