@@ -213,12 +213,13 @@ exec nice -n 15 /usr/local/bin/taxledger --commission-flows --chain=mainnet \
 
 # The pod side of compare. A resumed run differs from its full run only in
 # when it ran and in which database snapshot it read: Run.ComputedAt,
-# Evidence.Resume, each label's CreatedAt and each receipt's Snapshot.
+# Evidence.Resume (removed, since a full run may omit it), each label's
+# CreatedAt and each receipt's Snapshot.
 # taxflowcompare streams both files, blanks exactly those values and checks
 # every other byte, naming the first differing field. The small pick is also
 # checked the original way, as whole parsed documents, and both methods must
 # agree.
-COMPARE_PY='
+COMPARE_PY=$(cat <<'PY'
 import gzip, hashlib, json, os, subprocess, sys
 p = os.environ["PROOF"]
 ok = True
@@ -226,8 +227,7 @@ refused = []
 def blank(doc):
     doc["Run"]["ComputedAt"] = None
     ev = doc["Evidence"]
-    if "Resume" in ev:
-        ev["Resume"] = None
+    ev.pop("Resume", None)
     for l in ev.get("Labels") or []:
         if "CreatedAt" in l:
             l["CreatedAt"] = None
@@ -302,7 +302,9 @@ for n in (1, 2, 3):
 print("PROOF PASSED" if ok else "PROOF FAILED")
 for r in refused:
     print(r)
-sys.exit(0 if ok else 1)'
+sys.exit(0 if ok else 1)
+PY
+)
 
 # jobspec NAME PROOF BUILD INDEX MEM_GI CPU < cronjob: one dry run as its own
 # Job with the daily job's pod template, image, node and memory gate, memory

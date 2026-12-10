@@ -52,7 +52,7 @@ func TestScannerMasksOnlyTheListedPaths(t *testing.T) {
 		`"Archive":[{"Snapshot":"keep"}],` +
 		`"PrivateProjections":[{"Snapshot":null}],` +
 		`"SourceCorrectionReads":[{"Snapshot":null,"Status":"s"}],` +
-		`"Resume":null,"MaxHops":10}}`
+		`"MaxHops":10}}`
 	if got != want {
 		t.Fatalf("masked\n got %s\nwant %s", got, want)
 	}
@@ -140,6 +140,127 @@ func TestValueDiffSplitsProvenanceFromValues(t *testing.T) {
 	for _, p := range r.Paths {
 		if !p.Provenance && p.Path != "Evidence.Wallets[].ActualLiquidBase" {
 			t.Fatalf("unexpected value path %+v", p)
+		}
+	}
+}
+
+func TestScannerDropsResumeWhereverItSits(t *testing.T) {
+	for _, c := range []struct{ doc, want string }{
+		{`{"Evidence":{"Resume":{"A":1},"B":2}}`, `{"Evidence":{"B":2}}`},
+		{`{"Evidence":{"B":2,"Resume":"x"}}`, `{"Evidence":{"B":2}}`},
+		{`{"Evidence":{"Resume":null}}`, `{"Evidence":{}}`},
+		{`{"Evidence":{"A":1,"Resume":[1,{"x":"}"}],"B":2}}`, `{"Evidence":{"A":1,"B":2}}`},
+		{"{\"Evidence\": {\n  \"A\": 1,\n  \"Resume\": {},\n  \"B\": 2\n}}", "{\"Evidence\": {\n  \"A\": 1,\n  \"B\": 2\n}}"},
+		{`{"Run":{"Resume":1},"Evidence":{"X":{"Resume":1}}}`, `{"Run":{"Resume":1},"Evidence":{"X":{"Resume":1}}}`},
+	} {
+		got, _ := mask(t, c.doc)
+		if got != c.want {
+			t.Fatalf("%s\n got %s\nwant %s", c.doc, got, c.want)
+		}
+	}
+}
+
+func TestCompareIgnoresAnOmittedResume(t *testing.T) {
+	dir := t.TempDir()
+	a := gz(t, dir, "a.json.gz", `{"Run":{"Status":"ok"},"Evidence":{"A":1,"Resume":{"PriorAsOf":"2026-12-10","Refused":"cosmosvaloper1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"},"B":2}}`)
+	b := gz(t, dir, "b.json.gz", `{"Run":{"Status":"ok"},"Evidence":{"A":1,"B":2}}`)
+	v, err := compare(a, b)
+	if err != nil || !v.Identical {
+		t.Fatalf("%+v %v", v, err)
+	}
+	if strings.Contains(string(v.A.Resume), "cosmosvaloper1") || v.B.Resume != nil || v.A.Masked["Evidence.Resume"] != 1 {
+		t.Fatalf("resume %s / %s, masked %v", v.A.Resume, v.B.Resume, v.A.Masked)
+	}
+}
+
+func TestScannerRejectsABrokenMaskedValue(t *testing.T) {
+	for _, doc := range []string{
+		`{"Run":{"ComputedAt":{"a" 1}}}`,
+		`{"Run":{"ComputedAt":[1 2]}}`,
+		`{"Evidence":{"Resume":{"a":tru}}}`,
+		`{"Evidence":{"Resume":{"a":1]}}`,
+		`{"Run":{"ComputedAt":"x}}`,
+	} {
+		var out bytes.Buffer
+		if err := newScanner(strings.NewReader(doc), &out, -1).run(); err == nil {
+			t.Fatalf("accepted %s", doc)
+		}
+	}
+}
+
+func TestDifferencePathsRedactAddressKeys(t *testing.T) {
+	dir := t.TempDir()
+	k := "cosmos1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqq"
+	a := gz(t, dir, "a.json.gz", `{"Run":{"Status":"ok"},"Evidence":{"Map":{"`+k+`":"1"}}}`)
+	b := gz(t, dir, "b.json.gz", `{"Run":{"Status":"ok"},"Evidence":{"Map":{"`+k+`":"2"}}}`)
+	v, err := compare(a, b)
+	if err != nil || v.First == nil {
+		t.Fatalf("%+v %v", v, err)
+	}
+	if strings.Contains(v.First.PathA, "cosmos1") || !strings.Contains(v.First.PathA, "ADDR") {
+		t.Fatalf("path %s", v.First.PathA)
+	}
+	r, err := valueDiff(a, b)
+	if err != nil || r.ValueDiffs != 1 {
+		t.Fatalf("%+v %v", r, err)
+	}
+	out, _ := json.Marshal(r)
+	if strings.Contains(string(out), "cosmos1") {
+		t.Fatalf("values report leaks an address: %s", out)
+	}
+	bad := gz(t, dir, "c.json.gz", `{"Run":{"Status":"ok"},"Evidence":{"Map":{"`+k+`" 1}}}`)
+	if _, err := compare(a, bad); err == nil || strings.Contains(err.Error(), "cosmos1") {
+		t.Fatalf("syntax error %v", err)
+	}
+}
+
+func TestValueDiffNullListsAndMissingMembers(t *testing.T) {
+	dir := t.TempDir()
+	a := gz(t, dir, "a.json.gz", `{"Run":{"Status":"ok"},"Rows":null,"Evidence":{"Wallets":null,"Resume":{"PriorAsOf":"x"},"Stops":[],"MaxHops":10}}`)
+	b := gz(t, dir, "b.json.gz", `{"Run":{"Status":"ok"},"Rows":[],"Evidence":{"Wallets":[],"Stops":null,"MaxHops":10}}`)
+	r, err := valueDiff(a, b)
+	if err != nil || r.ValueDiffs != 0 || r.ProvenanceDiffs != 1 {
+		t.Fatalf("%+v %v", r, err)
+	}
+	c := gz(t, dir, "c.json.gz", `{"Run":{"Status":"ok"},"Rows":[{"A":"1"}],"Evidence":{"Wallets":[],"Stops":null}}`)
+	if r, err = valueDiff(b, c); err != nil || r.ValueDiffs != 2 {
+		t.Fatalf("%+v %v", r, err)
+	}
+}
+
+func TestValueDiffRejectsATruncatedFile(t *testing.T) {
+	dir := t.TempDir()
+	doc := `{"Run":{"Status":"ok"},"Rows":[],"Evidence":{}}` + strings.Repeat(" ", 64)
+	a := gz(t, dir, "a.json.gz", doc)
+	raw, _ := os.ReadFile(a)
+	cut := filepath.Join(dir, "cut.json.gz")
+	os.WriteFile(cut, raw[:len(raw)-6], 0o600)
+	if _, err := valueDiff(a, a); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := valueDiff(a, cut); err == nil {
+		t.Fatal("accepted a truncated gzip")
+	}
+	if _, err := compare(a, cut); err == nil {
+		t.Fatal("compare accepted a truncated gzip")
+	}
+	extra := gz(t, dir, "x.json.gz", doc+"{}")
+	if _, err := valueDiff(a, extra); err == nil {
+		t.Fatal("accepted data after the document")
+	}
+}
+
+func TestValueDiffRealignsAfterAnExtraMember(t *testing.T) {
+	dir := t.TempDir()
+	for _, c := range []struct{ a, b string }{
+		{`{"Evidence":{"X":1,"Y":2}}`, `{"Evidence":{"X":1,"Resume":{},"Y":2}}`},
+		{`{"Evidence":{"Resume":{},"Wallets":[{"A":"1"}],"Z":3}}`, `{"Evidence":{"Wallets":[{"A":"1"}],"Z":3}}`},
+		{`{"Evidence":{"Wallets":[{"A":"1"}],"Z":3}}`, `{"Evidence":{"Resume":{},"Wallets":[{"A":"1"}],"Z":3}}`},
+		{`{"Evidence":{"Wallets":[],"Z":3,"Resume":1}}`, `{"Evidence":{"Wallets":[],"Z":3}}`},
+	} {
+		r, err := valueDiff(gz(t, dir, "a.json.gz", c.a), gz(t, dir, "b.json.gz", c.b))
+		if err != nil || r.ValueDiffs != 0 || r.ProvenanceDiffs != 1 || len(r.Paths) != 1 || r.Paths[0].Path != "Evidence.Resume" {
+			t.Fatalf("%s / %s: %+v %v", c.a, c.b, r, err)
 		}
 	}
 }

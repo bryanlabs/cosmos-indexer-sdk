@@ -8,13 +8,16 @@
 //
 //	Run.ComputedAt                          when the run wrote its result
 //	Evidence.Resume                         whether the run resumed a saved trace
+//	                                        (the whole member is removed, since a
+//	                                        full run may omit it)
 //	Evidence.Labels[].CreatedAt             when a restored label was first made
 //	Evidence.SourceCorrectionReads[].Snapshot  the read's Postgres snapshot
 //	Evidence.PrivateProjections[].Snapshot     the read's Postgres snapshot
 //
 // It prints one JSON line per file and a verdict; on a difference it names the
 // first differing field path in each file, with nearby bytes and every wallet
-// or validator address replaced by ADDR.
+// or validator address (in values or in map keys) replaced by ADDR. A masked
+// value is parsed as strictly as any other.
 //
 // -values instead walks both documents element by element and counts every
 // differing field by path, split into accounting values and provenance (where
@@ -42,10 +45,13 @@ var addrRe = regexp.MustCompile(`cosmos(valoper)?1[a-z0-9]{20,}`)
 
 func redact(b []byte) string { return addrRe.ReplaceAllString(string(b), "ADDR") }
 
+// dropRule is the member removed with its key: a full run may omit it, so
+// writing null in its place would differ from a file without it.
+const dropRule = "Evidence.Resume"
+
 // maskRules are the blanked paths; "[]" stands for any array element.
 var maskRules = [][]string{
 	{"Run", "ComputedAt"},
-	{"Evidence", "Resume"},
 	{"Evidence", "Labels", "[]", "CreatedAt"},
 	{"Evidence", "SourceCorrectionReads", "[]", "Snapshot"},
 	{"Evidence", "PrivateProjections", "[]", "Snapshot"},
@@ -71,6 +77,11 @@ type scanner struct {
 	masked map[string]int
 	resume []byte
 	status []byte
+
+	// mute, while a masked value is parsed, sends emitted bytes to capture
+	// (up to resumeCap) instead of the output.
+	mute    bool
+	capture *[]byte
 
 	// stopAt, when not negative, records the path and nearby bytes of the
 	// written byte at that offset.
@@ -106,11 +117,17 @@ func (s *scanner) path() string {
 	if b.Len() == 0 {
 		return "(document)"
 	}
-	return b.String()
+	return redact([]byte(b.String()))
 }
 
 func (s *scanner) emit(p []byte) error {
 	if len(p) == 0 {
+		return nil
+	}
+	if s.mute {
+		if s.capture != nil && len(*s.capture) < resumeCap {
+			*s.capture = append(*s.capture, p[:min(len(p), resumeCap-len(*s.capture))]...)
+		}
 		return nil
 	}
 	end := s.out + int64(len(p))
@@ -170,6 +187,9 @@ func (s *scanner) syntax(what string, c byte) error {
 }
 
 func (s *scanner) matchRule() string {
+	if s.mute {
+		return ""
+	}
 	for _, r := range maskRules {
 		if len(r) != len(s.stack) {
 			continue
@@ -219,12 +239,7 @@ func (s *scanner) run() error {
 func (s *scanner) value(c byte) error {
 	if rule := s.matchRule(); rule != "" {
 		s.masked[rule]++
-		var keep *[]byte
-		if rule == "Evidence.Resume" {
-			s.resume = []byte{}
-			keep = &s.resume
-		}
-		if err := s.skip(c, keep); err != nil {
+		if err := s.skip(c, nil); err != nil {
 			return err
 		}
 		return s.emit([]byte("null"))
@@ -243,7 +258,7 @@ func (s *scanner) value(c byte) error {
 			s.status = []byte{}
 			keep = &s.status
 		}
-		return s.str(true, keep)
+		return s.str(true, keep, resumeCap)
 	default:
 		return s.literal(c)
 	}
@@ -285,9 +300,9 @@ func (s *scanner) readLiteral(c byte) ([]byte, error) {
 }
 
 // str copies a string body after its opening quote, through its closing
-// quote, emitting it when emit is set and appending it to keep (up to
-// resumeCap) when keep is set.
-func (s *scanner) str(emit bool, keep *[]byte) error {
+// quote, emitting it when emit is set and appending it to keep (up to limit
+// bytes, or all of it when limit is negative) when keep is set.
+func (s *scanner) str(emit bool, keep *[]byte, limit int) error {
 	backslashes := 0
 	for {
 		chunk, err := s.r.ReadSlice('"')
@@ -303,8 +318,12 @@ func (s *scanner) str(emit bool, keep *[]byte) error {
 				return e
 			}
 		}
-		if keep != nil && len(*keep) < resumeCap {
-			*keep = append(*keep, chunk[:min(len(chunk), resumeCap-len(*keep))]...)
+		if keep != nil && (limit < 0 || len(*keep) < limit) {
+			n := len(chunk)
+			if limit >= 0 {
+				n = min(n, limit-len(*keep))
+			}
+			*keep = append(*keep, chunk[:n]...)
 		}
 		if err == nil {
 			// chunk ends in a quote; it closes the string unless an odd run
@@ -340,107 +359,128 @@ func (s *scanner) str(emit bool, keep *[]byte) error {
 	}
 }
 
-// skip consumes a masked value whose first byte c has been read, copying its
-// raw bytes into keep when set.
+// skip parses a masked value whose first byte c has been read with the same
+// parser as any other value, sending its raw bytes to keep when set instead
+// of the output.
 func (s *scanner) skip(c byte, keep *[]byte) error {
-	add := func(b ...byte) {
-		if keep != nil && len(*keep) < resumeCap {
-			*keep = append(*keep, b...)
+	s.mute, s.capture = true, keep
+	err := s.value(c)
+	s.mute, s.capture = false, nil
+	return err
+}
+
+// wsRaw reads whitespace without emitting it and returns it with the first
+// other byte.
+func (s *scanner) wsRaw() (byte, []byte, error) {
+	var w []byte
+	for {
+		c, err := s.readByte()
+		if err != nil {
+			return 0, nil, err
 		}
-	}
-	switch c {
-	case '"':
-		add('"')
-		if err := s.str(false, keep); err != nil {
-			return err
+		switch c {
+		case ' ', '\t', '\n', '\r':
+			w = append(w, c)
+		default:
+			return c, w, nil
 		}
-		add('"')
-		return nil
-	case '{', '[':
-		add(c)
-		depth := 1
-		for depth > 0 {
-			b, err := s.readByte()
-			if err != nil {
-				return err
-			}
-			add(b)
-			switch b {
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-			case '"':
-				if err := s.str(false, keep); err != nil {
-					return err
-				}
-				add('"')
-			}
-		}
-		return nil
-	default:
-		buf, err := s.readLiteral(c)
-		add(buf...)
-		return err
 	}
 }
 
+// object copies one object. A member at dropRule is parsed and removed with
+// its key and one separating comma, so a file with it and a file without it
+// mask to the same bytes.
 func (s *scanner) object() error {
 	if err := s.emit([]byte{'{'}); err != nil {
 		return err
 	}
-	c, err := s.ws()
+	c, pre, err := s.wsRaw()
 	if err != nil {
 		return err
 	}
 	if c == '}' {
-		return s.emit([]byte{c})
+		return s.emit(append(pre, c))
 	}
+	wrote := false
+	var sep []byte
 	for {
 		if c != '"' {
 			return s.syntax("an object key", c)
 		}
-		if err := s.emit([]byte{c}); err != nil {
-			return err
-		}
 		key := []byte{}
-		if err := s.str(true, &key); err != nil {
+		if err := s.str(false, &key, -1); err != nil {
 			return err
 		}
-		if c, err = s.ws(); err != nil {
+		c, mid, err := s.wsRaw()
+		if err != nil {
 			return err
 		}
 		if c != ':' {
 			return s.syntax("':'", c)
 		}
-		if err := s.emit([]byte{c}); err != nil {
-			return err
-		}
-		if c, err = s.ws(); err != nil {
+		c, mid2, err := s.wsRaw()
+		if err != nil {
 			return err
 		}
 		s.stack = append(s.stack, frame{key: string(key)})
-		if err := s.value(c); err != nil {
+		drop := !s.mute && ruleName(s.stackRule()) == dropRule
+		s.stack = s.stack[:len(s.stack)-1]
+		if drop {
+			s.masked[dropRule]++
+			s.resume = []byte{}
+			s.stack = append(s.stack, frame{key: string(key)})
+			err = s.skip(c, &s.resume)
+		} else {
+			if wrote {
+				if err := s.emit(sep); err != nil {
+					return err
+				}
+			}
+			head := append(append([]byte{}, pre...), '"')
+			head = append(append(head, key...), '"')
+			head = append(append(append(head, mid...), ':'), mid2...)
+			if err := s.emit(head); err != nil {
+				return err
+			}
+			s.stack = append(s.stack, frame{key: string(key)})
+			err = s.value(c)
+			wrote = true
+		}
+		if err != nil {
 			return err
 		}
 		s.stack = s.stack[:len(s.stack)-1]
-		if c, err = s.ws(); err != nil {
-			return err
-		}
-		if err := s.emit([]byte{c}); err != nil {
+		c, after, err := s.wsRaw()
+		if err != nil {
 			return err
 		}
 		switch c {
 		case '}':
-			return nil
+			return s.emit(append(after, c))
 		case ',':
+			if !drop {
+				sep = append(after, c)
+			}
 		default:
 			return s.syntax("',' or '}'", c)
 		}
-		if c, err = s.ws(); err != nil {
+		if c, pre, err = s.wsRaw(); err != nil {
 			return err
 		}
 	}
+}
+
+// stackRule is the current path in rule form, "[]" for array elements.
+func (s *scanner) stackRule() []string {
+	r := make([]string, len(s.stack))
+	for i, f := range s.stack {
+		if f.arr {
+			r[i] = "[]"
+		} else {
+			r[i] = f.key
+		}
+	}
+	return r
 }
 
 func (s *scanner) array() error {
@@ -553,10 +593,11 @@ func scanFile(path string, next io.Writer, stopAt int64) (FileResult, *scanner, 
 	res.InputBytes, res.MaskedBytes, res.SHA256, res.Masked = s.in, s.out, hex.EncodeToString(h.Sum(nil)), s.masked
 	res.Status = string(s.status)
 	if s.resume != nil {
-		if json.Valid(s.resume) {
-			res.Resume = s.resume
+		r := []byte(redact(s.resume))
+		if json.Valid(r) {
+			res.Resume = r
 		} else {
-			res.Resume, _ = json.Marshal(string(s.resume))
+			res.Resume, _ = json.Marshal(string(r))
 		}
 	}
 	return res, s, err

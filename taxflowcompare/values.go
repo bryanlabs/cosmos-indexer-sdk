@@ -89,7 +89,7 @@ func (d *valueDiffer) diff(general, exact string, a, b any) {
 			if addrRe.MatchString(k) {
 				g = "{addr}"
 			}
-			d.diff(general+"."+g, exact+"."+k, x[k], y[k])
+			d.diff(general+"."+g, exact+"."+redact([]byte(k)), x[k], y[k])
 		}
 	case []any:
 		y, ok := b.([]any)
@@ -132,14 +132,43 @@ func shape(v any) string {
 	return "other"
 }
 
-func decoder(path string) (*json.Decoder, io.Closer, error) {
+type source struct {
+	dec *json.Decoder
+	r   io.Reader
+	io.Closer
+}
+
+func decoder(path string) (*source, error) {
 	rc, err := open(path)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	dec := json.NewDecoder(bufio.NewReaderSize(rc, 1<<20))
+	r := bufio.NewReaderSize(rc, 1<<20)
+	dec := json.NewDecoder(r)
 	dec.UseNumber()
-	return dec, rc, nil
+	return &source{dec, r, rc}, nil
+}
+
+// finish reads the rest of the file, so a truncated or corrupt gzip stream
+// (checked at its end) fails, and requires only whitespace after the
+// document.
+func (s *source) finish() error {
+	rest := io.MultiReader(s.dec.Buffered(), s.r)
+	buf := make([]byte, 1<<16)
+	for {
+		n, err := rest.Read(buf)
+		for _, c := range buf[:n] {
+			if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+				return fmt.Errorf("data after the document")
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }
 
 func expectDelim(dec *json.Decoder, want json.Delim) error {
@@ -170,18 +199,21 @@ func key(dec *json.Decoder) (string, bool, error) {
 }
 
 // elements compares one array element by element, or as a multiset.
+// A null list (a nil slice) counts as an empty one.
 func (d *valueDiffer) elements2(path string, a, b *json.Decoder) error {
-	if err := expectDelim(a, '['); err != nil {
+	nullA, err := openList(a)
+	if err != nil {
 		return err
 	}
-	if err := expectDelim(b, '['); err != nil {
+	nullB, err := openList(b)
+	if err != nil {
 		return err
 	}
 	var na, nb int
 	multi := multisetArrays[path]
 	set := map[[32]byte]int{}
 	for i := 0; ; i++ {
-		ma, mb := a.More(), b.More()
+		ma, mb := !nullA && a.More(), !nullB && b.More()
 		if !ma && !mb {
 			break
 		}
@@ -216,11 +248,15 @@ func (d *valueDiffer) elements2(path string, a, b *json.Decoder) error {
 		}
 		d.diff(path+"[]", path+"["+strconv.Itoa(i)+"]", x, y)
 	}
-	if _, err := a.Token(); err != nil {
-		return err
+	if !nullA {
+		if _, err := a.Token(); err != nil {
+			return err
+		}
 	}
-	if _, err := b.Token(); err != nil {
-		return err
+	if !nullB {
+		if _, err := b.Token(); err != nil {
+			return err
+		}
 	}
 	d.elements[path] = [2]int{na, nb}
 	if na != nb {
@@ -242,65 +278,138 @@ func (d *valueDiffer) elements2(path string, a, b *json.Decoder) error {
 	return nil
 }
 
-// object compares one object key by key, arrays inside it element-wise.
-func (d *valueDiffer) object(path string, a, b *json.Decoder, arrays map[string]bool, skip map[string]bool) error {
+// openList reads the start of a list, reporting true for null.
+func openList(dec *json.Decoder) (bool, error) {
+	t, err := dec.Token()
+	if err != nil {
+		return false, err
+	}
+	if t == nil {
+		return true, nil
+	}
+	if d, ok := t.(json.Delim); !ok || d != '[' {
+		return false, fmt.Errorf("expected a list, found %s", shape(t))
+	}
+	return false, nil
+}
+
+// object compares one object key by key, arrays inside it element-wise and
+// objects named in objects streamed the same way. Members come in the same
+// order from the same encoder; one present in a single file (an omitted
+// empty field) or out of order is decoded whole and compared at the end,
+// counted as a difference when the other file lacks it.
+func (d *valueDiffer) object(path string, a, b *json.Decoder, arrays, objects, skip map[string]bool) error {
 	if err := expectDelim(a, '{'); err != nil {
 		return err
 	}
 	if err := expectDelim(b, '{'); err != nil {
 		return err
 	}
-	for {
-		ka, oka, err := key(a)
-		if err != nil {
-			return err
+	join := func(k string) string { return strings.TrimPrefix(path+"."+k, ".") }
+	big := func(k string) bool { return arrays[join(k)] || objects[join(k)] }
+	decs := [2]*json.Decoder{a, b}
+	pend := [2]map[string]any{{}, {}}
+	var held [2]*string
+	var done [2]bool
+	// park decodes side i's held member whole and keeps it for later.
+	park := func(i int) error {
+		k := *held[i]
+		held[i] = nil
+		var x any
+		if err := decs[i].Decode(&x); err != nil {
+			return fmt.Errorf("%s: %w", redact([]byte(join(k))), err)
 		}
-		kb, okb, err := key(b)
-		if err != nil {
-			return err
-		}
-		if !oka || !okb {
-			if oka != okb {
-				return fmt.Errorf("%s: one file has more keys (%q, %q)", path, ka, kb)
+		if y, ok := pend[1-i][k]; ok {
+			delete(pend[1-i], k)
+			if !skip[join(k)] {
+				if i == 0 {
+					d.diff(join(k), join(k), x, y)
+				} else {
+					d.diff(join(k), join(k), y, x)
+				}
 			}
 			return nil
 		}
-		if ka != kb {
-			return fmt.Errorf("%s: keys differ in order or presence (%q, %q)", path, ka, kb)
+		pend[i][k] = x
+		return nil
+	}
+	for {
+		for i := range decs {
+			if held[i] == nil && !done[i] {
+				k, ok, err := key(decs[i])
+				if err != nil {
+					return err
+				}
+				if ok {
+					held[i] = &k
+				} else {
+					done[i] = true
+				}
+			}
 		}
-		p := strings.TrimPrefix(path+"."+ka, ".")
-		if arrays[p] {
-			if err := d.elements2(p, a, b); err != nil {
-				return fmt.Errorf("%s: %w", p, err)
+		if done[0] && done[1] {
+			break
+		}
+		if held[0] != nil && held[1] != nil && *held[0] == *held[1] {
+			p := join(*held[0])
+			held = [2]*string{}
+			var err error
+			switch {
+			case arrays[p]:
+				err = d.elements2(p, a, b)
+			case objects[p]:
+				err = d.object(p, a, b, arrays, objects, skip)
+			default:
+				var x, y any
+				if err = a.Decode(&x); err == nil {
+					if err = b.Decode(&y); err == nil && !skip[p] {
+						d.diff(p, p, x, y)
+					}
+				}
+			}
+			if err != nil {
+				return fmt.Errorf("%s: %w", redact([]byte(p)), err)
 			}
 			continue
 		}
-		var x, y any
-		if err := a.Decode(&x); err != nil {
+		// The members differ: park the one the other file already parked,
+		// else the one that is not a large list or object, else A's.
+		i := 0
+		switch {
+		case held[0] == nil:
+			i = 1
+		case held[1] == nil:
+			i = 0
+		case pendHas(pend[0], *held[1]):
+			i = 1
+		case pendHas(pend[1], *held[0]):
+			i = 0
+		case big(*held[0]) && !big(*held[1]):
+			i = 1
+		}
+		if err := park(i); err != nil {
 			return err
 		}
-		if err := b.Decode(&y); err != nil {
-			return err
-		}
-		if skip[p] {
-			continue
-		}
-		d.diff(p, p, x, y)
 	}
+	keys := map[string]bool{}
+	for _, m := range pend {
+		for k := range m {
+			keys[k] = true
+		}
+	}
+	for k := range keys {
+		p := join(k)
+		if !skip[p] {
+			d.note(p, redact([]byte(p))+" (present in one file only)")
+		}
+	}
+	return nil
 }
+
+func pendHas(m map[string]any, k string) bool { _, ok := m[k]; return ok }
 
 func valueDiff(fa, fb string) (ValueReport, error) {
 	d := &valueDiffer{counts: map[string]*PathCount{}, elements: map[string][2]int{}, multi: map[string]string{}}
-	a, ca, err := decoder(fa)
-	if err != nil {
-		return ValueReport{}, err
-	}
-	defer ca.Close()
-	b, cb, err := decoder(fb)
-	if err != nil {
-		return ValueReport{}, err
-	}
-	defer cb.Close()
 	rep := func() ValueReport {
 		r := ValueReport{Elements: d.elements, Multisets: d.multi}
 		for _, c := range d.counts {
@@ -314,49 +423,29 @@ func valueDiff(fa, fb string) (ValueReport, error) {
 		sort.Slice(r.Paths, func(i, j int) bool { return r.Paths[i].Path < r.Paths[j].Path })
 		return r
 	}
-	if err := expectDelim(a, '{'); err != nil {
+	a, err := decoder(fa)
+	if err != nil {
 		return rep(), err
 	}
-	if err := expectDelim(b, '{'); err != nil {
+	defer a.Close()
+	b, err := decoder(fb)
+	if err != nil {
 		return rep(), err
 	}
-	for {
-		ka, oka, err := key(a)
-		if err != nil {
-			return rep(), err
-		}
-		kb, okb, err := key(b)
-		if err != nil {
-			return rep(), err
-		}
-		if !oka || !okb {
-			if oka != okb {
-				return rep(), fmt.Errorf("one file has more top-level keys")
-			}
-			break
-		}
-		if ka != kb {
-			return rep(), fmt.Errorf("top-level keys differ (%q, %q)", ka, kb)
-		}
-		switch ka {
-		case "Rows":
-			err = d.elements2("Rows", a, b)
-		case "Evidence":
-			err = d.object("Evidence", a, b, map[string]bool{
-				"Evidence.ReadPrefix": true, "Evidence.Wallets": true, "Evidence.Labels": true, "Evidence.Archive": true,
-				"Evidence.PrivateProjections": true, "Evidence.SourceCorrectionReads": true, "Evidence.Stops": true,
-			}, nil)
-		default:
-			var x, y any
-			if err = a.Decode(&x); err == nil {
-				if err = b.Decode(&y); err == nil {
-					d.diff(ka, ka, x, y)
-				}
-			}
-		}
-		if err != nil {
-			return rep(), fmt.Errorf("%s: %w", ka, err)
-		}
+	defer b.Close()
+	err = d.object("", a.dec, b.dec, map[string]bool{
+		"Rows":                true,
+		"Evidence.ReadPrefix": true, "Evidence.Wallets": true, "Evidence.Labels": true, "Evidence.Archive": true,
+		"Evidence.PrivateProjections": true, "Evidence.SourceCorrectionReads": true, "Evidence.Stops": true,
+	}, map[string]bool{"Evidence": true}, nil)
+	if err != nil {
+		return rep(), err
+	}
+	if err := a.finish(); err != nil {
+		return rep(), fmt.Errorf("%s: %w", fa, err)
+	}
+	if err := b.finish(); err != nil {
+		return rep(), fmt.Errorf("%s: %w", fb, err)
 	}
 	return rep(), nil
 }
