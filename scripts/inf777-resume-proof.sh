@@ -222,6 +222,7 @@ COMPARE_PY='
 import gzip, hashlib, json, os, subprocess, sys
 p = os.environ["PROOF"]
 ok = True
+refused = []
 def blank(doc):
     doc["Run"]["ComputedAt"] = None
     ev = doc["Evidence"]
@@ -292,8 +293,15 @@ for n in (1, 2, 3):
     untouched = sorted(now, key=lambda l: l[66:].encode()) == [l for l in before if l]
     if not untouched:
         print("  a dry run changed its state directory")
+    if same and full and untouched and not resumed and role == "large" and (rres.get("Refused") or "").startswith("a stop decision changed"):
+        # A stop that depends on the trace window (a wide distributor) can
+        # change as the window grows; the engine then refuses the resume and
+        # traces in full, which is what it must do. Said apart, not passed.
+        refused.append(f"pick {n} large refused ({rres['Refused']}); its full trace fallback is identical")
     ok = ok and same and resumed and full and untouched
 print("PROOF PASSED" if ok else "PROOF FAILED")
+for r in refused:
+    print(r)
 sys.exit(0 if ok else 1)'
 
 # jobspec NAME PROOF BUILD INDEX MEM_GI CPU < cronjob: one dry run as its own
