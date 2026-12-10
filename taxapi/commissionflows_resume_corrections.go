@@ -1,0 +1,58 @@
+package taxapi
+
+import (
+	"fmt"
+	"time"
+)
+
+// flowCorrectionReader is a loader that applies the native source
+// corrections and keeps a receipt for every wallet window it reads.
+type flowCorrectionReader interface {
+	// correctionWallet reports whether a source correction names addr
+	// in [start, end).
+	correctionWallet(addr string, start, end time.Time) bool
+	// correctionReceipts keeps, for each wallet a resume did not read
+	// again, the receipt a full read of [Since, end) keeps. None of these
+	// wallets is named by a correction in that window.
+	correctionReceipts(wallets []*flowWallet, end time.Time) error
+}
+
+func (l *dbFlowLoader) correctionWallet(addr string, start, end time.Time) bool {
+	p := l.s.commissionSourceCorrections
+	if p == nil {
+		return false
+	}
+	in := func(t time.Time) bool { return !t.Before(start) && t.Before(end) }
+	for _, i := range p.feesByWallet[addr] {
+		if in(p.Fees[i].Timestamp) {
+			return true
+		}
+	}
+	for _, i := range p.rewardsByWallet[addr] {
+		if in(p.Rewards[i].Timestamp) {
+			return true
+		}
+	}
+	return false
+}
+
+// correctionReceipts runs the same correction step a full read runs, in one
+// read snapshot of its own, over no rows: with no correction in a wallet's
+// window that step reads no rows and keeps the not-applicable receipt, with
+// the same preconditions and the snapshot it was checked in.
+func (l *dbFlowLoader) correctionReceipts(wallets []*flowWallet, end time.Time) error {
+	if l.s.commissionSourceCorrections == nil || len(wallets) == 0 {
+		return nil
+	}
+	return l.s.withReadSnapshot(func(r *Server) error {
+		for _, w := range wallets {
+			if l.correctionWallet(w.Addr, w.Since, end) {
+				return fmt.Errorf("commission resume left a corrected wallet unread")
+			}
+			if _, err := r.applyCommissionSourceCorrections(l.chain, w.Addr, w.Since, end, walletRows{}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

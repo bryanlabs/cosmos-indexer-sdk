@@ -411,17 +411,29 @@ func (j *commissionCorrectionJournal) merge(other *commissionCorrectionJournal) 
 		j.retain(r)
 	}
 }
+
+// receipts lists the receipts in an order that does not depend on the
+// snapshot each was read in, so two runs reading the same wallets list them
+// alike: by the receipt with its snapshot left out, then by the whole one.
 func (j *commissionCorrectionJournal) receipts() []CommissionSourceCorrectionReceipt {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	keys := make([]string, 0, len(j.rows))
-	for k := range j.rows {
-		keys = append(keys, k)
+	type keyed struct{ order, key string }
+	keys := make([]keyed, 0, len(j.rows))
+	for k, r := range j.rows {
+		r.Snapshot = ""
+		b, _ := json.Marshal(r)
+		keys = append(keys, keyed{string(b), k})
 	}
-	sort.Strings(keys)
+	sort.Slice(keys, func(a, b int) bool {
+		if keys[a].order != keys[b].order {
+			return keys[a].order < keys[b].order
+		}
+		return keys[a].key < keys[b].key
+	})
 	out := make([]CommissionSourceCorrectionReceipt, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, j.rows[k])
+		out = append(out, j.rows[k.key])
 	}
 	return out
 }

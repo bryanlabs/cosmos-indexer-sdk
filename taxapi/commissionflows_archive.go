@@ -400,6 +400,16 @@ func (a *flowArchive) holdingsAtBlock(addr string, day time.Time, last heightTim
 	if len(key) > 0 {
 		return h, fmt.Errorf("commission archive unbonding pagination did not finish")
 	}
+	// The chain lists a delegation whose shares are now worth no tokens, and
+	// the index does not. Holding the same amounts, both reads must say the
+	// same thing, whichever one a run happens to make.
+	for _, m := range []map[string]decimal.Decimal{h.Staked, h.Unbonding} {
+		for v, amount := range m {
+			if amount.IsZero() {
+				delete(m, v)
+			}
+		}
+	}
 	a.mu.Lock()
 	keyName := addr + "|" + flowDay(day).Format(time.DateOnly)
 	source := CommissionFlowHoldingSource{Kind: "archive_exact", Height: last.Height}

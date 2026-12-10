@@ -10,8 +10,8 @@
 #   inf777-resume-proof.sh testdb    on a throwaway Postgres, show an in-place
 #                                    tax_failed_tx_fees rewrite refuses a resume
 #
-# The saved traces come from the hardened daily run for DAY (default
-# 2026-12-07), so start runs once that Job has finished and the index has
+# The saved traces come from the daily runs for DAY (default 2026-12-07),
+# so start runs once that Job has finished and the index has
 # passed AS_OF (DAY + 1). Both runs of each validator are dry runs of the daily
 # generation for AS_OF: the resumed one reads a private copy of its DAY trace,
 # the full one an empty state directory. Neither writes a version, a trace or
@@ -211,34 +211,30 @@ exec nice -n 15 /usr/local/bin/taxledger --commission-flows --chain=mainnet \
   --commission-shared-history-mib=3072 --commission-workers=1 --commission-wallet-prefetch=$prefetch \
   --commission-archive-rate=8 --commission-archive-ahead=8'
 
-# The pod side of compare. A run differs from its pair only in
-# Run.ComputedAt and Evidence.Resume; both are cut from the raw bytes, after
-# the parsed document shows they are exactly those fields, and the rest must
-# be the same bytes.
+# The pod side of compare. A resumed run differs from its full run only in
+# when it ran and in which database snapshot it read: Run.ComputedAt,
+# Evidence.Resume, each label's CreatedAt and each receipt's Snapshot.
+# taxflowcompare streams both files, blanks exactly those values and checks
+# every other byte, naming the first differing field. The small pick is also
+# checked the original way, as whole parsed documents, and both methods must
+# agree.
 COMPARE_PY='
-import gzip, hashlib, json, os, re, sys
+import gzip, hashlib, json, os, subprocess, sys
 p = os.environ["PROOF"]
 ok = True
-def cut(raw):
-    doc = json.loads(raw)
-    stamp = doc["Run"]["ComputedAt"]
-    resume = doc["Evidence"].get("Resume")
-    out = raw
-    c = re.compile(rb",\"ComputedAt\":\"" + re.escape(stamp.encode()) + rb"\"")
-    if len(c.findall(out)) != 1:
-        raise SystemExit("ComputedAt is not unique")
-    out = c.sub(b"", out)
-    if resume is not None:
-        r = re.compile(rb",\"Resume\":\{[^{}]*\}")
-        if len(r.findall(out)) != 1:
-            raise SystemExit("Resume is not unique")
-        out = r.sub(b"", out)
-    left = json.loads(out)
-    doc["Run"].pop("ComputedAt")
-    doc["Evidence"].pop("Resume", None)
-    if left != doc:
-        raise SystemExit("cutting the two fields changed something else")
-    return out, resume, doc
+def blank(doc):
+    doc["Run"]["ComputedAt"] = None
+    ev = doc["Evidence"]
+    if "Resume" in ev:
+        ev["Resume"] = None
+    for l in ev.get("Labels") or []:
+        if "CreatedAt" in l:
+            l["CreatedAt"] = None
+    for k in ("SourceCorrectionReads", "PrivateProjections"):
+        for r in ev.get(k) or []:
+            if "Snapshot" in r:
+                r["Snapshot"] = None
+    return doc
 for n in (1, 2, 3):
     role = open(f"{p}/role{n}").read().strip()
     runs = {}
@@ -249,32 +245,41 @@ for n in (1, 2, 3):
             print(f"pick {n} {role}: {mode} run wrote {len(files)} results")
             ok = False
             break
-        raw = gzip.open(os.path.join(d, files[0])).read().rstrip(b"\n")
-        runs[mode] = (raw,) + cut(raw)
+        runs[mode] = os.path.join(d, files[0])
     if len(runs) != 2:
         continue
-    (rr, rcut, rres, rdoc), (fr, fcut, fres, fdoc) = runs["resume"], runs["full"]
+    out = subprocess.run(["/tools/taxflowcompare", runs["resume"], runs["full"]], capture_output=True, text=True)
+    if out.returncode not in (0, 3):
+        print(f"pick {n} {role}: compare failed: {out.stderr.strip()}")
+        ok = False
+        continue
+    v = json.loads(out.stdout)
+    same = v["Identical"] and out.returncode == 0
+    rres = v["A"].get("Resume") or {}
+    fres = v["B"].get("Resume") or {}
     prior = open(f"{p}/prior{n}").read().strip()
     resumed = (bool(rres) and not rres.get("Refused") and rres.get("PriorAsOf") == os.environ["DAY"]
                and rres.get("PriorSHA256") == prior)
-    full = not (fres or {}).get("PriorAsOf") and not (fres or {}).get("PriorSHA256")
-    same = rcut == fcut
-    rs, fs = rdoc["Run"]["Status"], fdoc["Run"]["Status"]
-    rn, fn = len(rdoc["Rows"] or []), len(fdoc["Rows"] or [])
-    shown = json.dumps({k: v for k, v in (rres or {}).items() if k != "PriorSHA256"})
-    print(f"pick {n} {role}: status={rs}/{fs} rows={rn}/{fn}"
-          f" bytes={len(rr)}/{len(fr)} masked_sha256={hashlib.sha256(rcut).hexdigest()[:16]}/{hashlib.sha256(fcut).hexdigest()[:16]}"
+    full = not fres.get("PriorAsOf") and not fres.get("PriorSHA256")
+    shown = json.dumps({k: x for k, x in rres.items() if k != "PriorSHA256"})
+    print(f"pick {n} {role}: status={v['A']['Status']}/{v['B']['Status']}"
+          f" bytes={v['A']['InputBytes']}/{v['B']['InputBytes']} masked_sha256={v['A']['SHA256'][:16]}/{v['B']['SHA256'][:16]}"
           f" identical={same} resumed={resumed} full_traced={full}")
+    print(f"  blanked: resume {json.dumps(v['A']['Masked'], sort_keys=True)} full {json.dumps(v['B']['Masked'], sort_keys=True)}")
     print(f"  resume evidence: {shown}")
     if not full:
         print("  the full run resumed a saved trace")
-    if not same:
-        for i, (a, b) in enumerate(zip(rcut, fcut)):
-            if a != b:
-                print(f"  first difference at masked byte {i}")
-                break
-        else:
-            print(f"  one is a prefix of the other")
+    if not same and v.get("First"):
+        f = v["First"]
+        print(f"  first difference at masked byte {f['Offset']}: {f['PathA']} / {f['PathB']}")
+        print(f"    resume: {f['ContextA']}")
+        print(f"    full:   {f['ContextB']}")
+    if role == "small":
+        whole = blank(json.load(gzip.open(runs["resume"]))) == blank(json.load(gzip.open(runs["full"])))
+        print(f"  whole-document check: identical={whole}")
+        if whole != same:
+            print("  the two compare methods disagree")
+            ok = False
     now = []
     for mode in ("resume", "full"):
         for r, _, fs in os.walk(f"{p}/state-{mode}-{n}"):
@@ -332,12 +337,17 @@ start() {
 	image=$(jq -r '.spec.jobTemplate.spec.template.spec.containers[0].image' <<<"$cj")
 	build=${image##*@}
 	[ "$build" != "$OLD_DIGEST" ] || die "the CronJob still runs the 12123ed image, whose saved traces lack the hardened marks"
-	# DAY's traces come from ten Jobs named by DAY's 08:30 minute: shards 1 to
-	# 9 from their own CronJobs (or reruns under those names) and shard 10 from
-	# the original, whose shard 10 index must have finished.
-	minute=$(($(date -u -d "$DAY 08:30" +%s) / 60))
+	# DAY's traces come from ten Jobs, each named by the minute its own
+	# CronJob's schedule falls on DAY (UTC): shards 1 to 9 from their own
+	# CronJobs (or reruns under those names) and shard 10 from the original,
+	# whose shard 10 index must have finished.
 	for j in s1 s2 s3 s4 s5 s6 s7 s8 s9 ""; do
-		local daily=cosmos-tax-sdk-flows-daily${j:+-$j}-$minute
+		local sched hm daily
+		sched=$(k -n "$NS" get cronjob "cosmos-tax-sdk-flows-daily${j:+-$j}" -o jsonpath='{.spec.schedule}')
+		[[ $sched =~ ^([0-9]+)\ ([0-9]+)\ \*\ \*\ \*$ ]] || die "CronJob ${j:-shard 10} has a schedule this script cannot place on a day: $sched"
+		hm=$(printf '%02d:%02d' "${BASH_REMATCH[2]}" "${BASH_REMATCH[1]}")
+		minute=$(($(date -u -d "$DAY $hm" +%s) / 60))
+		daily=cosmos-tax-sdk-flows-daily${j:+-$j}-$minute
 		st=$(k -n "$NS" get job "$daily" -o json 2>/dev/null) || die "Job $daily for $DAY does not exist yet"
 		[ "$(jq -r '.spec.template.spec.containers[0].image' <<<"$st")" = "$image" ] || die "Job $daily did not run the CronJob's current image"
 		[ "$(jq -r '.status.active // 0' <<<"$st")" = 0 ] || die "Job $daily is still running"
@@ -421,12 +431,42 @@ launch() {
 	done
 }
 
+# compare: one pod reads the six results. It holds COMPARE_MEM (4Gi) and does
+# not wait in the memory gate, which only orders the daily shards and dry
+# runs; it keeps the daily job's budget label, so the gate counts it. The
+# compare tool comes from the CronJob's image, the dry runs' own build.
 compare() {
 	proofdir
-	local image
-	image=$PY_IMAGE
-	POD_MEM=${COMPARE_MEM:-4Gi} RUNPOD_POLLS=${RUNPOD_POLLS:-8640} runpod "inf777-proof-compare-$(date -u +%H%M%S)" "$image" 'exec python3 -I -c "$COMPARE_PY"' '[]' '[]' \
-		"$(jq -n --arg py "$COMPARE_PY" --arg proof "$PROOF" '[{name: "COMPARE_PY", value: $py}, {name: "PROOF", value: $proof}]')"
+	local image name
+	image=$(cronjob | jq -r '.spec.jobTemplate.spec.template.spec.containers[0].image')
+	name=inf777-proof-compare-$(date -u +%H%M%S)
+	cronjob | jq --arg name "$name" --arg py "$PY_IMAGE" --arg image "$image" --arg mem "${COMPARE_MEM:-4Gi}" \
+		--arg day "$DAY" --arg proof "$PROOF" --arg script "$COMPARE_PY" '
+	  .spec.jobTemplate.spec.template as $t |
+	  ($t.spec.containers[0]) as $c |
+	  {apiVersion: "v1", kind: "Pod",
+	   metadata: {name: $name, namespace: "apps",
+	     labels: ($t.metadata.labels + {"cosmos-tax.bryanlabs.net/job": "flows-proof", "cosmos-tax.bryanlabs.net/ticket": "INF-777"})},
+	   spec: ($t.spec | .restartPolicy = "Never" |
+	     .volumes = ([.volumes[] | select(.name == "flows")] + [{name: "tools", emptyDir: {sizeLimit: "256Mi"}}]) |
+	     .initContainers = [{name: "tools", image: $image, command: ["/bin/sh", "-c", "cp /usr/local/bin/taxflowcompare /tools/"],
+	       securityContext: $c.securityContext, resources: {requests: {cpu: "100m", memory: "64Mi"}, limits: {cpu: "1", memory: "64Mi"}},
+	       volumeMounts: [{name: "tools", mountPath: "/tools"}]}] |
+	     .containers = [($c | .name = "proof" | .image = $py |
+	       .command = ["/bin/sh", "-c", "exec python3 -I -c \"$COMPARE_PY\""] | .args = [] |
+	       .env = [{name: "DAY", value: $day}, {name: "PROOF", value: $proof}, {name: "COMPARE_PY", value: $script}] |
+	       .resources = {requests: {cpu: "100m", memory: $mem}, limits: {cpu: "2", memory: $mem}} |
+	       .volumeMounts = ([.volumeMounts[] | select(.name == "flows") | .readOnly = true] + [{name: "tools", mountPath: "/tools", readOnly: true}]))])}' |
+		k create -f - >/dev/null # rule-exempt: INF-777 resume proof compare pod, deleted below when it succeeds
+	local phase=""
+	for _ in $(seq 1 "${RUNPOD_POLLS:-8640}"); do
+		phase=$(k -n "$NS" get pod "$name" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+		case $phase in Succeeded|Failed) break ;; esac
+		sleep 5
+	done
+	k -n "$NS" logs "$name" -c proof 2>&1 | mask
+	[ "$phase" = Succeeded ] || die "pod $name ended ${phase:-unknown}; kept for its log"
+	k -n "$NS" delete pod "$name" --wait=false >/dev/null
 }
 
 testdb() (

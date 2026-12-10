@@ -403,6 +403,8 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 		return stats, err
 	}
 	stats.Moved = len(moved)
+	corrections, _ := t.load.(flowCorrectionReader)
+	var unread []*flowWallet
 	for _, w := range t.order {
 		vals := map[string]bool{}
 		for r := 0; r < flowRules; r++ {
@@ -418,7 +420,11 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 		}
 		var events []flowEvent
 		loaded := false
-		if active(w.Addr) || len(w.pools[0].bids) > 0 || len(w.pools[1].bids) > 0 || moved[w.Addr] {
+		// A wallet a source correction names in its window is read again
+		// too, so the correction is applied and receipted as a full trace
+		// does it.
+		corrected := corrections != nil && corrections.correctionWallet(w.Addr, w.Since, asOf)
+		if active(w.Addr) || len(w.pools[0].bids) > 0 || len(w.pools[1].bids) > 0 || moved[w.Addr] || corrected {
 			all, err := t.load.events(w.Addr, w.Since, asOf)
 			if err != nil {
 				if _, gap := flowIndexGapStop(err); gap {
@@ -434,6 +440,8 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 			events = append(events, all[cut:]...)
 			stats.LoadedWallets++
 			loaded = true
+		} else {
+			unread = append(unread, w)
 		}
 		for _, e := range events {
 			if e.Validator != "" {
@@ -461,6 +469,14 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 			q := flowQueued{key: e.Key, seq: t.seq, wallet: w, event: e}
 			heap.Push(&t.queue, q)
 			t.ahead.offer(t.load, q)
+		}
+	}
+	// A full trace reads every wallet's whole window and keeps a receipt
+	// of the source corrections it checked for each. The wallets not read
+	// again get the receipt that read would keep.
+	if corrections != nil {
+		if err := corrections.correctionReceipts(unread, asOf); err != nil {
+			return stats, err
 		}
 	}
 	return stats, t.drain()

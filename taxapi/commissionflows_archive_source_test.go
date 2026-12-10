@@ -112,12 +112,19 @@ func (f *fakeFlowArchive) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		first, more := page(req.DelegatorAddr, req.Pagination.Key)
 		res := stakingtypes.QueryDelegatorDelegationsResponse{Pagination: next(more)}
 		n := int(fakeArchiveSeed(req.DelegatorAddr, "delegations") % 3)
+		if strings.HasPrefix(req.DelegatorAddr, "zero-") {
+			n = 2
+		}
 		if !first {
 			n = 1
 		}
 		for i := 0; i < n; i++ {
 			v := fmt.Sprintf("validator-%d-%t", i, first)
 			amount := int64(fakeArchiveSeed(req.DelegatorAddr, v, q.Get("height"))%1e8) + 1
+			if strings.HasPrefix(req.DelegatorAddr, "zero-") && i == 0 {
+				// A delegation whose shares are worth no tokens any more.
+				amount = 0
+			}
 			res.DelegationResponses = append(res.DelegationResponses, stakingtypes.DelegationResponse{
 				Delegation: stakingtypes.Delegation{DelegatorAddress: req.DelegatorAddr, ValidatorAddress: v, Shares: math.LegacyNewDec(amount)},
 				Balance:    sdk.NewInt64Coin("uatom", amount),
@@ -183,6 +190,28 @@ func readFakeArchivePlan(t *testing.T, a *flowArchive, plan []fakeArchiveRead, a
 	evidence, err := json.Marshal(a.evidence(nil))
 	require.NoError(t, err)
 	return strings.Join(holdings, "\n"), string(evidence)
+}
+
+// A delegation the chain lists at zero tokens is left out, as the index
+// leaves it out, so a wallet's holdings read the same from either source.
+func TestFlowArchiveHoldingsLeaveOutZeroDelegations(t *testing.T) {
+	noArchiveBackoff(t)
+	server := httptest.NewServer(&fakeFlowArchive{})
+	defer server.Close()
+	a, err := newFlowArchive(server.URL)
+	require.NoError(t, err)
+	day, last := fakeArchiveLast(3)
+	h, err := a.holdingsAtBlock("zero-wallet", day, last, "uatom")
+	require.NoError(t, err)
+	require.Equal(t, "archive_exact", h.Source.Kind)
+	require.NotEmpty(t, h.Source.ReceiptHashes)
+	require.Len(t, h.Staked, 1, "the zero delegation is left out, the other kept")
+	for v, amount := range h.Staked {
+		require.False(t, amount.IsZero(), v)
+	}
+	cached, ok := a.cachedHoldings("zero-wallet", day)
+	require.True(t, ok)
+	require.Equal(t, h.Staked, cached.Staked)
 }
 
 func noArchiveBackoff(t *testing.T) {
