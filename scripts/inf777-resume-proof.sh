@@ -423,11 +423,13 @@ jobspec() {
 	     .template.spec.containers[0].volumeMounts = [.template.spec.containers[0].volumeMounts[] | select(.name != "lists")])}'
 }
 
-# jobstate NAME: succeeded, failed or running.
+# jobstate NAME: succeeded, failed, running or missing.
 jobstate() {
-	k -n "$NS" get job "$1" -o json | jq -r 'if (.status.succeeded // 0) > 0 then "succeeded"
+	local j
+	j=$(k -n "$NS" get job "$1" -o json 2>/dev/null) || { echo missing; return 0; }
+	jq -r 'if (.status.succeeded // 0) > 0 then "succeeded"
 	  elif (.status.failed // 0) > 0 or any(.status.conditions[]?; .type == "Failed" and .status == "True") then "failed"
-	  else "running" end'
+	  else "running" end' <<<"$j"
 }
 
 proofdir() {
