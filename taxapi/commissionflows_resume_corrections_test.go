@@ -113,3 +113,18 @@ func activeIn(l *fakeFlowLedger, addr string, start, end time.Time) bool {
 	}
 	return false
 }
+
+// A refused resume's receipts are dropped, the ones kept before it stay.
+func TestRestoreReceiptJournalsDropsRefusedResume(t *testing.T) {
+	s := &Server{sourceCorrectionReceipts: newCorrectionJournal(), privateProjectionReceipts: &commissionProjectionJournal{rows: map[string]CommissionPrivateProjectionReceipt{}}}
+	s.sourceCorrectionReceipts.retain(CommissionSourceCorrectionReceipt{WalletSHA256: "before"})
+	kept := s.receiptJournals()
+	s.sourceCorrectionReceipts.retain(CommissionSourceCorrectionReceipt{WalletSHA256: "resume", Snapshot: "1:1:"})
+	s.privateProjectionReceipts.retain([]string{"a"}, flowTestStart, flowTestStart.AddDate(0, 0, 1), CommissionPrivateProjectionReceipt{Snapshot: "1:1:"})
+	s.restoreReceiptJournals(kept)
+	got := s.sourceCorrectionReceipts.receipts()
+	require.Len(t, got, 1)
+	require.Equal(t, "before", got[0].WalletSHA256)
+	require.Empty(t, s.privateProjectionReceipts.receipts())
+	(&Server{}).restoreReceiptJournals((&Server{}).receiptJournals())
+}

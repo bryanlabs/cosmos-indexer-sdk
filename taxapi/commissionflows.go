@@ -2049,6 +2049,7 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	var resumeEvidence *CommissionFlowResumeEvidence
 	if loader.state != nil {
 		resumeEvidence = &CommissionFlowResumeEvidence{}
+		kept := s.receiptJournals()
 		resumed, err := loader.state.resumeTrace(tr, group, resumeEvidence)
 		if err != nil {
 			return fail(err)
@@ -2056,6 +2057,9 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 		if resumed != nil {
 			tr = resumed
 		} else {
+			// A refused resume's reads are not the full trace's: its
+			// receipts go, and the full trace keeps its own.
+			s.restoreReceiptJournals(kept)
 			tr.keepOpen = true
 			tr.stateTag, tr.marks = loader.state.tag, loader.state.marks
 		}

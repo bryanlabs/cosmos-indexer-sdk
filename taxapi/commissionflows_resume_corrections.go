@@ -2,6 +2,7 @@ package taxapi
 
 import (
 	"fmt"
+	"maps"
 	"time"
 )
 
@@ -55,4 +56,46 @@ func (l *dbFlowLoader) correctionReceipts(wallets []*flowWallet, end time.Time) 
 		}
 		return nil
 	})
+}
+
+// flowReceiptJournals is what a trace's receipt journals held at one point.
+type flowReceiptJournals struct {
+	corrections map[string]CommissionSourceCorrectionReceipt
+	projections map[string]CommissionPrivateProjectionReceipt
+}
+
+func (s *Server) receiptJournals() flowReceiptJournals {
+	var k flowReceiptJournals
+	if j := s.sourceCorrectionReceipts; j != nil {
+		j.mu.Lock()
+		k.corrections = maps.Clone(j.rows)
+		j.mu.Unlock()
+	}
+	if j := s.privateProjectionReceipts; j != nil {
+		j.mu.Lock()
+		k.projections = maps.Clone(j.rows)
+		j.mu.Unlock()
+	}
+	return k
+}
+
+// restoreReceiptJournals puts the journals back as k found them, dropping
+// every receipt kept since.
+func (s *Server) restoreReceiptJournals(k flowReceiptJournals) {
+	if j := s.sourceCorrectionReceipts; j != nil {
+		j.mu.Lock()
+		j.rows = k.corrections
+		if j.rows == nil {
+			j.rows = map[string]CommissionSourceCorrectionReceipt{}
+		}
+		j.mu.Unlock()
+	}
+	if j := s.privateProjectionReceipts; j != nil {
+		j.mu.Lock()
+		j.rows = k.projections
+		if j.rows == nil {
+			j.rows = map[string]CommissionPrivateProjectionReceipt{}
+		}
+		j.mu.Unlock()
+	}
 }
