@@ -46,7 +46,12 @@ import (
 // session_replication_role other than origin (foreign keys off) withdraws
 // trust until the journal is reinstalled.
 const (
-	evidenceKeep = 26 * time.Hour
+	// evidenceKeep is how long journal rows are kept. Reports reuse a check
+	// for at most reportMaxAge, but a daily commission trace resumes from the
+	// one saved the day before and must read every change since it, even
+	// when a daily run finishes late or a day is skipped; a shorter window
+	// makes it trace in full again.
+	evidenceKeep = 8 * 24 * time.Hour
 	// evidenceAddressPattern, with a length of 8 to 128 and at least one
 	// "1", is the shape of a value the link journal keeps. A report whose
 	// addresses do not all have it always runs the full check. The length
