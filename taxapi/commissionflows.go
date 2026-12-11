@@ -534,6 +534,9 @@ type dbFlowLoader struct {
 	nodeDown *atomic.Bool
 	// logf is the run's log, for a resume's progress lines.
 	logf func(string, ...any)
+	// facts keeps the stop rules' answers by address and window, for the
+	// trace state; nil reads every answer.
+	facts *flowFactBook
 }
 
 // sourceDown reports whether a source this job reads had an outage: the
@@ -1384,9 +1387,12 @@ func (l *dbFlowLoader) classify(addr string, start, end time.Time, deposit bool)
 	j := l.pre.wait(addr)
 	var n int
 	var err error
-	if j != nil && j.memoOK && j.end.Equal(end) {
-		n = j.memo
-	} else if n, err = flowRead(func() (int, error) { return l.s.memoDepositSenders(addr, end) }); err != nil {
+	if n, err = l.factMemo(addr, start, end, func() (int, error) {
+		if j != nil && j.memoOK && j.end.Equal(end) {
+			return j.memo, nil
+		}
+		return flowRead(func() (int, error) { return l.s.memoDepositSenders(addr, end) })
+	}); err != nil {
 		return flowStop{}, err
 	}
 	if n >= flowMemoMinSenders {
@@ -1402,10 +1408,13 @@ func (l *dbFlowLoader) classify(addr string, start, end time.Time, deposit bool)
 		l.keepMade(lab)
 		return flowStop{Class: flowExchangeLike, Detail: flowMemoHeuristic}, nil
 	}
-	var rows int64
-	if j != nil && j.rowsOK && j.end.Equal(end) {
-		rows = j.rows
-	} else if rows, err = flowRead(func() (int64, error) { return l.s.walletRowsBefore(addr, ledgerHeavyRows, end) }); err != nil {
+	rows, err := l.factRows(addr, start, end, func() (int64, error) {
+		if j != nil && j.rowsOK && j.end.Equal(end) {
+			return j.rows, nil
+		}
+		return flowRead(func() (int64, error) { return l.s.walletRowsBefore(addr, ledgerHeavyRows, end) })
+	})
+	if err != nil {
 		return flowStop{}, err
 	}
 	if rows > ledgerHeavyRows {
@@ -1443,7 +1452,7 @@ func (l *dbFlowLoader) hotWallet(addr string, rows int64, start, end time.Time) 
 	if rows < flowHotMinSenders {
 		return flowStop{}, nil
 	}
-	n, err := flowRead(func() (int, error) { return l.s.hotSenders(addr, start, end, flowHotMinSenders) })
+	n, err := l.factHotSenders(addr, start, end)
 	if err != nil || n < flowHotMinSenders {
 		return flowStop{}, err
 	}
@@ -1454,7 +1463,7 @@ func (l *dbFlowLoader) hotWallet(addr string, rows int64, start, end time.Time) 
 	if err != nil || !sweepExchange(read[0], read[1]) {
 		return flowStop{}, err
 	}
-	staked, err := flowRead(func() (bool, error) { return l.s.staked(addr, end) })
+	staked, err := l.factStaked(addr, start, end)
 	if err != nil || staked {
 		return flowStop{}, err
 	}
@@ -1468,7 +1477,7 @@ func (l *dbFlowLoader) hotWallet(addr string, rows int64, start, end time.Time) 
 
 // depositAddress is the deposit-address rule.
 func (l *dbFlowLoader) depositAddress(addr string, start, end time.Time) (flowStop, error) {
-	to, err := flowRead(func() (string, error) { return l.s.soleReceiver(addr, start, end) })
+	to, err := l.factReceiver(addr, start, end)
 	if err != nil || to == "" {
 		return flowStop{}, err
 	}
@@ -1477,7 +1486,7 @@ func (l *dbFlowLoader) depositAddress(addr string, start, end time.Time) (flowSt
 	if err != nil || target.Class != flowExchangeLike || target.Detail != flowHotHeuristic {
 		return flowStop{}, err
 	}
-	pass, err := flowRead(func() (bool, error) { return l.s.passesThrough(addr, to, start, end) })
+	pass, err := l.factPass(addr, to, start, end)
 	if err != nil || !pass {
 		return flowStop{}, err
 	}
@@ -1827,7 +1836,7 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 			reader.privateProjectionReceipts = &commissionProjectionJournal{rows: map[string]CommissionPrivateProjectionReceipt{}}
 		}
 	}
-	loader = &dbFlowLoader{s: reader, chain: chain, node: node, labels: map[string]AddressLabel{}, mu: &sync.Mutex{}, chans: map[string]string{}, private: len(options) == 1, targets: map[string]flowStop{}, waits: &flowWaits{}, nodeDown: &atomic.Bool{}, logf: logf}
+	loader = &dbFlowLoader{s: reader, chain: chain, node: node, labels: map[string]AddressLabel{}, mu: &sync.Mutex{}, chans: map[string]string{}, private: len(options) == 1, targets: map[string]flowStop{}, waits: &flowWaits{}, nodeDown: &atomic.Bool{}, logf: logf, facts: newFlowFactBook()}
 	if len(options) == 1 {
 		loader.maxHops = options[0].MaxHops
 		loader.prefetchN = options[0].WalletPrefetch

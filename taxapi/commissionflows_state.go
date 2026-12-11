@@ -479,6 +479,11 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 			return nil, nil
 		}
 	}
+	// The saved stop facts answer the dependency reads over [from, prior).
+	if fl, ok := load.(flowFactLoader); ok {
+		fl.seedFacts(from, prior, tr.savedFacts)
+	}
+	tr.factsPrior = prior
 	m.begin("active_addresses", 0)
 	active, err := st.activeIn(prior, asOf)
 	if err != nil {

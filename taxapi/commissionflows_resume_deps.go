@@ -56,10 +56,10 @@ func (l *dbFlowLoader) staticLabel(addr string) (static, operator bool) {
 // validator in a run, so the run's shared reads keep it.
 func (l *dbFlowLoader) stopDependsOnActive(addr string, from, prior, asOf time.Time, active func(string) bool, set string) (bool, error) {
 	if l.s.flowShared == nil {
-		return l.readStopDependsOnActive(addr, from, prior, active)
+		return l.readStopDependsOnActive(addr, from, prior, active, set)
 	}
 	n, err := l.s.sharedCount(flowSharedKey{kind: flowSharedDepends, addr: addr, start: from, end: prior, until: asOf.UTC(), set: set}, func() (int64, error) {
-		dep, err := l.readStopDependsOnActive(addr, from, prior, active)
+		dep, err := l.readStopDependsOnActive(addr, from, prior, active, set)
 		if dep {
 			return 1, err
 		}
@@ -68,82 +68,92 @@ func (l *dbFlowLoader) stopDependsOnActive(addr string, from, prior, asOf time.T
 	return n == 1, err
 }
 
-func (l *dbFlowLoader) readStopDependsOnActive(addr string, from, prior time.Time, active func(string) bool) (bool, error) {
+// readStopDependsOnActive reads each answer about an address's own rows
+// through the loader's stop facts, so a resume from a state that kept them
+// reads only whether a sender is active.
+func (l *dbFlowLoader) readStopDependsOnActive(addr string, from, prior time.Time, active func(string) bool, set string) (bool, error) {
 	if static, _ := l.staticLabel(addr); static || contractAddress(addr) {
 		return false, nil
 	}
 	_, operator := l.staticLabel(addr)
-	fixed, heavy, err := l.ownRules(addr, prior)
+	fixed, heavy, err := l.ownRules(addr, from, prior)
 	if err != nil || fixed {
 		return false, err
 	}
 	if heavy {
 		// The deposit-sweep rule reads its senders' rows; the distributor
 		// rule after it reads addr's own.
-		return flowRead(func() (bool, error) { return l.s.anySenderActive(addr, from, prior, active) })
+		return l.anySenderActiveOnce(addr, from, prior, active, set)
 	}
 	if operator {
 		return false, nil
 	}
-	if dep, err := l.hotDependsOnActive(addr, from, prior, active); err != nil || dep {
+	if dep, err := l.hotDependsOnActive(addr, from, prior, active, set); err != nil || dep {
 		return dep, err
 	}
 	// The deposit-address rule: addr's one receiver and addr's own rows
-	// decide everything but how that receiver is classified.
-	to, err := flowRead(func() (string, error) { return l.s.soleReceiver(addr, from, prior) })
+	// decide everything but how that receiver is classified. The receiver
+	// is asked first: the pass-through test only matters when it can.
+	to, err := l.factReceiver(addr, from, prior)
 	if err != nil || to == "" {
 		return false, err
 	}
-	pass, err := flowRead(func() (bool, error) { return l.s.passesThrough(addr, to, from, prior) })
-	if err != nil || !pass {
-		return false, err
+	if !active(to) {
+		// The receiver is classified without the deposit rule, and only a
+		// hot-wallet answer makes addr a deposit address.
+		if static, op := l.staticLabel(to); static || op || contractAddress(to) {
+			return false, nil
+		}
+		fixed, heavy, err = l.ownRules(to, from, prior)
+		if err != nil || fixed || heavy {
+			return false, err
+		}
+		if dep, err := l.hotDependsOnActive(to, from, prior, active, set); err != nil || !dep {
+			return false, err
+		}
 	}
-	if active(to) {
-		return true, nil
-	}
-	// The receiver is classified without the deposit rule, and only a
-	// hot-wallet answer makes addr a deposit address.
-	if static, op := l.staticLabel(to); static || op || contractAddress(to) {
-		return false, nil
-	}
-	fixed, heavy, err = l.ownRules(to, prior)
-	if err != nil || fixed || heavy {
-		return false, err
-	}
-	return l.hotDependsOnActive(to, from, prior, active)
+	return l.factPass(addr, to, from, prior)
 }
 
 // ownRules reads the rules ahead of the hot-wallet rule that read only
 // addr's own rows: fixed is whether the memo-deposit rule decides it, heavy
 // whether it is over the busy cutoff.
-func (l *dbFlowLoader) ownRules(addr string, prior time.Time) (fixed, heavy bool, err error) {
-	n, err := flowRead(func() (int, error) { return l.s.memoDepositSenders(addr, prior) })
+func (l *dbFlowLoader) ownRules(addr string, from, prior time.Time) (fixed, heavy bool, err error) {
+	n, err := l.factMemo(addr, from, prior, func() (int, error) {
+		return flowRead(func() (int, error) { return l.s.memoDepositSenders(addr, prior) })
+	})
 	if err != nil || n >= flowMemoMinSenders {
 		return err == nil, false, err
 	}
-	rows, err := flowRead(func() (int64, error) { return l.s.walletRowsBefore(addr, ledgerHeavyRows, prior) })
+	rows, err := l.rowsFact(addr, from, prior)
 	if err != nil {
 		return false, false, err
 	}
 	return false, rows > ledgerHeavyRows, nil
 }
 
+func (l *dbFlowLoader) rowsFact(addr string, from, prior time.Time) (int64, error) {
+	return l.factRows(addr, from, prior, func() (int64, error) {
+		return flowRead(func() (int64, error) { return l.s.walletRowsBefore(addr, ledgerHeavyRows, prior) })
+	})
+}
+
 // hotDependsOnActive is whether the hot-wallet rule can still decide addr
 // and reads an active sender's rows.
-func (l *dbFlowLoader) hotDependsOnActive(addr string, from, prior time.Time, active func(string) bool) (bool, error) {
-	rows, err := flowRead(func() (int64, error) { return l.s.walletRowsBefore(addr, ledgerHeavyRows, prior) })
+func (l *dbFlowLoader) hotDependsOnActive(addr string, from, prior time.Time, active func(string) bool, set string) (bool, error) {
+	rows, err := l.rowsFact(addr, from, prior)
 	if err != nil || rows < flowHotMinSenders {
 		return false, err
 	}
-	n, err := flowRead(func() (int, error) { return l.s.hotSenders(addr, from, prior, flowHotMinSenders) })
+	n, err := l.factHotSenders(addr, from, prior)
 	if err != nil || n < flowHotMinSenders {
 		return false, err
 	}
-	staked, err := flowRead(func() (bool, error) { return l.s.staked(addr, prior) })
+	staked, err := l.factStaked(addr, from, prior)
 	if err != nil || staked {
 		return false, err
 	}
-	return flowRead(func() (bool, error) { return l.s.anySenderActive(addr, from, prior, active) })
+	return l.anySenderActiveOnce(addr, from, prior, active, set)
 }
 
 // anySenderActive is whether any wallet that sent addr the native coin in

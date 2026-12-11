@@ -469,12 +469,16 @@ type flowTrace struct {
 	rowActive func(string) bool
 	// activeSet names rowActive and the run's labels for shared answers.
 	activeSet string
-	Validator string
-	From      time.Time
-	AsOf      time.Time // exclusive
-	load      flowLoader
-	strict    bool
-	attempted map[string]bool
+	// savedFacts are the stop facts a saved state kept over [From, AsOf),
+	// and factsPrior, after a resume, the as-of they were read to.
+	savedFacts map[string]flowStopFacts
+	factsPrior time.Time
+	Validator  string
+	From       time.Time
+	AsOf       time.Time // exclusive
+	load       flowLoader
+	strict     bool
+	attempted  map[string]bool
 
 	progress                    func(commissionFlowProgress)
 	meter                       *flowResumeMeter

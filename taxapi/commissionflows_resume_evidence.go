@@ -455,7 +455,9 @@ func (l *dbFlowLoader) evidenceSnapshot() func() {
 	l.mu.Lock()
 	labels, wide, made, chans, targets, probes := cloneMap(l.labels), cloneMap(l.wide), cloneMap(l.made), cloneMap(l.chans), cloneMap(l.targets), cloneMap(l.probes)
 	l.mu.Unlock()
+	facts := l.facts.snapshot()
 	return func() {
+		facts()
 		l.mu.Lock()
 		defer l.mu.Unlock()
 		l.labels = refill(l.labels, labels)

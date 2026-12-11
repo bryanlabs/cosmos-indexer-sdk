@@ -26,9 +26,11 @@ import (
 // full. It never rewrites what the saved trace decided.
 
 // v3 keeps the trace's IBC channels, the labels its rules made and the
-// deposit receivers it classified, which its evidence names. A v2 state has
-// none of them, so it is refused and the trace runs in full.
-const flowStateSchema = "commission-flow-trace-state-v3"
+// deposit receivers it classified, which its evidence names. v4 adds the
+// stop facts (flowStopFacts), which a resume needs for every quiet address
+// and only a full trace reads for all of them, so an older state is refused
+// and the trace runs in full.
+const flowStateSchema = "commission-flow-trace-state-v4"
 
 // errFlowStateSchema is a saved state written under another schema.
 var errFlowStateSchema = errors.New("commission trace state schema mismatch")
@@ -82,6 +84,9 @@ type flowStateHeader struct {
 	// classified over [From, AsOf). Earlier states also kept probes a
 	// parent no longer made, so their parents are decided again once.
 	ProbesCurrent bool
+	// StopFacts are the stop rules' answers about each address the stop
+	// decisions name, over [From, AsOf).
+	StopFacts map[string]flowStopFacts
 }
 
 // flowStateTag names the build and the rule inputs a saved trace ran under.
@@ -156,6 +161,7 @@ func (t *flowTrace) writeState(w io.Writer) (string, error) {
 	}
 	hdr.Channels, hdr.Labels, hdr.Probes = t.savedEvidence()
 	hdr.ProbesCurrent = true
+	hdr.StopFacts = t.stopFacts()
 	if err := enc.Encode(&hdr); err != nil {
 		return "", err
 	}
@@ -233,6 +239,7 @@ func readFlowState(r io.Reader, load flowLoader) (*flowTrace, error) {
 	t := newFlowTrace(hdr.Validator, hdr.From, hdr.AsOf, load)
 	t.maxHops, t.group, t.Unresolved, t.stateTag, t.marks, t.savedSlashes = hdr.MaxHops, hdr.Group, hdr.Unresolved, hdr.Tag, hdr.Marks, hdr.Slashes
 	t.savedChannels, t.savedLabels, t.probes, t.probesStale = hdr.Channels, hdr.Labels, hdr.Probes, !hdr.ProbesCurrent
+	t.savedFacts = hdr.StopFacts
 	if hdr.Stops != nil {
 		t.stops = hdr.Stops
 	}
