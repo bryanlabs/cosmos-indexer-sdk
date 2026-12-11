@@ -18,11 +18,12 @@ import (
 // address (and the memos and blocks of those rows' transactions), so for an
 // address with no taxable rows in [prior, asOf) the answer over
 // [from, prior) is the answer over [from, asOf), and the saved facts move
-// to the new window with the trace. The row count is the one exception: it
-// counts every ledger row, but a count saved under the hot-wallet cutoff
-// still bounds the senders over the old window, and a quiet address cannot
-// cross the 500,000-row busy cutoff without a taxable row. Facts a run did
-// not read are read live, as before.
+// to the new window with the trace. The ledger row count is never saved: it
+// counts every attribute naming the address, over its whole life while
+// under the busy cutoff, so rows indexed after a trace can move it across
+// the hot-wallet or busy cutoff without a taxable row. A run keeps it in
+// memory and a resume reads it again. Facts a run did not read are read
+// live, as before.
 type flowStopFacts struct {
 	Has        flowFactBits
 	Memo       int
@@ -66,6 +67,12 @@ func (f flowStopFacts) merge(g flowStopFacts) flowStopFacts {
 	if f.Has&flowFactPass == 0 && g.Has&flowFactPass != 0 && g.Has&flowFactReceiver != 0 && f.Receiver == g.Receiver {
 		f.Pass, f.Has = g.Pass, f.Has|flowFactPass
 	}
+	return f
+}
+
+// saved is f as a state keeps it: without the ledger row count.
+func (f flowStopFacts) saved() flowStopFacts {
+	f.Rows, f.Has = 0, f.Has&^flowFactRows
 	return f
 }
 
@@ -120,6 +127,7 @@ func (b *flowFactBook) seed(start, end time.Time, saved map[string]flowStopFacts
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for addr, f := range saved {
+		f = f.saved()
 		k := newFlowFactKey(addr, start, end)
 		b.facts[k] = b.facts[k].merge(f)
 	}
@@ -297,7 +305,7 @@ func (t *flowTrace) stopFacts() map[string]flowStopFacts {
 			if !ok || (quiet && t.rowActive(a)) {
 				return
 			}
-			out[a] = out[a].merge(f)
+			out[a] = out[a].merge(f.saved())
 		}
 		for a := range named {
 			add(a)
@@ -312,6 +320,11 @@ func (t *flowTrace) stopFacts() map[string]flowStopFacts {
 	keep(fl.factsOver(t.From, t.AsOf), false)
 	if !t.factsPrior.IsZero() && t.rowActive != nil {
 		keep(fl.factsOver(t.From, t.factsPrior), true)
+	}
+	for a, f := range out {
+		if f.Has == 0 {
+			delete(out, a)
+		}
 	}
 	if len(out) == 0 {
 		return nil

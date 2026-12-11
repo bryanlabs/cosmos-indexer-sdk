@@ -637,7 +637,9 @@ ladder() {
 	while read -r _ n r role shard _; do
 		[ "${r#rung=}" = "$rung" ] || continue
 		shard=${shard#shard=}
-		mem=$(shardcap "$shard")
+		# LADDER_MEM_GI runs a rung's small dry runs under a smaller limit
+		# than their shard's, so they fit beside the daily shards.
+		mem=${LADDER_MEM_GI:-$(shardcap "$shard")}
 		cpu=2
 		[ "$role" != large ] || cpu=4
 		echo "run $name-${n}p $n prior $mem $cpu -"

@@ -102,7 +102,7 @@ UNION ALL SELECT 'cosmos1s' || g, ?, 'transfer', ?, '10', '2025-02-02'::timestam
 	require.NoError(t, gob.NewDecoder(&buf).Decode(&hdr))
 	for _, a := range addrs {
 		require.NotZero(t, hdr.StopFacts[a].Has&flowFactMemo, a)
-		require.NotZero(t, hdr.StopFacts[a].Has&flowFactRows, a)
+		require.Zero(t, hdr.StopFacts[a].Has&flowFactRows, "%s: the ledger row count is read again", a)
 	}
 	seeded := func(s *Server) *dbFlowLoader {
 		l := loader(s)
@@ -124,25 +124,44 @@ UNION ALL SELECT 'cosmos1s' || g, ?, 'transfer', ?, '10', '2025-02-02'::timestam
 	}
 
 	// With its facts kept, a quiet address whose rules reach no active
-	// address reads nothing: the index is not even reachable.
+	// address reads only its ledger row count: with that count in memory
+	// the index is not even reachable.
 	dead, stop := context.WithCancel(context.Background())
 	stop()
 	offline := &Server{db: database.WithContext(dead), native: DefaultNativeAsset}
+	withRows := func(s *Server, _ string) *dbFlowLoader {
+		l := loader(s)
+		l.seedFacts(from, prior, hdr.StopFacts)
+		for _, a := range addrs {
+			n, err := server.walletRowsBefore(a, ledgerHeavyRows, prior)
+			require.NoError(t, err)
+			l.noteFacts(a, from, prior, func(f *flowStopFacts) { f.Rows, f.Has = n, f.Has|flowFactRows })
+		}
+		return l
+	}
 	for _, a := range []string{small, sink, funder} {
-		dep, err := seeded(offline).stopDependsOnActive(a, from, prior, asOf, set("cosmos1other"), "offline")
+		dep, err := withRows(offline, a).stopDependsOnActive(a, from, prior, asOf, set("cosmos1other"), "offline")
 		require.NoError(t, err, a)
 		require.False(t, dep, a)
+		_, err = seeded(offline).stopDependsOnActive(a, from, prior, asOf, set("cosmos1other"), "offline")
+		require.Error(t, err, "%s: the ledger row count is read live", a)
 	}
-	_, err = seeded(offline).stopDependsOnActive(hot, from, prior, asOf, set("cosmos1other"), "offline")
+	_, err = withRows(offline, hot).stopDependsOnActive(hot, from, prior, asOf, set("cosmos1other"), "offline")
 	require.Error(t, err, "whether a sender is active is always read")
 
-	// The new days: a sender of the hot wallet pays it again and the small
+	// The new days: a sender of the hot wallet pays it again, the hot
+	// wallet stakes, so it is no hot wallet any more, and the small
 	// wallet's sink moves. A full trace to asOf decides every address
 	// again; each quiet address whose decision changed must depend on an
-	// active one through the saved facts.
+	// active one through the saved facts, and the deposit address, whose
+	// receiver was the hot wallet, does change.
 	exec(`INSERT INTO taxable_events (from_addr, to_addr, category, denom, amount, timestamp) VALUES
-		('cosmos1s7', ?, 'transfer', ?, '1', '2026-12-04 06:00'), (?, 'cosmos1elsewhere', 'transfer', ?, '1', '2026-12-04 07:00')`, hot, denom, sink, denom)
-	active := set("cosmos1s7", hot, sink, "cosmos1elsewhere")
+		('cosmos1s7', ?, 'transfer', ?, '1', '2026-12-04 06:00'), (?, 'cosmos1elsewhere', 'transfer', ?, '1', '2026-12-04 07:00'),
+		(?, 'cosmosvaloper1x', ?, ?, '1', '2026-12-04 08:00')`, hot, denom, sink, denom, hot, apiDelegate, denom)
+	active := set("cosmos1s7", hot, sink, "cosmos1elsewhere", "cosmosvaloper1x")
+	changed, err := loader(server).stop(deposit, from, asOf)
+	require.NoError(t, err)
+	require.NotEqual(t, savedStops[deposit], changed, "the fixture must change a quiet address's stop")
 	resumed := seeded(server)
 	for _, a := range addrs {
 		dep, err := resumed.stopDependsOnActive(a, from, prior, asOf, active, "new days")
@@ -181,7 +200,8 @@ UNION ALL SELECT 'cosmos1s' || g, ?, 'transfer', ?, '10', '2025-02-02'::timestam
 		require.True(t, ok, a)
 		g := liveFacts[a]
 		both := f.Has & g.Has
-		require.NotZero(t, both&flowFactRows, a)
+		require.Zero(t, f.Has&flowFactRows, a)
+		require.NotZero(t, both&flowFactMemo, a)
 		if both&flowFactMemo != 0 {
 			require.Equal(t, g.Memo, f.Memo, a)
 		}
