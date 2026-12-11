@@ -66,17 +66,40 @@ func env(k, d string) string {
 	return d
 }
 
-func commissionRuntimeParams(flows bool, version string) []string {
+// commissionRuntimeParams is the session settings a commission flow run
+// connects with. pgoptions is PGOPTIONS, which the Job sets for every
+// client; the Go driver does not read it, so it is sent as the startup
+// options Postgres reads it from. The settings after it are sent as their
+// own startup parameters, which Postgres applies after the options, so
+// they hold whatever PGOPTIONS says.
+// The trace's stop rules run the same statements thousands of times with
+// very different wallets, and the driver prepares each once per connection:
+// after five runs Postgres may switch to a generic plan, which for the
+// deposit-sweep count scans the whole window's time index once per sender
+// and ran for over an hour. Custom plans keep each wallet's own plan.
+func commissionRuntimeParams(flows bool, version, pgoptions string) ([]string, error) {
 	if !flows {
-		return nil
+		return nil, nil
 	}
-	params := []string{"jit=off"}
+	var params []string
+	if opts := strings.Join(strings.Fields(pgoptions), " "); opts != "" {
+		if strings.ContainsAny(opts, `'\`) {
+			return nil, fmt.Errorf("PGOPTIONS: quotes and backslashes are not supported")
+		}
+		// The ORM reads a timezone setting out of the connection string
+		// itself, which would take it from inside the quoted options.
+		if strings.Contains(strings.ToLower(opts), "timezone") {
+			return nil, fmt.Errorf("PGOPTIONS: a timezone setting is not supported")
+		}
+		params = append(params, "options='"+opts+"'")
+	}
+	params = append(params, "jit=off", "plan_cache_mode=force_custom_plan")
 	if version != "" {
 		// Private full-history bitmap reads benefit from page prefetch. This
 		// is a connection startup parameter, never a global database change.
 		params = append(params, "effective_io_concurrency=200")
 	}
-	return params
+	return params, nil
 }
 
 func validateCommissionReadTimeout(flows bool, version string, timeout time.Duration) error {
@@ -235,7 +258,10 @@ func main() {
 	// of work. The repeated-inclusion repair reads the same way, one account
 	// and one block at a time. Session-only, so other jobs and the API keep
 	// their settings.
-	runtime := commissionRuntimeParams(*flows, *flowsVersion)
+	runtime, err := commissionRuntimeParams(*flows, *flowsVersion, os.Getenv("PGOPTIONS"))
+	if err != nil {
+		log.Fatal(err)
+	}
 	if *repeated {
 		runtime = append(runtime, "jit=off")
 	}
