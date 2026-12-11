@@ -402,6 +402,8 @@ UNION SELECT a.value FROM blocks b
 // loader and settings.
 func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *CommissionFlowResumeEvidence) (*flowTrace, error) {
 	load, validator, from, asOf, maxHops := fresh.load, fresh.Validator, fresh.From, fresh.AsOf, fresh.maxHops
+	m := fresh.meter
+	m.begin("load_state", 0)
 	path, prior, err := st.latest(validator, asOf)
 	if err != nil || path == "" {
 		return nil, err
@@ -449,9 +451,11 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 		}
 		marks.Labels = st.marks.Labels
 	}
+	m.begin("history_check", 0)
 	if ev.Refused, err = st.historyChanged(marks, from, prior); err != nil || ev.Refused != "" {
 		return nil, err
 	}
+	m.begin("saved_slashes", 0)
 	slashes, err := load.slashes(from, prior)
 	if err != nil {
 		return nil, err
@@ -460,6 +464,7 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 		ev.Refused = "slashes before the saved as-of changed"
 		return nil, nil
 	}
+	m.begin("index_gap_stops", 0)
 	for _, addr := range sortedStopKeys(tr.stops) {
 		if tr.stops[addr].Class != flowIndexGap {
 			continue
@@ -474,6 +479,7 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 			return nil, nil
 		}
 	}
+	m.begin("active_addresses", 0)
 	active, err := st.activeIn(prior, asOf)
 	if err != nil {
 		return nil, err
@@ -487,6 +493,7 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 	}
 	rowsActive := active
 	// A self-bond is read from its MsgCreateValidator, not a taxable row.
+	m.begin("self_bonds", 0)
 	if b, ok := load.(flowSelfBondReader); ok {
 		bonds, err := b.selfBonds()
 		if err != nil {
@@ -507,7 +514,7 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 	}
 	tr.stateTag, tr.marks = st.tag, st.marks
 	tr.keepOpen = true
-	tr.strict, tr.progress = fresh.strict, fresh.progress
+	tr.strict, tr.progress, tr.meter = fresh.strict, fresh.progress, fresh.meter
 	// Rules read taxable rows only, so a decision's dependencies are on
 	// row-active addresses; the self-bond widening is for addresses' own
 	// holdings.
@@ -523,6 +530,7 @@ func (st *flowStateStore) resumeTrace(fresh *flowTrace, group []string, ev *Comm
 	}
 	// The resumed trace read the new days live; a change to what it relied
 	// on while this run went on is a full trace's to decide.
+	m.begin("since_start", 0)
 	if st.s != nil {
 		if ev.Refused, err = st.sinceStart(asOf); err != nil || ev.Refused != "" {
 			return nil, err

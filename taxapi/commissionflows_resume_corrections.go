@@ -15,7 +15,8 @@ type flowCorrectionReader interface {
 	// correctionReceipts keeps, for each wallet a resume did not read
 	// again, the receipt a full read of [Since, end) keeps. None of these
 	// wallets is named by a correction in that window.
-	correctionReceipts(wallets []*flowWallet, end time.Time) error
+	// step is called after each wallet's receipt.
+	correctionReceipts(wallets []*flowWallet, end time.Time, step func()) error
 }
 
 func (l *dbFlowLoader) correctionWallet(addr string, start, end time.Time) bool {
@@ -41,7 +42,7 @@ func (l *dbFlowLoader) correctionWallet(addr string, start, end time.Time) bool 
 // read snapshot of its own, over no rows: with no correction in a wallet's
 // window that step reads no rows and keeps the not-applicable receipt, with
 // the same preconditions and the snapshot it was checked in.
-func (l *dbFlowLoader) correctionReceipts(wallets []*flowWallet, end time.Time) error {
+func (l *dbFlowLoader) correctionReceipts(wallets []*flowWallet, end time.Time, step func()) error {
 	if l.s.commissionSourceCorrections == nil || len(wallets) == 0 {
 		return nil
 	}
@@ -53,6 +54,7 @@ func (l *dbFlowLoader) correctionReceipts(wallets []*flowWallet, end time.Time) 
 			if _, err := r.applyCommissionSourceCorrections(l.chain, w.Addr, w.Since, end, walletRows{}); err != nil {
 				return err
 			}
+			step()
 		}
 		return nil
 	})

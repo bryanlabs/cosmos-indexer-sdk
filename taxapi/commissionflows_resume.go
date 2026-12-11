@@ -334,7 +334,9 @@ func (t *flowTrace) closeUntouched(asOf time.Time, active func(string) bool) (ma
 			untouched = append(untouched, w)
 		}
 	}
+	t.meter.begin("untouched_closings", len(untouched))
 	err := reader.closingHoldings(untouched, asOf.AddDate(0, 0, -1), func(i int, h flowHoldings, known bool) error {
+		t.meter.step()
 		w := untouched[i]
 		if !known {
 			return fmt.Errorf("commission closing requires exact archive state")
@@ -375,6 +377,7 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 	// An index_gap or unresolved stop records what tracing the wallet
 	// found after its rules made no stop, so the rules must still make none.
 	addrs := sortedStopKeys(t.stops)
+	t.meter.begin("recheck_stops", len(addrs))
 	stopRechecked, sourceRechecked := map[string]bool{}, map[string]bool{}
 	for _, r := range t.recheckStops(addrs, asOf, active, prior) {
 		if r.err != nil {
@@ -396,8 +399,10 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 			return stats, flowResumeRefusal("a stop decision changed over the longer window")
 		}
 	}
+	t.meter.begin("distributors", len(t.sources))
 	for _, addr := range sortedStopKeys(t.sources) {
 		if !active(addr) {
+			t.meter.step()
 			continue
 		}
 		stats.Rechecked++
@@ -409,9 +414,11 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 		if now != t.sources[addr] {
 			return stats, flowResumeRefusal("a distributor decision changed over the longer window")
 		}
+		t.meter.step()
 	}
 	// The channels the saved days' sends crossed and the labels their
 	// decisions made are the full trace's evidence too.
+	t.meter.begin("evidence", 0)
 	if err := t.resumeEvidence(prior, asOf, stopRechecked, sourceRechecked, active); err != nil {
 		return stats, err
 	}
@@ -419,9 +426,11 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 	// index rebuilds it from stored balance days or walks it back from the
 	// ledger tip, so a rewritten day or a row added after the saved as-of
 	// can move it even when the wallet's own earlier events are unchanged.
+	t.meter.begin("openings", len(t.order))
 	if err := t.recheckOpenings(); err != nil {
 		return stats, err
 	}
+	t.meter.begin("new_slashes", 0)
 	slashes, err := t.load.slashes(prior, asOf)
 	if err != nil {
 		return stats, err
@@ -437,6 +446,7 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 	stats.Moved = len(moved)
 	corrections, _ := t.load.(flowCorrectionReader)
 	var unread []*flowWallet
+	t.meter.begin("wallet_events", len(t.order))
 	for _, w := range t.order {
 		vals := map[string]bool{}
 		for r := 0; r < flowRules; r++ {
@@ -502,15 +512,18 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 			heap.Push(&t.queue, q)
 			t.ahead.offer(t.load, q)
 		}
+		t.meter.step()
 	}
 	// A full trace reads every wallet's whole window and keeps a receipt
 	// of the source corrections it checked for each. The wallets not read
 	// again get the receipt that read would keep.
+	t.meter.begin("correction_receipts", len(unread))
 	if corrections != nil {
-		if err := corrections.correctionReceipts(unread, asOf); err != nil {
+		if err := corrections.correctionReceipts(unread, asOf, t.meter.step); err != nil {
 			return stats, err
 		}
 	}
+	t.meter.begin("drain", 0)
 	return stats, t.drain()
 }
 
@@ -570,6 +583,7 @@ func (t *flowTrace) recheckOpenings() error {
 		// first, must not keep an opening a full trace would not get, and the
 		// wallet's evidence cites this run's own archive receipts.
 		h, known, err := t.load.opening(w.Addr, day)
+		t.meter.step()
 		results[i] = result{same: err == nil && flowOpeningDigest(h, known) == w.openingSHA, source: h.Source, err: err}
 	}
 	if workers == 1 {

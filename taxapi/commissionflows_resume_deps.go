@@ -194,6 +194,7 @@ func (t *flowTrace) recheckStops(addrs []string, asOf time.Time, active func(str
 	}
 	out := make([]flowRecheck, len(addrs))
 	one := func(i int) {
+		defer t.meter.step()
 		r := &out[i]
 		r.addr = addrs[i]
 		r.need = active(r.addr)

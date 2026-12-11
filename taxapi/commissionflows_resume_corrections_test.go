@@ -30,12 +30,13 @@ func (l *correctionFlowLedger) correctionWallet(addr string, start, end time.Tim
 	return ok && !at.Before(start) && at.Before(end)
 }
 
-func (l *correctionFlowLedger) correctionReceipts(wallets []*flowWallet, end time.Time) error {
+func (l *correctionFlowLedger) correctionReceipts(wallets []*flowWallet, end time.Time, step func()) error {
 	for _, w := range wallets {
 		if l.correctionWallet(w.Addr, w.Since, end) {
 			return fmt.Errorf("corrected wallet left unread")
 		}
 		l.receipts = append(l.receipts, fmt.Sprint(w.Addr, w.Since.Unix(), end.Unix()))
+		step()
 	}
 	return nil
 }

@@ -477,6 +477,7 @@ type flowTrace struct {
 	attempted map[string]bool
 
 	progress                    func(commissionFlowProgress)
+	meter                       *flowResumeMeter
 	waits                       *flowWaits
 	started                     time.Time
 	progressSequence            int
@@ -600,6 +601,7 @@ func (t *flowTrace) drain() error {
 			return err
 		}
 		t.appliedQueuedEvents++
+		t.meter.set(t.appliedQueuedEvents)
 		if t.appliedQueuedEvents%1000 == 0 {
 			t.reportProgress("events_applied", "", -1)
 		}

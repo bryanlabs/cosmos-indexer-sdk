@@ -532,6 +532,8 @@ type dbFlowLoader struct {
 	// nodeDown is set once our own node or the index database could not
 	// answer a read whose failure the trace would otherwise paper over.
 	nodeDown *atomic.Bool
+	// logf is the run's log, for a resume's progress lines.
+	logf func(string, ...any)
 }
 
 // sourceDown reports whether a source this job reads had an outage: the
@@ -1825,7 +1827,7 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 			reader.privateProjectionReceipts = &commissionProjectionJournal{rows: map[string]CommissionPrivateProjectionReceipt{}}
 		}
 	}
-	loader = &dbFlowLoader{s: reader, chain: chain, node: node, labels: map[string]AddressLabel{}, mu: &sync.Mutex{}, chans: map[string]string{}, private: len(options) == 1, targets: map[string]flowStop{}, waits: &flowWaits{}, nodeDown: &atomic.Bool{}}
+	loader = &dbFlowLoader{s: reader, chain: chain, node: node, labels: map[string]AddressLabel{}, mu: &sync.Mutex{}, chans: map[string]string{}, private: len(options) == 1, targets: map[string]flowStop{}, waits: &flowWaits{}, nodeDown: &atomic.Bool{}, logf: logf}
 	if len(options) == 1 {
 		loader.maxHops = options[0].MaxHops
 		loader.prefetchN = options[0].WalletPrefetch
@@ -2053,6 +2055,11 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	run.Receivers = len(receivers)
 	var resumeEvidence *CommissionFlowResumeEvidence
 	if loader.state != nil {
+		// A run that keeps trace state logs where its time goes every
+		// minute, so a slow resume or settle can be told from a stuck one.
+		meter := newFlowResumeMeter(loader.logf, time.Minute)
+		defer meter.end("and settle ended")
+		tr.meter = meter
 		resumeEvidence = &CommissionFlowResumeEvidence{}
 		kept := s.receiptJournals()
 		restoreEvidence := loader.evidenceSnapshot()
@@ -2073,6 +2080,7 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 		}
 	}
 	if resumeEvidence == nil || resumeEvidence.PriorSHA256 == "" || resumeEvidence.Refused != "" {
+		tr.meter.begin("full_trace", 0)
 		if err := tr.run(group); err != nil {
 			return fail(err)
 		}
@@ -2096,7 +2104,9 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	}
 	closing := loader.closingReads(unread, asOfDay)
 	defer closing.close()
+	tr.meter.begin("closings", len(tr.order))
 	for i, w := range tr.order {
+		tr.meter.set(i)
 		run.Wallets++
 		if !w.Known {
 			run.OpeningUnknown++
@@ -2136,6 +2146,7 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 			walletEvidence = append(walletEvidence, e)
 		}
 	}
+	tr.meter.begin("settle", 0)
 	for r := 0; r < flowRules; r++ {
 		overdraw[flowRuleNames[r]] = total[r].String()
 	}
@@ -2224,6 +2235,7 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	if loader.sourceDown() {
 		return fail(fmt.Errorf("a source was unavailable during this trace"))
 	}
+	tr.meter.begin("saving", 0)
 	tr.reportProgress("saving_started", "", 0)
 	if err := save(run, rows, evidence); err != nil {
 		tr.reportProgress("save_failed", "", 0)

@@ -39,8 +39,8 @@ func TestCommissionRuntimeParamsPrivateOnly(t *testing.T) {
 	}{
 		{"ordinary_ledger", false, "", nil},
 		{"version_without_flow_mode", false, "private-version", nil},
-		{"flow_without_private_version", true, "", []string{"jit=off", "plan_cache_mode=force_custom_plan"}},
-		{"private_commission", true, "private-version", []string{"jit=off", "plan_cache_mode=force_custom_plan", "effective_io_concurrency=200"}},
+		{"flow_without_private_version", true, "", []string{"jit=off", "plan_cache_mode=force_custom_plan", "client_connection_check_interval=5000", "statement_timeout=7200000"}},
+		{"private_commission", true, "private-version", []string{"jit=off", "plan_cache_mode=force_custom_plan", "client_connection_check_interval=5000", "statement_timeout=7200000", "effective_io_concurrency=200"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if got := commissionRuntimeParams(c.flows, c.version); !reflect.DeepEqual(got, c.want) {
@@ -108,7 +108,8 @@ func TestCommissionShardListsRest(t *testing.T) {
 	}
 }
 
-// The settings reach the session, and PGOPTIONS does not.
+// The settings reach the session, and PGOPTIONS does not: the statement
+// timeout is the two hour backstop, not PGOPTIONS' 15 minutes.
 func TestCommissionRuntimeParamsReachPostgres(t *testing.T) {
 	dsn := os.Getenv("COSMOS_TAX_TEST_DSN")
 	if dsn == "" {
@@ -118,7 +119,7 @@ func TestCommissionRuntimeParamsReachPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PGOPTIONS", "-c statement_timeout=900000")
+	t.Setenv("PGOPTIONS", "-c statement_timeout=900000 -c test.pgoptions_probe=applied")
 	pass, _ := u.User.Password()
 	port := u.Port()
 	if port == "" {
@@ -128,7 +129,7 @@ func TestCommissionRuntimeParamsReachPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]string{"statement_timeout": "0", "plan_cache_mode": "force_custom_plan", "jit": "off", "effective_io_concurrency": "200"} {
+	for name, want := range map[string]string{"statement_timeout": "2h", "client_connection_check_interval": "5s", "plan_cache_mode": "force_custom_plan", "jit": "off", "effective_io_concurrency": "200"} {
 		var got string
 		if err := db.Raw("SELECT current_setting(?)", name).Scan(&got).Error; err != nil {
 			t.Fatal(err)
@@ -136,5 +137,12 @@ func TestCommissionRuntimeParamsReachPostgres(t *testing.T) {
 		if got != want {
 			t.Fatalf("%s = %q, want %q", name, got, want)
 		}
+	}
+	var probe *string
+	if err := db.Raw("SELECT current_setting('test.pgoptions_probe', true)").Scan(&probe).Error; err != nil {
+		t.Fatal(err)
+	}
+	if probe != nil && *probe != "" {
+		t.Fatalf("PGOPTIONS reached the session: test.pgoptions_probe = %q", *probe)
 	}
 }

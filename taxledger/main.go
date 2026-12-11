@@ -76,11 +76,19 @@ func env(k, d string) string {
 // after five runs Postgres may switch to a generic plan, which for the
 // deposit-sweep count scans the whole window's time index once per sender
 // and ran for over an hour. Custom plans keep each wallet's own plan.
+// A run's pod can end while one of its reads is still running (a deleted
+// proof pod left two such reads competing with the daily shards for
+// hours). client_connection_check_interval makes Postgres notice the
+// closed connection between rows and cancel the read. The statement
+// timeout is only a backstop against a read that never ends: two hours,
+// eight times the 15 minutes the operator account's message event read
+// outran with parallel workers off. Reads inside a private read snapshot
+// keep their own, shorter, transaction timeout.
 func commissionRuntimeParams(flows bool, version string) []string {
 	if !flows {
 		return nil
 	}
-	params := []string{"jit=off", "plan_cache_mode=force_custom_plan"}
+	params := []string{"jit=off", "plan_cache_mode=force_custom_plan", "client_connection_check_interval=5000", "statement_timeout=7200000"}
 	if version != "" {
 		// Private full-history bitmap reads benefit from page prefetch. This
 		// is a connection startup parameter, never a global database change.
