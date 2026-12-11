@@ -31,32 +31,22 @@ func TestCommissionReadTimeoutPrivateOnly(t *testing.T) {
 }
 
 func TestCommissionRuntimeParamsPrivateOnly(t *testing.T) {
-	const pgo = "-c max_parallel_workers_per_gather=0  -c work_mem=32MB"
 	for _, c := range []struct {
 		name    string
 		flows   bool
 		version string
-		opts    string
 		want    []string
 	}{
-		{"ordinary_ledger", false, "", pgo, nil},
-		{"version_without_flow_mode", false, "private-version", "", nil},
-		{"flow_without_private_version", true, "", "", []string{"jit=off", "plan_cache_mode=force_custom_plan"}},
-		{"private_commission", true, "private-version", "", []string{"jit=off", "plan_cache_mode=force_custom_plan", "effective_io_concurrency=200"}},
-		{"pgoptions", true, "private-version", pgo, []string{"options='-c max_parallel_workers_per_gather=0 -c work_mem=32MB'",
-			"jit=off", "plan_cache_mode=force_custom_plan", "effective_io_concurrency=200"}},
+		{"ordinary_ledger", false, "", nil},
+		{"version_without_flow_mode", false, "private-version", nil},
+		{"flow_without_private_version", true, "", []string{"jit=off", "plan_cache_mode=force_custom_plan"}},
+		{"private_commission", true, "private-version", []string{"jit=off", "plan_cache_mode=force_custom_plan", "effective_io_concurrency=200"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			got, err := commissionRuntimeParams(c.flows, c.version, c.opts)
-			if err != nil || !reflect.DeepEqual(got, c.want) {
-				t.Fatalf("runtime params = %v, %v, want %v", got, err, c.want)
+			if got := commissionRuntimeParams(c.flows, c.version); !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("runtime params = %v, want %v", got, c.want)
 			}
 		})
-	}
-	for _, bad := range []string{"-c search_path='a b'", `-c search_path=a\ b`, "-c TimeZone=America/New_York"} {
-		if _, err := commissionRuntimeParams(true, "", bad); err == nil {
-			t.Fatalf("PGOPTIONS %q was not refused", bad)
-		}
 	}
 }
 
@@ -118,8 +108,7 @@ func TestCommissionShardListsRest(t *testing.T) {
 	}
 }
 
-// The settings reach the session: the Go driver ignores PGOPTIONS, so a
-// statement timeout set only there never applied.
+// The settings reach the session, and PGOPTIONS does not.
 func TestCommissionRuntimeParamsReachPostgres(t *testing.T) {
 	dsn := os.Getenv("COSMOS_TAX_TEST_DSN")
 	if dsn == "" {
@@ -129,39 +118,23 @@ func TestCommissionRuntimeParamsReachPostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// PGOPTIONS cannot undo the custom plans.
-	params, err := commissionRuntimeParams(true, "private-version", "-c statement_timeout=900000 -c work_mem=32MB -c client_connection_check_interval=1000 -c PLAN_CACHE_MODE=auto")
-	if err != nil {
-		t.Fatal(err)
-	}
+	t.Setenv("PGOPTIONS", "-c statement_timeout=900000")
 	pass, _ := u.User.Password()
 	port := u.Port()
 	if port == "" {
 		port = "5432"
 	}
-	db, err := indexerDB.PostgresDbConnect(u.Hostname(), port, strings.TrimPrefix(u.Path, "/"), u.User.Username(), pass, "silent", params...)
+	db, err := indexerDB.PostgresDbConnect(u.Hostname(), port, strings.TrimPrefix(u.Path, "/"), u.User.Username(), pass, "silent", commissionRuntimeParams(true, "private-version")...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]string{"statement_timeout": "15min", "work_mem": "32MB", "plan_cache_mode": "force_custom_plan", "jit": "off", "client_connection_check_interval": "1s"} {
+	for name, want := range map[string]string{"statement_timeout": "0", "plan_cache_mode": "force_custom_plan", "jit": "off", "effective_io_concurrency": "200"} {
 		var got string
 		if err := db.Raw("SELECT current_setting(?)", name).Scan(&got).Error; err != nil {
 			t.Fatal(err)
 		}
 		if got != want {
 			t.Fatalf("%s = %q, want %q", name, got, want)
-		}
-	}
-	// PGOPTIONS sets session settings only; it cannot name another
-	// database.
-	params, err = commissionRuntimeParams(true, "", "-c dbname=archive")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if db, err := indexerDB.PostgresDbConnect(u.Hostname(), port, strings.TrimPrefix(u.Path, "/"), u.User.Username(), pass, "silent", params...); err == nil {
-		var name string
-		if err := db.Raw("SELECT current_database()").Scan(&name).Error; err == nil {
-			t.Fatalf("connected to %q with dbname in PGOPTIONS", name)
 		}
 	}
 }
