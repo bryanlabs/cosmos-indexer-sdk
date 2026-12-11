@@ -126,6 +126,20 @@ func TestOperatorLabelsChangeTraceChecksHotAndDepositStops(t *testing.T) {
 	reason, err = operatorLabelsChangeTrace(trace(map[string]flowStop{flowTestOperator: {Class: flowExchangeLike, Detail: flowHotHeuristic}}), load, nil, from, prior)
 	require.NoError(t, err)
 	require.Equal(t, "", reason, "no added labels change nothing")
+	// A label or deposit-rule receiver the saved trace kept without a stop
+	// came from rules a new operator label skips.
+	tr := trace(nil)
+	tr.savedLabels = []flowSavedLabel{{Label: AddressLabel{Address: flowTestOperator, Kind: "hot-wallet"}}}
+	reason, err = operatorLabelsChangeTrace(tr, load, added, from, prior)
+	require.NoError(t, err)
+	require.Equal(t, "a new operator label names a wallet the saved trace labelled", reason)
+	tr = trace(nil)
+	for _, p := range []flowSavedProbe{{Parent: "cosmos1parent", Receiver: flowTestOperator}, {Parent: flowTestOperator, Receiver: "cosmos1receiver"}} {
+		tr.probes = []flowSavedProbe{p}
+		reason, err = operatorLabelsChangeTrace(tr, load, added, from, prior)
+		require.NoError(t, err)
+		require.Equal(t, "a new operator label names a wallet the saved trace's deposit rule read", reason)
+	}
 }
 
 // A trace kept before a validator began earning commission resumes when the

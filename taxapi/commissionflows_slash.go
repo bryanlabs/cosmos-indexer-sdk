@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -46,11 +47,72 @@ func (l *dbFlowLoader) slashes(start, end time.Time) ([]flowEvent, error) {
 
 // archiveEvidence is the archive receipts a trace keeps: the reads for the
 // wallets it attempted, and this loader's own double-sign evidence reads.
+// The receipts are kept in the order the reads finished, which concurrent
+// opening reads make differ from run to run; the evidence lists them in one
+// order so two runs that read the same blocks keep the same document.
 func (l *dbFlowLoader) archiveEvidence(attempted map[string]bool) []FlowArchiveReceipt {
 	out := l.archive.evidence(attempted)
 	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append(out, l.slashReceipts...)
+	out = append(out, l.slashReceipts...)
+	l.mu.Unlock()
+	canonicalReuse(out)
+	sortArchiveReceipts(out)
+	return out
+}
+
+// canonicalReuse names which receipts of one block read were fetched and
+// which reused the cached header by order, not by which wallet's read
+// happened to reach the endpoint first: the first as many receipts of each
+// read as were fetched are the fetched ones.
+func canonicalReuse(rs []FlowArchiveReceipt) {
+	type read struct {
+		height                            int64
+		method, path, data, sha, response string
+	}
+	key := func(r FlowArchiveReceipt) read {
+		return read{r.Height, r.Method, r.QueryPath, r.RequestData, r.SHA256, r.Response}
+	}
+	fetched := map[read]int{}
+	for _, r := range rs {
+		if !r.Reused {
+			fetched[key(r)]++
+		}
+	}
+	order := make([]int, len(rs))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(i, j int) bool { return rs[order[i]].Address < rs[order[j]].Address })
+	for _, i := range order {
+		k := key(rs[i])
+		rs[i].Reused = fetched[k] == 0
+		if fetched[k] > 0 {
+			fetched[k]--
+		}
+	}
+}
+
+func sortArchiveReceipts(rs []FlowArchiveReceipt) {
+	sort.SliceStable(rs, func(i, j int) bool {
+		a, b := rs[i], rs[j]
+		switch {
+		case a.Address != b.Address:
+			return a.Address < b.Address
+		case a.Height != b.Height:
+			return a.Height < b.Height
+		case a.Method != b.Method:
+			return a.Method < b.Method
+		case a.QueryPath != b.QueryPath:
+			return a.QueryPath < b.QueryPath
+		case a.RequestData != b.RequestData:
+			return a.RequestData < b.RequestData
+		case a.SHA256 != b.SHA256:
+			return a.SHA256 < b.SHA256
+		case a.Response != b.Response:
+			return a.Response < b.Response
+		}
+		return !a.Reused && b.Reused
+	})
 }
 
 // flowSlashes loads validator slashes in [start, end) as flow events. Slash

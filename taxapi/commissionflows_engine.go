@@ -519,8 +519,11 @@ type flowTrace struct {
 	// every wallet whose stop decision classified a receiver for the
 	// deposit-address rule, both kept with its state. savedChannels and savedLabels are a
 	// restored trace's channels and the labels its rules made.
-	channels      map[[2]string]bool
-	probes        []flowSavedProbe
+	channels map[[2]string]bool
+	probes   []flowSavedProbe
+	// probesStale is whether the saved probes may name receivers their
+	// parents no longer classify.
+	probesStale   bool
 	savedChannels []flowSavedChannel
 	savedLabels   []flowSavedLabel
 }

@@ -78,6 +78,10 @@ type flowStateHeader struct {
 	Channels []flowSavedChannel
 	Labels   []flowSavedLabel
 	Probes   []flowSavedProbe
+	// ProbesCurrent is whether Probes holds only the receivers each parent
+	// classified over [From, AsOf). Earlier states also kept probes a
+	// parent no longer made, so their parents are decided again once.
+	ProbesCurrent bool
 }
 
 // flowStateTag names the build and the rule inputs a saved trace ran under.
@@ -151,6 +155,7 @@ func (t *flowTrace) writeState(w io.Writer) (string, error) {
 		Marks: t.marks, Slashes: flowEventsDigest(slashes),
 	}
 	hdr.Channels, hdr.Labels, hdr.Probes = t.savedEvidence()
+	hdr.ProbesCurrent = true
 	if err := enc.Encode(&hdr); err != nil {
 		return "", err
 	}
@@ -227,7 +232,7 @@ func readFlowState(r io.Reader, load flowLoader) (*flowTrace, error) {
 	}
 	t := newFlowTrace(hdr.Validator, hdr.From, hdr.AsOf, load)
 	t.maxHops, t.group, t.Unresolved, t.stateTag, t.marks, t.savedSlashes = hdr.MaxHops, hdr.Group, hdr.Unresolved, hdr.Tag, hdr.Marks, hdr.Slashes
-	t.savedChannels, t.savedLabels, t.probes = hdr.Channels, hdr.Labels, hdr.Probes
+	t.savedChannels, t.savedLabels, t.probes, t.probesStale = hdr.Channels, hdr.Labels, hdr.Probes, !hdr.ProbesCurrent
 	if hdr.Stops != nil {
 		t.stops = hdr.Stops
 	}

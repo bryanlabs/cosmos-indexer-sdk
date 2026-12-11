@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,12 +43,18 @@ type evidenceFlowLedger struct {
 	targets map[string]flowStop
 	probes  map[string]flowSavedProbe
 	shared  bool
+	// decided is every address this loader made a stop decision for.
+	decided []string
+	// receiverBlind leaves the receiver out of a parent's dependency
+	// answer, as the database loader does for a parent that does not pass
+	// through to it, though the parent still classified that receiver.
+	receiverBlind bool
 }
 
 var _ flowEvidenceLoader = (*evidenceFlowLedger)(nil)
 
 func (l *evidenceFlowLedger) fresh() *evidenceFlowLedger {
-	return &evidenceFlowLedger{fakeFlowLedger: l.fakeFlowLedger, chains: l.chains, hot: l.hot, receiver: l.receiver, busy: l.busy, soleUntil: l.soleUntil, shared: l.shared,
+	return &evidenceFlowLedger{fakeFlowLedger: l.fakeFlowLedger, chains: l.chains, hot: l.hot, receiver: l.receiver, busy: l.busy, soleUntil: l.soleUntil, shared: l.shared, receiverBlind: l.receiverBlind,
 		labels: map[string]AddressLabel{}, made: map[string]bool{}, wide: map[string]AddressLabel{}, chans: map[string]string{}, targets: map[string]flowStop{}, probes: map[string]flowSavedProbe{}}
 }
 
@@ -60,17 +67,14 @@ func (l *evidenceFlowLedger) stop(addr string, start, end time.Time) (flowStop, 
 		return s, nil
 	}
 	l.mu.Lock()
+	l.decided = append(l.decided, addr)
 	lab, ok := l.labels[addr]
 	l.mu.Unlock()
 	if ok {
 		return labelStop(lab), nil
 	}
 	if l.hot[addr] {
-		lab := AddressLabel{Chain: apiMainnet, Address: addr, Name: "hot wallet", Kind: labelExchangeLike, Source: flowHotHeuristic, Evidence: "inferred; senders " + flowWindow(start, end)}
-		l.mu.Lock()
-		l.labels[addr], l.made[addr] = lab, true
-		l.mu.Unlock()
-		return flowStop{Class: flowExchangeLike, Detail: flowHotHeuristic}, nil
+		return l.hotLabel(addr, start, end), nil
 	}
 	if until, ok := l.soleUntil[addr]; ok && end.After(until) {
 		return l.distributor(addr, start, end)
@@ -84,6 +88,82 @@ func (l *evidenceFlowLedger) stop(addr string, start, end time.Time) (flowStop, 
 		}
 	}
 	return l.distributor(addr, start, end)
+}
+
+func (l *evidenceFlowLedger) hotLabel(addr string, start, end time.Time) flowStop {
+	lab := AddressLabel{Chain: apiMainnet, Address: addr, Name: "hot wallet", Kind: labelExchangeLike, Source: flowHotHeuristic,
+		Evidence: fmt.Sprintf("inferred; %d sender rows %s", l.senderRows(addr, start, end), flowWindow(start, end))}
+	l.mu.Lock()
+	l.labels[addr], l.made[addr] = lab, true
+	l.mu.Unlock()
+	return flowStop{Class: flowExchangeLike, Detail: flowHotHeuristic}
+}
+
+// senders is every wallet that sent addr a transfer in [start, end).
+func (l *evidenceFlowLedger) senders(addr string, start, end time.Time) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, e := range l.rows[addr] {
+		if e.Dir == "in" && e.From != "" && e.From != addr && !e.Key.Time.Before(start) && e.Key.Time.Before(end) && !seen[e.From] {
+			seen[e.From] = true
+			out = append(out, e.From)
+		}
+	}
+	return out
+}
+
+// senderRows is how many rows addr's senders have in [start, end), so the
+// hot-wallet label measures other wallets' rows, as the sweep count does.
+func (l *evidenceFlowLedger) senderRows(addr string, start, end time.Time) int {
+	n := 0
+	for _, s := range l.senders(addr, start, end) {
+		for _, e := range l.rows[s] {
+			if !e.Key.Time.Before(start) && e.Key.Time.Before(end) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// stopDependsOnActive answers for this ledger's rules as the database
+// loader answers for its own: whether addr's decision reads an active
+// address other than addr.
+func (l *evidenceFlowLedger) stopDependsOnActive(addr string, from, prior, _ time.Time, active func(string) bool, _ string) (bool, error) {
+	if _, ok := l.fakeFlowLedger.stops[addr]; ok {
+		return false, nil
+	}
+	if _, ok := l.soleUntil[addr]; ok {
+		return true, nil
+	}
+	sendersActive := func(a string) bool {
+		for _, s := range l.senders(a, from, prior) {
+			if active(s) {
+				return true
+			}
+		}
+		return false
+	}
+	if l.hot[addr] {
+		return sendersActive(addr), nil
+	}
+	if to := l.receiver[addr]; to != "" {
+		if l.receiverBlind {
+			return false, nil
+		}
+		return active(to) || l.hot[to] && sendersActive(to), nil
+	}
+	return false, nil
+}
+
+func (l *evidenceFlowLedger) keepSaved(lab flowSavedLabel) {
+	if lab.Wide {
+		l.keepWide(lab.Label)
+		return
+	}
+	l.mu.Lock()
+	l.labels[lab.Label.Address], l.made[lab.Label.Address] = lab.Label, true
+	l.mu.Unlock()
 }
 
 func (l *evidenceFlowLedger) distributor(addr string, start, end time.Time) (flowStop, error) {
@@ -110,7 +190,16 @@ func (l *evidenceFlowLedger) target(addr string, start, end time.Time) (flowStop
 	if ok {
 		return s, nil
 	}
-	if l.busy[addr] {
+	if l.hot[addr] {
+		l.mu.Lock()
+		lab, ok := l.labels[addr]
+		l.mu.Unlock()
+		if ok {
+			s = labelStop(lab)
+		} else {
+			s = l.hotLabel(addr, start, end)
+		}
+	} else if l.busy[addr] {
 		l.keepWide(AddressLabel{Chain: apiMainnet, Address: addr, Name: "busy wallet", Kind: labelBusyWallet, Source: flowBusyMeasured, Evidence: "senders " + flowWindow(start, end)})
 		s = flowStop{Class: flowBusyWallet}
 	}
@@ -188,10 +277,14 @@ func (l *evidenceFlowLedger) evidenceDocument(t *testing.T, tr *flowTrace) strin
 	t.Helper()
 	l.mu.Lock()
 	ev := CommissionFlowEvidence{Channels: map[string]string{}}
+	// The run's clock names when a label was made (evidenceLabel), so the
+	// document leaves the loader's clock out.
 	for _, lab := range l.labels {
+		lab.CreatedAt = time.Time{}
 		ev.Labels = append(ev.Labels, lab)
 	}
 	for _, lab := range l.wide {
+		lab.CreatedAt = time.Time{}
 		ev.Labels = append(ev.Labels, lab)
 	}
 	for k, v := range l.chans {
@@ -315,6 +408,110 @@ func TestFlowResumeEvidenceEqualsFullTrace(t *testing.T) {
 	require.Equal(t, 12, seen[`"transfer/channel-0": "osmosis-1"`])
 }
 
+// A resume decides again only the labelled wallets whose decision may
+// change, and names every other label for the new window without deciding
+// it. A hot wallet with no rows in the new days whose sender moved in them
+// measures a different count over the longer window, and so does a hot
+// receiver a quiet parent classified; both are made again. A hot wallet
+// whose senders stayed quiet keeps its count with the window moved.
+func TestFlowResumeRelabelsOnlyUnchangedDecisions(t *testing.T) {
+	const hot, quiet, parent, hot2, feeder, feeder2 = "cosmos1hot", "cosmos1quiet", "cosmos1parent", "cosmos1hot2", "cosmos1feeder", "cosmos1feeder2"
+	f := newFakeFlowLedger()
+	f.commission(flowAt(0, 5), flowTestReceiver, 500)
+	f.send(flowAt(1, 10), flowTestReceiver, hot, 100)
+	f.send(flowAt(1, 11), flowTestReceiver, quiet, 50)
+	f.send(flowAt(2, 10), flowTestReceiver, parent, 60)
+	f.send(flowAt(3, 10), feeder, hot, 5)
+	f.send(flowAt(3, 11), feeder2, hot2, 5)
+	f.send(flowAt(3, 12), "cosmos1quietfeeder", quiet, 5)
+	// The feeders move again after the cut; the hot wallets do not.
+	f.send(flowAt(15, 10), feeder, "cosmos1elsewhere", 1)
+	f.send(flowAt(15, 11), feeder2, "cosmos1elsewhere", 1)
+	cut, end := flowTestStart.AddDate(0, 0, 10), flowTestStart.AddDate(0, 0, 20)
+	for _, blind := range []bool{false, true} {
+		base := &evidenceFlowLedger{fakeFlowLedger: f, chains: map[string]string{},
+			hot:      map[string]bool{hot: true, quiet: true, hot2: true},
+			receiver: map[string]string{parent: hot2}, busy: map[string]bool{}, soleUntil: map[string]time.Time{}, receiverBlind: blind}
+		fullLoad := base.fresh()
+		full := newFlowTrace(flowTestValidator, flowTestStart, end, fullLoad)
+		require.NoError(t, full.run([]string{flowTestReceiver}))
+		want := fullLoad.evidenceDocument(t, full)
+
+		firstLoad := base.fresh()
+		first := newFlowTrace(flowTestValidator, flowTestStart, cut, firstLoad)
+		first.keepOpen = true
+		require.NoError(t, first.run([]string{flowTestReceiver}))
+		// The two hot wallets' counts change over the longer window; the
+		// quiet one's does not.
+		moved := func(a string) string {
+			return strings.Replace(firstLoad.labels[a].Evidence, flowWindow(flowTestStart, cut), flowWindow(flowTestStart, end), 1)
+		}
+		require.NotEqual(t, fullLoad.labels[hot].Evidence, moved(hot))
+		require.NotEqual(t, fullLoad.labels[hot2].Evidence, moved(hot2))
+		require.Equal(t, fullLoad.labels[quiet].Evidence, moved(quiet))
+		var buf bytes.Buffer
+		_, err := first.writeState(&buf)
+		require.NoError(t, err)
+		load := base.fresh()
+		tr, err := readFlowState(&buf, load)
+		require.NoError(t, err)
+		tr.keepOpen = true
+		before := time.Now().UTC()
+		_, err = tr.resume(end, []string{flowTestReceiver}, activeBetween(f, cut, end))
+		require.NoError(t, err, "blind %v", blind)
+		require.Equal(t, flowTraceSummary(full), flowTraceSummary(tr), "blind %v", blind)
+		require.Equal(t, want, load.evidenceDocument(t, tr), "blind %v", blind)
+		require.Contains(t, load.decided, hot)
+		require.Contains(t, load.decided, parent, "a parent whose hot receiver changed is decided again")
+		require.NotContains(t, load.decided, quiet, "a quiet hot wallet keeps its label without a decision")
+		require.False(t, load.labels[quiet].CreatedAt.Before(before), "a kept label is made by this run")
+	}
+}
+
+// A state from a build that kept every probe ever made decides each probing
+// parent again once, since a saved probe may name a receiver the parent no
+// longer classifies; the state it writes holds only current probes.
+func TestFlowResumeDecidesParentsOfOlderProbes(t *testing.T) {
+	const quiet, parent, hot2 = "cosmos1quiet", "cosmos1parent", "cosmos1hot2"
+	f := newFakeFlowLedger()
+	f.commission(flowAt(0, 5), flowTestReceiver, 500)
+	f.send(flowAt(1, 11), flowTestReceiver, quiet, 50)
+	f.send(flowAt(2, 10), flowTestReceiver, parent, 60)
+	f.send(flowAt(3, 11), "cosmos1feeder2", hot2, 5)
+	f.send(flowAt(15, 10), "cosmos1other", "cosmos1elsewhere", 1)
+	cut, end := flowTestStart.AddDate(0, 0, 10), flowTestStart.AddDate(0, 0, 20)
+	base := &evidenceFlowLedger{fakeFlowLedger: f, chains: map[string]string{},
+		hot:      map[string]bool{quiet: true, hot2: true},
+		receiver: map[string]string{parent: hot2}, busy: map[string]bool{}, soleUntil: map[string]time.Time{}}
+	fullLoad := base.fresh()
+	full := newFlowTrace(flowTestValidator, flowTestStart, end, fullLoad)
+	require.NoError(t, full.run([]string{flowTestReceiver}))
+	want := fullLoad.evidenceDocument(t, full)
+	first := newFlowTrace(flowTestValidator, flowTestStart, cut, base.fresh())
+	first.keepOpen = true
+	require.NoError(t, first.run([]string{flowTestReceiver}))
+	var buf bytes.Buffer
+	_, err := first.writeState(&buf)
+	require.NoError(t, err)
+	for _, stale := range []bool{false, true} {
+		load := base.fresh()
+		tr, err := readFlowState(bytes.NewReader(buf.Bytes()), load)
+		require.NoError(t, err)
+		require.False(t, tr.probesStale, "a state this build writes has current probes")
+		tr.probesStale = stale
+		tr.keepOpen = true
+		_, err = tr.resume(end, []string{flowTestReceiver}, activeBetween(f, cut, end))
+		require.NoError(t, err)
+		require.Equal(t, want, load.evidenceDocument(t, tr), "stale %v", stale)
+		if stale {
+			require.Contains(t, load.decided, parent)
+		} else {
+			require.NotContains(t, load.decided, parent)
+		}
+		require.NotContains(t, load.decided, quiet)
+	}
+}
+
 func (t *flowTrace) channelsFromSaved() map[[2]string]bool {
 	out := map[[2]string]bool{}
 	for _, c := range t.savedChannels {
@@ -429,4 +626,41 @@ func TestFlowStateRefusesV2(t *testing.T) {
 	require.Nil(t, got)
 	require.Equal(t, "saved trace schema changed", ev.Refused)
 	require.Empty(t, ev.PriorSHA256, "a refused schema leaves the trace to run in full")
+}
+
+// Archive receipts are listed in one order whatever order the reads
+// finished in.
+func TestArchiveReceiptsSorted(t *testing.T) {
+	rs := []FlowArchiveReceipt{
+		{Address: "b", Height: 2, Method: "block"}, {Address: "a", Height: 9, Method: "block"},
+		{Address: "a", Height: 3, Method: "abci_query", QueryPath: "/q"}, {Address: "a", Height: 3, Method: "abci_query", QueryPath: "/p"},
+		{Address: "a", Height: 3, Method: "block", Reused: true}, {Address: "a", Height: 3, Method: "block"},
+	}
+	want := []FlowArchiveReceipt{rs[3], rs[2], rs[5], rs[4], rs[1], rs[0]}
+	for i := 0; i < 20; i++ {
+		got := append([]FlowArchiveReceipt(nil), rs...)
+		r := rand.New(rand.NewSource(int64(i)))
+		r.Shuffle(len(got), func(a, b int) { got[a], got[b] = got[b], got[a] })
+		sortArchiveReceipts(got)
+		require.Equal(t, want, got)
+	}
+}
+
+// Which wallet's read of a shared block was the fetch depends on timing; the
+// evidence names it by order so the document does not.
+func TestArchiveReuseCanonical(t *testing.T) {
+	read := FlowArchiveReceipt{Height: 7, Method: "block", SHA256: "h"}
+	at := func(addr string, reused bool) FlowArchiveReceipt {
+		r := read
+		r.Address, r.Reused = addr, reused
+		return r
+	}
+	for _, c := range []struct{ in, want []FlowArchiveReceipt }{
+		{[]FlowArchiveReceipt{at("b", false), at("a", true), at("c", true)}, []FlowArchiveReceipt{at("a", false), at("b", true), at("c", true)}},
+		{[]FlowArchiveReceipt{at("c", false), at("a", true), at("b", false)}, []FlowArchiveReceipt{at("a", false), at("b", false), at("c", true)}},
+	} {
+		canonicalReuse(c.in)
+		sortArchiveReceipts(c.in)
+		require.Equal(t, c.want, c.in)
+	}
 }

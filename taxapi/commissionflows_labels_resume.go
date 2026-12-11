@@ -94,6 +94,19 @@ func operatorLabelsChangeTrace(tr *flowTrace, load flowLoader, added map[string]
 	if len(added) == 0 {
 		return "", nil
 	}
+	// A label the saved trace made, or a receiver one of its wallets
+	// classified for the deposit-address rule, came from rules an operator
+	// label now skips.
+	for _, l := range tr.savedLabels {
+		if added[l.Label.Address] {
+			return "a new operator label names a wallet the saved trace labelled", nil
+		}
+	}
+	for _, p := range tr.probes {
+		if added[p.Parent] || added[p.Receiver] {
+			return "a new operator label names a wallet the saved trace's deposit rule read", nil
+		}
+	}
 	reader, _ := load.(flowSoleReceiverReader)
 	addrs := make([]string, 0, len(tr.stops))
 	for a := range tr.stops {

@@ -16,9 +16,10 @@ import (
 // the chain it resolved to, each label with how it was made, and every
 // wallet whose stop decision classified a receiver for the deposit-address
 // rule. Resume resolves
-// each channel again and refuses when its chain changed, and makes each label
-// again over the window ending at the new as-of, since a label's evidence
-// names its window.
+// each channel again and refuses when its chain changed. A label's evidence
+// names its window, so each label is named for the window ending at the new
+// as-of: made again by deciding its wallet again when that decision may
+// change, otherwise kept with its window moved.
 
 // flowSavedChannel is one IBC channel a trace's sends crossed and the chain
 // it resolved to.
@@ -55,6 +56,9 @@ type flowEvidenceLoader interface {
 	// sharedEvidence is whether other traces make labels into the same
 	// maps, so the labels this trace made cannot be told apart.
 	sharedEvidence() bool
+	// keepSaved keeps a label the saved trace made, as the rule that made
+	// it would, without deciding its wallet again.
+	keepSaved(lab flowSavedLabel)
 	// evidenceSnapshot copies what the loader keeps for the evidence and
 	// returns a function that puts it back.
 	evidenceSnapshot() func()
@@ -141,27 +145,28 @@ func (t *flowTrace) resumeEvidence(prior, asOf time.Time, stopRechecked, sourceR
 		}
 		t.channels[[2]string{c.Port, c.Channel}] = true
 	}
-	labelled := map[string]bool{}
+	labelled := map[string][]flowSavedLabel{}
 	for _, l := range t.savedLabels {
-		labelled[l.Label.Address] = true
+		labelled[l.Label.Address] = append(labelled[l.Label.Address], l)
 	}
-	// A receiver the deposit-address rule labelled is labelled again only
-	// through its parent's stop decision, so the parent is decided again
-	// and the receiver is labelled exactly when a full trace would.
-	reprobe := map[string]bool{}
+	parents := map[string][]string{}
 	for _, p := range t.probes {
-		if labelled[p.Receiver] {
-			reprobe[p.Parent] = true
-		}
+		parents[p.Receiver] = append(parents[p.Receiver], p.Parent)
 	}
-	addrs := make([]string, 0, len(labelled)+len(reprobe))
-	for a := range labelled {
-		addrs = append(addrs, a)
-	}
-	for a := range reprobe {
-		if !labelled[a] {
+	seen := map[string]bool{}
+	var addrs []string
+	add := func(a string) {
+		if !seen[a] {
+			seen[a] = true
 			addrs = append(addrs, a)
 		}
+	}
+	for a := range labelled {
+		add(a)
+	}
+	for _, p := range t.probes {
+		add(p.Parent)
+		add(p.Receiver)
 	}
 	sort.Strings(addrs)
 	deps, _ := t.load.(flowStopDependencies)
@@ -169,27 +174,103 @@ func (t *flowTrace) resumeEvidence(prior, asOf time.Time, stopRechecked, sourceR
 	if t.rowActive != nil {
 		rowActive = t.rowActive
 	}
+	slots := 1
+	if s, ok := t.load.(flowRecheckSlots); ok && s.prefetchSlots() > 1 {
+		slots = s.prefetchSlots()
+	}
+	// changed is whether an address's decision may come out differently over
+	// the longer window: it has rows in the new days, a rule it went through
+	// reads an address that has, or its labels cannot be named for the new
+	// window without deciding it again. Any other decision, and the label
+	// it made, is the saved one with its window moved to the new as-of.
+	isParent := map[string]bool{}
+	if t.probesStale {
+		for _, p := range t.probes {
+			isParent[p.Parent] = true
+		}
+	}
+	changed := make([]bool, len(addrs))
 	errs := make([]error, len(addrs))
-	// Each address is decided again the ways the full trace decided it: as
-	// a stop and as a receiving wallet's distributor decision. A labelled
-	// address or a labelled receiver's parent always is, so the label names
-	// the new window; any other only when a rule could now decide
-	// differently.
-	one := func(i int) {
+	parallel(slots, len(addrs), func(i int) {
 		a := addrs[i]
-		if !labelled[a] && !reprobe[a] && !active(a) {
-			need := false
-			if deps != nil {
-				var err error
-				if need, err = deps.stopDependsOnActive(a, t.From, prior, asOf, rowActive, t.activeSet); err != nil {
-					errs[i] = fmt.Errorf("commission resume dependencies: %w", err)
-					return
-				}
-			}
-			if !need {
+		if deps == nil || active(a) || isParent[a] {
+			changed[i] = true
+			return
+		}
+		for _, l := range labelled[a] {
+			if _, ok := t.relabel(l, prior, asOf); !ok {
+				changed[i] = true
 				return
 			}
 		}
+		dep, err := deps.stopDependsOnActive(a, t.From, prior, asOf, rowActive, t.activeSet)
+		if err != nil {
+			errs[i] = fmt.Errorf("commission resume dependencies: %w", err)
+			return
+		}
+		changed[i] = dep
+	})
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	isChanged := map[string]bool{}
+	for i, a := range addrs {
+		if changed[i] {
+			isChanged[a] = true
+		}
+	}
+	// A wallet is decided again when its decision may change, or when a
+	// receiver it classified for the deposit-address rule may: that
+	// receiver's label is made only through its parents' decisions, as a
+	// full trace makes it.
+	decide := map[string]bool{}
+	for a := range isChanged {
+		decide[a] = true
+	}
+	for _, p := range t.probes {
+		if isChanged[p.Receiver] {
+			decide[p.Parent] = true
+		}
+	}
+	// A label whose wallet is not decided again is kept, named for the new
+	// window, when a full trace still reaches the rule that made it: the
+	// wallet's own decision is kept, or a parent that classified it is.
+	// Kept before the decisions run, so a parent decided again reads it as
+	// a full trace reads the label it already made.
+	for a, labs := range labelled {
+		if decide[a] {
+			continue
+		}
+		_, stop := t.stops[a]
+		_, source := t.sources[a]
+		probed := false
+		for _, p := range parents[a] {
+			probed = probed || !decide[p]
+		}
+		for _, l := range labs {
+			// A receiving wallet's distributor decision makes only its
+			// wide distributor label; its stop decision, or a parent's
+			// probe, any label.
+			if !stop && !probed && !(source && l.Wide && l.Label.Kind == labelWideDistributor) {
+				continue
+			}
+			kept, _ := t.relabel(l, prior, asOf)
+			el.keepSaved(kept)
+		}
+	}
+	redo := make([]string, 0, len(decide))
+	for a := range decide {
+		redo = append(redo, a)
+	}
+	sort.Strings(redo)
+	errs = make([]error, len(redo))
+	// Each address is decided again the ways the full trace decided it: as
+	// a stop and as a receiving wallet's distributor decision. One stop
+	// resume already decided again is not decided twice.
+	parallel(slots, len(redo), func(i int) {
+		a := redo[i]
 		if saved, ok := t.stops[a]; ok && !stopRechecked[a] {
 			now, err := t.load.stop(a, t.From, asOf)
 			if err != nil {
@@ -215,33 +296,22 @@ func (t *flowTrace) resumeEvidence(prior, asOf time.Time, stopRechecked, sourceR
 				return
 			}
 		}
-	}
-	slots := 1
-	if s, ok := t.load.(flowRecheckSlots); ok && s.prefetchSlots() > 1 {
-		slots = s.prefetchSlots()
-	}
-	if slots == 1 {
-		for i := range addrs {
-			one(i)
-		}
-	} else {
-		sem := make(chan struct{}, slots)
-		var wg sync.WaitGroup
-		for i := range addrs {
-			sem <- struct{}{}
-			wg.Add(1)
-			go func(i int) {
-				defer func() { <-sem; wg.Done() }()
-				one(i)
-			}(i)
-		}
-		wg.Wait()
-	}
+	})
 	for _, err := range errs {
 		if err != nil {
 			return err
 		}
 	}
+	// A wallet decided again made its probes for the new window, which the
+	// state keeps from the loader; its saved ones may name a receiver it no
+	// longer classifies.
+	kept := t.probes[:0]
+	for _, p := range t.probes {
+		if !decide[p.Parent] && !stopRechecked[p.Parent] {
+			kept = append(kept, p)
+		}
+	}
+	t.probes = kept
 	now := map[string]flowSavedLabel{}
 	for _, l := range el.madeLabels() {
 		now[flowLabelKey(l)] = l
@@ -253,6 +323,68 @@ func (t *flowTrace) resumeEvidence(prior, asOf time.Time, stopRechecked, sourceR
 		}
 	}
 	return nil
+}
+
+// flowLabelWindow is how a label's evidence names the window it was made
+// over.
+func flowLabelWindow(start, end time.Time) string {
+	return fmt.Sprintf("from %s to %s", start.Format(apiDateLayout), end.Format(apiDateLayout))
+}
+
+// relabel is a saved label as its rule makes it over the window ending at
+// asOf, when its decision is unchanged: the same measurements, the window
+// moved. ok is false when the label does not name the saved window exactly
+// once, so it cannot be moved without deciding it again. The memo-deposit
+// rule's evidence names no window.
+func (t *flowTrace) relabel(l flowSavedLabel, prior, asOf time.Time) (flowSavedLabel, bool) {
+	l.Label.CreatedAt = nowUTC()
+	if l.Label.Source == flowMemoHeuristic && !l.Wide {
+		return l, true
+	}
+	old := flowLabelWindow(t.From, prior)
+	if strings.Count(l.Label.Evidence, old) != 1 {
+		return l, false
+	}
+	l.Label.Evidence = strings.Replace(l.Label.Evidence, old, flowLabelWindow(t.From, asOf), 1)
+	return l, true
+}
+
+// parallel runs one(i) for each i below n, at most slots at once.
+func parallel(slots, n int, one func(int)) {
+	if slots <= 1 {
+		for i := 0; i < n; i++ {
+			one(i)
+		}
+		return
+	}
+	sem := make(chan struct{}, slots)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(i int) {
+			defer func() { <-sem; wg.Done() }()
+			one(i)
+		}(i)
+	}
+	wg.Wait()
+}
+
+// keepSaved keeps a label the saved trace made, named for the new window,
+// as the rule that made it keeps it.
+func (l *dbFlowLoader) keepSaved(lab flowSavedLabel) {
+	if !lab.Wide {
+		l.keepMade(lab.Label)
+		return
+	}
+	l.mu.Lock()
+	if l.wide == nil {
+		l.wide = map[string]AddressLabel{}
+	}
+	if _, seen := l.wide[lab.Label.Address]; !seen {
+		l.wide[lab.Label.Address] = lab.Label
+	}
+	l.mu.Unlock()
 }
 
 // madeLabels is every label this loader's rules made, in address order.
