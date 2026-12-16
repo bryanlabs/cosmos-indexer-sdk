@@ -19,14 +19,14 @@ func TestWhereFileLoads(t *testing.T) {
 	if len(f.Months) == 0 {
 		t.Fatal("no months")
 	}
-	if f.ExchangeLabels != "pending" {
-		t.Fatalf("exchange labels %q: publishing them needs the review first", f.ExchangeLabels)
+	if f.ExchangeLabels == "" || f.ExchangeLabels == "pending" {
+		t.Fatalf("exchange labels %q: the file must say which labels the exchange category uses", f.ExchangeLabels)
 	}
 }
 
 func TestWhereParseRejectsMonthsThatDoNotAddUp(t *testing.T) {
-	good := `{"categories":["restaked","liquid_staking","ibc","fees","other_modules","other_sends","left_in_wallet","not_followed"],
-	"chains":["osmosis-1"],"months":[{"month":"2025-01","withdrawn":10,"records":1,"fifo":[1,0,2,0,0,3,4,0],"prorata":[2,0,1,0,0,3,4,0],"ibc_fifo":[2],"ibc_prorata":[1]}]}`
+	good := `{"categories":["restaked","liquid_staking","ibc","sent_to_labelled_exchange_address","fees","other_modules","other_sends","left_in_wallet","not_followed"],
+	"chains":["osmosis-1"],"months":[{"month":"2025-01","withdrawn":10,"records":1,"fifo":[1,0,2,1,0,0,2,4,0],"prorata":[2,0,1,0,0,0,3,4,0],"ibc_fifo":[2],"ibc_prorata":[1]}]}`
 	if _, err := parseWhere([]byte(good)); err != nil {
 		t.Fatal(err)
 	}
@@ -44,8 +44,8 @@ func TestWhereParseRejectsMonthsThatDoNotAddUp(t *testing.T) {
 func TestWhereRowsUnclaimedAndYearly(t *testing.T) {
 	f := &whereFile{FirstDay: "2025-01-30", LastDay: "2025-02-01", UnclaimedOpen: 1_000_000, Chains: []string{"osmosis-1"},
 		Categories: whereCategories, Months: []whereMonth{
-			{Month: "2025-01", Withdrawn: 4_000_000, Records: 2, FIFO: []int64{1_000_000, 0, 2_000_000, 0, 0, 0, 1_000_000, 0}, ProRata: []int64{2_000_000, 0, 1_000_000, 0, 0, 0, 1_000_000, 0}, IBCFIFO: []int64{2_000_000}, IBCProRata: []int64{1_000_000}},
-			{Month: "2025-02", Withdrawn: 1_000_000, Records: 1, FIFO: []int64{0, 0, 0, 0, 0, 0, 0, 1_000_000}, ProRata: []int64{0, 0, 0, 0, 0, 0, 0, 1_000_000}, IBCFIFO: []int64{0}, IBCProRata: []int64{0}},
+			{Month: "2025-01", Withdrawn: 4_000_000, Records: 2, FIFO: []int64{1_000_000, 0, 2_000_000, 500_000, 0, 0, 0, 500_000, 0}, ProRata: []int64{2_000_000, 0, 1_000_000, 0, 0, 0, 0, 1_000_000, 0}, IBCFIFO: []int64{2_000_000}, IBCProRata: []int64{1_000_000}},
+			{Month: "2025-02", Withdrawn: 1_000_000, Records: 1, FIFO: []int64{0, 0, 0, 0, 0, 0, 0, 0, 1_000_000}, ProRata: []int64{0, 0, 0, 0, 0, 0, 0, 0, 1_000_000}, IBCFIFO: []int64{0}, IBCProRata: []int64{0}},
 		}}
 	day := func(date string, rewards, commission int64) inflationDay {
 		return inflationDay{Date: date, Minted: big.NewInt(rewards + 1), CommunityPool: big.NewInt(1), RewardsEvents: big.NewInt(rewards), CommissionEvents: big.NewInt(commission)}
@@ -77,7 +77,7 @@ func TestWhereRowsUnclaimedAndYearly(t *testing.T) {
 	if *restaked.LowAtom != "1.000000" || *restaked.HighAtom != "2.000000" || *restaked.ProRataShare != 0.5 {
 		t.Fatalf("restaked %+v", restaked)
 	}
-	if exchange == nil || exchange.Status != "pending" || exchange.FIFOAtom != nil {
+	if exchange == nil || exchange.Status != "" || *exchange.FIFOAtom != "0.500000" || *exchange.LowAtom != "0.000000" || *exchange.HighAtom != "0.500000" {
 		t.Fatalf("exchange %+v", exchange)
 	}
 	if len(jan.IBCByChain) != 1 || jan.IBCByChain[0].FIFOAtom != "2.000000" {

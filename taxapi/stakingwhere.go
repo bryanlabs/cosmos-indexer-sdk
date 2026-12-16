@@ -25,7 +25,10 @@ import (
 var whereAtomGoesJSON []byte
 
 // whereCategories is the order of the per-month category arrays in the file.
-var whereCategories = []string{"restaked", "liquid_staking", "ibc", "fees", "other_modules", "other_sends", "left_in_wallet", "not_followed"}
+var whereCategories = []string{"restaked", "liquid_staking", "ibc", "sent_to_labelled_exchange_address", "fees", "other_modules", "other_sends", "left_in_wallet", "not_followed"}
+
+// whereNotFollowed is the index of not_followed in whereCategories.
+const whereNotFollowed = 8
 
 type whereMonth struct {
 	Month      string  `json:"month"`
@@ -166,7 +169,7 @@ var whereMethod = map[string]string{
 	"restaked":       "Delegated again: sent to the staking module's bonded or not-bonded pool.",
 	"liquid_staking": "Turned into liquid staking: sent over IBC in a transfer that asks the receiving chain to liquid-stake it (Stride autopilot), delegated in a transaction that also tokenizes delegation shares, or sent to the Hub's liquid staking module.",
 	"ibc":            "Moved to another chain over IBC, by destination chain from the channel's light client.",
-	"exchange":       "Sent to a labelled exchange address. Exchange labels are pending review, so this category is empty and those sends are counted in other_sends until labels are published. No exchange is named.",
+	"exchange":       "sent_to_labelled_exchange_address: sent to an address labelled as an exchange wallet. Two kinds of label are used: exchange wallets an exchange named in its own public disclosure, and deposit-style addresses, which received transfers with deposit-style memos from at least 100 distinct senders. coverage.exchange_labels counts each kind. An exchange wallet without a label is counted in other_sends, so this is a lower bound. No exchange is named.",
 	"fees":           "Paid as transaction fees, including the tip the fee market had the sender pay straight to the block proposer from block 21,330,500 to 21,835,199 (July and August 2024).",
 	"other_modules":  "Sent to another module: governance deposits, community pool funding and similar.",
 	"other_sends":    "Sent to any other account.",
@@ -442,12 +445,8 @@ func whereRows(f *whereFile, infl *inflationData, view string) []whereRow {
 			hop := whereHop{Category: c, FIFOAtom: str(a.fifo[i]), ProRataAtom: str(a.pr[i]), LowAtom: str(min(a.fifo[i], a.pr[i])),
 				HighAtom: str(max(a.fifo[i], a.pr[i])), FIFOShare: share(a.fifo[i]), ProRataShare: share(a.pr[i])}
 			row.FirstHop = append(row.FirstHop, hop)
-			if c == "ibc" {
-				row.FirstHop = append(row.FirstHop, whereHop{Category: "sent_to_labelled_exchange_address", Status: "pending",
-					StatusDetails: "Exchange labels are pending review; these sends are counted in other_sends until labels are published."})
-			}
 		}
-		row.NotFollowedShare = *share(max(a.fifo[7], a.pr[7]))
+		row.NotFollowedShare = *share(max(a.fifo[whereNotFollowed], a.pr[whereNotFollowed]))
 		type ch struct {
 			i    int
 			size int64
