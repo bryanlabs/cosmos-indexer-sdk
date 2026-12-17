@@ -270,36 +270,47 @@ func NewLedgerNode() (*ledgerNode, error) { return newLedgerNode() }
 // whole is built a segment of blocks at a time once BuildDeferredBalanceDays
 // has stored it, and deferred until then.
 func (s *Server) buildWalletDays(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime) (int, error) {
-	n, err := s.heavyRows(chain, addr)
+	rows, deferRows, err := s.walletDayChange(chain, ids, node, addr, days, ends)
 	if err != nil {
 		return 0, err
 	}
-	var rows []BalanceDay
+	if deferRows > 0 {
+		return 0, s.deferWallet(chain, addr, deferRows)
+	}
+	err = s.db.Transaction(func(tx *gorm.DB) error { return replaceWalletDays(tx, chain, addr, days, rows) })
+	return len(rows), err
+}
+
+// walletDayChange is what buildWalletDays would store for addr, read without
+// writing: the rows, or, for a heavy wallet it would defer, its attribute row
+// count in deferRows.
+func (s *Server) walletDayChange(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime) (rows []BalanceDay, deferRows int64, err error) {
+	n, err := s.heavyRows(chain, addr)
+	if err != nil {
+		return nil, 0, err
+	}
 	if n > ledgerHeavyRows {
 		built, err := s.heavyWalletBuilt(chain, addr)
 		if err != nil {
-			return 0, err
+			return nil, 0, err
 		}
 		if !built {
-			return 0, s.deferWallet(chain, addr, n)
+			return nil, n, nil
 		}
 		got, anchor, failed, err := s.segmentedHoldings(chain, ids, node, []string{addr}, ends, ledgerSegmentBlocks, nil)
 		if err != nil {
-			return 0, err
+			return nil, 0, err
 		}
 		if failed[addr] != nil {
 			// The wallet cannot be built exactly a segment at a time now,
 			// so it waits for the deferred build again.
-			return 0, s.deferWallet(chain, addr, n)
+			return nil, n, nil
 		}
-		if rows, err = dayRows(s.db, chain, addr, days, ends, sameAnchor(len(days), anchor), got[addr]); err != nil {
-			return 0, err
-		}
-	} else if rows, err = s.walletDayRows(chain, ids, node, addr, days, ends); err != nil {
-		return 0, err
+		rows, err = dayRows(s.db, chain, addr, days, ends, sameAnchor(len(days), anchor), got[addr])
+		return rows, 0, err
 	}
-	err = s.db.Transaction(func(tx *gorm.DB) error { return replaceWalletDays(tx, chain, addr, days, rows) })
-	return len(rows), err
+	rows, err = s.walletDayRows(chain, ids, node, addr, days, ends)
+	return rows, 0, err
 }
 
 // heavyWalletBuilt reports whether a heavy wallet has stored rows and is not

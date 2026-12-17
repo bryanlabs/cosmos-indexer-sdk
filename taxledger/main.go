@@ -103,6 +103,11 @@ func main() {
 	daysBatch := flag.Int("days-batch", 2000, "addresses read per batch of the build")
 	daysWorkers := flag.Int("days-workers", 8, "addresses built in parallel")
 	daysAppend := flag.Bool("days-append", false, "append the finished days after the stored balance build")
+	daysAppendDry := flag.String("days-append-dry-run", "", "read only: plan the next append into this new directory and run the full rebuild, without storing it, for a sample of the stakers it skips and the wallets it rebuilds")
+	daysAppendSample := flag.Int("days-append-dry-run-sample", 500, "wallets of each kind -days-append-dry-run rebuilds")
+	daysAppendSeed := flag.Int64("days-append-dry-run-seed", 1, "seed of the -days-append-dry-run sample")
+	daysAppendNamed := flag.String("days-append-dry-run-wallets", "", "file of further account addresses, one per line, -days-append-dry-run rebuilds")
+	daysAppendTimeout := flag.Duration("days-append-dry-run-statement-timeout", time.Minute, "read only: per-statement limit of -days-append-dry-run")
 	daysRebuild := flag.String("days-rebuild", "", "file of address ids, account addresses or module:<name> lines for filtered module accounts, one per line, whose stored balance days are rebuilt over the built span")
 	daysRebuildSHA := flag.String("days-rebuild-sha256", "", "exact digest of -days-rebuild")
 	daysRebuildOut := flag.String("days-rebuild-out", "", "new directory for the rebuild's before.jsonl, after.jsonl and rollback.sql")
@@ -193,6 +198,9 @@ func main() {
 	if *feeFix != "" && (*flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *daysRebuild != "" || *daysDeferred) {
 		log.Fatal("-failed-fees-correct cannot be combined with another ledger operation")
 	}
+	if *daysAppendDry != "" && (otherOp || *recheck || *repeated || *daysRebuild != "" || *daysDeferred || *apply || *backup != "") {
+		log.Fatal("-days-append-dry-run cannot be combined with another ledger operation")
+	}
 	if *repeated && (otherOp || *recheck) {
 		log.Fatal("--repeated-inclusions cannot be combined with another ledger operation")
 	}
@@ -241,6 +249,9 @@ func main() {
 	}
 	if *feeFix != "" && !*feeFixWrite {
 		runtime = append(runtime, "default_transaction_read_only=on")
+	}
+	if *daysAppendDry != "" {
+		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", daysAppendTimeout.Milliseconds()))
 	}
 	db, err := indexerDB.PostgresDbConnect(
 		env("DB_HOST", "localhost"),
@@ -320,6 +331,10 @@ func main() {
 		if len(failed) > 0 {
 			log.Fatalf("commission flows failed: %s", strings.Join(failed, ", "))
 		}
+		return
+	}
+	if *daysAppendDry != "" {
+		dryRunAppend(db, *chain, *daysAppendDry, *daysAppendNamed, *daysAppendSample, *daysWorkers, *daysAppendSeed)
 		return
 	}
 	if *daysAppend {
@@ -585,6 +600,29 @@ func appendDays(db *gorm.DB, chain string, workers int) {
 	through := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
 	if err := srv.AppendBalanceDays(chain, "cosmos", node, through, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
+	}
+}
+
+// dryRunAppend plans the next append and checks its plan against the full
+// rebuild, through a connection that cannot write.
+func dryRunAppend(db *gorm.DB, chain, dir, namedPath string, sample, workers int, seed int64) {
+	node, err := taxapi.NewLedgerNode()
+	if err != nil {
+		log.Fatal(err)
+	}
+	var named []string
+	if namedPath != "" {
+		raw, err := os.ReadFile(namedPath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		named = strings.Fields(string(raw))
+	}
+	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
+	through := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
+	if _, err := srv.DryRunBalanceAppend(chain, "cosmos", node, through, sample, workers, seed, named, dir, log.Printf); err != nil {
+		log.Fatalf("balance days dry run: %v", err)
 	}
 }
 

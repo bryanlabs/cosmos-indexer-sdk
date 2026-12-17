@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
 	"github.com/cosmos/cosmos-sdk/types/bech32"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -34,12 +36,14 @@ func testValoper(t *testing.T, n byte) string {
 }
 
 // appendTestNode answers the node reads the append makes: the latest
-// height, an empty validator set, the slashing parameters and each
-// validator's stakers, recording the height every staker read asked for.
+// height, the validators' tokens and shares, the slashing parameters and
+// each validator's stakers, recording the height every staker read asked
+// for. A delegator is its address and shares.
 type appendTestNode struct {
 	mu         sync.Mutex
-	delegators map[string][]string
+	delegators map[string][][2]string
 	unbonding  map[string][]string
+	rates      map[string][2]string
 	heights    map[string]bool
 }
 
@@ -52,7 +56,11 @@ func (f *appendTestNode) serve(t *testing.T, latest string) *ledgerNode {
 		case p == "/cosmos/base/tendermint/v1beta1/blocks/latest":
 			body = map[string]any{"block": map[string]any{"header": map[string]any{"height": latest}}}
 		case p == "/cosmos/staking/v1beta1/validators":
-			body = map[string]any{"validators": []any{}, "pagination": map[string]any{}}
+			var vals []any
+			for v, r := range f.rates {
+				vals = append(vals, map[string]any{"operator_address": v, "tokens": r[0], "delegator_shares": r[1]})
+			}
+			body = map[string]any{"validators": vals, "pagination": map[string]any{}}
 		case p == "/cosmos/slashing/v1beta1/params":
 			body = map[string]any{"params": map[string]any{"slash_fraction_downtime": "0.0001", "slash_fraction_double_sign": "0.05"}}
 		case strings.HasSuffix(p, "/unbonding_delegations"):
@@ -68,8 +76,8 @@ func (f *appendTestNode) serve(t *testing.T, latest string) *ledgerNode {
 		case strings.HasSuffix(p, "/delegations"):
 			v := strings.Split(p, "/")[5]
 			var out []any
-			for _, a := range f.delegators[v] {
-				out = append(out, map[string]any{"delegation": map[string]any{"delegator_address": a}})
+			for _, d := range f.delegators[v] {
+				out = append(out, map[string]any{"delegation": map[string]any{"delegator_address": d[0], "shares": d[1]}})
 			}
 			f.mu.Lock()
 			f.heights[r.Header.Get(heightHeader)] = true
@@ -144,14 +152,25 @@ func TestChangedRatesPostgres(t *testing.T) {
 	require.ErrorContains(t, err, "no validator rates are recorded at height 25")
 }
 
+func testLongAddress(t *testing.T, n byte) string {
+	t.Helper()
+	data := make([]byte, 32)
+	data[0] = n
+	addr, err := bech32.ConvertAndEncode("cosmos", data)
+	require.NoError(t, err)
+	return addr
+}
+
 func TestAppendWalletsPostgres(t *testing.T) {
 	database := appendTestDB(t)
 	s := &Server{db: database, native: DefaultNativeAsset}
 	a := func(n byte) string { return testAddress(t, n) }
 	slashed, moved, steady := testValoper(t, 50), testValoper(t, 51), testValoper(t, 52)
 	named := testValoper(t, 53)
+	nudged := testValoper(t, 54)
 	namedAcct, err := OperatorAccount(named)
 	require.NoError(t, err)
+	long := testLongAddress(t, 1)
 
 	// The last stored day ends at block 110, the new day at 120, and the
 	// node and the ledger scan reach 125.
@@ -166,35 +185,64 @@ func TestAppendWalletsPostgres(t *testing.T) {
 	exec("INSERT INTO addresses VALUES (1, ?), (2, ?)", a(5), a(15))
 	exec("INSERT INTO fees VALUES (118, 1), (100, 2)")
 	exec("INSERT INTO tax_fee_grants VALUES (119, ?)", a(6))
-	exec("INSERT INTO tax_index_holes VALUES ('mainnet', 112, 1, true)")
-	exec("INSERT INTO tax_index_hole_addresses VALUES ('mainnet', 112, ?), ('mainnet', 140, ?)", a(7), a(16))
+	exec("INSERT INTO tax_index_holes VALUES ('mainnet', 112, 1, true), ('mainnet', 123, 1, true)")
+	exec("INSERT INTO tax_index_hole_addresses VALUES ('mainnet', 112, ?), ('mainnet', 140, ?), ('mainnet', 123, ?)", a(7), a(16), a(30))
+	// nudged gains a tenth of a percent of tokens per share: one share stays
+	// one token, 999 stay 999, 1000 become 1001.
 	exec(`INSERT INTO tax_validator_rates VALUES ('mainnet', ?, 110, 100, 100), ('mainnet', ?, 120, 99, 100),
-('mainnet', ?, 110, 100, 100), ('mainnet', ?, 120, 200, 200), ('mainnet', ?, 110, 1, 1), ('mainnet', ?, 120, 1, 1)`,
-		moved, moved, steady, steady, slashed, slashed)
-	exec("INSERT INTO tax_validator_consensus VALUES ('cosmosvalcons1known', ?)", slashed)
+('mainnet', ?, 110, 100, 100), ('mainnet', ?, 120, 200, 200), ('mainnet', ?, 110, 1, 1), ('mainnet', ?, 120, 1, 1),
+('mainnet', ?, 110, 1000, 1000), ('mainnet', ?, 120, 1001, 1000)`,
+		moved, moved, steady, steady, slashed, slashed, nudged, nudged)
+	exec("INSERT INTO tax_validator_consensus VALUES ('cosmosvalcons1known', ?), ('cosmosvalcons1nudged', ?)", slashed, nudged)
 	exec("INSERT INTO block_events VALUES (1000, 117, 1)")
 	exec("INSERT INTO block_event_attributes VALUES (1000, 1, 'cosmosvalcons1known', 0), (1000, 2, 'missing_signature', 1)")
 
 	from, to := time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC), time.Date(2025, 3, 10, 0, 0, 0, 0, time.UTC)
 	day := func(d int) time.Time { return time.Date(2025, 3, d, 0, 0, 0, 0, time.UTC) }
+	held := func(dels string) string { return `{"liquid":{"uatom":"5"},"delegations":{` + dels + `}}` }
+	del := func(v, amt string) string { return `"` + v + `":"` + amt + `"` }
 	require.NoError(t, database.Create([]BalanceDay{
 		{Chain: "mainnet", Address: a(11), Day: day(8), Status: balanceIncompleteS, Holdings: "{}"},
 		{Chain: "mainnet", Address: a(12), Day: day(5), Status: balanceIncompleteS, Holdings: "{}"},
 		{Chain: "mainnet", Address: a(12), Day: day(7), Holdings: `{"liquid":{"uatom":"1"}}`},
 		{Chain: "mainnet", Address: a(17), Day: day(2), Holdings: `{"liquid":{"uatom":"1"}}`},
+		{Chain: "mainnet", Address: a(20), Day: day(3), Holdings: held(del(nudged, "999"))},
+		{Chain: "mainnet", Address: a(21), Day: day(9), Holdings: held(del(nudged, "1000"))},
+		{Chain: "mainnet", Address: a(22), Day: day(9), Holdings: held(del(nudged, "999"))},
+		{Chain: "mainnet", Address: a(23), Day: day(9), Holdings: held(del(nudged, "999") + "," + del(moved, "100"))},
+		{Chain: "mainnet", Address: a(24), Day: day(9), Holdings: held(del(nudged, "998"))},
+		{Chain: "mainnet", Address: a(25), Day: day(9), Holdings: `{"delegations":{` + del(nudged, "999") + `},"delegation_error":{` + del(nudged, "1") + `}}`},
+		{Chain: "mainnet", Address: a(27), Day: day(9), Status: balanceIncompleteS, Holdings: "{}"},
+		{Chain: "mainnet", Address: a(28), Day: day(9), Holdings: held(del(nudged, "999"))},
+		{Chain: "mainnet", Address: a(28), Day: day(11), Holdings: held(del(nudged, "999"))},
+		{Chain: "mainnet", Address: a(29), Day: day(9), Holdings: `{"unbonding":{"` + nudged + `":"7"}}`},
+		{Chain: "mainnet", Address: a(30), Day: day(9), Holdings: held(del(nudged, "999"))},
+		{Chain: "mainnet", Address: a(31), Day: day(9), Holdings: held(del(nudged, "999") + "," + del(moved, "50"))},
+		{Chain: "mainnet", Address: long, Day: day(9), Holdings: held(del(nudged, "999"))},
 	}).Error)
 	build := BalanceBuild{Chain: "mainnet", FromDay: &from, ToDay: &to}
 
 	fake := &appendTestNode{
-		delegators: map[string][]string{moved: {a(8)}, steady: {a(10)}, slashed: {a(13)}},
-		unbonding:  map[string][]string{moved: {a(9)}},
-		heights:    map[string]bool{},
+		delegators: map[string][][2]string{
+			moved:   {{a(8), "100"}, {a(22), "0.5"}, {a(23), "100"}, {a(31), "50.9"}},
+			steady:  {{a(10), "5"}},
+			slashed: {{a(13), "5"}},
+			nudged: {
+				{a(20), "999"}, {a(21), "1000"}, {a(22), "999"}, {a(23), "999"}, {a(24), "999"},
+				{a(25), "999"}, {a(26), "999"}, {a(27), "999"}, {a(28), "999"}, {a(30), "999"},
+				{a(31), "999"}, {long, "999"}, {a(32), "x"},
+			},
+		},
+		unbonding: map[string][]string{moved: {a(9)}, nudged: {a(29)}},
+		rates:     map[string][2]string{moved: {"99", "100"}, steady: {"200", "200"}, slashed: {"1", "1"}, nudged: {"1001", "1000"}},
+		heights:   map[string]bool{},
 	}
 	node := fake.serve(t, "125")
 	scan := LedgerScan{Chain: "mainnet", FeeGrantsTo: 125}
 	ends := []heightTime{{Height: end}}
+	days := []time.Time{day(11)}
 
-	wallets, why, err := s.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, ends)
+	plan, why, err := s.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, days, ends)
 	require.NoError(t, err)
 	require.Empty(t, why)
 	want := []string{
@@ -203,24 +251,83 @@ func TestAppendWalletsPostgres(t *testing.T) {
 		a(5),      // paid a fee
 		a(6),      // granted a fee
 		a(7),      // named by a known index hole
-		a(8),      // delegated to a validator whose rate moved
-		a(9),      // unbonding from it
+		a(8),      // its stake on moved went from 100 to 99
+		a(9),      // unbonding from moved, with no stored day
 		a(11),     // its last stored day is a status row
 		a(13),     // staked with a slashed validator
 		a(14),     // named after the window, before the tip
 		namedAcct, // an operator address, as its account
+		a(21),     // 1000 shares on nudged went from 1000 to 1001 tokens
+		a(23),     // unchanged on nudged, moved on moved
+		a(24),     // its stored stake is not what the shares show
+		a(25),     // its stored day is bounded
+		a(26),     // no stored day
+		a(27),     // its stored day is unbuilt
+		a(28),     // a row is already stored in the new day
+		a(30),     // an index hole after the window names it
+		a(32),     // its shares cannot be read
+		long,      // a 32-byte account
 	}
 	sort.Strings(want)
-	require.Equal(t, want, wallets)
+	require.Equal(t, want, plan.wallets)
+	require.Equal(t, sortedCopy([]string{a(20), a(22), a(29), a(31)}), sortedCopy(plan.skipped), "an unchanged stake that the stored row holds is left on it")
 	require.Equal(t, map[string]bool{"125": true}, fake.heights, "stakers are read at the tip")
 	for _, out := range []string{a(3), a(4), a(10), a(12), a(15), a(16), a(17)} {
-		require.NotContains(t, wallets, out)
+		require.NotContains(t, plan.wallets, out)
 	}
+	sum := plan.summary()
+	for _, part := range []string{
+		"named by an event, fee or grant 6", "named by an index hole 1", "last stored day not built 2",
+		stakeSlashedInWindow + " 1", stakeMoved + " 3", "stakers skipped with an unchanged stake 4",
+	} {
+		require.Contains(t, sum, part)
+	}
+	total := 0
+	for _, c := range plan.counts {
+		total += c.n
+	}
+	require.Equal(t, len(plan.wallets), total, "every selected wallet is counted once: %s", sum)
+
+	rerun := func(t *testing.T) appendPlan {
+		t.Helper()
+		fresh := &Server{db: database, native: DefaultNativeAsset}
+		plan, why, err := fresh.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, days, ends)
+		require.NoError(t, err)
+		require.Empty(t, why)
+		return plan
+	}
+	t.Run("slash after the window", func(t *testing.T) {
+		exec("INSERT INTO block_events VALUES (1002, 122, 1)")
+		exec("INSERT INTO block_event_attributes VALUES (1002, 1, 'cosmosvalcons1nudged', 0), (1002, 2, 'missing_signature', 1)")
+		t.Cleanup(func() {
+			exec("DELETE FROM block_events WHERE id = 1002")
+			exec("DELETE FROM block_event_attributes WHERE block_event_id = 1002")
+		})
+		plan := rerun(t)
+		require.Empty(t, plan.skipped)
+		require.Subset(t, plan.wallets, []string{a(20), a(22), a(29), a(31)})
+		require.Contains(t, plan.summary(), stakeWhole+" (slashed after the window)")
+	})
+	t.Run("block unindexed after the window", func(t *testing.T) {
+		exec("UPDATE blocks SET tx_indexed = false WHERE height = 124")
+		t.Cleanup(func() { exec("UPDATE blocks SET tx_indexed = true WHERE height = 124") })
+		plan := rerun(t)
+		require.Empty(t, plan.skipped)
+		require.Contains(t, plan.summary(), "blocks after the window are not indexed")
+	})
+	t.Run("rate not recorded at the start", func(t *testing.T) {
+		exec("DELETE FROM tax_validator_rates WHERE operator = ? AND height = 110", nudged)
+		t.Cleanup(func() { exec("INSERT INTO tax_validator_rates VALUES ('mainnet', ?, 110, 1000, 1000)", nudged) })
+		plan := rerun(t)
+		require.Empty(t, plan.skipped, "a validator added in the window keeps every staker, and every staker skipped before also stakes with it")
+		require.Subset(t, plan.wallets, []string{a(20), a(22), a(29), a(31)})
+		require.Contains(t, plan.summary(), stakeWhole+" (rate not recorded at every day end)")
+	})
 
 	t.Run("unknown hole", func(t *testing.T) {
 		exec("INSERT INTO tax_index_holes VALUES ('mainnet', 113, 1, false)")
 		t.Cleanup(func() { exec("DELETE FROM tax_index_holes WHERE height = 113") })
-		_, why, err := s.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, ends)
+		_, why, err := s.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, days, ends)
 		require.NoError(t, err)
 		require.Contains(t, why, "addresses are unknown")
 	})
@@ -231,7 +338,7 @@ func TestAppendWalletsPostgres(t *testing.T) {
 			exec("DELETE FROM block_events WHERE id = 1001")
 			exec("DELETE FROM block_event_attributes WHERE block_event_id = 1001")
 		})
-		_, why, err := s.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, ends)
+		_, why, err := s.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, days, ends)
 		require.NoError(t, err)
 		require.Contains(t, why, "cannot be matched to an operator")
 	})
@@ -240,14 +347,121 @@ func TestAppendWalletsPostgres(t *testing.T) {
 		t.Cleanup(func() {
 			exec("UPDATE block_event_attributes SET value = 'missing_signature' WHERE block_event_id = 1000 AND block_event_attribute_key_id = 2")
 		})
-		_, why, err := s.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, ends)
+		_, why, err := s.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, days, ends)
 		require.NoError(t, err)
 		require.Contains(t, why, "double sign")
 	})
 	t.Run("rates missing", func(t *testing.T) {
-		_, _, err := s.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, []heightTime{{Height: 121}})
+		_, _, err := s.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, days, []heightTime{{Height: 121}})
 		require.ErrorContains(t, err, "no validator rates are recorded at height 121")
 	})
+}
+
+func sortedCopy(in []string) []string {
+	out := append([]string(nil), in...)
+	sort.Strings(out)
+	return out
+}
+
+func testRate(t *testing.T, tokens, shares string) validatorRate {
+	t.Helper()
+	tk, err := parseInt(tokens)
+	require.NoError(t, err)
+	sh, err := decimal.NewFromString(shares)
+	require.NoError(t, err)
+	return validatorRate{Tokens: tk, Shares: sh}
+}
+
+func TestStakeShown(t *testing.T) {
+	v := "cosmosvaloper1x"
+	dec := func(s string) decimal.Decimal { return decimal.RequireFromString(s) }
+	samples := func(rates ...[2]string) []rateSample {
+		var out []rateSample
+		for i, r := range rates {
+			out = append(out, rateSample{int64(100 + 10*i), testRate(t, r[0], r[1])})
+		}
+		return out
+	}
+	tenth := samples([2]string{"1000", "1000"}, [2]string{"1001", "1000"})
+
+	amt, moved := stakeShown(v, dec("999"), tenth)
+	require.False(t, moved, "999.999 tokens still show as 999")
+	require.Equal(t, "999", amt.String())
+
+	_, moved = stakeShown(v, dec("1000"), tenth)
+	require.True(t, moved, "1000 shares go from 1000 to 1001 tokens, one uatom")
+
+	amt, moved = stakeShown(v, dec("0.5"), samples([2]string{"100", "100"}, [2]string{"99", "100"}))
+	require.False(t, moved)
+	require.Equal(t, "0", amt.String(), "an emptied delegation stays empty")
+
+	// A drop of a millionth over several days moves 1,000,000 shares by one
+	// uatom on the last day only.
+	drift := samples([2]string{"1000000", "1000000"}, [2]string{"1000000", "1000000"}, [2]string{"999999", "1000000"})
+	_, moved = stakeShown(v, dec("1000000"), drift)
+	require.True(t, moved)
+	amt, moved = stakeShown(v, dec("999.5"), drift)
+	require.False(t, moved, "999.5 and 999.499 both show as 999")
+	require.Equal(t, "999", amt.String())
+
+	// The figure is what the walk's rate book shows, rounding included.
+	odd := samples([2]string{"3", "7"}, [2]string{"300000001", "700000000"})
+	for _, sh := range []string{"7", "700", "7000000", "1234567.891"} {
+		book := rateBook{unit: map[string]bool{}, samples: map[string][]rateSample{v: odd}, slashes: map[string][]ledgerSlash{}, unread: map[rateRead]bool{}, absent: map[rateRead]bool{}}
+		first, _, err := book.shown(v, 100, shareSpan{dec(sh), dec(sh)})
+		require.NoError(t, err)
+		last, _, err := book.shown(v, 110, shareSpan{dec(sh), dec(sh)})
+		require.NoError(t, err)
+		amt, moved := stakeShown(v, dec(sh), odd)
+		require.Equal(t, first.Cmp(last) != 0, moved, sh)
+		if !moved {
+			require.Equal(t, first.String(), amt.String(), sh)
+		}
+	}
+}
+
+func TestStakeValidators(t *testing.T) {
+	ok, gone, unit, slashedLater, missing, empty, absent := "v-ok", "v-gone", "v-unit", "v-slashed", "v-missing", "v-empty", "v-absent"
+	changed := map[string]bool{ok: true, gone: true, unit: true, slashedLater: true, missing: true, empty: true, absent: true}
+	heights := []int64{100, 110, 125}
+	rates := map[string]map[int64]validatorRate{}
+	for v := range changed {
+		rates[v] = map[int64]validatorRate{100: testRate(t, "100", "100"), 110: testRate(t, "99", "100")}
+	}
+	delete(rates[missing], 110)
+	rates[empty][110] = testRate(t, "0", "0")
+	tip := map[string]validatorRate{}
+	for v := range changed {
+		tip[v] = testRate(t, "98", "100")
+	}
+	delete(tip, gone)
+	tip[unit] = testRate(t, "100", "100")
+	narrow, whole := stakeValidators(changed, map[string]bool{slashedLater: true}, rates, heights, 125, tip, map[AbsentAt]bool{{absent, 110}: true})
+	require.Equal(t, map[string]string{
+		gone:         "not a validator at the tip",
+		unit:         "one token per share at the tip",
+		slashedLater: "slashed after the window",
+		missing:      "rate not recorded at every day end",
+		empty:        "no delegator shares at a day end",
+		absent:       "proved absent at a day end",
+	}, whole)
+	require.Len(t, narrow, 1)
+	require.Equal(t, []rateSample{{100, rates[ok][100]}, {110, rates[ok][110]}, {125, tip[ok]}}, narrow[ok], "the tip's rate comes from the node")
+}
+
+func TestStakeStoredReason(t *testing.T) {
+	v, w := "v1", "v2"
+	row := func(h string) storedStake { return storedStake{Found: true, Holdings: h} }
+	n := big.NewInt
+	require.Equal(t, "", stakeStoredReason(row(`{"delegations":{"v1":"5","v2":"7"}}`), []stakeAmount{{v, n(5)}, {w, n(7)}}))
+	require.Equal(t, "stored stake differs", stakeStoredReason(row(`{"delegations":{"v1":"5","v2":"7"}}`), []stakeAmount{{v, n(5)}, {w, n(8)}}), "one validator of several")
+	require.Equal(t, "", stakeStoredReason(row(`{"unbonding":{"v1":"5"}}`), []stakeAmount{{v, nil}, {w, n(0)}}))
+	require.Equal(t, "stored stake differs", stakeStoredReason(row(`{"delegations":{"v1":"5"}}`), []stakeAmount{{v, nil}}))
+	require.Equal(t, "stored stake differs", stakeStoredReason(row(`{}`), []stakeAmount{{v, n(5)}}))
+	require.Equal(t, "stored day is bounded", stakeStoredReason(row(`{"delegations":{"v1":"5"},"unbonding_error":{"v1":"1"}}`), []stakeAmount{{v, n(5)}}))
+	require.Equal(t, "no stored day before the new days", stakeStoredReason(storedStake{}, nil))
+	require.Equal(t, "rows already stored in the new days", stakeStoredReason(storedStake{Found: true, Inside: true, Holdings: `{}`}, nil))
+	require.Equal(t, "last stored day not built", stakeStoredReason(storedStake{Found: true, Status: balanceIncompleteS, Holdings: `{}`}, nil))
 }
 
 func TestTransientReadError(t *testing.T) {
