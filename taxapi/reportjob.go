@@ -106,6 +106,27 @@ func reportJobKey(chain string, addresses []string, startStr, endStr, format str
 // fresh computation if the cache is missing, stale or resync=true. Failed jobs
 // remain failed until explicit resync. It never blocks on computation itself.
 func (s *Server) getOrStartReportJob(chain string, addresses []string, start, end time.Time, startStr, endStr, format string, resync bool, decisions AssetDecisions, tags UserTags) (*ReportJob, error) {
+	return s.getOrStartReportJobWith(chain, addresses, start, end, startStr, endStr, format, resync, decisions, tags, reportJobOptions{})
+}
+
+// reportJobOptions are the report choices beyond scope, period, format,
+// decisions and tags. ownTransfers pairs the transfers between the report's
+// wallets (own_transfers=auto, owntransfers.go).
+type reportJobOptions struct {
+	ownTransfers bool
+}
+
+// keySuffix is the options' part of the cache key. A report with every
+// option at its default keeps the key it had before the option existed, and
+// own transfers change nothing for a single wallet.
+func (o reportJobOptions) keySuffix(addresses []string) string {
+	if o.ownTransfers && len(addresses) > 1 {
+		return "|own:" + ownTransfersAuto
+	}
+	return ""
+}
+
+func (s *Server) getOrStartReportJobWith(chain string, addresses []string, start, end time.Time, startStr, endStr, format string, resync bool, decisions AssetDecisions, tags UserTags, opts reportJobOptions) (*ReportJob, error) {
 	addresses = normalizedWalletScope(addresses)
 	stages := newStageTimer()
 	defer stages.logSlow(len(addresses))
@@ -113,6 +134,7 @@ func (s *Server) getOrStartReportJob(chain string, addresses []string, start, en
 	if err != nil {
 		return nil, err
 	}
+	key += opts.keySuffix(addresses)
 	// A report built while an earlier Hub chain is in reports is a different
 	// report: publishing, unpublishing or reimporting an era starts a fresh
 	// one instead of serving a cached result built without it.
@@ -207,7 +229,7 @@ func (s *Server) getOrStartReportJob(chain string, addresses []string, start, en
 		return nil, err
 	}
 
-	go s.computeReportJob(key, chain, addresses, start, end, format, decisions, tags)
+	go s.computeReportJobWith(key, chain, addresses, start, end, format, decisions, tags, opts)
 
 	job.Status = ReportJobPending
 	return &job, nil
@@ -216,6 +238,10 @@ func (s *Server) getOrStartReportJob(chain string, addresses []string, start, en
 // computeReportJob does the actual work in the background and persists the
 // result (or the error) when done.
 func (s *Server) computeReportJob(key, chain string, addresses []string, start, end time.Time, format string, decisions AssetDecisions, tags UserTags) {
+	s.computeReportJobWith(key, chain, addresses, start, end, format, decisions, tags, reportJobOptions{})
+}
+
+func (s *Server) computeReportJobWith(key, chain string, addresses []string, start, end time.Time, format string, decisions AssetDecisions, tags UserTags, opts reportJobOptions) {
 	defer inFlight.Delete(key)
 	computedThrough := nowUTC()
 	input, err := s.readReportJobInput(chain, addresses, start, end)
@@ -232,6 +258,9 @@ func (s *Server) computeReportJob(key, chain string, addresses []string, start, 
 	if all, err = s.applyTags(all, tags); err != nil {
 		s.failReportJob(key, err)
 		return
+	}
+	if opts.ownTransfers {
+		all = MarkOwnTransfers(all, addresses)
 	}
 	// The preview's Row Key column lets a person price or tag one row.
 	if !messageIndexesLoaded(all) {
@@ -316,12 +345,17 @@ func (s *Server) handleReportJob(w http.ResponseWriter, r *http.Request) {
 		writeTaxError(w, err)
 		return
 	}
+	ownTransfers, err := ownTransfersFromQuery(q)
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
 	startStr, endStr := q.Get(apiStart), q.Get(apiEnd)
 	start := dateParam(startStr, time.Time{})
 	end := dateParam(endStr, nowUTC().AddDate(0, 0, 1))
 	resync := q.Get("resync") == apiTrue
 
-	job, err := s.getOrStartReportJob(chain, addresses, start, end, startStr, endStr, format, resync, decisions, tags)
+	job, err := s.getOrStartReportJobWith(chain, addresses, start, end, startStr, endStr, format, resync, decisions, tags, reportJobOptions{ownTransfers: ownTransfers})
 	if err != nil {
 		writeTaxError(w, err)
 		return

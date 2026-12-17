@@ -94,6 +94,15 @@ type Row struct {
 	SubIndex        int `json:"-"`
 	MessageIndex    int `json:"-"`
 	hasMessageIndex bool
+	// OwnTransfer marks one leg of a transfer between two wallets of the same
+	// report (own_transfers=auto, owntransfers.go). The row is tagged
+	// internal_transfer and its lots move to the receiving wallet at their
+	// own basis and acquisition date.
+	OwnTransfer bool `json:",omitempty"`
+	// wallet is the report wallet whose history the row was read for, and
+	// ownPair numbers the own transfer whose two legs share it.
+	wallet  string
+	ownPair int
 }
 
 // isRewardMove reports whether the row moves a reward the chain paid to the
@@ -300,6 +309,12 @@ func WriteCSV(out io.Writer, format string, rows []Row) error {
 // Internal preview transport retains pending and user-excluded receipts. It is
 // not a tax-software download; the tax export entrypoint always gates reviews.
 func WritePreviewCSV(out io.Writer, format string, rows []Row) error {
+	return writePreviewCSV(out, format, rows, hasOwnTransfer(rows))
+}
+
+// writePreviewCSV is WritePreviewCSV with the Own Transfer column set by the
+// caller, so every wallet of a report carries the same header.
+func writePreviewCSV(out io.Writer, format string, rows []Row, withOwn bool) error {
 	if format != apiCryptotaxcalculator && format != apiSumm {
 		return fmt.Errorf("preview format must be cryptotaxcalculator or summ")
 	}
@@ -321,10 +336,19 @@ func WritePreviewCSV(out io.Writer, format string, rows []Row) error {
 	if withChain {
 		records[0] = append(records[0], "Chain ID")
 	}
+	// The own transfer column is added only when a row is one, so a report
+	// without own transfers keeps its columns. "auto" marks a leg the report
+	// paired itself, so the site can tell it from a tag the person set.
+	if withOwn {
+		records[0] = append(records[0], "Own Transfer")
+	}
 	for i, row := range rows {
 		records[i+1] = append(records[i+1], assetIdentityJSON(row.reviewIdentity()), stakingMetadataJSON(row), row.Category, previewTaxableText(row), row.Detail, boolStr(row.PriceImplied), row.UserTag, row.RewardTrigger, boolStr(row.FeeOutcomeUnknown), row.DeclaredFee, row.Denom, row.rowKey(), priceSource(row), row.UserPriceKey)
 		if withChain {
 			records[i+1] = append(records[i+1], row.ChainID)
+		}
+		if withOwn {
+			records[i+1] = append(records[i+1], ownTransferText(row))
 		}
 	}
 	return csv.NewWriter(out).WriteAll(records)

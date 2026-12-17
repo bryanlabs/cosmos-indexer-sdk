@@ -1,0 +1,317 @@
+package taxapi
+
+import (
+	"fmt"
+	"net/http"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/shopspring/decimal"
+)
+
+// Own transfers (OPS-827). A transfer between two wallets of the same report
+// is the owner moving coins between their own accounts, not a disposal and
+// not a receipt of new coins. With own_transfers=auto both legs are tagged
+// internal_transfer and the FIFO lots move from the sending wallet to the
+// receiving one with their acquisition dates and basis, so cost basis stays
+// wallet by wallet (Rev. Proc. 2024-28) and follows the coins. The network
+// fee of the transaction is its own row and stays a fee disposal.
+
+const (
+	apiOwnTransfers  = "own_transfers"
+	apiWallets       = "wallets"
+	ownTransfersAuto = "auto"
+	ownTransfersOff  = "off"
+	// walletKeySep joins a wallet and an asset into one lot key.
+	walletKeySep = "\x00"
+)
+
+// ownTransfersFromQuery reads own_transfers: auto or off, and off when absent.
+func ownTransfersFromQuery(q url.Values) (bool, error) {
+	if len(q[apiOwnTransfers]) > 1 {
+		return false, assetReviewInputError{fmt.Errorf("own_transfers must be supplied once")}
+	}
+	switch q.Get(apiOwnTransfers) {
+	case "", ownTransfersOff:
+		return false, nil
+	case ownTransfersAuto:
+		return true, nil
+	}
+	return false, assetReviewInputError{fmt.Errorf("own_transfers must be auto or off")}
+}
+
+// ownTransferWallets is the wallet set a single-wallet endpoint pairs own
+// transfers across: the wallets parameter, which must name the address. It
+// is nil when own transfers are off or the set holds only the address, so
+// the endpoint reads and computes exactly as it does without the parameter.
+func ownTransferWallets(q url.Values, addr string) ([]string, error) {
+	on, err := ownTransfersFromQuery(q)
+	if err != nil || !on {
+		return nil, err
+	}
+	wallets := normalizedWalletScope(splitNonEmpty(q.Get(apiWallets), ","))
+	if len(wallets) == 0 {
+		return nil, assetReviewInputError{fmt.Errorf("own_transfers=auto needs wallets, the report's wallet set")}
+	}
+	named := false
+	for _, w := range wallets {
+		named = named || strings.EqualFold(w, strings.TrimSpace(addr))
+	}
+	if !named {
+		return nil, assetReviewInputError{fmt.Errorf("wallets must include address")}
+	}
+	if len(wallets) < 2 {
+		return nil, nil
+	}
+	return wallets, nil
+}
+
+// walletRowsForRequest is rowsForRequest for one wallet of a report. With
+// own_transfers=auto and a wallets set it reads every wallet in the set and
+// marks the own transfers between them, and joint is true: rows then holds
+// the whole set, which the lot engines need to carry lots across, and
+// rowsOfWallet picks the address's own rows.
+func (s *Server) walletRowsForRequest(r *http.Request, chain, addr string, start, end time.Time) (rows []Row, joint bool, err error) {
+	wallets, err := ownTransferWallets(r.URL.Query(), addr)
+	if err != nil {
+		return nil, false, err
+	}
+	if wallets == nil {
+		rows, err = s.rowsForRequest(r, chain, []string{addr}, start, end)
+		return rows, false, err
+	}
+	rows, err = s.rowsForRequest(r, chain, wallets, start, end)
+	if err != nil {
+		return nil, false, err
+	}
+	return MarkOwnTransfers(rows, wallets), true, nil
+}
+
+// rowsOfWallet is the rows read for addr.
+func rowsOfWallet(rows []Row, addr string) []Row {
+	addr = strings.TrimSpace(addr)
+	out := make([]Row, 0, len(rows))
+	for _, r := range rows {
+		if strings.EqualFold(r.wallet, addr) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// form8949ForWallet is addr's Form 8949. Joint rows run one engine over the
+// whole wallet set, so own transfers carry their lots, and keep addr's lines.
+func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
+	if !joint {
+		form := Build8949(rows)
+		for i := range form {
+			form[i].Address = addr
+		}
+		return form
+	}
+	var form []Form8949Row
+	for _, line := range build8949(rows, true) {
+		if strings.EqualFold(line.Address, strings.TrimSpace(addr)) {
+			line.Address = addr
+			form = append(form, line)
+		}
+	}
+	return form
+}
+
+// MarkOwnTransfers tags as internal_transfer both legs of every plain
+// transfer from one wallet of the set to another and pairs them, so the lot
+// engines move the sender's lots to the receiver. A leg pairs only with the
+// other wallet's view of the same transfer: the same transaction, message,
+// position, denomination, amount, sender and receiver, each wallet's row read
+// for its own side. Reward moves to a withdraw address, IBC transfers, fees,
+// rows the asset review flagged or the person gave a basis, excluded rows
+// and rows with an unknown fee outcome are left as they are. A row the person
+// tagged with anything but internal_transfer keeps its tag, and its transfer
+// is not paired. Rows are changed in place and returned.
+func MarkOwnTransfers(rows []Row, wallets []string) []Row {
+	set := map[string]bool{}
+	for _, w := range wallets {
+		if w = strings.ToLower(strings.TrimSpace(w)); w != "" {
+			set[w] = true
+		}
+	}
+	if len(set) < 2 {
+		return rows
+	}
+	type legKey struct {
+		hash          string
+		msg           uint
+		sub           int
+		denom, amount string
+		from, to      string
+	}
+	outs, ins := map[legKey][]int{}, map[legKey][]int{}
+	var order []legKey
+	for i, r := range rows {
+		from, to, wallet := strings.ToLower(r.From), strings.ToLower(r.To), strings.ToLower(r.wallet)
+		if !ownTransferCandidate(r) || from == to || !set[from] || !set[to] {
+			continue
+		}
+		k := legKey{strings.ToUpper(r.TxHash), r.MessageID, r.SubIndex, r.Denom, r.Amount.String(), from, to}
+		switch {
+		case r.Direction == apiOut && wallet == from:
+			if len(outs[k]) == 0 && len(ins[k]) == 0 {
+				order = append(order, k)
+			}
+			outs[k] = append(outs[k], i)
+		case r.Direction == "in" && wallet == to:
+			if len(outs[k]) == 0 && len(ins[k]) == 0 {
+				order = append(order, k)
+			}
+			ins[k] = append(ins[k], i)
+		}
+	}
+	pair := 0
+	for _, k := range order {
+		o, in := outs[k], ins[k]
+		if len(o) == 0 || len(o) != len(in) {
+			continue
+		}
+		for j := range o {
+			sent, got := &rows[o[j]], &rows[in[j]]
+			if lotAsset(*sent) != lotAsset(*got) || sent.exportSymbol() != got.exportSymbol() {
+				continue
+			}
+			if !autoTaggable(*sent) || !autoTaggable(*got) {
+				continue
+			}
+			pair++
+			for _, leg := range []*Row{sent, got} {
+				leg.UserTag, leg.OwnTransfer, leg.ownPair = TagInternalTransfer, true, pair
+			}
+		}
+	}
+	return rows
+}
+
+// ownTransferCandidate reports whether a row can be one leg of an own
+// transfer.
+func ownTransferCandidate(r Row) bool {
+	return r.Category == apiTransfer && !r.isRewardMove() && r.wallet != "" && r.TxHash != "" &&
+		r.Amount.IsPositive() && !r.Excluded && !r.FeeOutcomeUnknown && r.AssetIdentity == nil &&
+		r.ManualBasisUSD == nil && r.ManualAcquiredDate == nil
+}
+
+// autoTaggable reports whether the person's own tag leaves the row to the
+// automatic one: no tag, or internal_transfer itself.
+func autoTaggable(r Row) bool {
+	return r.UserTag == "" || r.UserTag == TagInternalTransfer
+}
+
+// ownTransferCarry moves lots across own transfers inside one engine run.
+// The two legs of a transfer share a time, so either can come first: the
+// sending leg takes the lots and holds them for the receiving leg, or the
+// receiving leg waits for the sending leg.
+type ownTransferCarry struct {
+	sent    map[int]ownTransferSent
+	waiting map[int]Row
+}
+
+type ownTransferSent struct {
+	lots  []lot
+	short decimal.Decimal
+}
+
+func newOwnTransferCarry() *ownTransferCarry {
+	return &ownTransferCarry{sent: map[int]ownTransferSent{}, waiting: map[int]Row{}}
+}
+
+// apply runs one own-transfer leg against lots. k is the leg's own lot key
+// and receiverKey gives the receiving leg's.
+func (c *ownTransferCarry) apply(lots map[string][]lot, r Row, k string, receiverKey func(Row) string) {
+	if r.Direction == apiOut {
+		kept, taken, short := takeLotsFIFO(lots[k], r.Amount)
+		lots[k] = kept
+		sent := ownTransferSent{lots: taken, short: short}
+		if in, ok := c.waiting[r.ownPair]; ok {
+			delete(c.waiting, r.ownPair)
+			rk := receiverKey(in)
+			lots[rk] = receiveOwnLots(lots[rk], sent, in)
+			return
+		}
+		c.sent[r.ownPair] = sent
+		return
+	}
+	if sent, ok := c.sent[r.ownPair]; ok {
+		delete(c.sent, r.ownPair)
+		lots[k] = receiveOwnLots(lots[k], sent, r)
+		return
+	}
+	c.waiting[r.ownPair] = r
+}
+
+// finish books a receiving leg whose sending leg never ran as a receipt from
+// outside the wallet's view, as it would be without own transfers.
+func (c *ownTransferCarry) finish(lots map[string][]lot, receiverKey func(Row) string) {
+	pairs := make([]int, 0, len(c.waiting))
+	for p := range c.waiting {
+		pairs = append(pairs, p)
+	}
+	sort.Ints(pairs)
+	for _, p := range pairs {
+		in := c.waiting[p]
+		rk := receiverKey(in)
+		lots[rk] = receiveOwnLots(lots[rk], ownTransferSent{short: in.Amount}, in)
+	}
+	c.waiting = map[int]Row{}
+}
+
+// takeLotsFIFO takes amount from the front of q, splitting the last lot it
+// touches. It returns the lots left, the lots taken with their dates, basis
+// and flags, and the part of amount no lot covered.
+func takeLotsFIFO(q []lot, amount decimal.Decimal) (kept, taken []lot, short decimal.Decimal) {
+	remaining := amount
+	for remaining.IsPositive() && len(q) > 0 {
+		l := q[0]
+		take := decimal.Min(remaining, l.qty)
+		t := l
+		t.qty = take
+		taken = append(taken, t)
+		remaining = remaining.Sub(take)
+		if take.Equal(l.qty) {
+			q = q[1:]
+		} else {
+			q[0].qty = l.qty.Sub(take)
+		}
+	}
+	return q, taken, remaining
+}
+
+// receiveOwnLots adds an own transfer's lots to the receiving wallet's queue
+// in acquisition order. The part the sender had no lot for arrives as a
+// receipt does without own transfers: at the transfer's time and price, with
+// unknown basis.
+func receiveOwnLots(q []lot, sent ownTransferSent, in Row) []lot {
+	q = append(q, sent.lots...)
+	if sent.short.IsPositive() {
+		q = append(q, lot{qty: sent.short, cost: in.PriceUSD, date: in.Time, basisUnknown: true, userPriced: in.PriceUserSupplied, denom: in.Denom})
+	}
+	sort.SliceStable(q, func(i, j int) bool { return q[i].date.Before(q[j].date) })
+	return q
+}
+
+// hasOwnTransfer reports whether any row is a leg of an own transfer.
+func hasOwnTransfer(rows []Row) bool {
+	for _, r := range rows {
+		if r.OwnTransfer {
+			return true
+		}
+	}
+	return false
+}
+
+// ownTransferText is a row's Own Transfer preview cell.
+func ownTransferText(r Row) string {
+	if r.OwnTransfer {
+		return ownTransfersAuto
+	}
+	return ""
+}

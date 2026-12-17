@@ -185,7 +185,11 @@ func (s *Server) walletInputInSnapshot(chain string, addresses []string, start, 
 func (s *Server) reviewedInputRows(chain string, addresses []string, input reportInput, decisions AssetDecisions, allowPending bool) ([]Row, error) {
 	var rows []Row
 	for i, addr := range addresses {
-		rows = append(rows, s.priceWalletRows(chain, addr, input.Wallets[i])...)
+		priced := s.priceWalletRows(chain, addr, input.Wallets[i])
+		for j := range priced {
+			priced[j].wallet = addr
+		}
+		rows = append(rows, priced...)
 	}
 	// A user price for one row is keyed by its row key, which needs the
 	// message index.

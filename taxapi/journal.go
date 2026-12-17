@@ -351,10 +351,13 @@ func (s *Server) handleJournal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chain := chainParam(q.Get(apiChain))
-	rows, err := s.rowsForRequest(r, chain, []string{addr}, dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1)))
+	rows, joint, err := s.walletRowsForRequest(r, chain, addr, dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1)))
 	if err != nil {
 		writeTaxError(w, err)
 		return
+	}
+	if joint {
+		rows = rowsOfWallet(rows, addr)
 	}
 	lines := BuildJournal(rows, s.jurisdictionFunc(chain))
 	if q.Get(apiFormat) == "json" {

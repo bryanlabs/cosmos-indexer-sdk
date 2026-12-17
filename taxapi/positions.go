@@ -31,6 +31,26 @@ type Position struct {
 // BuildPositions replays the same FIFO Form 8949 uses and reports what is
 // left. priceAt returns the reference price for a denom on the as-of date.
 func BuildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (decimal.Decimal, bool)) []Position {
+	return buildPositions(rows, asOf, priceAt, false, "")
+}
+
+// buildPositions is BuildPositions. With perWallet it replays every wallet's
+// lots apart, carries own transfers between them as Form 8949 does, and
+// reports the open lots of wallet alone.
+func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (decimal.Decimal, bool), perWallet bool, wallet string) []Position {
+	key := func(r Row, asset string) string {
+		if perWallet {
+			return strings.ToLower(r.wallet) + walletKeySep + asset
+		}
+		return asset
+	}
+	symbol := func(r Row) string {
+		if asset := r.exportSymbol(); asset != "" {
+			return asset
+		}
+		return r.Denom
+	}
+	carry := newOwnTransferCarry()
 	sorted := make([]Row, 0, len(rows))
 	for _, r := range rows {
 		if !r.Time.After(asOf) {
@@ -47,12 +67,15 @@ func BuildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 		// A reward move takes exactly the reward lot to the withdraw address
 		// at its basis and receipt time, as in Form 8949.
 		if r.isRewardMove() {
-			asset := r.exportSymbol()
-			if asset == "" {
-				asset = r.Denom
-			}
-			denoms[asset] = r.Denom
-			lots[asset] = moveRewardLots(lots[asset], r)
+			k := key(r, symbol(r))
+			denoms[k] = r.Denom
+			lots[k] = moveRewardLots(lots[k], r)
+			continue
+		}
+		if perWallet && r.ownPair != 0 {
+			k := key(r, symbol(r))
+			denoms[k] = r.Denom
+			carry.apply(lots, r, k, func(in Row) string { return key(in, symbol(in)) })
 			continue
 		}
 		if !r.isTaxable() || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam {
@@ -61,11 +84,8 @@ func BuildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 		if r.Category == apiNFTSale || r.Category == apiNFTMint {
 			continue
 		}
-		asset := r.exportSymbol()
-		if asset == "" {
-			asset = r.Denom
-		}
-		denoms[asset] = r.Denom
+		k := key(r, symbol(r))
+		denoms[k] = r.Denom
 		switch {
 		case r.Direction == "in" && r.Category != apiFee:
 			cost, acquired, unknown := r.PriceUSD, r.Time, basisUnknownForRow(r)
@@ -76,32 +96,38 @@ func BuildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 			if r.Category == apiReward {
 				l.msgID = r.MessageID
 			}
-			lots[asset] = append(lots[asset], l)
+			lots[k] = append(lots[k], l)
 		case r.Direction == apiOut:
 			remaining := r.Amount
-			for remaining.IsPositive() && len(lots[asset]) > 0 {
-				q := lots[asset]
+			for remaining.IsPositive() && len(lots[k]) > 0 {
+				q := lots[k]
 				take := decimal.Min(remaining, q[0].qty)
 				remaining = remaining.Sub(take)
 				if take.Equal(q[0].qty) {
-					lots[asset] = q[1:]
+					lots[k] = q[1:]
 				} else {
 					q[0].qty = q[0].qty.Sub(take)
 				}
 			}
 		}
 	}
+	carry.finish(lots, func(in Row) string { return key(in, symbol(in)) })
+	prefix := ""
+	if perWallet {
+		prefix = strings.ToLower(strings.TrimSpace(wallet)) + walletKeySep
+	}
 	assets := make([]string, 0, len(lots))
-	for a := range lots {
-		if len(lots[a]) > 0 {
-			assets = append(assets, a)
+	for k := range lots {
+		if len(lots[k]) > 0 && strings.HasPrefix(k, prefix) {
+			assets = append(assets, k)
 		}
 	}
 	sort.Strings(assets)
 	out := make([]Position, 0, len(assets))
-	for _, a := range assets {
-		p := Position{Asset: a, Denom: denoms[a], Lots: len(lots[a])}
-		for i, l := range lots[a] {
+	for _, k := range assets {
+		a := strings.TrimPrefix(k, prefix)
+		p := Position{Asset: a, Denom: denoms[k], Lots: len(lots[k])}
+		for i, l := range lots[k] {
 			p.Quantity = p.Quantity.Add(l.qty)
 			if l.basisUnknown {
 				p.BasisUnknownQty = p.BasisUnknownQty.Add(l.qty)
@@ -112,7 +138,7 @@ func BuildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 				p.OldestLot = l.date.UTC().Format(apiDateLayout)
 			}
 		}
-		if price, ok := priceAt(denoms[a]); ok {
+		if price, ok := priceAt(denoms[k]); ok {
 			p.MarketPriceUSD = price.Round(8)
 			p.MarketValueUSD = p.Quantity.Mul(price).Round(2)
 			p.UnrealizedGainUSD = p.Quantity.Sub(p.BasisUnknownQty).Mul(price).Sub(p.CostBasisUSD).Round(2)
@@ -139,13 +165,13 @@ func (s *Server) handlePositions(w http.ResponseWriter, r *http.Request) {
 	// caller can pass the same asset_decisions a full report carries even when
 	// some flagged receipts fall after the as-of date. BuildPositions applies
 	// the date cut itself.
-	rows, err := s.rowsForRequest(r, chain, []string{addr}, time.Time{}, nowUTC().AddDate(0, 0, 1))
+	rows, joint, err := s.walletRowsForRequest(r, chain, addr, time.Time{}, nowUTC().AddDate(0, 0, 1))
 	if err != nil {
 		writeTaxError(w, err)
 		return
 	}
 	day := asOf.UTC().Format(apiDateLayout)
-	positions := BuildPositions(rows, asOf.AddDate(0, 0, 1), s.positionPrice(chain, day))
+	positions := buildPositions(rows, asOf.AddDate(0, 0, 1), s.positionPrice(chain, day), joint, addr)
 	if q.Get(apiFormat) == apiCSV {
 		w.Header().Set(apiContentType, apiCSVContentType)
 		w.Header().Set(apiContentDisposition, "attachment; filename=positions.csv")

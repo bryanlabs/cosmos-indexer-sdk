@@ -179,10 +179,14 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	chain := chainParam(q.Get(apiChain))
 	format := def(q.Get(apiFormat), apiSumm)
-	rows, err := s.rowsForRequest(r, chain, []string{addr}, dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1)))
+	rows, joint, err := s.walletRowsForRequest(r, chain, addr, dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1)))
 	if err != nil {
 		writeTaxError(w, err)
 		return
+	}
+	ownColumn := hasOwnTransfer(rows)
+	if joint {
+		rows = rowsOfWallet(rows, addr)
 	}
 	preview := q.Get("preview") == "1" && format == apiCryptotaxcalculator
 	// The Generic CSV and the preview carry each row's key, which a price:
@@ -199,7 +203,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	// with the category, taxable flag, detail and user tag appended, for the
 	// site's public JSON API rather than a tax-software import.
 	if preview {
-		_ = WritePreviewCSV(w, format, rows)
+		_ = writePreviewCSV(w, format, rows, ownColumn)
 		return
 	}
 	_ = WriteCSV(w, format, rows)
@@ -213,18 +217,16 @@ func (s *Server) handle8949(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chain := chainParam(q.Get(apiChain))
-	rows, err := s.rowsForRequest(r, chain, []string{addr}, dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1)))
+	rows, joint, err := s.walletRowsForRequest(r, chain, addr, dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1)))
 	if err != nil {
 		writeTaxError(w, err)
 		return
 	}
-	// One address per call (rowsFor above is single-address), so every lot here
-	// is computed strictly per-wallet — stamp which one for multi-address
-	// reports, which concatenate several of these responses (INF-204).
-	form := Build8949(rows)
-	for i := range form {
-		form[i].Address = addr
-	}
+	// One address per response, so every lot here is computed strictly
+	// per-wallet. Stamp which one for multi-address reports, which
+	// concatenate several of these responses (INF-204). With own transfers
+	// the other wallets are read only to carry lots across.
+	form := form8949ForWallet(rows, addr, joint)
 	// A nonzero count means this wallet isn't "pure on-chain" (INF-205): some
 	// lots arrived from outside our view, so the 8949 alone understates true
 	// completeness. Exposed as a header (the body is a CSV) so the web UI can
@@ -244,12 +246,12 @@ func (s *Server) handleScheduleD(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chain := chainParam(q.Get(apiChain))
-	rows, err := s.rowsForRequest(r, chain, []string{addr}, dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1)))
+	rows, joint, err := s.walletRowsForRequest(r, chain, addr, dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1)))
 	if err != nil {
 		writeTaxError(w, err)
 		return
 	}
-	form := Build8949(rows)
+	form := form8949ForWallet(rows, addr, joint)
 	sched := BuildScheduleD(form)
 	sched.Address = addr
 	sched.WalletByWallet = true

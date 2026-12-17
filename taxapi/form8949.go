@@ -142,25 +142,44 @@ func basisUnknownForRow(r Row) bool {
 // proceeds = the sale's USD value. (The ATOM leg of an NFT trade is a separate,
 // second-order disposal not yet modeled; the headline NFT gain/loss is.)
 func Build8949(rows []Row) []Form8949Row {
+	return build8949(rows, false)
+}
+
+// build8949 is Build8949. With perWallet it keeps each wallet's lots apart,
+// keyed by the wallet the row was read for, stamps every line with that
+// wallet, and carries the lots of an own transfer from the sending wallet to
+// the receiving one (owntransfers.go). One wallet's rows give the lines
+// Build8949 gives them.
+func build8949(rows []Row, perWallet bool) []Form8949Row {
 	sorted := make([]Row, len(rows))
 	copy(sorted, rows)
 	sort.SliceStable(sorted, func(i, j int) bool { return lotsBefore(sorted[i], sorted[j]) })
 
 	lots := map[string][]lot{}    // asset -> FIFO lots (fungible)
 	nftLots := map[string][]lot{} // "<collection>/<token>" -> FIFO lots (qty always 1, cost in total USD)
+	key := func(r Row, asset string) string {
+		if perWallet {
+			return r.wallet + walletKeySep + asset
+		}
+		return asset
+	}
+	carry := newOwnTransferCarry()
 	var out []Form8949Row
 	// Each disposal line carries the chain of the row that sold; stamped
 	// counts the lines done.
-	stamped, rowChain := 0, ""
+	stamped, rowChain, rowWallet := 0, "", ""
 	stamp := func() {
 		for ; stamped < len(out); stamped++ {
 			out[stamped].ChainID = rowChain
+			if perWallet {
+				out[stamped].Address = rowWallet
+			}
 		}
 	}
 
 	for _, r := range sorted {
 		stamp()
-		rowChain = r.ChainID
+		rowChain, rowWallet = r.ChainID, r.wallet
 		if r.Excluded || r.FeeOutcomeUnknown || (r.AssetIdentity != nil && r.AssetDecision == nil) {
 			continue
 		}
@@ -169,14 +188,21 @@ func Build8949(rows []Row) []Form8949Row {
 		// line, and the receiving side holds it at the reward's basis and
 		// receipt time (INF-213).
 		if r.isRewardMove() {
-			asset := lotAsset(r)
-			lots[asset] = moveRewardLots(lots[asset], r)
+			k := key(r, lotAsset(r))
+			lots[k] = moveRewardLots(lots[k], r)
+			continue
+		}
+		// An own transfer is no disposal either: the sending wallet's lots
+		// move to the receiving wallet with their dates and basis.
+		if perWallet && r.ownPair != 0 {
+			carry.apply(lots, r, key(r, lotAsset(r)), func(in Row) string { return key(in, lotAsset(in)) })
 			continue
 		}
 		// A Stargaze migration mint is record-only, but the NFT keeps the
 		// holder's Stargaze lot, so a later sale says where its basis is.
 		if r.Category == apiNFTTransfer && r.RewardTrigger == tax.TriggerStargazeMigration && r.Direction == "in" && r.UserTag == "" {
-			nftLots[r.Asset] = append(nftLots[r.Asset], lot{qty: decimal.NewFromInt(1), date: r.Time, basisUnknown: true})
+			k := key(r, r.Asset)
+			nftLots[k] = append(nftLots[k], lot{qty: decimal.NewFromInt(1), date: r.Time, basisUnknown: true})
 			continue
 		}
 		// Record-only rows describe where the user's own assets went; they
@@ -187,17 +213,18 @@ func Build8949(rows []Row) []Form8949Row {
 		}
 		// NFT acquisition via mint: establishes the NFT's cost basis.
 		if r.Category == apiNFTMint {
-			nftLots[r.Asset] = append(nftLots[r.Asset], lot{qty: decimal.NewFromInt(1), cost: r.ValueUSD, date: r.Time, userPriced: r.PriceUserSupplied})
+			k := key(r, r.Asset)
+			nftLots[k] = append(nftLots[k], lot{qty: decimal.NewFromInt(1), cost: r.ValueUSD, date: r.Time, userPriced: r.PriceUserSupplied})
 			continue
 		}
 
 		// NFT marketplace sale: dispose/acquire the NFT, valued in USD.
 		if r.Category == apiNFTSale {
-			key := r.Asset
+			nk := key(r, r.Asset)
 			desc := "NFT " + r.Asset
 			switch r.Direction {
 			case "in": // buyer acquires the NFT; basis = USD paid
-				nftLots[key] = append(nftLots[key], lot{qty: decimal.NewFromInt(1), cost: r.ValueUSD, date: r.Time, userPriced: r.PriceUserSupplied})
+				nftLots[nk] = append(nftLots[nk], lot{qty: decimal.NewFromInt(1), cost: r.ValueUSD, date: r.Time, userPriced: r.PriceUserSupplied})
 			case apiOut:
 				proceeds := r.ValueUSD
 				if r.PriceMissing {
@@ -205,7 +232,7 @@ func Build8949(rows []Row) []Form8949Row {
 				} else if r.PriceUserSupplied {
 					desc += userSalePriceNote
 				}
-				q := nftLots[key]
+				q := nftLots[nk]
 				if len(q) == 0 {
 					// No recorded mint/buy: this NFT's acquisition is outside our
 					// view (bought elsewhere, or minted before the indexed window).
@@ -232,7 +259,7 @@ func Build8949(rows []Row) []Form8949Row {
 						BasisUnknown:    true,
 						ProceedsUnknown: r.PriceMissing,
 					})
-					nftLots[key] = q[1:]
+					nftLots[nk] = q[1:]
 				} else {
 					if l.userPriced {
 						desc += userReceiptPriceNote
@@ -247,13 +274,14 @@ func Build8949(rows []Row) []Form8949Row {
 						LongTerm:        r.Time.Sub(l.date) > 365*24*time.Hour,
 						ProceedsUnknown: r.PriceMissing,
 					})
-					nftLots[key] = q[1:]
+					nftLots[nk] = q[1:]
 				}
 			}
 			continue
 		}
 
 		asset := lotAsset(r)
+		k := key(r, asset)
 		switch {
 		case r.Direction == "in" && r.Category != apiFee:
 			// acquisition
@@ -273,18 +301,18 @@ func Build8949(rows []Row) []Form8949Row {
 			if r.Category == apiReward {
 				l.msgID = r.MessageID
 			}
-			lots[asset] = append(lots[asset], l)
-			sort.SliceStable(lots[asset], func(i, j int) bool { return lots[asset][i].date.Before(lots[asset][j].date) })
+			lots[k] = append(lots[k], l)
+			sort.SliceStable(lots[k], func(i, j int) bool { return lots[k][i].date.Before(lots[k][j].date) })
 
 		case r.Direction == apiOut:
 			if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil {
 				remaining := r.Amount
-				for remaining.IsPositive() && len(lots[asset]) > 0 {
-					q := lots[asset]
+				for remaining.IsPositive() && len(lots[k]) > 0 {
+					q := lots[k]
 					take := decimal.Min(remaining, q[0].qty)
 					remaining = remaining.Sub(take)
 					if take.Equal(q[0].qty) {
-						lots[asset] = q[1:]
+						lots[k] = q[1:]
 					} else {
 						q[0].qty = q[0].qty.Sub(take)
 					}
@@ -312,7 +340,7 @@ func Build8949(rows []Row) []Form8949Row {
 				priceNote = userSalePriceNote
 			}
 			for remaining.IsPositive() {
-				q := lots[asset]
+				q := lots[k]
 				if len(q) == 0 {
 					// no known lot at all: basis unknown
 					proceeds := remaining.Mul(disposalPrice)
@@ -364,7 +392,7 @@ func Build8949(rows []Row) []Form8949Row {
 				})
 				remaining = remaining.Sub(take)
 				if l.qty.Equal(take) {
-					lots[asset] = q[1:]
+					lots[k] = q[1:]
 				} else {
 					q[0].qty = l.qty.Sub(take)
 				}

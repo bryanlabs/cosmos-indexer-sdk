@@ -61,6 +61,17 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   `validator_country` and `methodology_version` per line),
   `taxapi/positions.go` (open lots, USD rounded to cents, loads the whole
   history so out-of-window `asset_decisions` are accepted),
+  `taxapi/owntransfers.go` (OPS-827 own transfers: `own_transfers=auto` on
+  `/report-job` pairs plain transfers between the report's wallets; on
+  `/8949`, `/schedule-d`, `/positions`, `/journal` and `/events` it also
+  needs `wallets=a,b`, the report's set, and returns the address's part.
+  Both legs get `internal_transfer` and the sender's FIFO lots move to the
+  receiver with their dates and basis; fees stay fee disposals; a manual tag
+  other than `internal_transfer` wins. Off by default, so every existing
+  caller and every single-wallet report is unchanged; the cache key gains
+  `|own:auto` only when it is on for two or more wallets. The preview adds
+  an `Own Transfer` column only when a row is paired. The site turns it on
+  for an entity report of two or more wallets),
   `taxapi/validatorstatement.go` (monthly commission and delegator rewards over
   the `idx_tax_validator` partial index; `coverage` reports the index bounds
   and the replay cursor, which skips LSM reward rows the replay never
