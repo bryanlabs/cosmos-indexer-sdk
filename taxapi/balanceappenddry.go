@@ -89,6 +89,12 @@ func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, thr
 	if err != nil || sp == nil {
 		return res, err
 	}
+	if past != nil {
+		if err := s.pinTip(sp, node); err != nil {
+			return res, err
+		}
+		logf("balance days dry run: every rebuild walks back from block %d", s.pinnedTip.Height)
+	}
 	if sp.finish {
 		logf("balance days dry run: a build is unfinished, the next run finishes it")
 		return res, nil
@@ -299,6 +305,18 @@ func (s *Server) pastAppend(chain string, p AppendDryRunPast) (*appendSpan, erro
 	pinned := scan
 	s.pinnedScan = &pinned
 	return &appendSpan{build: build, ids: ids, scan: scan, days: []time.Time{day}, ends: []heightTime{end}, lo: last.Height}, nil
+}
+
+// pinTip resolves the tip of a replayed day's capped scan once, so every
+// rebuild through s walks back from that block, and one that cannot, because
+// the node no longer answers at it, fails instead of taking another.
+func (s *Server) pinTip(sp *appendSpan, node *ledgerNode) error {
+	tip, err := s.ledgerTip(sp.ids, node, sp.scan.FeeGrantsTo)
+	if err != nil {
+		return err
+	}
+	s.pinnedTip = &tip
+	return nil
 }
 
 // slashedStakers is the unbonding and the delegating accounts, at the tip

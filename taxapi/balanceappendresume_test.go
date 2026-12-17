@@ -87,7 +87,7 @@ func TestAppendMarkerCommitsWithRowsPostgres(t *testing.T) {
 		return out
 	}
 
-	_, err := sc.s.appendEach(segChain, []string{light, heavy}, to, 1, func(a string, mark func(*gorm.DB) error) (int, error) {
+	_, err := sc.s.appendEach(segChain, []string{light, heavy}, to, 1, nil, func(a string, mark func(*gorm.DB) error) (int, error) {
 		return sc.s.buildWalletDays(segChain, sc.ids, sc.node, a, days, ends, func(tx *gorm.DB) error {
 			if err := mark(tx); err != nil {
 				return err
@@ -102,7 +102,7 @@ func TestAppendMarkerCommitsWithRowsPostgres(t *testing.T) {
 	require.NoError(t, db.Model(&BalanceDeferred{}).Count(&deferred).Error)
 	require.Zero(t, deferred, "a deferral rolls back with the record too")
 
-	_, err = sc.s.appendEach(segChain, []string{light, heavy}, to, 1, func(a string, mark func(*gorm.DB) error) (int, error) {
+	_, err = sc.s.appendEach(segChain, []string{light, heavy}, to, 1, nil, func(a string, mark func(*gorm.DB) error) (int, error) {
 		return sc.s.buildWalletDays(segChain, sc.ids, sc.node, a, days, ends, mark)
 	}, t.Logf)
 	require.NoError(t, err)
@@ -156,7 +156,7 @@ func TestAppendKillBeforeCommitPostgres(t *testing.T) {
 	rows := []BalanceDay{{Chain: "mainnet", Address: addr, Day: day, Height: 120, AnchorHeight: 125, Holdings: `{"liquid":{"uatom":"5"}}`}}
 
 	s := writer()
-	_, err := s.appendEach("mainnet", []string{addr}, day, 1, func(a string, mark func(*gorm.DB) error) (int, error) {
+	_, err := s.appendEach("mainnet", []string{addr}, day, 1, nil, func(a string, mark func(*gorm.DB) error) (int, error) {
 		return s.storeWalletDays("mainnet", a, days, rows, 0, func(tx *gorm.DB) error {
 			if err := mark(tx); err != nil {
 				return err
@@ -173,7 +173,7 @@ func TestAppendKillBeforeCommitPostgres(t *testing.T) {
 	require.Zero(t, count("tax_balance_appended"), "and no record that it was rebuilt")
 
 	s = writer()
-	_, err = s.appendEach("mainnet", []string{addr}, day, 1, func(a string, mark func(*gorm.DB) error) (int, error) {
+	_, err = s.appendEach("mainnet", []string{addr}, day, 1, nil, func(a string, mark func(*gorm.DB) error) (int, error) {
 		return s.storeWalletDays("mainnet", a, days, rows, 0, mark)
 	}, t.Logf)
 	require.NoError(t, err)
@@ -235,4 +235,83 @@ func TestSlashedStakerListsUnbondingFirst(t *testing.T) {
 	require.Equal(t, []string{w}, unb)
 	require.Equal(t, []string{d}, dels)
 	require.Equal(t, 1, missing)
+}
+
+// An older build whose node was behind stored days as not reached and still
+// recorded the wallet rebuilt. Resuming its window, those wallets are rebuilt
+// whatever the record says, even when the narrowed plan does not name them.
+func TestResumeRebuildsUnreachedPostgres(t *testing.T) {
+	sc := newSegScenario(t)
+	db := sc.s.db
+	require.NoError(t, db.Exec("CREATE TEMP TABLE tax_balance_appended (chain text, address text, through date, PRIMARY KEY (chain, address))").Error)
+	from, to := time.Date(2025, 3, 2, 0, 0, 0, 0, time.UTC), time.Date(2025, 3, 4, 0, 0, 0, 0, time.UTC)
+	days, ends := spanDays(t, sc, from, to)
+	stale, fine := sc.wallets[1], sc.wallets[2]
+	for _, a := range []string{stale, fine} {
+		_, err := sc.s.buildWalletDays(segChain, sc.ids, sc.node, a, days, ends, nil)
+		require.NoError(t, err)
+		require.NoError(t, db.Create(&BalanceAppended{Chain: segChain, Address: a, Through: to}).Error)
+	}
+	want := storedDays(t, db, stale)
+	keep := storedDays(t, db, fine)
+	require.NoError(t, db.Exec("INSERT INTO tax_balance_days (chain, address, day, height, anchor_height, status, reason, holdings) VALUES (?, ?, ?, 1, 1, ?, 'the index has not reached the end of this day yet', '{}') ON CONFLICT (chain, address, day) DO UPDATE SET status = excluded.status, reason = excluded.reason, holdings = excluded.holdings", segChain, stale, to, balanceNotReached).Error)
+	require.NotEqual(t, want, storedDays(t, db, stale))
+	require.NoError(t, db.Exec("INSERT INTO tax_balance_days (chain, address, day, height, anchor_height, status, reason, holdings) VALUES (?, ?, ?, 1, 1, ?, 'before the window', '{}')", segChain, sc.wallets[3], from.AddDate(0, 0, -1), balanceNotReached).Error)
+
+	redo, err := sc.s.unreachedWallets(segChain, from, to)
+	require.NoError(t, err)
+	require.Equal(t, map[string]bool{stale: true}, redo, "only days of the window count")
+	wallets := withWallets(nil, redo)
+	require.Equal(t, []string{stale}, wallets)
+	var built []string
+	_, err = sc.s.appendEach(segChain, withWallets([]string{fine}, redo), to, 1, redo, func(a string, mark func(*gorm.DB) error) (int, error) {
+		built = append(built, a)
+		return sc.s.buildWalletDays(segChain, sc.ids, sc.node, a, days, ends, mark)
+	}, t.Logf)
+	require.NoError(t, err)
+	require.Equal(t, []string{stale}, built, "the recorded wallet with no unreached day is still skipped")
+	require.Equal(t, want, storedDays(t, db, stale), "the unreached day is rebuilt")
+	require.Equal(t, keep, storedDays(t, db, fine))
+	redo, err = sc.s.unreachedWallets(segChain, from, to)
+	require.NoError(t, err)
+	require.Empty(t, redo)
+}
+
+// A replay resolves its tip once: a node that falls below it fails the
+// rebuild instead of walking back from a lower block.
+func TestReplayPinsTheTipPostgres(t *testing.T) {
+	sc := newSegScenario(t)
+	db := sc.s.db
+	day := time.Date(2025, 3, 2, 0, 0, 0, 0, time.UTC)
+	_, ends := spanDays(t, sc, day, day)
+	end := ends[0].Height
+	require.NoError(t, db.Exec("INSERT INTO tax_balance_builds (chain, from_day, to_day) VALUES (?, ?, ?)", segChain, day.AddDate(0, 0, -1), day).Error)
+	require.NoError(t, db.Exec("INSERT INTO tax_validator_rates VALUES (?, 'v', ?, 1, 1)", segChain, end).Error)
+	a := sc.wallets[1]
+	cut := end + 3
+
+	r := sc.s.dryRunReader()
+	sp, err := r.pastAppend(segChain, AppendDryRunPast{Day: day, TipBlocks: 3})
+	require.NoError(t, err)
+	unpinned := sc.s.dryRunReader()
+	unpinned.pinnedScan = r.pinnedScan
+	require.NoError(t, r.pinTip(sp, sc.node))
+	require.Equal(t, cut, r.pinnedTip.Height)
+
+	sc.f.latest = cut - 1
+	_, anchor, err := unpinned.rebuildHoldings(segChain, sc.ids, sc.node, a, ends)
+	require.NoError(t, err)
+	require.Equal(t, cut-1, anchor, "without the pin the walk takes the lower block")
+	_, _, err = r.rebuildHoldings(segChain, sc.ids, sc.node, a, ends)
+	require.ErrorContains(t, err, "below the pinned tip")
+	_, _, _, err = r.segmentedHoldings(segChain, sc.ids, sc.node, []string{a}, ends, 4, nil)
+	require.ErrorContains(t, err, "below the pinned tip")
+
+	sc.f.latest = cut + 50
+	_, anchor, err = r.rebuildHoldings(segChain, sc.ids, sc.node, a, ends)
+	require.NoError(t, err)
+	require.Equal(t, cut, anchor)
+	_, segAnchor, _, err := r.segmentedHoldings(segChain, sc.ids, sc.node, []string{a}, ends, 4, nil)
+	require.NoError(t, err)
+	require.Equal(t, cut, segAnchor)
 }

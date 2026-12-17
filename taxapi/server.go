@@ -46,6 +46,9 @@ type Server struct {
 	// the ledger scan every read takes, so each wallet is walked from the
 	// replay's tip and not the live one.
 	pinnedScan *LedgerScan
+	// pinnedTip, set with pinnedScan, is the tip every rebuild through this
+	// reader walks back from.
+	pinnedTip *heightTime
 	// ledgerAbsent holds the proved heights at which a validator did not exist.
 	ledgerAbsent map[AbsentAt]bool
 	// deferredWriteWait is how long the deferred build waits for appends to

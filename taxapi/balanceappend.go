@@ -95,7 +95,15 @@ func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, throu
 	if err != nil {
 		return err
 	}
-	stored, err := s.appendEach(chain, wallets, to, workers, func(a string, mark func(*gorm.DB) error) (int, error) {
+	redo, err := s.unreachedWallets(chain, from, to)
+	if err != nil {
+		return err
+	}
+	if len(redo) > 0 {
+		logf("balance days: %d addresses have a day of %s to %s stored as not reached, so they are rebuilt whatever an earlier run recorded", len(redo), from.Format(apiDateLayout), to.Format(apiDateLayout))
+		wallets = withWallets(wallets, redo)
+	}
+	stored, err := s.appendEach(chain, wallets, to, workers, redo, func(a string, mark func(*gorm.DB) error) (int, error) {
 		return s.buildWalletDays(chain, sp.ids, node, a, days, ends, mark)
 	}, logf)
 	if err != nil {
@@ -232,15 +240,53 @@ func (s *Server) nextAppend(chain string, through time.Time, logf func(string, .
 	return &appendSpan{build: build, ids: ids, scan: scan, days: days, ends: ends, lo: lo}, nil
 }
 
+// unreachedWallets is the wallets with a day from from to to stored as not
+// reached. Every one of those days has ended, and a rebuild now refuses a
+// node that has not reached them, so these rows were written by an older
+// build whose node was behind, and an earlier run's record that it rebuilt
+// the wallet does not hold.
+func (s *Server) unreachedWallets(chain string, from, to time.Time) (map[string]bool, error) {
+	var addrs []string
+	err := s.db.Model(&BalanceDay{}).Distinct("address").
+		Where("chain = ? AND day >= ? AND day <= ? AND status <> '' AND status = ?", chain, from.Format(apiDateLayout), to.Format(apiDateLayout), balanceNotReached).
+		Pluck("address", &addrs).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]bool, len(addrs))
+	for _, a := range addrs {
+		out[a] = true
+	}
+	return out, nil
+}
+
+// withWallets is wallets with every address of add it does not list, in
+// order.
+func withWallets(wallets []string, add map[string]bool) []string {
+	have := make(map[string]bool, len(wallets))
+	for _, a := range wallets {
+		have[a] = true
+	}
+	var extra []string
+	for a := range add {
+		if !have[a] {
+			extra = append(extra, a)
+		}
+	}
+	sort.Strings(extra)
+	return append(wallets[:len(wallets):len(wallets)], extra...)
+}
+
 // appendEach rebuilds each wallet with build, skipping those an earlier run
-// of the append through to already rebuilt and recording each it finishes, so
-// a run that stops part way resumes where it stopped. build writes a wallet's
+// of the append through to already rebuilt, other than those in redo, and
+// recording each it finishes, so a run that stops part way resumes where it
+// stopped. build writes a wallet's
 // rows and runs mark, which records it rebuilt, in one transaction, so a
 // wallet stopped part way has either both or neither. A rebuild that fails on
 // a read that may succeed later is retried after each of appendRetryWaits.
 // One wallet's failure does not stop the others; the first is returned once
 // every wallet was tried.
-func (s *Server) appendEach(chain string, wallets []string, to time.Time, workers int, build func(addr string, mark func(*gorm.DB) error) (int, error), logf func(string, ...any)) (int, error) {
+func (s *Server) appendEach(chain string, wallets []string, to time.Time, workers int, redo map[string]bool, build func(addr string, mark func(*gorm.DB) error) (int, error), logf func(string, ...any)) (int, error) {
 	var done []string
 	if err := s.db.Model(&BalanceAppended{}).Where("chain = ? AND through = ?", chain, to.Format(apiDateLayout)).Pluck("address", &done).Error; err != nil {
 		return 0, err
@@ -248,7 +294,7 @@ func (s *Server) appendEach(chain string, wallets []string, to time.Time, worker
 	if len(done) > 0 {
 		skip := make(map[string]bool, len(done))
 		for _, a := range done {
-			skip[a] = true
+			skip[a] = !redo[a]
 		}
 		left := wallets[:0:0]
 		for _, a := range wallets {

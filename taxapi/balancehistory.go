@@ -620,6 +620,12 @@ func (s *Server) ledgerTip(ids []int64, node *ledgerNode, scannedTo int64) (heig
 	if err != nil {
 		return heightTime{}, fmt.Errorf("node latest height: %w", err)
 	}
+	if s.pinnedTip != nil {
+		if latest < s.pinnedTip.Height || (scannedTo > 0 && scannedTo < s.pinnedTip.Height) {
+			return heightTime{}, fmt.Errorf("the node answers to height %d and the scan to %d, below the pinned tip %d", latest, scannedTo, s.pinnedTip.Height)
+		}
+		return *s.pinnedTip, nil
+	}
 	if scannedTo > 0 && scannedTo < latest {
 		latest = scannedTo
 	}
