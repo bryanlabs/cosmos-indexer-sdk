@@ -25,6 +25,15 @@ type AppendDryRunGroup struct {
 	NoStored  int
 }
 
+// AppendDryRunPast replays the append of one day the build already covers:
+// the plan the append of Day alone would make with the node TipBlocks blocks
+// past the day's end, checked against the full rebuild and the rows stored
+// for that day.
+type AppendDryRunPast struct {
+	Day       time.Time
+	TipBlocks int64
+}
+
 // AppendDryRun is what a dry run of the next append found. Groups are keyed
 // skipped, kept and named.
 type AppendDryRun struct {
@@ -54,7 +63,13 @@ type appendDryResult struct {
 // rebuild would store a row for, or would defer, is an error. The plan's
 // lists and the results go to new private files in dir, which must not
 // exist yet.
-func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, through time.Time, sample, workers int, seed int64, named []string, dir string, logf func(string, ...any)) (AppendDryRun, error) {
+//
+// With past, the day replayed is past.Day, and the stakers of every
+// validator slashed from the start of that day to the tip are checked too:
+// each must be selected, and every unbonding one and sample of the
+// delegating ones are rebuilt (group slashed). A skipped staker whose
+// rebuild differs from the rows stored for the day is an error then too.
+func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, through time.Time, past *AppendDryRunPast, sample, workers int, seed int64, named []string, dir string, logf func(string, ...any)) (AppendDryRun, error) {
 	var res AppendDryRun
 	if sample < 0 {
 		return res, fmt.Errorf("sample size %d is negative", sample)
@@ -63,7 +78,14 @@ func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, thr
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return res, err
 	}
-	sp, err := s.nextAppend(chain, through, logf)
+	var sp *appendSpan
+	var err error
+	if past != nil {
+		s.appendStoredBefore = true
+		sp, err = s.pastAppend(chain, *past)
+	} else {
+		sp, err = s.nextAppend(chain, through, logf)
+	}
 	if err != nil || sp == nil {
 		return res, err
 	}
@@ -121,13 +143,26 @@ func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, thr
 	for _, a := range named {
 		jobs = append(jobs, job{"named", a})
 	}
+	res.Groups = map[string]*AppendDryRunGroup{"skipped": {}, "kept": {}, "named": {}, "slashed": {}}
+	if past != nil {
+		unb, dels, missing, err := s.slashedStakers(prefix, sp, node, selected)
+		if err != nil {
+			return res, err
+		}
+		logf("balance days dry run: stakers of validators slashed from the start of the day to the tip: %d delegating, %d unbonding, %d not selected", len(dels), len(unb), missing)
+		if missing > 0 {
+			return res, fmt.Errorf("%d stakers of a slashed validator are not selected", missing)
+		}
+		for _, a := range append(unb, pick(dels)...) {
+			jobs = append(jobs, job{"slashed", a})
+		}
+	}
 
 	f, err := os.OpenFile(filepath.Join(dir, "results.jsonl"), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return res, err
 	}
 	defer f.Close()
-	res.Groups = map[string]*AppendDryRunGroup{"skipped": {}, "kept": {}, "named": {}}
 	var mu sync.Mutex
 	enc := json.NewEncoder(f)
 	var failed []string
@@ -180,7 +215,7 @@ func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, thr
 						g.NoStored++
 					}
 				}
-				if r.Planned == "skipped" && (len(r.Rows) > 0 || r.Deferred > 0) {
+				if r.Planned == "skipped" && (len(r.Rows) > 0 || r.Deferred > 0 || r.Stored == "differs") {
 					failed = append(failed, j.addr)
 				}
 				if err := enc.Encode(r); err != nil && writeErr == nil {
@@ -201,7 +236,7 @@ func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, thr
 	if writeErr != nil {
 		return res, writeErr
 	}
-	for _, name := range []string{"skipped", "kept", "named"} {
+	for _, name := range []string{"skipped", "kept", "named", "slashed"} {
 		g := res.Groups[name]
 		logf("balance days dry run: %s: %d wallets, %d would store rows (%d rows), %d deferred, %d failed to rebuild; against rows stored in the new days: %d identical, %d differ, %d none stored",
 			name, g.Wallets, g.WithRows, g.Rows, g.Deferred, g.Errors, g.Identical, g.Differs, g.NoStored)
@@ -210,6 +245,107 @@ func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, thr
 		return res, fmt.Errorf("%d skipped stakers would store rows under the full rebuild", len(failed))
 	}
 	return res, nil
+}
+
+// pastAppend is the span the append of day alone covers, with the build
+// taken as ending the day before and the ledger scan, so the tip, cut at
+// tipBlocks past the day's end.
+func (s *Server) pastAppend(chain string, p AppendDryRunPast) (*appendSpan, error) {
+	if p.TipBlocks <= 0 {
+		return nil, fmt.Errorf("the tip must be after the end of the day, not %d blocks", p.TipBlocks)
+	}
+	var build BalanceBuild
+	if err := buildFields(s.db).Where("chain = ?", chain).Limit(1).Find(&build).Error; err != nil {
+		return nil, err
+	}
+	day := p.Day.UTC().Truncate(24 * time.Hour)
+	if build.ToDay == nil || build.FromDay == nil || day.After(*build.ToDay) || !day.After(*build.FromDay) {
+		return nil, fmt.Errorf("%s is not a day after the first of the built span", day.Format(apiDateLayout))
+	}
+	ids, err := s.chainRowIDs(chain)
+	if err != nil {
+		return nil, err
+	}
+	scan, err := s.ledgerScan(chain)
+	if err != nil {
+		return nil, err
+	}
+	prev := day.AddDate(0, 0, -1)
+	last, err := s.dayEndBlock(ids, prev)
+	if err != nil {
+		return nil, fmt.Errorf("end of %s: %w", prev.Format(apiDateLayout), err)
+	}
+	end, err := s.dayEndBlock(ids, day)
+	if err != nil {
+		return nil, fmt.Errorf("end of %s: %w", day.Format(apiDateLayout), err)
+	}
+	var recorded int64
+	if err := s.db.Model(&ValidatorRateSample{}).Where("chain = ? AND height = ?", chain, end.Height).Count(&recorded).Error; err != nil {
+		return nil, err
+	}
+	if recorded == 0 {
+		return nil, fmt.Errorf("validator rates at the end of %s are not recorded", day.Format(apiDateLayout))
+	}
+	if missing, err := s.windowIndexed(ids, last.Height, end.Height); err != nil {
+		return nil, err
+	} else if missing > 0 {
+		return nil, fmt.Errorf("%d blocks of %s are not indexed", missing, day.Format(apiDateLayout))
+	}
+	if cut := end.Height + p.TipBlocks; scan.FeeGrantsTo > cut {
+		scan.FeeGrantsTo = cut
+	}
+	build.ToDay, build.AppendingTo = &prev, nil
+	return &appendSpan{build: build, ids: ids, scan: scan, days: []time.Time{day}, ends: []heightTime{end}, lo: last.Height}, nil
+}
+
+// slashedStakers is the unbonding and the delegating accounts, at the tip
+// the plan read, of every validator slashed after the end of the day before
+// sp's days, up to that tip, and how many of them selected leaves out.
+func (s *Server) slashedStakers(prefix string, sp *appendSpan, node *ledgerNode, selected map[string]bool) (unbonding, delegating []string, missing int, err error) {
+	tip, err := s.ledgerTip(sp.ids, node, sp.scan.FeeGrantsTo)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	slashes, err := s.ledgerSlashes(sp.ids, sp.lo, tip.Height, node, tip.Height, nil)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	vals := map[string]bool{}
+	for _, sl := range slashes {
+		vals[sl.Validator] = true
+	}
+	seen := map[string]bool{}
+	note := func(addr string, list *[]string) {
+		acct, ok := accountOf(prefix, addr)
+		if !ok || seen[acct] {
+			return
+		}
+		seen[acct] = true
+		*list = append(*list, acct)
+		if !selected[acct] {
+			missing++
+		}
+	}
+	vs := make([]string, 0, len(vals))
+	for v := range vals {
+		vs = append(vs, v)
+	}
+	sort.Strings(vs)
+	for _, v := range vs {
+		dels, unb, err := node.stakers(v, tip.Height)
+		if err != nil {
+			return nil, nil, 0, fmt.Errorf("stakers of %s at height %d: %w", v, tip.Height, err)
+		}
+		for _, a := range unb {
+			note(a, &unbonding)
+		}
+		for _, d := range dels {
+			note(d.addr, &delegating)
+		}
+	}
+	sort.Strings(unbonding)
+	sort.Strings(delegating)
+	return unbonding, delegating, missing, nil
 }
 
 // dryRunReader is the server a dry run plans and rebuilds through: the

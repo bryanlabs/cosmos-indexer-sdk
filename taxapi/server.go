@@ -38,6 +38,10 @@ type Server struct {
 	native NativeAsset
 	// Private trace readers may derive fee outcomes but never persist ledger data.
 	readOnlyLedger bool
+	// appendStoredBefore, set only on a dry run's reader replaying a day
+	// the build covers, plans the append as if no row were stored in that
+	// day yet: those rows are what the dry run compares the plan with.
+	appendStoredBefore bool
 	// ledgerAbsent holds the proved heights at which a validator did not exist.
 	ledgerAbsent map[AbsentAt]bool
 	// deferredWriteWait is how long the deferred build waits for appends to

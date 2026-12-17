@@ -51,7 +51,7 @@ func TestDryRunReaderRecordsNoFeeOutcome(t *testing.T) {
 
 func TestDryRunRejectsNegativeSample(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "out")
-	_, err := (&Server{}).DryRunBalanceAppend("mainnet", "cosmos", nil, time.Now(), -1, 1, 1, nil, dir, t.Logf)
+	_, err := (&Server{}).DryRunBalanceAppend("mainnet", "cosmos", nil, time.Now(), nil, -1, 1, 1, nil, dir, t.Logf)
 	require.ErrorContains(t, err, "sample size -1 is negative")
 	require.NoDirExists(t, dir, "nothing is written before the sample is checked")
 }

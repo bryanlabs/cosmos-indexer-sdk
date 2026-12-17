@@ -61,6 +61,9 @@ func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, throu
 	}
 	build, days, ends := sp.build, sp.days, sp.ends
 	if sp.finish {
+		if err := s.finishReached(chain, node, *build.BuildingTo); err != nil {
+			return err
+		}
 		logf("balance days: finishing the build of %s to %s", build.BuildingFrom.Format(apiDateLayout), build.BuildingTo.Format(apiDateLayout))
 		return s.BuildBalanceDays(chain, prefix, node, *build.BuildingFrom, *build.BuildingTo, 2000, workers, logf)
 	}
@@ -109,6 +112,33 @@ func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, throu
 		return err
 	}
 	logf("balance days: appended %s to %s, %d addresses rebuilt, %d rows stored", from.Format(apiDateLayout), to.Format(apiDateLayout), len(wallets), stored)
+	return nil
+}
+
+// finishReached refuses to finish an unfinished build through to while the
+// node, or the ledger scan, serves less than the last block of to: the
+// rebuild would store the days it cannot reach as not reached and record
+// them built.
+func (s *Server) finishReached(chain string, node *ledgerNode, to time.Time) error {
+	ids, err := s.chainRowIDs(chain)
+	if err != nil {
+		return err
+	}
+	scan, err := s.ledgerScan(chain)
+	if err != nil {
+		return err
+	}
+	end, err := s.dayEndBlock(ids, to)
+	if err != nil {
+		return fmt.Errorf("end of %s: %w", to.Format(apiDateLayout), err)
+	}
+	tip, err := s.ledgerTip(ids, node, scan.FeeGrantsTo)
+	if err != nil {
+		return err
+	}
+	if tip.Height < end.Height {
+		return fmt.Errorf("the node serves height %d, below the end of the unfinished build at %d", tip.Height, end.Height)
+	}
 	return nil
 }
 
@@ -492,6 +522,7 @@ const (
 	stakeWhole           = "stakers of a changed validator kept whole"
 	stakeKept            = "stakers kept"
 	stakeSlashedAfter    = "stake or unbonding with a validator slashed after the window"
+	stakeAfterSlash      = "stakers of a validator slashed after the window"
 )
 
 // appendStakes adds to out the stakers, read at the tip, whose holdings the
@@ -512,11 +543,16 @@ const (
 // row before the new days holds, and that row is an exact, built one with no
 // rows already in the new days.
 //
+// Every staker of a validator slashed after the window, up to the tip, is
+// rebuilt too, whether or not its rate changed in the window: the rebuild
+// walks back across that slash, which can bound an unbonding entry it
+// reaches.
+//
 // Whatever leaves that reasoning in doubt rebuilds every staker of the
-// validator, or of every changed validator: a slash after the window, or one
-// there that cannot be attributed; unindexed blocks or an index hole of
-// unknown addresses after the window; a rate missing at a day end or proved
-// absent; a validator at one token per share at the tip, which the walk
+// validator, or of every validator: a slash after the window that cannot be
+// attributed, unindexed blocks or an index hole of unknown addresses after
+// the window (every validator with a rate recorded at a day end); a rate
+// missing at a day end or proved absent; a validator at one token per share at the tip, which the walk
 // takes as one throughout. A 32-byte account (a share record or an
 // interchain account) and a staker an index hole after the window names are
 // always rebuilt.
@@ -534,36 +570,54 @@ func (s *Server) appendStakes(chain, prefix string, ids []int64, node *ledgerNod
 	}
 	narrow := map[string][]rateSample{}
 	holeAfter := map[string]bool{}
-	var slashedAfter map[string]bool
-	if len(rest) > 0 {
-		why, after, named, err := s.afterWindow(chain, ids, node, hi, tip)
+	// What happened after the window is read whatever the rates did: a slash
+	// there bounds the unbonding entries a rebuild walks back across, on a
+	// validator whose rate in the window did not change too.
+	why, slashedAfter, holeNamed, err := s.afterWindow(chain, ids, node, hi, tip)
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range holeNamed {
+		if acct, ok := accountOf(prefix, v); ok {
+			holeAfter[acct] = true
+		}
+	}
+	if why != "" {
+		recorded, err := s.recordedValidators(chain, heights)
 		if err != nil {
 			return nil, err
 		}
-		slashedAfter = after
-		for _, v := range named {
-			if acct, ok := accountOf(prefix, v); ok {
-				holeAfter[acct] = true
+		for v := range recorded {
+			if whole[v] == "" {
+				whole[v] = why
 			}
 		}
-		if why != "" {
-			for v := range rest {
+		for v := range rest {
+			if whole[v] == "" {
 				whole[v] = why
 			}
-		} else {
-			rates, err := s.ratesAt(chain, heights)
-			if err != nil {
-				return nil, err
-			}
-			tipRates, err := node.validatorRates(tip.Height)
-			if err != nil {
-				return nil, fmt.Errorf("validator rates at height %d: %w", tip.Height, err)
-			}
-			var held map[string]string
-			narrow, held = stakeValidators(rest, slashedAfter, rates, heights, tip.Height, tipRates, s.ledgerAbsent)
-			for v, why := range held {
-				whole[v] = why
-			}
+		}
+		rest = nil
+	}
+	for v := range slashedAfter {
+		if whole[v] == "" {
+			whole[v] = stakeAfterSlash
+		}
+		delete(rest, v)
+	}
+	if len(rest) > 0 {
+		rates, err := s.ratesAt(chain, heights)
+		if err != nil {
+			return nil, err
+		}
+		tipRates, err := node.validatorRates(tip.Height)
+		if err != nil {
+			return nil, fmt.Errorf("validator rates at height %d: %w", tip.Height, err)
+		}
+		var held map[string]string
+		narrow, held = stakeValidators(rest, slashedAfter, rates, heights, tip.Height, tipRates, s.ledgerAbsent)
+		for v, why := range held {
+			whole[v] = why
 		}
 	}
 
@@ -598,7 +652,7 @@ func (s *Server) appendStakes(chain, prefix string, ids []int64, node *ledgerNod
 				}
 			}
 		}
-		if why == stakeSlashedInWindow {
+		if why == stakeSlashedInWindow || why == stakeAfterSlash {
 			count(why)
 		} else {
 			count(stakeWhole + " (" + why + ")")
@@ -783,6 +837,20 @@ func (s *Server) afterWindow(chain string, ids []int64, node *ledgerNode, hi int
 	return "", slashed, named, nil
 }
 
+// recordedValidators is every validator with a rate recorded at one of
+// heights.
+func (s *Server) recordedValidators(chain string, heights []int64) (map[string]bool, error) {
+	var ops []string
+	if err := s.db.Raw(`SELECT DISTINCT operator FROM tax_validator_rates WHERE chain = ? AND height IN ?`, chain, heights).Scan(&ops).Error; err != nil {
+		return nil, fmt.Errorf("validators: %w", err)
+	}
+	out := make(map[string]bool, len(ops))
+	for _, v := range ops {
+		out[v] = true
+	}
+	return out, nil
+}
+
 // ratesAt reads every validator's recorded tokens and shares at heights,
 // parsed as rateSamples parses them for the walk.
 func (s *Server) ratesAt(chain string, heights []int64) (map[string]map[int64]validatorRate, error) {
@@ -907,6 +975,9 @@ LEFT JOIN LATERAL (SELECT true AS inside FROM tax_balance_days b
 			return nil, fmt.Errorf("stored stakes: %w", err)
 		}
 		for _, r := range rows {
+			if s.appendStoredBefore {
+				r.Inside = false
+			}
 			out[r.Address] = r
 		}
 	}

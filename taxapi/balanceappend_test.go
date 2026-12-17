@@ -306,7 +306,7 @@ func TestAppendWalletsPostgres(t *testing.T) {
 		plan := rerun(t)
 		require.Empty(t, plan.skipped)
 		require.Subset(t, plan.wallets, []string{a(20), a(22), a(29), a(31)})
-		require.Contains(t, plan.summary(), stakeWhole+" (slashed after the window)")
+		require.Contains(t, plan.summary(), stakeAfterSlash)
 	})
 	t.Run("block unindexed after the window", func(t *testing.T) {
 		exec("UPDATE blocks SET tx_indexed = false WHERE height = 124")
@@ -314,6 +314,29 @@ func TestAppendWalletsPostgres(t *testing.T) {
 		plan := rerun(t)
 		require.Empty(t, plan.skipped)
 		require.Contains(t, plan.summary(), "blocks after the window are not indexed")
+		require.Contains(t, plan.wallets, a(10), "a staker of a validator whose rate did not change is rebuilt too")
+	})
+	t.Run("only an unbonding from an unchanged validator slashed after the window", func(t *testing.T) {
+		exec("INSERT INTO tax_validator_consensus VALUES ('cosmosvalcons1steady', ?)", steady)
+		exec("INSERT INTO block_events VALUES (1004, 121, 1)")
+		exec("INSERT INTO block_event_attributes VALUES (1004, 1, 'cosmosvalcons1steady', 0), (1004, 2, 'missing_signature', 1)")
+		require.NoError(t, database.Create(&BalanceDay{Chain: "mainnet", Address: a(40), Day: day(9), Holdings: `{"unbonding":{"` + steady + `":"500"}}`}).Error)
+		fake.mu.Lock()
+		fake.unbonding[steady] = []string{a(40)}
+		fake.mu.Unlock()
+		t.Cleanup(func() {
+			exec("DELETE FROM tax_validator_consensus WHERE cons_address = 'cosmosvalcons1steady'")
+			exec("DELETE FROM block_events WHERE id = 1004")
+			exec("DELETE FROM block_event_attributes WHERE block_event_id = 1004")
+			exec("DELETE FROM tax_balance_days WHERE address = ?", a(40))
+			fake.mu.Lock()
+			delete(fake.unbonding, steady)
+			fake.mu.Unlock()
+		})
+		plan := rerun(t)
+		require.Subset(t, plan.wallets, []string{a(10), a(40)}, "the rebuild walks the unbonding on steady back across the slash at 121")
+		require.Contains(t, plan.summary(), stakeAfterSlash+" 2")
+		require.Equal(t, sortedCopy([]string{a(20), a(22), a(29), a(31)}), sortedCopy(plan.skipped))
 	})
 	t.Run("rate not recorded at the start", func(t *testing.T) {
 		exec("DELETE FROM tax_validator_rates WHERE operator = ? AND height = 110", nudged)
@@ -367,6 +390,14 @@ func TestAppendWalletsPostgres(t *testing.T) {
 		require.Equal(t, sortedCopy([]string{a(20), a(29), a(31)}), sortedCopy(plan.skipped))
 		require.Contains(t, plan.summary(), stakeKept+" ("+stakeSlashedAfter+") 1")
 	})
+	t.Run("a replay of a built day plans as if its rows were not stored", func(t *testing.T) {
+		replay := &Server{db: database, native: DefaultNativeAsset, appendStoredBefore: true}
+		plan, why, err := replay.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, days, ends)
+		require.NoError(t, err)
+		require.Empty(t, why)
+		require.NotContains(t, plan.wallets, a(28))
+		require.Equal(t, sortedCopy([]string{a(20), a(22), a(28), a(29), a(31)}), sortedCopy(plan.skipped))
+	})
 	t.Run("node below the end of the window", func(t *testing.T) {
 		_, _, err := s.appendWallets("mainnet", "cosmos", []int64{1}, fake.serve(t, "119"), scan, build, lo, days, ends)
 		require.ErrorContains(t, err, "the node serves height 119, below the end of the window at 120")
@@ -375,6 +406,35 @@ func TestAppendWalletsPostgres(t *testing.T) {
 		_, _, err := s.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, days, []heightTime{{Height: 121}})
 		require.ErrorContains(t, err, "no validator rates are recorded at height 121")
 	})
+}
+
+func TestAppendFinishBelowTipPostgres(t *testing.T) {
+	database := appendTestDB(t)
+	s := &Server{db: database, native: DefaultNativeAsset}
+	for _, sql := range []string{
+		"CREATE TEMP TABLE chains (id bigint, chain_id text)",
+		"CREATE TEMP TABLE tax_ledger_scans (chain text PRIMARY KEY, fee_grants_from bigint, fee_grants_to bigint)",
+		"INSERT INTO chains VALUES (1, 'cosmoshub-4')",
+		"INSERT INTO tax_ledger_scans VALUES ('mainnet', 100, 130)",
+		"UPDATE blocks SET time_stamp = timestamptz '2025-03-01 00:30:00+00' + (height - 100) * interval '1 hour'",
+		"INSERT INTO tax_balance_builds (chain, from_day, to_day, building_from, building_to) VALUES ('mainnet', '2025-02-01', '2025-02-28', '2025-03-01', '2025-03-01')",
+	} {
+		require.NoError(t, database.Exec(sql).Error, sql)
+	}
+	fake := &appendTestNode{heights: map[string]bool{}}
+	day := time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC)
+
+	err := s.AppendBalanceDays("mainnet", "cosmos", fake.serve(t, "119"), day.AddDate(0, 0, 2), 1, t.Logf)
+	require.ErrorContains(t, err, "the node serves height 119, below the end of the unfinished build at 123")
+	var rows int64
+	require.NoError(t, database.Raw("SELECT count(*) FROM tax_balance_days").Scan(&rows).Error)
+	require.Zero(t, rows, "nothing is stored as not reached")
+	var build BalanceBuild
+	require.NoError(t, buildFields(database).Where("chain = ?", "mainnet").First(&build).Error)
+	require.NotNil(t, build.BuildingFrom, "the build stays unfinished")
+	require.True(t, build.ToDay.Equal(day.AddDate(0, 0, -1)))
+
+	require.NoError(t, s.finishReached("mainnet", fake.serve(t, "123"), day))
 }
 
 func sortedCopy(in []string) []string {

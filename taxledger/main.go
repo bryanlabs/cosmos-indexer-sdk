@@ -107,6 +107,8 @@ func main() {
 	daysAppendSample := flag.Int("days-append-dry-run-sample", 500, "wallets of each kind -days-append-dry-run rebuilds")
 	daysAppendSeed := flag.Int64("days-append-dry-run-seed", 1, "seed of the -days-append-dry-run sample")
 	daysAppendNamed := flag.String("days-append-dry-run-wallets", "", "file of further account addresses, one per line, -days-append-dry-run rebuilds")
+	daysAppendDay := flag.String("days-append-dry-run-day", "", "read only: with -days-append-dry-run, replay the append of this built day (YYYY-MM-DD) instead of planning the next one")
+	daysAppendTip := flag.Int64("days-append-dry-run-tip-blocks", 600, "blocks past the end of -days-append-dry-run-day the replayed plan takes as the tip")
 	daysAppendTimeout := flag.Duration("days-append-dry-run-statement-timeout", time.Minute, "read only: per-statement limit of -days-append-dry-run")
 	daysRebuild := flag.String("days-rebuild", "", "file of address ids, account addresses or module:<name> lines for filtered module accounts, one per line, whose stored balance days are rebuilt over the built span")
 	daysRebuildSHA := flag.String("days-rebuild-sha256", "", "exact digest of -days-rebuild")
@@ -334,7 +336,15 @@ func main() {
 		return
 	}
 	if *daysAppendDry != "" {
-		dryRunAppend(db, *chain, *daysAppendDry, *daysAppendNamed, *daysAppendSample, *daysWorkers, *daysAppendSeed)
+		var past *taxapi.AppendDryRunPast
+		if *daysAppendDay != "" {
+			day, err := time.Parse(time.DateOnly, *daysAppendDay)
+			if err != nil {
+				log.Fatalf("-days-append-dry-run-day: %v", err)
+			}
+			past = &taxapi.AppendDryRunPast{Day: day, TipBlocks: *daysAppendTip}
+		}
+		dryRunAppend(db, *chain, *daysAppendDry, *daysAppendNamed, past, *daysAppendSample, *daysWorkers, *daysAppendSeed)
 		return
 	}
 	if *daysAppend {
@@ -605,7 +615,7 @@ func appendDays(db *gorm.DB, chain string, workers int) {
 
 // dryRunAppend plans the next append and checks its plan against the full
 // rebuild, through a connection that cannot write.
-func dryRunAppend(db *gorm.DB, chain, dir, namedPath string, sample, workers int, seed int64) {
+func dryRunAppend(db *gorm.DB, chain, dir, namedPath string, past *taxapi.AppendDryRunPast, sample, workers int, seed int64) {
 	node, err := taxapi.NewLedgerNode()
 	if err != nil {
 		log.Fatal(err)
@@ -621,7 +631,7 @@ func dryRunAppend(db *gorm.DB, chain, dir, namedPath string, sample, workers int
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
 	through := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
-	if _, err := srv.DryRunBalanceAppend(chain, "cosmos", node, through, sample, workers, seed, named, dir, log.Printf); err != nil {
+	if _, err := srv.DryRunBalanceAppend(chain, "cosmos", node, through, past, sample, workers, seed, named, dir, log.Printf); err != nil {
 		log.Fatalf("balance days dry run: %v", err)
 	}
 }
