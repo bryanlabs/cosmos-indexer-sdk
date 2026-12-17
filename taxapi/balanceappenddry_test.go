@@ -44,8 +44,9 @@ func TestDryRunReaderRecordsNoFeeOutcome(t *testing.T) {
 	rpc, err := servicehttp.New(&http.Client{Transport: failedFeeRPC{}}, "http://node")
 	require.NoError(t, err)
 	hash := fmt.Sprintf("%X", sha256.Sum256([]byte("x")))
-	got, err := reader.resolveFailedFees("testnet", []ledgerFeeRow{{TxID: 1, Hash: hash, Height: 121, Code: 5}}, &ledgerNode{rpc: rpc})
+	got, outage, err := reader.resolveFailedFees("testnet", []ledgerFeeRow{{TxID: 1, Hash: hash, Height: 121, Code: 5}}, &ledgerNode{rpc: rpc})
 	require.NoError(t, err)
+	require.NoError(t, outage)
 	require.Equal(t, map[uint]string{1: "7uatom"}, got, "the outcome read from the node is counted")
 }
 

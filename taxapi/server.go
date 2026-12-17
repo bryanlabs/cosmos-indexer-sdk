@@ -78,6 +78,12 @@ type Server struct {
 	stmtCache       statementCache
 
 	ledgerCov ledgerCoverage
+	// ledgerCovShared, when set, is the coverage memory of the Server this
+	// facade was made from (see ledgerCoverageMemory).
+	ledgerCovShared *ledgerCoverage
+	// ledgerCovSince is when this facade's read snapshot began (zero outside
+	// one); remembered spans verified later are not used (see windowIndexed).
+	ledgerCovSince time.Time
 
 	flowExpMu sync.Mutex
 	flowExp   map[string]*flowExpected
@@ -106,6 +112,8 @@ type Server struct {
 	// staking serves the staking views from the staking tables once they
 	// cover the embedded files; nil serves the embedded files.
 	staking *stakingTables
+	// unbonding reads the unbonding calendar from our node; nil answers 503.
+	unbonding *unbondingCalendar
 	// earlyHub turns on the balance rebuild across the Hub's earlier event
 	// shapes; off, those dates are refused.
 	earlyHub earlyHubLedger
@@ -140,7 +148,7 @@ type Server struct {
 }
 
 func NewServer(db *gorm.DB, oracle *Oracle, native NativeAsset) *Server {
-	return &Server{db: db, oracle: oracle, native: native, covRollup: newCoverageRollup(db), staking: newStakingTables(db), earlyHub: earlyHubLedgerFromEnv()}
+	return &Server{db: db, oracle: oracle, native: native, covRollup: newCoverageRollup(db), staking: newStakingTables(db), unbonding: newUnbondingCalendarFromEnv(), earlyHub: earlyHubLedgerFromEnv()}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -174,6 +182,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /staking/validator-income", s.handleValidatorIncome)
 	mux.HandleFunc("GET /staking/validator-income/break-even", s.handleValidatorBreakEven)
 	mux.HandleFunc("GET /staking/where-atom-goes", s.handleWhereAtomGoes)
+	mux.HandleFunc("GET /staking/unbonding", s.handleStakingUnbonding)
 	mux.HandleFunc("GET /staking/my-staking", s.withPeriodCoverage(s.handleMyStaking))
 	mux.HandleFunc("GET /address-labels", s.handleAddressLabels)
 	mux.HandleFunc("GET /sanctions-screen", s.handleSanctionsScreen)

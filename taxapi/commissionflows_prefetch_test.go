@@ -68,12 +68,15 @@ type prefetchFlowLedger struct {
 	maxOpen  int
 	hits     int
 	released int
+	moved    int
 }
 
 func (l *prefetchFlowLedger) prefetchSlots() int { return l.slots }
-func (l *prefetchFlowLedger) prefetch(addr string, day, end time.Time, follow, needStop bool) {
+func (l *prefetchFlowLedger) prefetch(addr string, start, day, end time.Time, follow, needStop bool, near flowAheadOrder) {
 	if l.open[addr] {
-		panic("hinted twice while outstanding")
+		// Only a moved hint asks again, for the read already asked for.
+		l.moved++
+		return
 	}
 	l.hinted[addr], l.open[addr] = true, true
 	l.maxOpen = max(l.maxOpen, len(l.open))
@@ -192,7 +195,7 @@ func TestFlowPrefetchHintsLeaveTraceUnchanged(t *testing.T) {
 // (zero is flowMaxHops).
 func testFlowPrefetchHints(t *testing.T, hops int) {
 	for seed := int64(1); seed <= 12; seed++ {
-		for _, slots := range []int{1, 4, 16} {
+		for _, slots := range []int{1, 4, 16, 64} {
 			base, group := randomFlowLedger(seed, 300)
 			asOf := flowTestStart.AddDate(0, 3, 0)
 			serial := &recordingFlowLedger{fakeFlowLedger: base}
@@ -208,11 +211,11 @@ func testFlowPrefetchHints(t *testing.T, hops int) {
 
 			require.Equal(t, flowTraceDigest(a), flowTraceDigest(b), "hops %d seed %d slots %d", hops, seed, slots)
 			require.Equal(t, serial.calls, ahead.calls, "hops %d seed %d slots %d: loader calls must keep their order", hops, seed, slots)
-			require.LessOrEqual(t, ahead.maxOpen, slots)
+			require.LessOrEqual(t, ahead.maxOpen, slots*flowAheadDepth)
 			require.Empty(t, ahead.open, "every hint is released")
 			require.Greater(t, len(a.order), 20, "seed %d discovers wallets", seed)
 			if seed == 1 {
-				t.Logf("hops %d slots %d: wallets %d, openings hinted %d, released %d, %v", hops, slots, len(b.order), ahead.hits, ahead.released, b.ahead.counts)
+				t.Logf("hops %d slots %d: wallets %d, openings hinted %d, released %d, moved %d, %v", hops, slots, len(b.order), ahead.hits, ahead.released, ahead.moved, b.ahead.counts)
 			}
 		}
 	}
@@ -249,6 +252,35 @@ func TestFlowPrefetchWaitDropsQueuedJob(t *testing.T) {
 	var none *flowPrefetch
 	require.Nil(t, none.wait("c"))
 	require.Equal(t, 0, (&dbFlowLoader{}).prefetchSlots())
+}
+
+func TestFlowPrefetchReadsNearestFirst(t *testing.T) {
+	l := &dbFlowLoader{mu: &sync.Mutex{}, labels: map[string]AddressLabel{}}
+	p := newFlowPrefetch(l, 1)
+	l.pre = p
+	// Workers not started: hints stay queued.
+	p.started = true
+	at := func(minute, seq int) flowAheadOrder { return flowAheadOrder{key: flowAt(0, minute), seq: seq} }
+	var day time.Time
+	l.prefetch("far", day, day, day, false, true, at(30, 1))
+	l.prefetch("near", day, day, day, false, true, at(10, 2))
+	l.prefetch("mid", day, day, day, false, true, at(20, 3))
+	// A hint moved to another transfer is read at that transfer's place,
+	// nearer or farther.
+	l.prefetch("far", day, day, day, false, true, at(5, 4))
+	l.prefetch("near", day, day, day, false, true, at(40, 5))
+	require.Len(t, p.queue, 3)
+	var got []string
+	for len(p.queue) > 0 {
+		got = append(got, p.nearest().addr)
+	}
+	require.Equal(t, []string{"far", "mid", "near"}, got)
+	// A released or inline-read hint leaves the queue.
+	l.prefetch("a", day, day, day, false, true, at(1, 6))
+	l.prefetch("b", day, day, day, false, true, at(2, 7))
+	l.release("a")
+	require.Nil(t, p.wait("b"))
+	require.Empty(t, p.queue)
 }
 
 func TestFlowPrefetchOptionBounds(t *testing.T) {

@@ -409,6 +409,9 @@ type flowWallet struct {
 	// eventsSHA is the digest of the events the trace loaded for w, which a
 	// resumed trace checks before it carries w further (flowEventsDigest).
 	eventsSHA string
+	// openingSHA is the digest of the opening the trace read for w, which a
+	// resumed trace reads again and compares (flowOpeningDigest).
+	openingSHA string
 	// closing is w's holdings total at the saved trace's closing read, and
 	// closed the read a resumed trace already made at its own as-of.
 	closing      decimal.Decimal
@@ -461,14 +464,25 @@ func (q *flowQueue) Pop() any {
 
 // flowTrace is one validator's trace.
 type flowTrace struct {
-	Validator string
-	From      time.Time
-	AsOf      time.Time // exclusive
-	load      flowLoader
-	strict    bool
-	attempted map[string]bool
+	// rowActive, during a resume, names the addresses with taxable rows in
+	// the new days; stop decisions about other addresses read only those.
+	rowActive func(string) bool
+	// activeSet names rowActive and the run's labels for shared answers.
+	activeSet string
+	// savedFacts are the stop facts a saved state kept over [From, AsOf),
+	// and factsPrior, after a resume, the as-of they were read to.
+	savedFacts map[string]flowStopFacts
+	factsPrior time.Time
+	Validator  string
+	From       time.Time
+	AsOf       time.Time // exclusive
+	load       flowLoader
+	strict     bool
+	attempted  map[string]bool
 
 	progress                    func(commissionFlowProgress)
+	meter                       *flowResumeMeter
+	waits                       *flowWaits
 	started                     time.Time
 	progressSequence            int
 	appliedQueuedEvents         int
@@ -506,6 +520,17 @@ type flowTrace struct {
 	// savedSlashes is a restored trace's slash digest over [From, AsOf).
 	savedSlashes string
 	openFates    map[FlowFateKey]decimal.Decimal
+	// channels is every IBC channel the trace's sends crossed, and probes
+	// every wallet whose stop decision classified a receiver for the
+	// deposit-address rule, both kept with its state. savedChannels and savedLabels are a
+	// restored trace's channels and the labels its rules made.
+	channels map[[2]string]bool
+	probes   []flowSavedProbe
+	// probesStale is whether the saved probes may name receivers their
+	// parents no longer classify.
+	probesStale   bool
+	savedChannels []flowSavedChannel
+	savedLabels   []flowSavedLabel
 }
 
 func newFlowTrace(validator string, from, asOf time.Time, load flowLoader) *flowTrace {
@@ -571,11 +596,16 @@ func (t *flowTrace) drain() error {
 	for t.queue.Len() > 0 {
 		q := heap.Pop(&t.queue).(flowQueued)
 		t.frontier = q.key.Time
-		t.lookAhead(q)
+		if t.ahead.due() {
+			began := time.Now()
+			t.lookAhead(q)
+			t.waits.since(flowWaitLookAhead, began)
+		}
 		if err := t.apply(q.wallet, q.event, true); err != nil {
 			return err
 		}
 		t.appliedQueuedEvents++
+		t.meter.set(t.appliedQueuedEvents)
 		if t.appliedQueuedEvents%1000 == 0 {
 			t.reportProgress("events_applied", "", -1)
 		}
@@ -610,7 +640,9 @@ func (t *flowTrace) discover(addr string, hop int, at time.Time, cursor *flowKey
 		w.Overdraw[r] = decimal.Zero
 	}
 	t.reportProgress("opening_started", addr, -1)
+	began := time.Now()
 	h, known, err := t.load.opening(addr, start.AddDate(0, 0, -1))
+	t.waits.since(flowWaitOpening, began)
 	if err != nil {
 		return err
 	}
@@ -620,6 +652,7 @@ func (t *flowTrace) discover(addr string, hop int, at time.Time, cursor *flowKey
 	t.reportProgress("opening_complete", addr, -1)
 	w.Known = known
 	w.OpeningSource = h.Source
+	w.openingSHA = flowOpeningDigest(h, known)
 	if known {
 		for r := 0; r < flowRules; r++ {
 			p := w.pools[r]
@@ -633,7 +666,9 @@ func (t *flowTrace) discover(addr string, hop int, at time.Time, cursor *flowKey
 		}
 	}
 	t.reportProgress("events_started", addr, -1)
+	began = time.Now()
 	events, err := t.load.events(addr, start, t.AsOf)
+	t.waits.since(flowWaitEvents, began)
 	if err != nil {
 		return err
 	}
@@ -908,6 +943,7 @@ func (t *flowTrace) apply(w *flowWallet, e flowEvent, live bool) error {
 			return nil
 		}
 		dest := t.load.ibcDestination(e)
+		t.noteChannel(e)
 		t.each(w, func(r int, p *flowPools) { t.record(r, t.takeFrom(w, r, p.liquid, amt, true), flowIBCOut, dest) })
 	case apiFee:
 		t.each(w, func(r int, p *flowPools) { t.record(r, t.takeFrom(w, r, p.liquid, amt, true), flowFees, "") })
@@ -1156,7 +1192,9 @@ func (t *flowTrace) stopFor(addr string) (flowStop, error) {
 	if s, ok := t.stops[addr]; ok {
 		return s, nil
 	}
+	began := time.Now()
 	s, err := t.load.stop(addr, t.From, t.AsOf)
+	t.waits.since(flowWaitStop, began)
 	if err != nil {
 		return flowStop{}, err
 	}

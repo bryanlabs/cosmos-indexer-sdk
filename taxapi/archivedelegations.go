@@ -33,6 +33,23 @@ func lostBondDenom(err error) bool {
 	return errors.As(err, &se) && se.Code == 500 && strings.Contains(se.Message, "invalid denom")
 }
 
+// nodeStateNotHeld is our node answering that it no longer holds the state
+// at the height asked (pruned): "failed to load state at height H; no commit
+// info found", or the older "version does not exist". The node gives the
+// same answer every time, so it is an answer, not an outage. "failed to load
+// state" alone is not enough: the node says that for a storage failure too.
+func nodeStateNotHeld(err error) bool {
+	var se *servicehttp.StatusError
+	return errors.As(err, &se) && se.Code == 500 && (strings.Contains(se.Message, "no commit info found") || strings.Contains(se.Message, "version does not exist"))
+}
+
+// ledgerNodeAnswer is a 5xx from our node that is its own lasting answer.
+func ledgerNodeAnswer(err error) bool { return lostBondDenom(err) || nodeStateNotHeld(err) }
+
+// nodeOutage reports whether err says our node could not answer just now,
+// leaving out the 5xx answers it gives every time.
+func nodeOutage(err error) bool { return servicehttp.Unavailable(err) && !ledgerNodeAnswer(err) }
+
 // storeDelegations reads addr's delegations at height without the delegation
 // query: the delegator's validators, with their tokens and shares, from the
 // validators query at height, and each delegation record from the staking

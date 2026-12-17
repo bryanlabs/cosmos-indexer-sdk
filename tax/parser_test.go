@@ -180,7 +180,7 @@ func TestClassifySwap(t *testing.T) {
 			[2]string{"ask_asset", "factory/x/art"}, [2]string{"return_amount", "15362"},
 		),
 	}}
-	out := swapEvents(log)
+	out := swapEvents(log, del)
 	if len(out) != 2 {
 		t.Fatalf("want 2 swap legs, got %d: %+v", len(out), out)
 	}
