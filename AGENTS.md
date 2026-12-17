@@ -165,6 +165,18 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   present; otherwise it serves the embedded files, so output is identical
   either way (`stakingtables_pg_test.go`). It never writes them. Bare-metal:
   `cluster/apps/cosmos-tax-staking-daily/`.
+- `taxapi/stakingunbonding.go` - `GET /staking/unbonding`, the 21 day
+  unbonding calendar (INF-748): ATOM completing on each UTC day from today.
+  It reads live from our node (NODE_RPC_API, else the NODE_REST_API host on
+  26657), not from Postgres: every unbonding record from the staking store
+  subspace (prefix 0x32) in one pass at the latest height, never per listed
+  validator (that missed a removed validator's 480.95 ATOM record). A read is
+  served only when the not-bonded pool equals every unbonding entry plus the
+  tokens of every validator that is not bonded, to the uatom, at the same
+  height; three tries, then the last balanced read for up to two hours, then
+  503. Kept in memory ten minutes; totals per day only, no addresses.
+  `TAX_UNBONDING_LIVE_RPC=<rpc> go test ./taxapi/ -run UnbondingLive -v`
+  runs the balance check against a real node.
 - `taxapid/main.go` — the API daemon entrypoint.
 - `taxindexer/` — the indexing entrypoint; `tax/` — tax computation logic.
 - `tax/gaialiquid.go`, `tax/ibcv2.go`, `tax/tokenfactory.go` — hand-written message
