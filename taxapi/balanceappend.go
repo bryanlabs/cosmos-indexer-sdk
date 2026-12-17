@@ -333,6 +333,11 @@ func (s *Server) appendWallets(chain, prefix string, ids []int64, node *ledgerNo
 	if err != nil {
 		return plan, "", err
 	}
+	// A wallet left on its stored row is one whose rebuild would store
+	// nothing; below the window's end the rebuild stores days not reached.
+	if tip.Height < hi {
+		return plan, "", fmt.Errorf("the node serves height %d, below the end of the window at %d", tip.Height, hi)
+	}
 	out := map[string]bool{}
 	add := func(v string) {
 		if acct, ok := accountOf(prefix, v); ok {
@@ -486,6 +491,7 @@ const (
 	stakeMoved           = "stakers whose stake moved"
 	stakeWhole           = "stakers of a changed validator kept whole"
 	stakeKept            = "stakers kept"
+	stakeSlashedAfter    = "stake or unbonding with a validator slashed after the window"
 )
 
 // appendStakes adds to out the stakers, read at the tip, whose holdings the
@@ -528,11 +534,13 @@ func (s *Server) appendStakes(chain, prefix string, ids []int64, node *ledgerNod
 	}
 	narrow := map[string][]rateSample{}
 	holeAfter := map[string]bool{}
+	var slashedAfter map[string]bool
 	if len(rest) > 0 {
-		why, slashedAfter, named, err := s.afterWindow(chain, ids, node, hi, tip)
+		why, after, named, err := s.afterWindow(chain, ids, node, hi, tip)
 		if err != nil {
 			return nil, err
 		}
+		slashedAfter = after
 		for _, v := range named {
 			if acct, ok := accountOf(prefix, v); ok {
 				holeAfter[acct] = true
@@ -669,7 +677,7 @@ func (s *Server) appendStakes(chain, prefix string, ids []int64, node *ledgerNod
 	var skipped []string
 	for _, a := range check {
 		c := cand[a]
-		if c.why = stakeStoredReason(stored[a], c.want); c.why == "" {
+		if c.why = stakeStoredReason(stored[a], c.want, slashedAfter); c.why == "" {
 			skipped = append(skipped, a)
 		}
 	}
@@ -907,9 +915,12 @@ LEFT JOIN LATERAL (SELECT true AS inside FROM tax_balance_days b
 
 // stakeStoredReason says why a staker's stored row may not be what its
 // rebuild gives for the new days, or "" when the row is an exact, built one,
-// the staker has no rows in the new days yet, and the row holds the stake
-// want names on each of its validators (none for a nil amount).
-func stakeStoredReason(st storedStake, want []stakeAmount) string {
+// the staker has no rows in the new days yet, the row holds the stake want
+// names on each of its validators (none for a nil amount), and none of the
+// validators it delegates to or unbonds from is in slashedAfter: the rebuild
+// walks back from the tip across such a slash, which can bound an unbonding
+// entry it reaches.
+func stakeStoredReason(st storedStake, want []stakeAmount, slashedAfter map[string]bool) string {
 	switch {
 	case !st.Found:
 		return "no stored day before the new days"
@@ -924,6 +935,13 @@ func stakeStoredReason(st storedStake, want []stakeAmount) string {
 	}
 	if len(h.DelegationError) > 0 || len(h.UnbondingError) > 0 {
 		return "stored day is bounded"
+	}
+	for _, held := range []map[string]string{h.Delegations, h.Unbonding} {
+		for v := range held {
+			if slashedAfter[v] {
+				return stakeSlashedAfter
+			}
+		}
 	}
 	for _, w := range want {
 		got, ok := h.Delegations[w.validator]

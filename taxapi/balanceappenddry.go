@@ -56,6 +56,10 @@ type appendDryResult struct {
 // exist yet.
 func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, through time.Time, sample, workers int, seed int64, named []string, dir string, logf func(string, ...any)) (AppendDryRun, error) {
 	var res AppendDryRun
+	if sample < 0 {
+		return res, fmt.Errorf("sample size %d is negative", sample)
+	}
+	s = s.dryRunReader()
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return res, err
 	}
@@ -207,6 +211,11 @@ func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, thr
 	}
 	return res, nil
 }
+
+// dryRunReader is the server a dry run plans and rebuilds through: the
+// rebuild workers' reader, which records nothing, such as a failed
+// transaction's fee outcome read from the node, whatever connection it has.
+func (s *Server) dryRunReader() *Server { return s.balanceReader() }
 
 // compareStoredDays compares rows, what a rebuild would store for addr over
 // days, with the rows stored there now, ignoring the anchor each was walked

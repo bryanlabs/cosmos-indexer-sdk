@@ -351,6 +351,26 @@ func TestAppendWalletsPostgres(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, why, "double sign")
 	})
+	t.Run("unbonding from a validator slashed after the window", func(t *testing.T) {
+		exec("INSERT INTO tax_validator_consensus VALUES ('cosmosvalcons1steady', ?)", steady)
+		exec("INSERT INTO block_events VALUES (1003, 121, 1)")
+		exec("INSERT INTO block_event_attributes VALUES (1003, 1, 'cosmosvalcons1steady', 0), (1003, 2, 'missing_signature', 1)")
+		exec("UPDATE tax_balance_days SET holdings = ? WHERE address = ?", `{"delegations":{"`+nudged+`":"999"},"unbonding":{"`+steady+`":"500"}}`, a(22))
+		t.Cleanup(func() {
+			exec("DELETE FROM tax_validator_consensus WHERE cons_address = 'cosmosvalcons1steady'")
+			exec("DELETE FROM block_events WHERE id = 1003")
+			exec("DELETE FROM block_event_attributes WHERE block_event_id = 1003")
+			exec("UPDATE tax_balance_days SET holdings = ? WHERE address = ?", held(del(nudged, "999")), a(22))
+		})
+		plan := rerun(t)
+		require.Contains(t, plan.wallets, a(22), "its unbonding from steady is walked across the slash at 121")
+		require.Equal(t, sortedCopy([]string{a(20), a(29), a(31)}), sortedCopy(plan.skipped))
+		require.Contains(t, plan.summary(), stakeKept+" ("+stakeSlashedAfter+") 1")
+	})
+	t.Run("node below the end of the window", func(t *testing.T) {
+		_, _, err := s.appendWallets("mainnet", "cosmos", []int64{1}, fake.serve(t, "119"), scan, build, lo, days, ends)
+		require.ErrorContains(t, err, "the node serves height 119, below the end of the window at 120")
+	})
 	t.Run("rates missing", func(t *testing.T) {
 		_, _, err := s.appendWallets("mainnet", "cosmos", []int64{1}, node, scan, build, lo, days, []heightTime{{Height: 121}})
 		require.ErrorContains(t, err, "no validator rates are recorded at height 121")
@@ -453,15 +473,23 @@ func TestStakeStoredReason(t *testing.T) {
 	v, w := "v1", "v2"
 	row := func(h string) storedStake { return storedStake{Found: true, Holdings: h} }
 	n := big.NewInt
-	require.Equal(t, "", stakeStoredReason(row(`{"delegations":{"v1":"5","v2":"7"}}`), []stakeAmount{{v, n(5)}, {w, n(7)}}))
-	require.Equal(t, "stored stake differs", stakeStoredReason(row(`{"delegations":{"v1":"5","v2":"7"}}`), []stakeAmount{{v, n(5)}, {w, n(8)}}), "one validator of several")
-	require.Equal(t, "", stakeStoredReason(row(`{"unbonding":{"v1":"5"}}`), []stakeAmount{{v, nil}, {w, n(0)}}))
-	require.Equal(t, "stored stake differs", stakeStoredReason(row(`{"delegations":{"v1":"5"}}`), []stakeAmount{{v, nil}}))
-	require.Equal(t, "stored stake differs", stakeStoredReason(row(`{}`), []stakeAmount{{v, n(5)}}))
-	require.Equal(t, "stored day is bounded", stakeStoredReason(row(`{"delegations":{"v1":"5"},"unbonding_error":{"v1":"1"}}`), []stakeAmount{{v, n(5)}}))
-	require.Equal(t, "no stored day before the new days", stakeStoredReason(storedStake{}, nil))
-	require.Equal(t, "rows already stored in the new days", stakeStoredReason(storedStake{Found: true, Inside: true, Holdings: `{}`}, nil))
-	require.Equal(t, "last stored day not built", stakeStoredReason(storedStake{Found: true, Status: balanceIncompleteS, Holdings: `{}`}, nil))
+	require.Equal(t, "", stakeStoredReason(row(`{"delegations":{"v1":"5","v2":"7"}}`), []stakeAmount{{v, n(5)}, {w, n(7)}}, nil))
+	require.Equal(t, "stored stake differs", stakeStoredReason(row(`{"delegations":{"v1":"5","v2":"7"}}`), []stakeAmount{{v, n(5)}, {w, n(8)}}, nil), "one validator of several")
+	require.Equal(t, "", stakeStoredReason(row(`{"unbonding":{"v1":"5"}}`), []stakeAmount{{v, nil}, {w, n(0)}}, nil))
+	require.Equal(t, "stored stake differs", stakeStoredReason(row(`{"delegations":{"v1":"5"}}`), []stakeAmount{{v, nil}}, nil))
+	require.Equal(t, "stored stake differs", stakeStoredReason(row(`{}`), []stakeAmount{{v, n(5)}}, nil))
+	require.Equal(t, "stored day is bounded", stakeStoredReason(row(`{"delegations":{"v1":"5"},"unbonding_error":{"v1":"1"}}`), []stakeAmount{{v, n(5)}}, nil))
+	require.Equal(t, "no stored day before the new days", stakeStoredReason(storedStake{}, nil, nil))
+	require.Equal(t, "rows already stored in the new days", stakeStoredReason(storedStake{Found: true, Inside: true, Holdings: `{}`}, nil, nil))
+	require.Equal(t, "last stored day not built", stakeStoredReason(storedStake{Found: true, Status: balanceIncompleteS, Holdings: `{}`}, nil, nil))
+
+	// Unbonding from, or a delegation on, another validator slashed after the
+	// window: the rebuild walks back across that slash, which can bound the
+	// entry, so the row is not left in force.
+	later := map[string]bool{"v3": true}
+	require.Equal(t, stakeSlashedAfter, stakeStoredReason(row(`{"delegations":{"v1":"9"},"unbonding":{"v3":"500"}}`), []stakeAmount{{v, n(9)}}, later))
+	require.Equal(t, stakeSlashedAfter, stakeStoredReason(row(`{"delegations":{"v1":"9","v3":"4"}}`), []stakeAmount{{v, n(9)}}, later))
+	require.Equal(t, "", stakeStoredReason(row(`{"delegations":{"v1":"9"},"unbonding":{"v2":"500"}}`), []stakeAmount{{v, n(9)}}, later))
 }
 
 func TestTransientReadError(t *testing.T) {
