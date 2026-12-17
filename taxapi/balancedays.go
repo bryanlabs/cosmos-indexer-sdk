@@ -692,11 +692,7 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 		return append(append([]time.Time(nil), days...), fillDays...), append(append([]heightTime(nil), ends...), fillEnds...), nil
 	}
 	var built, stored int
-	for {
-		addrs, next, err := s.LedgerAddresses(prefix, cursor, batch)
-		if err != nil {
-			return err
-		}
+	buildEach := func(addrs []string) error {
 		var mu sync.Mutex
 		var firstErr error
 		work := make(chan string)
@@ -725,8 +721,31 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 		}
 		close(work)
 		wg.Wait()
-		if firstErr != nil {
-			return firstErr
+		return firstErr
+	}
+	// A wallet behind the cursor was built by an earlier run, whose node may
+	// have been behind and stored days it did not reach as not reached. A
+	// rebuild now refuses such a node, so those wallets are built again
+	// before the build resumes.
+	if cursor != "" {
+		redo, err := s.unreachedWallets(chain, from, to)
+		if err != nil {
+			return err
+		}
+		if len(redo) > 0 {
+			logf("balance days: %d addresses have a day of %s to %s that reads as not reached, so they are rebuilt before the build resumes", len(redo), from.Format(apiDateLayout), to.Format(apiDateLayout))
+			if err := buildEach(withWallets(nil, redo)); err != nil {
+				return err
+			}
+		}
+	}
+	for {
+		addrs, next, err := s.LedgerAddresses(prefix, cursor, batch)
+		if err != nil {
+			return err
+		}
+		if err := buildEach(addrs); err != nil {
+			return err
 		}
 		built += len(addrs)
 		if next == "" {

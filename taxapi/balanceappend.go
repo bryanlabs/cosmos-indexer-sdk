@@ -100,7 +100,7 @@ func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, throu
 		return err
 	}
 	if len(redo) > 0 {
-		logf("balance days: %d addresses have a day of %s to %s stored as not reached, so they are rebuilt whatever an earlier run recorded", len(redo), from.Format(apiDateLayout), to.Format(apiDateLayout))
+		logf("balance days: %d addresses have a day of %s to %s that reads as not reached, so they are rebuilt whatever an earlier run recorded", len(redo), from.Format(apiDateLayout), to.Format(apiDateLayout))
 		wallets = withWallets(wallets, redo)
 	}
 	stored, err := s.appendEach(chain, wallets, to, workers, redo, func(a string, mark func(*gorm.DB) error) (int, error) {
@@ -240,16 +240,19 @@ func (s *Server) nextAppend(chain string, through time.Time, logf func(string, .
 	return &appendSpan{build: build, ids: ids, scan: scan, days: days, ends: ends, lo: lo}, nil
 }
 
-// unreachedWallets is the wallets with a day from from to to stored as not
-// reached. Every one of those days has ended, and a rebuild now refuses a
-// node that has not reached them, so these rows were written by an older
-// build whose node was behind, and an earlier run's record that it rebuilt
-// the wallet does not hold.
+// unreachedWallets is the wallets with a day from from to to that reads as
+// not reached: a row stored in the span, or the latest row before it, which
+// stays in force on from while no row follows it, as a day equal to the one
+// before is not stored. Every one of those days has ended, and a rebuild now
+// refuses a node that has not reached them, so these rows were written by an
+// older build whose node was behind, and an earlier run's record that it
+// rebuilt the wallet does not hold.
 func (s *Server) unreachedWallets(chain string, from, to time.Time) (map[string]bool, error) {
 	var addrs []string
-	err := s.db.Model(&BalanceDay{}).Distinct("address").
-		Where("chain = ? AND day >= ? AND day <= ? AND status <> '' AND status = ?", chain, from.Format(apiDateLayout), to.Format(apiDateLayout), balanceNotReached).
-		Pluck("address", &addrs).Error
+	err := s.db.Raw(`SELECT DISTINCT d.address FROM tax_balance_days d
+WHERE d.chain = ? AND d.day <= ? AND d.status <> '' AND d.status = ?
+  AND NOT EXISTS (SELECT 1 FROM tax_balance_days n WHERE n.chain = d.chain AND n.address = d.address AND n.day > d.day AND n.day <= ?)`,
+		chain, to.Format(apiDateLayout), balanceNotReached, from.Format(apiDateLayout)).Scan(&addrs).Error
 	if err != nil {
 		return nil, err
 	}
