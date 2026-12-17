@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
 	"strings"
 	"time"
 
@@ -77,9 +76,10 @@ const (
 
 // BuildJournal turns priced rows into balanced journal entries.
 func BuildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
-	// Fee rows are loaded after event rows; a ledger wants strict date order.
+	// The ledger lists rows in the order the chain ran them in.
 	rows := append([]Row(nil), input...)
-	sort.SliceStable(rows, func(i, j int) bool { return lotsBefore(rows[i], rows[j]) })
+	anchorRowMoves(rows)
+	sortExecution(rows)
 	var out []JournalLine
 	// Each row's lines carry its chain; stamped counts the lines done.
 	stamped, rowChain := 0, ""

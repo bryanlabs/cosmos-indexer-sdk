@@ -1,24 +1,229 @@
 package taxapi
 
 import (
-	"math"
 	"sort"
+	"time"
 
 	"github.com/DefiantLabs/cosmos-indexer/tax"
+	"github.com/shopspring/decimal"
 )
 
-// The lot engines replay one transaction's rows in the order the chain ran
-// them. The read order (timestamp, then row id) is not that order in two
-// cases: a repair deletes and reinserts an earlier message's rows with
-// higher ids, and the parser writes a message's withdraw-address moves after
-// every other row of the message, while the chain paid them where the reward
-// was withdrawn. An authz MsgExec that withdraws a reward to wallet A and
-// then sends it from A to B must give A the coins before it sends them.
+// The lot engines and the journal replay rows in one total order, the order
+// the chain ran them in, and execBefore is the only place it is decided:
+//
+//  1. chain era, then block (its time; one chain's block times rise with
+//     height);
+//  2. within a block, begin-block rows, then the transactions, then
+//     end-block rows;
+//  3. transactions by their index in the block, each transaction whole;
+//  4. within a transaction, messages by index;
+//  5. within a message, rows by their execution position: the stored row
+//     index, a withdraw-address move right after the last reward row of the
+//     withdrawal it moves, and a leg the reader made up right after its
+//     stored row;
+//  6. the transaction's fee after its messages.
+//
+// No row id is a key: a repair that deletes and reinserts a message's rows
+// gives them higher ids, and the parser writes a message's withdraw-address
+// moves after its other rows while the chain paid each one at its
+// withdrawal.
+//
+// The index stores no transaction index. The first stored message id of a
+// transaction stands in for it: the indexer writes a block's messages
+// transaction by transaction in block order and keeps a message's id when it
+// writes the block again, and on 292 sampled blocks of the live index this
+// order was the chain's for every transaction. A transaction with no stored
+// message (a failed one, which only paid its fee), and rows read without
+// that position (an earlier Hub chain's), come after the block's positioned
+// transactions, in read order and each transaction whole. Messages without a
+// loaded index replay by message id, the order the indexer wrote them in.
 
 // eventAt names one stored row: its message and its index in the message.
 type eventAt struct {
 	message uint
 	sub     int
+}
+
+// Phases of a block, in execution order.
+const (
+	execBeginBlock = iota
+	execTransactions
+	execEndBlock
+)
+
+// execKey is a row's place in the total order.
+type execKey struct {
+	era   int
+	time  time.Time
+	phase int
+	// unplaced is 1 for a transaction the index gives no position, which
+	// then has its first read place as read.
+	unplaced int
+	tx       uint64
+	firstAt  int
+	// rest is 1 for a transaction's rows of no message and 2 for its fee.
+	rest  int
+	msg   int
+	msgID uint
+	pos   int
+	tier  int
+	sub   int
+	after int
+	read  int
+}
+
+// execBefore is the total order (see above). read, the row's place in the
+// rows given, decides only between rows the order cannot tell apart.
+func execBefore(k, o execKey) bool {
+	if k.same(o) {
+		return k.read < o.read
+	}
+	return k.placeBefore(o)
+}
+
+// placeBefore is execBefore without read.
+func (k execKey) placeBefore(o execKey) bool {
+	switch {
+	case k.era != o.era:
+		return k.era < o.era
+	case !k.time.Equal(o.time):
+		return k.time.Before(o.time)
+	case k.phase != o.phase:
+		return k.phase < o.phase
+	case k.unplaced != o.unplaced:
+		return k.unplaced < o.unplaced
+	case k.tx != o.tx:
+		return k.tx < o.tx
+	case k.firstAt != o.firstAt:
+		return k.firstAt < o.firstAt
+	case k.rest != o.rest:
+		return k.rest < o.rest
+	case k.msg != o.msg:
+		return k.msg < o.msg
+	case k.msgID != o.msgID:
+		return k.msgID < o.msgID
+	case k.pos != o.pos:
+		return k.pos < o.pos
+	case k.tier != o.tier:
+		return k.tier < o.tier
+	case k.sub != o.sub:
+		return k.sub < o.sub
+	}
+	return k.after < o.after
+}
+
+func (k execKey) same(o execKey) bool {
+	return !k.placeBefore(o) && !o.placeBefore(k)
+}
+
+// execKeys gives each row its key. A key that depends on other rows (the
+// read order of an unplaced transaction, whether a transaction's message
+// indexes are loaded) depends only on rows of the same transaction, so one
+// wallet's rows get the same keys in its own report and in a report of
+// several wallets.
+func execKeys(rows []Row) []execKey {
+	type txID struct{ chain, hash string }
+	seq := map[txID]uint64{}
+	firstRead := map[txID]int{}
+	byIndex := map[txID]bool{}
+	for i, r := range rows {
+		if r.TxHash == "" {
+			continue
+		}
+		t := txID{r.ChainID, r.TxHash}
+		if _, ok := firstRead[t]; !ok {
+			firstRead[t] = i
+			byIndex[t] = true
+		}
+		if r.hasTxSeq {
+			seq[t] = r.txSeq
+		}
+		if r.MessageID != 0 && !r.hasMessageIndex {
+			byIndex[t] = false
+		}
+	}
+	keys := make([]execKey, len(rows))
+	for i, r := range rows {
+		k := execKey{era: eraRank(r.ChainID), time: r.Time, phase: execTransactions, read: i}
+		t := txID{r.ChainID, r.TxHash}
+		switch {
+		case r.TxHash == "" && r.MessageID == 0:
+			if detailValue(r.Detail, "source") == "block_event" {
+				switch detailValue(r.Detail, "phase") {
+				case tax.BlockPhaseBegin:
+					k.phase = execBeginBlock
+				case tax.BlockPhaseEnd:
+					k.phase = execEndBlock
+				}
+			}
+			if k.phase == execTransactions {
+				k.unplaced, k.firstAt = 1, i
+			}
+			k.pos = r.SubIndex
+			keys[i] = k
+			continue
+		case r.TxHash == "":
+			k.unplaced, k.firstAt = 1, i
+		default:
+			if s, ok := seq[t]; ok {
+				k.tx = s
+			} else {
+				k.unplaced, k.firstAt = 1, firstRead[t]
+			}
+		}
+		switch {
+		case r.MessageID == 0 && r.Category == apiFee:
+			k.rest = 2
+			keys[i] = k
+			continue
+		case r.MessageID == 0:
+			k.rest = 1
+			keys[i] = k
+			continue
+		case r.TxHash != "" && byIndex[t]:
+			k.msg = r.MessageIndex
+		default:
+			k.msgID = r.MessageID
+		}
+		if r.SubIndex < 0 {
+			host, nth := legHost(r.SubIndex)
+			k.pos, k.sub, k.after = host, host, 1+nth
+			keys[i] = k
+			continue
+		}
+		k.pos, k.sub = r.SubIndex, r.SubIndex
+		if r.isRewardMove() && r.hasMoveAnchor {
+			k.pos, k.tier = r.moveAnchor, 1
+		}
+		keys[i] = k
+	}
+	return keys
+}
+
+// legHost decodes the index of a leg the reader made up after a stored row
+// (withLimitMakerLegs, withStreamExitLegs): the stored row's index and the
+// leg's place among that row's legs.
+func legHost(sub int) (host, nth int) {
+	if sub <= limitLegBase {
+		n := limitLegBase - sub
+		return n / limitLegSpan, n % limitLegSpan
+	}
+	return streamLegBase - sub, 0
+}
+
+// sortExecution sorts rows into the total order.
+func sortExecution(rows []Row) {
+	keys := execKeys(rows)
+	order := make([]int, len(rows))
+	for i := range order {
+		order[i] = i
+	}
+	sort.Slice(order, func(a, b int) bool { return execBefore(keys[order[a]], keys[order[b]]) })
+	sorted := make([]Row, len(rows))
+	for i, o := range order {
+		sorted[i] = rows[o]
+	}
+	copy(rows, sorted)
 }
 
 // anchorEvent is what rewardMoveAnchors needs of one row of a message: a
@@ -29,160 +234,113 @@ type anchorEvent struct {
 	move      bool
 	delegator string
 	denom     string
+	amount    decimal.Decimal
 }
 
 // rewardMoveAnchors gives, for each withdraw-address move of one message,
 // keyed by the move's index, the index of the last reward row of the
-// withdrawal it moves. One withdrawal's reward rows sit next to each other,
-// and each withdrawal books one move per denom in the order the
-// withdrawals ran, so the k-th move of a delegator and denom belongs to the
-// k-th run of that delegator's reward rows holding the denom. A move with
-// more moves than runs goes after the last run. Rows given twice (both legs
-// of a move in one report) count once.
+// withdrawal it moves. The stored rows do not say which inner message wrote
+// them, so the withdrawals are found from the parser's layout: each
+// withdrawal writes its reward rows and queues one move per denom, in the
+// order its denoms first appear, of the coins the distribution module paid
+// to the withdraw address, which is the reward unless the payment was
+// smaller. A delegator's moves are matched in order. A move whose denom the
+// current withdrawal already moved starts the next withdrawal after the
+// rows matched so far. A move belongs to the first run of the delegator's
+// reward rows of its denom, from the current withdrawal on, whose amounts
+// sum to exactly the moved amount, so a withdrawal paid to the delegator
+// itself, which has no move, is passed over. When no run sums exactly (a
+// smaller payment), the move goes after the first row by which the rewards
+// cover it, else after the delegator's last reward row of the denom. Rows
+// given twice (both legs of a move in one report) count once.
 func rewardMoveAnchors(events []anchorEvent) map[int]int {
 	sorted := append([]anchorEvent(nil), events...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].sub < sorted[j].sub })
-	type run struct {
-		end    int
-		denoms map[string]bool
+	rewards := map[string][]anchorEvent{}
+	moves := map[string][]anchorEvent{}
+	var delegators []string
+	known := map[string]bool{}
+	type row struct {
+		sub    int
+		reward bool
 	}
-	runs := map[string][]run{}
-	for i, e := range sorted {
-		if !e.reward || (i > 0 && sorted[i-1].reward && sorted[i-1].sub == e.sub) {
+	seen := map[row]bool{}
+	for _, e := range sorted {
+		if (!e.reward && !e.move) || seen[row{e.sub, e.reward}] {
 			continue
 		}
-		rs := runs[e.delegator]
-		if n := len(rs); n > 0 && rs[n-1].end == e.sub-1 {
-			rs[n-1].end = e.sub
-			rs[n-1].denoms[e.denom] = true
-		} else {
-			rs = append(rs, run{end: e.sub, denoms: map[string]bool{e.denom: true}})
+		seen[row{e.sub, e.reward}] = true
+		if !known[e.delegator] {
+			known[e.delegator] = true
+			delegators = append(delegators, e.delegator)
 		}
-		runs[e.delegator] = rs
+		if e.reward {
+			rewards[e.delegator] = append(rewards[e.delegator], e)
+		} else {
+			moves[e.delegator] = append(moves[e.delegator], e)
+		}
 	}
 	out := map[int]int{}
-	counted := map[[2]string]int{}
-	for _, e := range sorted {
-		if !e.move {
-			continue
-		}
-		if _, done := out[e.sub]; done {
-			continue
-		}
-		var ends []int
-		for _, r := range runs[e.delegator] {
-			if r.denoms[e.denom] {
-				ends = append(ends, r.end)
+	for _, del := range delegators {
+		rs := rewards[del]
+		start, extent := 0, -1
+		used := map[string]bool{}
+		for _, m := range moves[del] {
+			if used[m.denom] {
+				start, used = extent+1, map[string]bool{}
 			}
+			from, at, ok := matchWithdrawal(rs, start, m)
+			if !ok {
+				continue
+			}
+			out[m.sub] = rs[at].sub
+			start, used[m.denom] = from, true
+			extent = max(extent, at)
 		}
-		if len(ends) == 0 {
-			continue
-		}
-		k := [2]string{e.delegator, e.denom}
-		out[e.sub] = ends[min(counted[k], len(ends)-1)]
-		counted[k]++
 	}
 	return out
 }
 
-// orderTransactions puts the rows of each transaction of one instant in
-// execution order, in the places the transaction's rows were read in, so
-// rows of other transactions, fees and block events keep their places. The
-// order is by message (its index in the transaction when loaded, otherwise
-// its id, which the indexer assigns in message order in one insert and keeps
-// on a reindex), then by position in the message, with a withdraw-address
-// move right after the reward rows it moves. When read order already is
-// execution order, nothing moves.
-func orderTransactions(group []Row) {
-	if len(group) < 2 {
-		return
-	}
-	type txKey struct{ chain, hash string }
-	slots := map[txKey][]int{}
-	var keys []txKey
-	for i, r := range group {
-		if r.MessageID == 0 || r.TxHash == "" || r.Category == apiFee {
+// matchWithdrawal finds the reward rows of rs, from index start on, that
+// move m pays on: the run that begins at from and ends at at.
+func matchWithdrawal(rs []anchorEvent, start int, m anchorEvent) (from, at int, ok bool) {
+	for s := start; s < len(rs); s++ {
+		if rs[s].denom != m.denom {
 			continue
 		}
-		k := txKey{r.ChainID, r.TxHash}
-		if _, ok := slots[k]; !ok {
-			keys = append(keys, k)
-		}
-		slots[k] = append(slots[k], i)
-	}
-	for _, k := range keys {
-		at := slots[k]
-		if len(at) < 2 {
-			continue
-		}
-		tx := make([]Row, len(at))
-		byIndex := true
-		for j, i := range at {
-			tx[j] = group[i]
-			byIndex = byIndex && tx[j].hasMessageIndex
-		}
-		exec := make([]execKey, len(tx))
-		host := execKey{index: math.MinInt}
-		for j, r := range tx {
-			if r.SubIndex < 0 {
-				exec[j] = host
-				exec[j].read = j
+		sum := decimal.Zero
+		for j := s; j < len(rs); j++ {
+			if rs[j].denom != m.denom {
 				continue
 			}
-			k := execKey{pos: r.SubIndex, sub: r.SubIndex, read: j}
-			if byIndex {
-				k.index = r.MessageIndex
-			} else {
-				k.id = r.MessageID
+			sum = sum.Add(rs[j].amount)
+			if sum.Equal(m.amount) {
+				return s, j, true
 			}
-			if r.isRewardMove() && r.hasMoveAnchor {
-				k.pos, k.tier = r.moveAnchor, 1
+			if sum.GreaterThan(m.amount) {
+				break
 			}
-			exec[j], host = k, k
-		}
-		order := make([]int, len(tx))
-		for j := range order {
-			order[j] = j
-		}
-		sort.SliceStable(order, func(a, b int) bool { return exec[order[a]].before(exec[order[b]]) })
-		sorted := make([]Row, len(tx))
-		for j, o := range order {
-			sorted[j] = tx[o]
-		}
-		for j, i := range at {
-			group[i] = sorted[j]
 		}
 	}
-}
-
-// execKey is a row's execution position in its transaction: its message's
-// index, or its message's id when the indexes are not loaded (the other of
-// the two is then zero for every row), and its place in the message. A row
-// the reader made up after a stored row (a limit-order or stream-exit leg,
-// whose index is negative) shares that row's position and follows it.
-type execKey struct {
-	index int
-	id    uint
-	pos   int
-	tier  int
-	sub   int
-	read  int
-}
-
-func (k execKey) before(o execKey) bool {
-	switch {
-	case k.index != o.index:
-		return k.index < o.index
-	case k.id != o.id:
-		return k.id < o.id
-	case k.pos != o.pos:
-		return k.pos < o.pos
-	case k.tier != o.tier:
-		return k.tier < o.tier
-	case k.sub != o.sub:
-		return k.sub < o.sub
+	sum, last := decimal.Zero, -1
+	for j := start; j < len(rs); j++ {
+		if rs[j].denom != m.denom {
+			continue
+		}
+		sum, last = sum.Add(rs[j].amount), j
+		if !sum.LessThan(m.amount) {
+			return start, j, true
+		}
 	}
-	return k.read < o.read
+	if last >= 0 {
+		return start, last, true
+	}
+	for j := len(rs) - 1; j >= 0; j-- {
+		if rs[j].denom == m.denom {
+			return start, j, true
+		}
+	}
+	return 0, 0, false
 }
 
 // anchorRowMoves sets the anchor of each withdraw-address move the reader
@@ -201,9 +359,9 @@ func anchorRowMoves(rows []Row) {
 		switch {
 		case r.isRewardMove():
 			need = need || !r.hasMoveAnchor
-			byMessage[m] = append(byMessage[m], anchorEvent{sub: r.SubIndex, move: true, delegator: r.From, denom: r.Denom})
+			byMessage[m] = append(byMessage[m], anchorEvent{sub: r.SubIndex, move: true, delegator: r.From, denom: r.Denom, amount: r.Amount})
 		case r.Category == apiReward && r.Direction == "in" && r.MessageID != 0:
-			byMessage[m] = append(byMessage[m], anchorEvent{sub: r.SubIndex, reward: true, delegator: r.To, denom: r.Denom})
+			byMessage[m] = append(byMessage[m], anchorEvent{sub: r.SubIndex, reward: true, delegator: r.To, denom: r.Denom, amount: r.Amount})
 		}
 	}
 	if !need {
@@ -252,17 +410,22 @@ func (s *Server) loadRewardMoveAnchors(events []tax.TaxableEvent) (map[eventAt]i
 			FromAddr      string
 			ToAddr        string
 			Denom         string
+			Amount        string
 			RewardTrigger string
 		}
 		if err := s.db.Table(apiTaxableEvents).
-			Select("message_id, sub_index, category, from_addr, to_addr, denom, reward_trigger").
+			Select("message_id, sub_index, category, from_addr, to_addr, denom, amount::text AS amount, reward_trigger").
 			Where("message_id IN ? AND (category = ? OR (category = ? AND reward_trigger = ?))", chunk, string(tax.CategoryReward), string(tax.CategoryTransfer), tax.TriggerWithdrawAddress).
 			Order("message_id, sub_index").Scan(&got).Error; err != nil {
 			return err
 		}
 		byMessage := map[uint][]anchorEvent{}
 		for _, g := range got {
-			e := anchorEvent{sub: g.SubIndex, denom: g.Denom}
+			amount, err := decimal.NewFromString(g.Amount)
+			if err != nil {
+				return err
+			}
+			e := anchorEvent{sub: g.SubIndex, denom: g.Denom, amount: amount}
 			if g.Category == string(tax.CategoryReward) {
 				e.reward, e.delegator = true, g.ToAddr
 			} else {
@@ -274,6 +437,129 @@ func (s *Server) loadRewardMoveAnchors(events []tax.TaxableEvent) (map[eventAt]i
 			for sub, a := range rewardMoveAnchors(evs) {
 				out[eventAt{id, sub}] = a
 			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+// execPositions is what the reader loads for the total order: each
+// positioned transaction's first stored message id, by hash, and each
+// message's index in its transaction.
+type execPositions struct {
+	txSeq    map[string]uint64
+	msgIndex map[uint]int
+}
+
+// loadExecPositions reads, in the report's snapshot, the positions of the
+// cosmoshub-4 rows of a block that holds rows of two transactions, or of
+// two messages of one; any other row's place follows from its block alone.
+func (s *Server) loadExecPositions(events []tax.TaxableEvent, fees []feeRec) (execPositions, error) {
+	type block struct {
+		hashes   map[string]bool
+		messages map[string]map[uint]bool
+	}
+	blocks := map[time.Time]*block{}
+	at := func(t time.Time) *block {
+		t = t.UTC()
+		b, ok := blocks[t]
+		if !ok {
+			b = &block{hashes: map[string]bool{}, messages: map[string]map[uint]bool{}}
+			blocks[t] = b
+		}
+		return b
+	}
+	hashOf := map[uint]string{}
+	for _, e := range events {
+		if e.ChainID != "" || e.TxHash == "" {
+			continue
+		}
+		b := at(e.Timestamp)
+		b.hashes[e.TxHash] = true
+		if e.MessageID != 0 {
+			if b.messages[e.TxHash] == nil {
+				b.messages[e.TxHash] = map[uint]bool{}
+			}
+			b.messages[e.TxHash][e.MessageID] = true
+			hashOf[e.MessageID] = e.TxHash
+		}
+	}
+	for _, f := range fees {
+		if f.ChainID == "" && f.Hash != "" {
+			at(f.Ts).hashes[f.Hash] = true
+		}
+	}
+	var messageIDs []uint
+	var feeHashes []string
+	for _, b := range blocks {
+		multi := len(b.hashes) > 1
+		for h := range b.hashes {
+			ms := b.messages[h]
+			if !multi && len(ms) < 2 {
+				continue
+			}
+			if len(ms) == 0 {
+				feeHashes = append(feeHashes, h)
+			}
+			for id := range ms {
+				messageIDs = append(messageIDs, id)
+			}
+		}
+	}
+	out := execPositions{txSeq: map[string]uint64{}, msgIndex: map[uint]int{}}
+	if len(messageIDs) == 0 && len(feeHashes) == 0 {
+		return out, nil
+	}
+	sort.Slice(messageIDs, func(i, j int) bool { return messageIDs[i] < messageIDs[j] })
+	sort.Strings(feeHashes)
+	txHash := map[uint64]string{}
+	if err := inChunks(messageIDs, func(chunk []uint) error {
+		var got []struct {
+			ID           uint
+			MessageIndex int
+			TxID         uint64
+		}
+		if err := s.db.Table("messages").Select("id, message_index, tx_id").Where("id IN ?", chunk).Scan(&got).Error; err != nil {
+			return err
+		}
+		for _, g := range got {
+			out.msgIndex[g.ID] = g.MessageIndex
+			txHash[g.TxID] = hashOf[g.ID]
+		}
+		return nil
+	}); err != nil {
+		return execPositions{}, err
+	}
+	if err := inChunks(feeHashes, func(chunk []string) error {
+		var got []struct {
+			ID   uint64
+			Hash string
+		}
+		if err := s.db.Table("txes").Select("id, hash").Where("hash IN ?", chunk).Scan(&got).Error; err != nil {
+			return err
+		}
+		for _, g := range got {
+			txHash[g.ID] = g.Hash
+		}
+		return nil
+	}); err != nil {
+		return execPositions{}, err
+	}
+	txIDs := make([]uint64, 0, len(txHash))
+	for id := range txHash {
+		txIDs = append(txIDs, id)
+	}
+	sort.Slice(txIDs, func(i, j int) bool { return txIDs[i] < txIDs[j] })
+	err := inChunks(txIDs, func(chunk []uint64) error {
+		var got []struct {
+			TxID  uint64
+			First uint64
+		}
+		if err := s.db.Table("messages").Select("tx_id, min(id) AS first").Where("tx_id IN ?", chunk).Group("tx_id").Scan(&got).Error; err != nil {
+			return err
+		}
+		for _, g := range got {
+			out.txSeq[txHash[g.TxID]] = g.First
 		}
 		return nil
 	})

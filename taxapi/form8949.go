@@ -63,6 +63,19 @@ type lot struct {
 	userPriced   bool   // true when this lot's cost is a receipt-time price the user entered
 	msgID        uint   // the message a reward lot was booked in, 0 for any other lot
 	denom        string // the on-chain denom, which a withdraw-address move matches
+	seq          int    // the replay place of the row that acquired the lot, which orders lots of one date
+}
+
+// sortLots puts a lot queue in FIFO order: by acquisition date, and lots of
+// one date in the order they were acquired, which they keep across own
+// transfers.
+func sortLots(q []lot) {
+	sort.SliceStable(q, func(i, j int) bool {
+		if !q[i].date.Equal(q[j].date) {
+			return q[i].date.Before(q[j].date)
+		}
+		return q[i].seq < q[j].seq
+	})
 }
 
 // lotAsset is the fungible lot key Form 8949 uses for a row.
@@ -80,7 +93,7 @@ func lotAsset(r Row) string {
 // moveLot is the lot a withdraw address receives from a reward move: the
 // reward's receipt-time value is its basis and the receipt its acquisition.
 func moveLot(r Row) lot {
-	l := lot{qty: r.Amount, cost: r.PriceUSD, date: r.Time, basisUnknown: r.PriceMissing, userPriced: r.PriceUserSupplied, denom: r.Denom}
+	l := lot{qty: r.Amount, cost: r.PriceUSD, date: r.Time, basisUnknown: r.PriceMissing, userPriced: r.PriceUserSupplied, denom: r.Denom, seq: r.replay}
 	if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil && r.Amount.IsPositive() {
 		l.cost, l.date, l.basisUnknown, l.manual = r.ManualBasisUSD.DivRound(r.Amount, 64), *r.ManualAcquiredDate, false, true
 	}
@@ -103,24 +116,8 @@ func moveRewardLots(q []lot, r Row) []lot {
 		return kept
 	}
 	q = append(q, moveLot(r))
-	sort.SliceStable(q, func(i, j int) bool { return q[i].date.Before(q[j].date) })
+	sortLots(q)
 	return q
-}
-
-// sortLotRows orders rows for the lot engines: by chain era, then time
-// (rowBefore). Within an instant the read order stands, which is the index's
-// order with fees after the events, except that the rows of one transaction
-// take the places they were read in in execution order (orderTransactions).
-func sortLotRows(rows []Row) {
-	sort.SliceStable(rows, func(i, j int) bool { return rowBefore(rows[i], rows[j]) })
-	for start := 0; start < len(rows); {
-		end := start + 1
-		for end < len(rows) && !rowBefore(rows[start], rows[end]) {
-			end++
-		}
-		orderTransactions(rows[start:end])
-		start = end
-	}
 }
 
 // basisUnknownFor reports whether an "in" event establishes a lot whose cost
@@ -310,13 +307,13 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 			l := lot{
 				qty: r.Amount, cost: cost, date: acquired,
 				basisUnknown: unknown, manual: r.ManualBasisUSD != nil, denom: r.Denom,
-				userPriced: r.PriceUserSupplied && r.ManualBasisUSD == nil,
+				userPriced: r.PriceUserSupplied && r.ManualBasisUSD == nil, seq: r.replay,
 			}
 			if r.Category == apiReward {
 				l.msgID = r.MessageID
 			}
 			lots[k] = append(lots[k], l)
-			sort.SliceStable(lots[k], func(i, j int) bool { return lots[k][i].date.Before(lots[k][j].date) })
+			sortLots(lots[k])
 
 		case r.Direction == apiOut:
 			if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil {

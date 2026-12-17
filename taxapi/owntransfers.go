@@ -207,24 +207,26 @@ func autoTaggable(r Row) bool {
 	return r.UserTag == "" || r.UserTag == TagInternalTransfer
 }
 
-// lotOrder is the order the lot engines replay rows in, a sorted copy. A
-// withdraw-address move the reader gave no place first takes it from the
-// rows of every wallet (anchorRowMoves). One wallet's rows run in
-// sortLotRows order. With perWallet each wallet's rows
-// keep that same order, so a wallet replays the sequence its single-wallet
-// report does, and the wallets interleave by time in a way that does not
-// depend on the order they were read in: at one instant the wallets take
-// turns in address order, and a receiving leg of an own transfer first runs
-// the sending wallet up to and including the sending leg. The coins then
-// arrive before any later row of the receiving wallet's block spends them,
-// and the network fee keeps its single-wallet place after the sending
-// wallet's events of that block.
+// lotOrder is the order the lot engines replay rows in, a sorted copy: the
+// total order of execBefore, with each row's place in it stamped as replay.
+// A withdraw-address move the reader gave no place first takes it from the
+// rows of every wallet (anchorRowMoves). With perWallet each wallet's rows
+// are ordered on their own, exactly as in its single-wallet report, and the
+// wallets merge by the same order. Where it cannot compare two wallets' rows
+// (two transactions the index gives no position, or none of an earlier
+// chain), the wallets take turns in address order, and a receiving leg of an
+// own transfer first runs the sending wallet up to and including the sending
+// leg, so the coins arrive before a later row of the receiving wallet spends
+// them.
 func lotOrder(rows []Row, perWallet bool) []Row {
 	sorted := make([]Row, len(rows))
 	copy(sorted, rows)
 	anchorRowMoves(sorted)
 	if !perWallet {
-		sortLotRows(sorted)
+		sortExecution(sorted)
+		for i := range sorted {
+			sorted[i].replay = i
+		}
 		return sorted
 	}
 	seqs := map[string][]Row{}
@@ -233,9 +235,11 @@ func lotOrder(rows []Row, perWallet bool) []Row {
 		seqs[w] = append(seqs[w], r)
 	}
 	wallets := make([]string, 0, len(seqs))
+	keys := map[string][]execKey{}
 	for w := range seqs {
 		wallets = append(wallets, w)
-		sortLotRows(seqs[w])
+		sortExecution(seqs[w])
+		keys[w] = execKeys(seqs[w])
 	}
 	sort.Strings(wallets)
 	m := jointMerge{seqs: seqs, next: map[string]int{}, sender: map[int]string{}, sent: map[int]bool{}, busy: map[string]bool{}, out: sorted[:0]}
@@ -252,15 +256,35 @@ func lotOrder(rows []Row, perWallet bool) []Row {
 			if m.next[w] >= len(seqs[w]) {
 				continue
 			}
-			if pick == "" || rowBefore(seqs[w][m.next[w]], seqs[pick][m.next[pick]]) {
+			if pick == "" || walletRowBefore(seqs[w][m.next[w]], keys[w][m.next[w]], seqs[pick][m.next[pick]], keys[pick][m.next[pick]]) {
 				pick = w
 			}
 		}
 		if pick == "" {
+			for i := range m.out {
+				m.out[i].replay = i
+			}
 			return m.out
 		}
 		m.step(pick)
 	}
+}
+
+// walletRowBefore compares the next rows of two wallets by the total order,
+// leaving out what only orders one wallet's own rows: the read place of a
+// transaction the index gives no position, unless both rows belong to that
+// one transaction.
+func walletRowBefore(a Row, ka execKey, b Row, kb execKey) bool {
+	if ka.unplaced == 1 && kb.unplaced == 1 && ka.era == kb.era && ka.time.Equal(kb.time) && ka.phase == kb.phase {
+		if a.TxHash == "" || a.TxHash != b.TxHash || a.ChainID != b.ChainID {
+			return false
+		}
+		ka.firstAt, kb.firstAt = 0, 0
+	}
+	if ka.same(kb) {
+		return false
+	}
+	return ka.placeBefore(kb)
 }
 
 // jointMerge interleaves the wallets' row sequences for lotOrder.
@@ -375,15 +399,16 @@ func takeLotsFIFO(q []lot, amount decimal.Decimal) (kept, taken []lot, short dec
 }
 
 // receiveOwnLots adds an own transfer's lots to the receiving wallet's queue
-// in acquisition order. The part the sender had no lot for arrives as a
+// in acquisition order (sortLots), each keeping the place it was acquired
+// at. The part the sender had no lot for arrives as a
 // receipt does without own transfers: at the transfer's time and price, with
 // unknown basis.
 func receiveOwnLots(q []lot, sent ownTransferSent, in Row) []lot {
 	q = append(q, sent.lots...)
 	if sent.short.IsPositive() {
-		q = append(q, lot{qty: sent.short, cost: in.PriceUSD, date: in.Time, basisUnknown: true, userPriced: in.PriceUserSupplied, denom: in.Denom})
+		q = append(q, lot{qty: sent.short, cost: in.PriceUSD, date: in.Time, basisUnknown: true, userPriced: in.PriceUserSupplied, denom: in.Denom, seq: in.replay})
 	}
-	sort.SliceStable(q, func(i, j int) bool { return q[i].date.Before(q[j].date) })
+	sortLots(q)
 	return q
 }
 

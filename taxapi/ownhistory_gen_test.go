@@ -30,11 +30,15 @@ type historyGen struct {
 	// keeps it off for withdraw-address moves, whose place in a block
 	// changed on purpose.
 	shared bool
-	// exec adds transactions of more than one row: an authz MsgExec that
-	// withdraws a reward to a wallet and sends it on, and two messages, a
-	// receipt then a sale. The single-wallet digest keeps it off, so its
-	// histories stay the ones 216fdf3 hashed.
+	// exec adds transactions of more than one row and blocks of more than
+	// one transaction: an authz MsgExec that withdraws a reward to a wallet
+	// and sends it on, one that withdraws three times around a send, two
+	// messages (a receipt then a sale), two transactions of one block read
+	// in reverse, and a reward the chain paid at the start of a block that a
+	// transaction of the block spends. The single-wallet digest keeps it
+	// off, so its histories stay the ones 216fdf3 hashed.
 	exec bool
+	seq  uint64
 }
 
 func newHistoryGen(seed int64, wallets []string) *historyGen {
@@ -251,6 +255,93 @@ func (g *historyGen) multi(w string) {
 	g.fee(w, hash)
 }
 
+// placed gives rows the position the reader loads for a transaction.
+func placed(rows []Row, seq uint64) {
+	for i := range rows {
+		rows[i].txSeq, rows[i].hasTxSeq = seq, true
+	}
+}
+
+// twoTransactions is one block of two transactions of w: a reward, then a
+// sale that may spend it, read sale first.
+func (g *historyGen) twoTransactions(w string) {
+	g.seq += 2
+	amount, price := d(int64(1+g.rng.Intn(5))), int64(1+g.rng.Intn(9))
+	reward := []Row{g.row(w, apiReward, "in", amount, price, "", w)}
+	placed(reward, g.seq-1)
+	g.hold[w] = g.hold[w].Add(amount)
+	n := g.spendable(w)
+	if n < 1 {
+		g.add(w, reward[0])
+		return
+	}
+	sold := d(int64(1 + g.rng.Intn(int(n))))
+	sale := []Row{g.row(w, apiSwap, apiOut, sold, int64(1+g.rng.Intn(12)), w, "")}
+	placed(sale, g.seq)
+	g.add(w, sale[0])
+	g.add(w, reward[0])
+	g.hold[w] = g.hold[w].Sub(sold)
+	g.fee(w, sale[0].TxHash)
+	placed(g.fees[w][len(g.fees[w])-1:], g.seq)
+}
+
+// authzBatch is one MsgExec that withdraws a delegator's reward to w three
+// times, as the parser writes it: rewards at indexes 0, 1 and 3, w sending
+// two coins to another wallet at index 2, and the three moves last.
+func (g *historyGen) authzBatch(w string) {
+	to := g.other(w)
+	if to == genOutside {
+		g.reward(w)
+		return
+	}
+	delegator := genOutside
+	if g.rng.Intn(2) == 0 {
+		delegator = g.other(w)
+	}
+	price := int64(1 + g.rng.Intn(9))
+	g.msg++
+	hash, msg := fmt.Sprintf("GEN%06d", g.msg), g.msg
+	anchored := delegator == genOutside || g.rng.Intn(2) == 0
+	for i, sub := range []int{0, 1, 3} {
+		move := func(owner, dir string) Row {
+			r := g.txRow(hash, msg, 4+i, owner, apiTransfer, dir, d(1), price, delegator, w)
+			r.RewardTrigger = tax.TriggerWithdrawAddress
+			r.moveAnchor, r.hasMoveAnchor = sub, anchored
+			return r
+		}
+		if delegator != genOutside {
+			g.add(delegator, g.txRow(hash, msg, sub, delegator, apiReward, "in", d(1), price, "", delegator))
+			g.add(delegator, move(delegator, apiOut))
+		}
+		g.add(w, move(w, "in"))
+	}
+	g.add(w, g.txRow(hash, msg, 2, w, apiTransfer, apiOut, d(2), price, w, to))
+	g.add(to, g.txRow(hash, msg, 2, to, apiTransfer, "in", d(2), price, w, to))
+	g.hold[w] = g.hold[w].Add(d(1))
+	g.hold[to] = g.hold[to].Add(d(2))
+	if g.hold[w].GreaterThanOrEqual(decimal.RequireFromString("0.01")) {
+		g.fee(w, hash)
+	}
+}
+
+// blockReward is a reward the chain paid w at the start of a block, read
+// after a sale of the same block that may spend it.
+func (g *historyGen) blockReward(w string) {
+	amount, price := d(int64(1+g.rng.Intn(5))), int64(1+g.rng.Intn(9))
+	g.msg++
+	reward := Row{
+		Time: g.at, Category: apiReward, Direction: "in", Symbol: apiSymbolATOM, Denom: apiUatom, Amount: amount,
+		PriceUSD: d(price), ValueUSD: amount.Mul(d(price)), To: w, SubIndex: int(g.msg),
+		Detail: `{"phase":"` + tax.BlockPhaseBegin + `","source":"block_event"}`,
+	}
+	setRowWallet(&reward, w)
+	g.hold[w] = g.hold[w].Add(amount)
+	if n := g.spendable(w); n >= 1 {
+		g.sale(w)
+	}
+	g.add(w, reward)
+}
+
 // reinserted is rows with each transaction's rows shuffled among the
 // places they hold, as a repair that deletes and reinserts a message's
 // rows reorders them in the read. Fees stay where they are.
@@ -310,10 +401,17 @@ func (g *historyGen) history(n int) map[string][]Row {
 		g.tick()
 		w := g.pick()
 		if g.exec && g.rng.Intn(4) == 0 {
-			if g.rng.Intn(2) == 0 {
+			switch g.rng.Intn(5) {
+			case 0:
 				g.authz(w)
-			} else {
+			case 1:
 				g.multi(w)
+			case 2:
+				g.twoTransactions(w)
+			case 3:
+				g.authzBatch(w)
+			default:
+				g.blockReward(w)
 			}
 			continue
 		}

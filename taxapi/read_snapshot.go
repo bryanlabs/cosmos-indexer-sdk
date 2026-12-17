@@ -33,6 +33,10 @@ type walletRows struct {
 	// MoveAnchors places each withdraw-address move of the cosmoshub-4 rows
 	// after the reward rows it moves (loadRewardMoveAnchors).
 	MoveAnchors map[eventAt]int
+	// Exec places the cosmoshub-4 rows of a block in the chain's
+	// transaction and message order (loadExecPositions), read over every
+	// wallet of the report together.
+	Exec execPositions
 }
 
 type reportInput struct {
@@ -173,6 +177,20 @@ func (s *Server) walletInputInSnapshot(chain string, addresses []string, start, 
 			rows = withLegacyRows(rows, events, fees)
 		}
 		input.Wallets = append(input.Wallets, rows)
+	}
+	phases.next("exec_positions")
+	var events []tax.TaxableEvent
+	var fees []feeRec
+	for _, w := range input.Wallets {
+		events = append(events, w.Events...)
+		fees = append(fees, w.Fees...)
+	}
+	exec, err := s.loadExecPositions(events, fees)
+	if err != nil {
+		return input, err
+	}
+	for i := range input.Wallets {
+		input.Wallets[i].Exec = exec
 	}
 	if fingerprint {
 		phases.next("fingerprint")

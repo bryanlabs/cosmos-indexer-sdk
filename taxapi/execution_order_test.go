@@ -3,33 +3,134 @@ package taxapi
 import (
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/DefiantLabs/cosmos-indexer/tax"
+	"github.com/shopspring/decimal"
 )
 
 const ibcX = "ibc/X"
 
-// Each move of a message belongs to the withdrawal its reward rows ran in:
-// two withdrawals of one MsgExec with a send between them, two denoms, and
-// both legs of a move given.
+// Each move of a message belongs to the withdrawal it pays on: two denoms
+// of one withdrawal, a second withdrawal of the same delegator, another
+// delegator, a withdrawal from two validators moved as one sum, a move with
+// no reward, and both legs of a move given.
 func TestRewardMoveAnchors(t *testing.T) {
 	const del, other = "cosmos1del", "cosmos1other"
+	ev := func(sub int, reward bool, who, denom string, amount int64) anchorEvent {
+		return anchorEvent{sub: sub, reward: reward, move: !reward, delegator: who, denom: denom, amount: d(amount)}
+	}
 	got := rewardMoveAnchors([]anchorEvent{
-		{sub: 0, reward: true, delegator: del, denom: apiUatom},
-		{sub: 1, reward: true, delegator: del, denom: ibcX},
-		{sub: 2, reward: true, delegator: del, denom: apiUatom},
-		{sub: 4, reward: true, delegator: del, denom: apiUatom},
-		{sub: 5, reward: true, delegator: other, denom: apiUatom},
-		{sub: 6, move: true, delegator: del, denom: apiUatom},
-		{sub: 6, move: true, delegator: del, denom: apiUatom},
-		{sub: 7, move: true, delegator: del, denom: ibcX},
-		{sub: 8, move: true, delegator: del, denom: apiUatom},
-		{sub: 9, move: true, delegator: other, denom: apiUatom},
-		{sub: 10, move: true, delegator: del, denom: "ibc/Y"},
+		ev(0, true, del, apiUatom, 1),
+		ev(1, true, del, ibcX, 2),
+		ev(2, true, del, apiUatom, 1),
+		ev(3, true, other, apiUatom, 5),
+		ev(4, true, del, apiUatom, 2),
+		ev(5, true, del, apiUatom, 3),
+		ev(6, false, del, apiUatom, 1),
+		ev(6, false, del, apiUatom, 1),
+		ev(7, false, del, ibcX, 2),
+		ev(8, false, del, apiUatom, 1),
+		ev(9, false, other, apiUatom, 5),
+		ev(10, false, del, apiUatom, 5),
+		ev(11, false, del, "ibc/Y", 1),
 	})
-	want := map[int]int{6: 2, 7: 2, 8: 4, 9: 5}
+	want := map[int]int{6: 0, 7: 1, 8: 2, 9: 3, 10: 5}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("anchors %v, want %v", got, want)
+	}
+	// A withdrawal paid to the delegator itself has no move, so the move of
+	// the next one skips it; a smaller payment goes after the rewards that
+	// cover it.
+	got = rewardMoveAnchors([]anchorEvent{
+		ev(0, true, del, apiUatom, 1),
+		ev(1, true, del, apiUatom, 2),
+		ev(2, true, del, apiUatom, 4),
+		ev(3, false, del, apiUatom, 2),
+		ev(4, false, del, apiUatom, 3),
+	})
+	if want := map[int]int{3: 1, 4: 2}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("anchors %v, want %v", got, want)
+	}
+}
+
+// One MsgExec withdraws 1 ATOM twice for A paid to B, sends 2 ATOM from B to
+// A, and withdraws 1 ATOM again: each move follows its own withdrawal, so B
+// holds 1 ATOM and A's returned coins carry their reward basis.
+func TestConsecutiveAuthzWithdrawalsKeepHoldings(t *testing.T) {
+	at := ownDay1
+	reward := ownReward(ownWalletA, at, 1, 3, 2)
+	reward.TxHash = "T"
+	send := func(from, to string) []Row {
+		return []Row{ownLeg(from, from, to, "T", at, 1, 3), ownLeg(to, from, to, "T", at, 1, 3)}
+	}
+	batch := send(ownWalletB, ownWalletA)
+	for i := range batch {
+		batch[i].Amount, batch[i].ValueUSD, batch[i].MessageID, batch[i].SubIndex = d(2), d(6), 2, 2
+	}
+	for i, sub := range []int{0, 1, 3} {
+		r := reward
+		r.SubIndex = sub
+		batch = append(batch, r)
+		for _, m := range send(ownWalletA, ownWalletB) {
+			m.MessageID, m.SubIndex, m.RewardTrigger = 2, 4+i, tax.TriggerWithdrawAddress
+			batch = append(batch, m)
+		}
+	}
+	rows := MarkOwnTransfers(batch, ownTwoWallets())
+	a, b := ownPositionOf(rows, at, ownWalletA), ownPositionOf(rows, at, ownWalletB)
+	if !a.BasisUnknownQty.IsZero() || !a.Quantity.Equal(d(2)) || !b.Quantity.Equal(d(1)) {
+		t.Fatalf("A %+v B %+v", a, b)
+	}
+}
+
+// A sends A's first coin of a transaction to B and gets it back: of two
+// lots acquired at one time, the sale still spends the earlier one.
+func TestRoundTripKeepsEqualTimeFIFO(t *testing.T) {
+	at := ownDay1
+	external := ownLeg(ownWalletA, ownOutside, ownWalletA, "T", at, 1, 3)
+	external.MessageID = 1
+	reward := ownReward(ownWalletA, at, 1, 3, 2)
+	reward.TxHash = "T"
+	leg := func(from, to, hash string, hour int) []Row {
+		t := at.Add(time.Duration(hour) * time.Hour)
+		return []Row{ownLeg(from, from, to, hash, t, 1, 3), ownLeg(to, from, to, hash, t, 1, 3)}
+	}
+	rows := append([]Row{external, reward}, leg(ownWalletA, ownWalletB, "X", 1)...)
+	rows = append(rows, leg(ownWalletB, ownWalletA, "Y", 2)...)
+	rows = MarkOwnTransfers(append(rows, ownSale(ownWalletA, at.Add(3*time.Hour), 1, 3)), ownTwoWallets())
+	lines := build8949(rows, true)
+	if len(lines) != 1 || !lines[0].BasisUnknown {
+		t.Fatalf("the sale should spend the external receipt: %+v", lines)
+	}
+	if p := ownPositionOf(rows, at.Add(4*time.Hour), ownWalletA); !p.BasisUnknownQty.IsZero() || !p.Quantity.Equal(d(1)) {
+		t.Fatalf("A should keep the reward: %+v", p)
+	}
+}
+
+// A repair reinserts transaction T's delegation, so the read gives T's
+// reward, then U's send, then T's delegation. T runs whole before U: the
+// send spends the reward and nothing is left.
+func TestRepairedTransactionRunsWhole(t *testing.T) {
+	at := ownDay1
+	reward := Row{Time: at, TxHash: "T", MessageID: 2, Category: apiReward, Direction: "in", Symbol: apiSymbolATOM, Denom: apiUatom, Amount: d(1), PriceUSD: d(3), ValueUSD: d(3), To: ownWalletA}
+	delegation := reward
+	delegation.MessageID, delegation.Category, delegation.Direction, delegation.From, delegation.To = 1, apiDelegate, apiOut, ownWalletA, ownOutside
+	send := delegation
+	send.MessageID, send.Category, send.TxHash, send.To = 3, apiTransfer, "U", ownWalletB
+	rows := []Row{reward, send, delegation}
+	lines := Build8949(rows)
+	if len(lines) != 1 || !lines[0].CostBasis.Equal(d(3)) {
+		t.Fatalf("lines %+v", lines)
+	}
+	if p := BuildPositions(rows, at, func(string) (decimal.Decimal, bool) { return d(3), true }); len(p) != 0 {
+		t.Fatalf("positions %+v", p)
+	}
+	// Loaded positions order transactions against read order.
+	reward.txSeq, reward.hasTxSeq, delegation.txSeq, delegation.hasTxSeq = 20, true, 20, true
+	send.txSeq, send.hasTxSeq = 10, true
+	if lines := Build8949([]Row{reward, delegation, send}); len(lines) != 1 || !lines[0].BasisUnknown {
+		t.Fatalf("U runs first by position: %+v", lines)
 	}
 }
 
@@ -93,27 +194,39 @@ func TestSameTransactionRowsReplayInMessageOrder(t *testing.T) {
 	}
 }
 
-// A leg the reader makes up after a stored row (negative index) follows
-// that row in its transaction, and fees and other transactions keep their
-// places.
-func TestOrderTransactionsKeepsLegsFeesAndOtherTransactions(t *testing.T) {
+// The total order: begin-block rows, then each transaction whole by its
+// position (unplaced ones after, in read order), messages by index, a leg
+// the reader made up right after its stored row, the fee after the
+// messages, then end-block rows.
+func TestExecutionOrder(t *testing.T) {
 	at := ownDay1
 	row := func(hash string, msg uint, sub int, cat string) Row {
 		r := ownLeg(ownWalletA, "external", ownWalletA, hash, at, 1, 3)
 		r.MessageID, r.SubIndex, r.Category = msg, sub, cat
 		return r
 	}
+	block := func(phase string, id int) Row {
+		r := row("", 0, id, apiTransfer)
+		r.Detail = `{"source":"block_event","phase":"` + phase + `"}`
+		return r
+	}
+	leg := row("T", 8, limitLegBase-1, apiSwap)
 	fill := row("T", 8, 0, apiSwap)
-	leg := row("T", 8, limitLegBase, apiSwap)
 	first := row("T", 7, 0, apiTransfer)
-	other := row("U", 9, 0, apiTransfer)
 	fee := ownFee(ownWalletA, "T", at)
-	group := []Row{fill, leg, other, first, fee}
-	orderTransactions(group)
-	want := []Row{first, fill, other, leg, fee}
+	other := row("U", 9, 0, apiTransfer)
+	failed := ownFee(ownWalletA, "F", at)
+	placed := row("P", 30, 0, apiTransfer)
+	placed.txSeq, placed.hasTxSeq = 30, true
+	placedFee := ownFee(ownWalletA, "P", at)
+	placedFee.txSeq, placedFee.hasTxSeq = 30, true
+	end, begin := block(tax.BlockPhaseEnd, 5), block(tax.BlockPhaseBegin, 9)
+	rows := []Row{leg, end, fill, failed, other, placedFee, first, fee, begin, placed}
+	sortExecution(rows)
+	want := []Row{begin, placed, placedFee, first, fill, leg, fee, failed, other, end}
 	for i := range want {
-		if group[i].MessageID != want[i].MessageID || group[i].SubIndex != want[i].SubIndex || group[i].Category != want[i].Category {
-			t.Fatalf("place %d: got %+v, want %+v", i, group[i], want[i])
+		if rows[i].TxHash != want[i].TxHash || rows[i].MessageID != want[i].MessageID || rows[i].SubIndex != want[i].SubIndex || rows[i].Category != want[i].Category {
+			t.Fatalf("place %d: got %s/%d/%d/%s, want %s/%d/%d/%s", i, rows[i].TxHash, rows[i].MessageID, rows[i].SubIndex, rows[i].Category, want[i].TxHash, want[i].MessageID, want[i].SubIndex, want[i].Category)
 		}
 	}
 }
@@ -122,15 +235,15 @@ func TestOrderTransactionsKeepsLegsFeesAndOtherTransactions(t *testing.T) {
 // its message, which name a delegator outside the report.
 func TestLoadRewardMoveAnchors(t *testing.T) {
 	db := isolatedAPIFixtureDB(t)
-	if err := db.Exec(`CREATE TABLE taxable_events (id serial PRIMARY KEY, message_id bigint, sub_index int, category text, from_addr text, to_addr text, denom text, reward_trigger text)`).Error; err != nil {
+	if err := db.Exec(`CREATE TABLE taxable_events (id serial PRIMARY KEY, message_id bigint, sub_index int, category text, from_addr text, to_addr text, denom text, amount numeric, reward_trigger text)`).Error; err != nil {
 		t.Fatal(err)
 	}
-	insert := `INSERT INTO taxable_events (message_id, sub_index, category, from_addr, to_addr, denom, reward_trigger) VALUES (?, ?, ?, ?, ?, ?, ?)`
+	insert := `INSERT INTO taxable_events (message_id, sub_index, category, from_addr, to_addr, denom, amount, reward_trigger) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 	stored := [][]any{
-		{40, 0, string(tax.CategoryReward), "", ownOutside, apiUatom, "claim"},
-		{40, 1, string(tax.CategoryTransfer), ownWalletA, ownWalletB, apiUatom, ""},
-		{40, 2, string(tax.CategoryTransfer), ownOutside, ownWalletA, apiUatom, tax.TriggerWithdrawAddress},
-		{41, 0, string(tax.CategoryTransfer), ownOutside, ownWalletA, apiUatom, tax.TriggerWithdrawAddress},
+		{40, 0, string(tax.CategoryReward), "", ownOutside, apiUatom, "1000000", "claim"},
+		{40, 1, string(tax.CategoryTransfer), ownWalletA, ownWalletB, apiUatom, "1000000", ""},
+		{40, 2, string(tax.CategoryTransfer), ownOutside, ownWalletA, apiUatom, "1000000", tax.TriggerWithdrawAddress},
+		{41, 0, string(tax.CategoryTransfer), ownOutside, ownWalletA, apiUatom, "5", tax.TriggerWithdrawAddress},
 	}
 	for _, r := range stored {
 		if err := db.Exec(insert, r...).Error; err != nil {
@@ -148,5 +261,42 @@ func TestLoadRewardMoveAnchors(t *testing.T) {
 	}
 	if want := map[eventAt]int{{40, 2}: 0}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("anchors %v, want %v", got, want)
+	}
+}
+
+// The reader loads positions only for blocks with two transactions or a
+// transaction with two messages: each transaction's first message id, a
+// fee-only transaction's through its hash, and each message's index. A
+// transaction with no message stays without one.
+func TestLoadExecPositions(t *testing.T) {
+	db := isolatedAPIFixtureDB(t)
+	for _, q := range []string{
+		`CREATE TABLE txes (id bigint PRIMARY KEY, hash text)`,
+		`CREATE TABLE messages (id bigint PRIMARY KEY, tx_id bigint, message_index int)`,
+		`INSERT INTO txes VALUES (1, 'T'), (2, 'U'), (3, 'F'), (4, 'S'), (5, 'M')`,
+		`INSERT INTO messages VALUES (50, 1, 0), (51, 1, 1), (40, 2, 0), (60, 4, 0), (70, 5, 0), (71, 5, 1)`,
+	} {
+		if err := db.Exec(q).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	block, alone, multi := ownDay1, ownDay1.Add(time.Hour), ownDay1.Add(2*time.Hour)
+	events := []tax.TaxableEvent{
+		{TxHash: "T", MessageID: 51, Timestamp: block},
+		{TxHash: "S", MessageID: 60, Timestamp: alone},
+		{TxHash: "M", MessageID: 71, Timestamp: multi},
+		{TxHash: "M", MessageID: 70, Timestamp: multi},
+		{TxHash: "X", MessageID: 80, Timestamp: block, ChainID: hub3ChainID},
+	}
+	fees := []feeRec{{Hash: "U", Ts: block}, {Hash: "F", Ts: block}, {Hash: "S", Ts: alone}}
+	got, err := (&Server{db: db}).loadExecPositions(events, fees)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]uint64{"T": 50, "U": 40, "M": 70}; !reflect.DeepEqual(got.txSeq, want) {
+		t.Fatalf("transactions %v, want %v", got.txSeq, want)
+	}
+	if want := map[uint]int{51: 1, 70: 0, 71: 1}; !reflect.DeepEqual(got.msgIndex, want) {
+		t.Fatalf("messages %v, want %v", got.msgIndex, want)
 	}
 }

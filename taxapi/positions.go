@@ -94,14 +94,14 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 			if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil && r.Amount.IsPositive() {
 				cost, acquired, unknown = r.ManualBasisUSD.DivRound(r.Amount, 64), *r.ManualAcquiredDate, false
 			}
-			l := lot{qty: r.Amount, cost: cost, date: acquired, basisUnknown: unknown, denom: r.Denom}
+			l := lot{qty: r.Amount, cost: cost, date: acquired, basisUnknown: unknown, denom: r.Denom, seq: r.replay}
 			if r.Category == apiReward {
 				l.msgID = r.MessageID
 			}
 			// A backdated acquisition joins the queue at its acquisition
 			// date, as in Form 8949, so FIFO takes the same lot in both.
 			lots[k] = append(lots[k], l)
-			sort.SliceStable(lots[k], func(i, j int) bool { return lots[k][i].date.Before(lots[k][j].date) })
+			sortLots(lots[k])
 		case r.Direction == apiOut:
 			remaining := r.Amount
 			for remaining.IsPositive() && len(lots[k]) > 0 {

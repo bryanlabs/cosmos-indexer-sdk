@@ -586,6 +586,12 @@ func (s *Server) priceWalletRows(chain, addr string, input walletRows) []Row {
 		if a, ok := input.MoveAnchors[eventAt{e.MessageID, e.SubIndex}]; ok && e.ChainID == "" && row.isRewardMove() {
 			row.moveAnchor, row.hasMoveAnchor = a, true
 		}
+		if e.ChainID == "" {
+			row.txSeq, row.hasTxSeq = input.Exec.txSeq[e.TxHash]
+			if mi, ok := input.Exec.msgIndex[e.MessageID]; ok && e.MessageID != 0 {
+				row.MessageIndex, row.hasMessageIndex = mi, true
+			}
+		}
 		attachSpamEvidence(&row, e, chain, addr, memos[e.TxHash])
 		assignSemanticRecordID(&row, e, chain, addr, semanticSeen)
 		row.ChainID = rowChainID(input.stampChain, e.ChainID)
@@ -595,6 +601,9 @@ func (s *Server) priceWalletRows(chain, addr string, input walletRows) []Row {
 	for _, f := range fees {
 		row := s.buildRow(chain, meta, f.Ts, f.Hash, apiFee, apiOut, f.Denom, f.Amount, addr, "")
 		row.ChainID = rowChainID(input.stampChain, f.ChainID)
+		if f.ChainID == "" {
+			row.txSeq, row.hasTxSeq = input.Exec.txSeq[f.Hash]
+		}
 		if f.OutcomeUnknown {
 			row.markFeeOutcomeUnknown()
 		}

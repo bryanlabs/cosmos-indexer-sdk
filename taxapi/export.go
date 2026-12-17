@@ -94,11 +94,19 @@ type Row struct {
 	MessageID uint `json:"-"`
 	// SubIndex is the row's index within its message and MessageIndex the
 	// message's index within the transaction. With TxHash they key a row
-	// tag. MessageIndex is loaded only with the report's tags
-	// (loadMessageIndexes); hasMessageIndex says it was.
+	// tag. MessageIndex is loaded with the report's tags
+	// (loadMessageIndexes) and for the replay order (loadExecPositions);
+	// hasMessageIndex says it was.
 	SubIndex        int `json:"-"`
 	MessageIndex    int `json:"-"`
 	hasMessageIndex bool
+	// txSeq is the transaction's place in its block (loadExecPositions);
+	// hasTxSeq says it was loaded.
+	txSeq    uint64
+	hasTxSeq bool
+	// replay is the row's place in the lot engines' replay (lotOrder). A
+	// lot keeps the place of the row that acquired it.
+	replay int
 	// moveAnchor is, on a withdraw-address move read from the index, the
 	// SubIndex of the last reward row of the withdrawal it moves
 	// (loadRewardMoveAnchors); hasMoveAnchor says it was read.
@@ -122,19 +130,6 @@ type Row struct {
 // on the delegator's reward row.
 func (r Row) isRewardMove() bool {
 	return r.RewardTrigger == tax.TriggerWithdrawAddress && r.Category == apiTransfer
-}
-
-// lotsBefore orders rows for the lot engines: by chain era, then time
-// (rowBefore), and a withdraw-address move after the other rows of the same
-// chain and instant, so its reward lot exists.
-func lotsBefore(a, b Row) bool {
-	if rowBefore(a, b) {
-		return true
-	}
-	if rowBefore(b, a) {
-		return false
-	}
-	return !a.isRewardMove() && b.isRewardMove()
 }
 
 // takeRewardLots removes a withdraw-address move from the lots its reward
