@@ -241,11 +241,11 @@ func TestLoadRewardMoveAnchors(t *testing.T) {
 	}
 	insert := `INSERT INTO taxable_events (message_id, sub_index, category, from_addr, to_addr, denom, amount, reward_trigger) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 	stored := [][]any{
-		{40, 0, string(tax.CategoryReward), "", ownOutside, apiUatom, "1000000", "claim"},
+		{40, 0, string(tax.CategoryReward), "", ownOutside, apiUatom, "1000000", waClaimTrigger},
 		{40, 1, string(tax.CategoryTransfer), ownWalletA, ownWalletB, apiUatom, "1000000", ""},
 		{40, 2, string(tax.CategoryTransfer), ownOutside, ownWalletA, apiUatom, "1000000", tax.TriggerWithdrawAddress},
 		{41, 0, string(tax.CategoryTransfer), ownOutside, ownWalletA, apiUatom, "5", tax.TriggerWithdrawAddress},
-		{41, 1, string(tax.CategoryReward), "", ownOutside, apiUatom, "5", "claim"},
+		{41, 1, string(tax.CategoryReward), "", ownOutside, apiUatom, "5", waClaimTrigger},
 	}
 	for _, r := range stored {
 		if err := db.Exec(insert, r...).Error; err != nil {
