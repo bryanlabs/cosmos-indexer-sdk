@@ -528,8 +528,9 @@ func (e nodeBehind) Error() string {
 // address again can succeed. A misconfigured endpoint is not transient.
 func rebuildTransient(err error) bool {
 	var behind nodeBehind
+	var below belowEnd
 	var interrupted walkInterrupted
-	if errors.As(err, &behind) || errors.As(err, &interrupted) {
+	if errors.As(err, &behind) || errors.As(err, &below) || errors.As(err, &interrupted) {
 		return true
 	}
 	var ne net.Error

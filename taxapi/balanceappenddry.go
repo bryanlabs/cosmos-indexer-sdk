@@ -249,7 +249,8 @@ func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, thr
 
 // pastAppend is the span the append of day alone covers, with the build
 // taken as ending the day before and the ledger scan, so the tip, cut at
-// tipBlocks past the day's end.
+// tipBlocks past the day's end. Every later read through s takes that cut
+// scan, the wallet rebuilds included, so the replay sees nothing past it.
 func (s *Server) pastAppend(chain string, p AppendDryRunPast) (*appendSpan, error) {
 	if p.TipBlocks <= 0 {
 		return nil, fmt.Errorf("the tip must be after the end of the day, not %d blocks", p.TipBlocks)
@@ -295,6 +296,8 @@ func (s *Server) pastAppend(chain string, p AppendDryRunPast) (*appendSpan, erro
 		scan.FeeGrantsTo = cut
 	}
 	build.ToDay, build.AppendingTo = &prev, nil
+	pinned := scan
+	s.pinnedScan = &pinned
 	return &appendSpan{build: build, ids: ids, scan: scan, days: []time.Time{day}, ends: []heightTime{end}, lo: last.Height}, nil
 }
 
@@ -314,6 +317,20 @@ func (s *Server) slashedStakers(prefix string, sp *appendSpan, node *ledgerNode,
 	for _, sl := range slashes {
 		vals[sl.Validator] = true
 	}
+	return slashedStakerLists(prefix, vals, func(v string) ([]stakerShares, []string, error) {
+		ds, unb, err := node.stakers(v, tip.Height)
+		if err != nil {
+			return nil, nil, fmt.Errorf("stakers of %s at height %d: %w", v, tip.Height, err)
+		}
+		return ds, unb, nil
+	}, selected)
+}
+
+// slashedStakerLists is the unbonding and the delegating accounts of vals,
+// as read gives them, each once, and how many of them selected leaves out. A
+// wallet unbonding from any of vals is listed as unbonding, whatever it
+// delegates to, since every unbonding one is rebuilt.
+func slashedStakerLists(prefix string, vals map[string]bool, read func(v string) ([]stakerShares, []string, error), selected map[string]bool) (unbonding, delegating []string, missing int, err error) {
 	seen := map[string]bool{}
 	note := func(addr string, list *[]string) {
 		acct, ok := accountOf(prefix, addr)
@@ -331,17 +348,21 @@ func (s *Server) slashedStakers(prefix string, sp *appendSpan, node *ledgerNode,
 		vs = append(vs, v)
 	}
 	sort.Strings(vs)
+	var dels []string
 	for _, v := range vs {
-		dels, unb, err := node.stakers(v, tip.Height)
+		ds, unb, err := read(v)
 		if err != nil {
-			return nil, nil, 0, fmt.Errorf("stakers of %s at height %d: %w", v, tip.Height, err)
+			return nil, nil, 0, err
 		}
 		for _, a := range unb {
 			note(a, &unbonding)
 		}
-		for _, d := range dels {
-			note(d.addr, &delegating)
+		for _, d := range ds {
+			dels = append(dels, d.addr)
 		}
+	}
+	for _, a := range dels {
+		note(a, &delegating)
 	}
 	sort.Strings(unbonding)
 	sort.Strings(delegating)

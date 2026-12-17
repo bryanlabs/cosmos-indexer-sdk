@@ -707,6 +707,9 @@ func (s *Server) clearIndexHoles(chain string, ids []int64) (int64, error) {
 // ledgerScan is the span whose fee grant use and index holes are recorded,
 // zero when no scan has run for the chain.
 func (s *Server) ledgerScan(chain string) (LedgerScan, error) {
+	if s.pinnedScan != nil {
+		return *s.pinnedScan, nil
+	}
 	var scan LedgerScan
 	if err := s.db.Where("chain = ?", chain).Limit(1).Find(&scan).Error; err != nil {
 		return scan, fmt.Errorf("ledger scan span: %w", err)

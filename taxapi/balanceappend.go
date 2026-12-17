@@ -95,8 +95,8 @@ func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, throu
 	if err != nil {
 		return err
 	}
-	stored, err := s.appendEach(chain, wallets, to, workers, func(a string) (int, error) {
-		return s.buildWalletDays(chain, sp.ids, node, a, days, ends)
+	stored, err := s.appendEach(chain, wallets, to, workers, func(a string, mark func(*gorm.DB) error) (int, error) {
+		return s.buildWalletDays(chain, sp.ids, node, a, days, ends, mark)
 	}, logf)
 	if err != nil {
 		return err
@@ -234,11 +234,13 @@ func (s *Server) nextAppend(chain string, through time.Time, logf func(string, .
 
 // appendEach rebuilds each wallet with build, skipping those an earlier run
 // of the append through to already rebuilt and recording each it finishes, so
-// a run that stops part way resumes where it stopped. A rebuild that fails on
+// a run that stops part way resumes where it stopped. build writes a wallet's
+// rows and runs mark, which records it rebuilt, in one transaction, so a
+// wallet stopped part way has either both or neither. A rebuild that fails on
 // a read that may succeed later is retried after each of appendRetryWaits.
 // One wallet's failure does not stop the others; the first is returned once
 // every wallet was tried.
-func (s *Server) appendEach(chain string, wallets []string, to time.Time, workers int, build func(string) (int, error), logf func(string, ...any)) (int, error) {
+func (s *Server) appendEach(chain string, wallets []string, to time.Time, workers int, build func(addr string, mark func(*gorm.DB) error) (int, error), logf func(string, ...any)) (int, error) {
 	var done []string
 	if err := s.db.Model(&BalanceAppended{}).Where("chain = ? AND through = ?", chain, to.Format(apiDateLayout)).Pluck("address", &done).Error; err != nil {
 		return 0, err
@@ -267,14 +269,14 @@ func (s *Server) appendEach(chain string, wallets []string, to time.Time, worker
 		go func() {
 			defer wg.Done()
 			for a := range work {
-				n, err := build(a)
+				mark := func(tx *gorm.DB) error {
+					return tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&BalanceAppended{Chain: chain, Address: a, Through: to}).Error
+				}
+				n, err := build(a, mark)
 				for i := 0; err != nil && i < len(appendRetryWaits) && transientReadError(err); i++ {
 					logf("balance days: %s: %v; retrying in %s", a, err, appendRetryWaits[i])
 					time.Sleep(appendRetryWaits[i])
-					n, err = build(a)
-				}
-				if err == nil {
-					err = s.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&BalanceAppended{Chain: chain, Address: a, Through: to}).Error
+					n, err = build(a, mark)
 				}
 				mu.Lock()
 				if err != nil && firstErr == nil {
@@ -300,6 +302,10 @@ func (s *Server) appendEach(chain string, wallets []string, to time.Time, worker
 // connection or was refused by a busy or restarting server. A certificate or
 // other configuration failure is not retried.
 func transientReadError(err error) bool {
+	var behind belowEnd
+	if errors.As(err, &behind) {
+		return true
+	}
 	var status *servicehttp.StatusError
 	if errors.As(err, &status) {
 		code := status.Code

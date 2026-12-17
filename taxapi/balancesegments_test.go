@@ -631,7 +631,7 @@ func TestBuildDeferredBalanceDaysPostgres(t *testing.T) {
 	// What the ordinary walk-back stores for each wallet.
 	want := map[string][]string{}
 	for _, a := range sc.wallets {
-		_, err := sc.s.buildWalletDays(segChain, sc.ids, sc.node, a, days, ends)
+		_, err := sc.s.buildWalletDays(segChain, sc.ids, sc.node, a, days, ends, nil)
 		require.NoError(t, err)
 		want[a] = storedDays(t, db, a)
 		require.NotEmpty(t, want[a])
@@ -687,7 +687,7 @@ func TestHeavyWalletBuiltSegmentedPostgres(t *testing.T) {
 		require.NoError(t, err)
 		days, ends = append(days, d), append(ends, ht)
 	}
-	n, err := sc.s.buildWalletDays(segChain, sc.ids, sc.node, heavy, days, ends)
+	n, err := sc.s.buildWalletDays(segChain, sc.ids, sc.node, heavy, days, ends, nil)
 	require.NoError(t, err)
 	require.Zero(t, n, "a heavy wallet with no stored rows is deferred")
 	var deferred int64
@@ -697,7 +697,7 @@ func TestHeavyWalletBuiltSegmentedPostgres(t *testing.T) {
 	// Once built, later days extend its rows a segment at a time.
 	require.NoError(t, db.Exec("DELETE FROM tax_balance_deferred").Error)
 	require.NoError(t, db.Create(&BalanceDay{Chain: segChain, Address: heavy, Day: from.AddDate(0, 0, -1), Status: balanceIncompleteS, Reason: "before", Holdings: "{}"}).Error)
-	n, err = sc.s.buildWalletDays(segChain, sc.ids, sc.node, heavy, days, ends)
+	n, err = sc.s.buildWalletDays(segChain, sc.ids, sc.node, heavy, days, ends, nil)
 	require.NoError(t, err)
 	require.Positive(t, n)
 	got := storedDays(t, db, heavy)

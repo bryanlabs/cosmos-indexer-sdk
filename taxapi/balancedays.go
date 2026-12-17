@@ -128,7 +128,7 @@ func (s *Server) deferHeavyWallet(chain, addr string) (bool, error) {
 	if err != nil || n <= ledgerHeavyRows {
 		return false, err
 	}
-	return true, s.deferWallet(chain, addr, n)
+	return true, s.deferWallet(chain, addr, n, nil)
 }
 
 // heavyRows is walletRows up to ledgerHeavyRows for the balance build. A
@@ -144,12 +144,18 @@ func (s *Server) heavyRows(chain, addr string) (int64, error) {
 
 // deferWallet records addr, naming n attribute rows, as deferred and removes
 // any rows stored for it.
-func (s *Server) deferWallet(chain, addr string, n int64) error {
+func (s *Server) deferWallet(chain, addr string, n int64, mark func(tx *gorm.DB) error) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("chain = ? AND address = ?", chain, addr).Delete(&BalanceDay{}).Error; err != nil {
 			return err
 		}
-		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&BalanceDeferred{Chain: chain, Address: addr, Rows: n}).Error
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&BalanceDeferred{Chain: chain, Address: addr, Rows: n}).Error; err != nil {
+			return err
+		}
+		if mark != nil {
+			return mark(tx)
+		}
+		return nil
 	})
 }
 
@@ -268,17 +274,58 @@ func NewLedgerNode() (*ledgerNode, error) { return newLedgerNode() }
 // from the day before. Rows already stored in the span are replaced, so a
 // rebuild after a correction leaves no stale row. A wallet too heavy to load
 // whole is built a segment of blocks at a time once BuildDeferredBalanceDays
-// has stored it, and deferred until then.
-func (s *Server) buildWalletDays(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime) (int, error) {
+// has stored it, and deferred until then. mark, when set, runs in the same
+// transaction as the write, so what it records commits with the rows or not
+// at all.
+func (s *Server) buildWalletDays(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime, mark func(tx *gorm.DB) error) (int, error) {
 	rows, deferRows, err := s.walletDayChange(chain, ids, node, addr, days, ends)
 	if err != nil {
 		return 0, err
 	}
+	return s.storeWalletDays(chain, addr, days, rows, deferRows, mark)
+}
+
+// storeWalletDays writes what walletDayChange gave for addr, and runs mark,
+// in one transaction.
+func (s *Server) storeWalletDays(chain, addr string, days []time.Time, rows []BalanceDay, deferRows int64, mark func(tx *gorm.DB) error) (int, error) {
 	if deferRows > 0 {
-		return 0, s.deferWallet(chain, addr, deferRows)
+		return 0, s.deferWallet(chain, addr, deferRows, mark)
 	}
-	err = s.db.Transaction(func(tx *gorm.DB) error { return replaceWalletDays(tx, chain, addr, days, rows) })
-	return len(rows), err
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := replaceWalletDays(tx, chain, addr, days, rows); err != nil {
+			return err
+		}
+		if mark != nil {
+			return mark(tx)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(rows), nil
+}
+
+// reachedEnds refuses a walk anchored below the last of ends, as when the
+// node restarted from older state: the days it does not reach would be
+// stored as not reached and recorded built.
+func reachedEnds(anchor int64, ends []heightTime) error {
+	var end int64
+	for _, e := range ends {
+		end = max(end, e.Height)
+	}
+	if anchor < end {
+		return belowEnd{anchor: anchor, end: end}
+	}
+	return nil
+}
+
+// belowEnd is a walk anchored below the end of a day it builds. The node
+// catches up, so it is retried as a read that may succeed later.
+type belowEnd struct{ anchor, end int64 }
+
+func (e belowEnd) Error() string {
+	return fmt.Sprintf("the node answers to height %d, below the end of the last day built at %d", e.anchor, e.end)
 }
 
 // walletDayChange is what buildWalletDays would store for addr, read without
@@ -299,6 +346,9 @@ func (s *Server) walletDayChange(chain string, ids []int64, node *ledgerNode, ad
 		}
 		got, anchor, failed, err := s.segmentedHoldings(chain, ids, node, []string{addr}, ends, ledgerSegmentBlocks, nil)
 		if err != nil {
+			return nil, 0, err
+		}
+		if err := reachedEnds(anchor, ends); err != nil {
 			return nil, 0, err
 		}
 		if failed[addr] != nil {
@@ -330,6 +380,9 @@ func (s *Server) heavyWalletBuilt(chain, addr string) (bool, error) {
 func (s *Server) walletDayRows(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime) ([]BalanceDay, error) {
 	rebuilt, anchor, err := s.rebuildHoldings(chain, ids, node, addr, ends)
 	if err != nil {
+		return nil, err
+	}
+	if err := reachedEnds(anchor, ends); err != nil {
 		return nil, err
 	}
 	return dayRows(s.db, chain, addr, days, ends, sameAnchor(len(days), anchor), rebuilt)
@@ -445,6 +498,9 @@ func (s *Server) BuildDeferredBalanceDays(chain string, node *ledgerNode, segmen
 		logf("balance days: walking %d deferred wallets over %s to %s", len(addrs), a.Format(apiDateLayout), b.Format(apiDateLayout))
 		got, anchor, walletErrs, err := s.segmentedHoldings(chain, ids, node, addrs, de, segment, logf)
 		if err != nil {
+			return err
+		}
+		if err := reachedEnds(anchor, de); err != nil {
 			return err
 		}
 		for _, addr := range addrs {
@@ -653,7 +709,7 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 					wd, we, err := walletDays(a)
 					n := 0
 					if err == nil {
-						n, err = s.buildWalletDays(chain, ids, node, a, wd, we)
+						n, err = s.buildWalletDays(chain, ids, node, a, wd, we, nil)
 					}
 					mu.Lock()
 					if err != nil && firstErr == nil {

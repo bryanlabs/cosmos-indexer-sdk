@@ -582,7 +582,7 @@ func TestAppendEachResumesPostgres(t *testing.T) {
 	calls := map[string]int{}
 	// b times out once and then succeeds; c always times out; d fails for
 	// good on its first try.
-	build := func(a string) (int, error) {
+	build := func(a string, mark func(*gorm.DB) error) (int, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		calls[a]++
@@ -592,7 +592,7 @@ func TestAppendEachResumesPostgres(t *testing.T) {
 		case a == "d":
 			return 0, errors.New("rebuilt shares go below zero")
 		}
-		return 1, nil
+		return 1, database.Transaction(mark)
 	}
 	stored, err := s.appendEach("mainnet", wallets, to, 2, build, t.Logf)
 	require.Error(t, err)
@@ -605,20 +605,20 @@ func TestAppendEachResumesPostgres(t *testing.T) {
 
 	// A rerun of the same days rebuilds only the wallets that failed.
 	calls = map[string]int{}
-	_, err = s.appendEach("mainnet", wallets, to, 2, func(a string) (int, error) {
+	_, err = s.appendEach("mainnet", wallets, to, 2, func(a string, mark func(*gorm.DB) error) (int, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		calls[a]++
-		return 1, nil
+		return 1, database.Transaction(mark)
 	}, t.Logf)
 	require.NoError(t, err)
 	require.Equal(t, map[string]int{"c": 1, "d": 1}, calls)
 
 	// A record from another append's days is not a reason to skip.
 	calls = map[string]int{}
-	_, err = s.appendEach("mainnet", wallets, to.AddDate(0, 0, 1), 1, func(a string) (int, error) {
+	_, err = s.appendEach("mainnet", wallets, to.AddDate(0, 0, 1), 1, func(a string, mark func(*gorm.DB) error) (int, error) {
 		calls[a]++
-		return 0, nil
+		return 0, database.Transaction(mark)
 	}, t.Logf)
 	require.NoError(t, err)
 	require.Len(t, calls, 4)

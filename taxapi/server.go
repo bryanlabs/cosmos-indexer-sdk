@@ -42,6 +42,10 @@ type Server struct {
 	// the build covers, plans the append as if no row were stored in that
 	// day yet: those rows are what the dry run compares the plan with.
 	appendStoredBefore bool
+	// pinnedScan, set only on a dry run's reader replaying a built day, is
+	// the ledger scan every read takes, so each wallet is walked from the
+	// replay's tip and not the live one.
+	pinnedScan *LedgerScan
 	// ledgerAbsent holds the proved heights at which a validator did not exist.
 	ledgerAbsent map[AbsentAt]bool
 	// deferredWriteWait is how long the deferred build waits for appends to
