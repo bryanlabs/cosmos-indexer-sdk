@@ -232,7 +232,8 @@ func TestExecutionOrder(t *testing.T) {
 }
 
 // The reader anchors the withdraw address's move from the stored rows of
-// its message, which name a delegator outside the report.
+// its message, which name a delegator outside the report. A message whose
+// rows in the report are all moves is not read: its moves keep their order.
 func TestLoadRewardMoveAnchors(t *testing.T) {
 	db := isolatedAPIFixtureDB(t)
 	if err := db.Exec(`CREATE TABLE taxable_events (id serial PRIMARY KEY, message_id bigint, sub_index int, category text, from_addr text, to_addr text, denom text, amount numeric, reward_trigger text)`).Error; err != nil {
@@ -244,6 +245,7 @@ func TestLoadRewardMoveAnchors(t *testing.T) {
 		{40, 1, string(tax.CategoryTransfer), ownWalletA, ownWalletB, apiUatom, "1000000", ""},
 		{40, 2, string(tax.CategoryTransfer), ownOutside, ownWalletA, apiUatom, "1000000", tax.TriggerWithdrawAddress},
 		{41, 0, string(tax.CategoryTransfer), ownOutside, ownWalletA, apiUatom, "5", tax.TriggerWithdrawAddress},
+		{41, 1, string(tax.CategoryReward), "", ownOutside, apiUatom, "5", "claim"},
 	}
 	for _, r := range stored {
 		if err := db.Exec(insert, r...).Error; err != nil {

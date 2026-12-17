@@ -2,6 +2,8 @@ package taxapi
 
 import (
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/DefiantLabs/cosmos-indexer/tax"
@@ -384,17 +386,31 @@ func anchorRowMoves(rows []Row) {
 }
 
 // loadRewardMoveAnchors reads, in the report's snapshot, the anchor of each
-// withdraw-address move among events: every reward row and move of the
-// move's message, whoever they name, so the withdraw address's report places
-// the move where the reward was withdrawn even when the delegator is outside
-// the report. Only cosmoshub-4 rows are read from this index.
+// withdraw-address move among events, the rows of every wallet of the report
+// together: every reward row and move of the move's message, whoever they
+// name, so the withdraw address's report places the move where the reward was
+// withdrawn even when the delegator is outside the report. Only cosmoshub-4
+// rows are read from this index. A message whose rows in the report are all
+// moves is not read: moves are written in the order of the withdrawals they
+// move, so their anchors keep the order of their own indexes and place them
+// against no other row.
 func (s *Server) loadRewardMoveAnchors(events []tax.TaxableEvent) (map[eventAt]int, error) {
-	seen := map[uint]bool{}
-	var ids []uint
+	moves := map[uint]bool{}
+	others := map[uint]bool{}
 	for _, e := range events {
-		if e.ChainID == "" && e.MessageID != 0 && e.RewardTrigger == tax.TriggerWithdrawAddress && e.Category == string(tax.CategoryTransfer) && !seen[e.MessageID] {
-			seen[e.MessageID] = true
-			ids = append(ids, e.MessageID)
+		if e.ChainID != "" || e.MessageID == 0 {
+			continue
+		}
+		if e.RewardTrigger == tax.TriggerWithdrawAddress && e.Category == string(tax.CategoryTransfer) {
+			moves[e.MessageID] = true
+		} else {
+			others[e.MessageID] = true
+		}
+	}
+	var ids []uint
+	for id := range moves {
+		if others[id] {
+			ids = append(ids, id)
 		}
 	}
 	if len(ids) == 0 {
@@ -413,12 +429,23 @@ func (s *Server) loadRewardMoveAnchors(events []tax.TaxableEvent) (map[eventAt]i
 			Amount        string
 			RewardTrigger string
 		}
-		if err := s.db.Table(apiTaxableEvents).
-			Select("message_id, sub_index, category, from_addr, to_addr, denom, amount::text AS amount, reward_trigger").
-			Where("message_id IN ? AND (category = ? OR (category = ? AND reward_trigger = ?))", chunk, string(tax.CategoryReward), string(tax.CategoryTransfer), tax.TriggerWithdrawAddress).
-			Order("message_id, sub_index").Scan(&got).Error; err != nil {
+		// One index probe per message: with a long IN list the planner
+		// misjudges how many rows a message has and scans the whole table.
+		if err := s.db.Raw(`SELECT te.message_id, te.sub_index, te.category, te.from_addr, te.to_addr, te.denom, te.amount::text AS amount, te.reward_trigger
+FROM unnest(?::bigint[]) AS m(id)
+CROSS JOIN LATERAL (
+ SELECT * FROM taxable_events t
+ WHERE t.message_id = m.id AND (t.category = ? OR (t.category = ? AND t.reward_trigger = ?))
+) te
+`, idArray(chunk), string(tax.CategoryReward), string(tax.CategoryTransfer), tax.TriggerWithdrawAddress).Scan(&got).Error; err != nil {
 			return err
 		}
+		sort.Slice(got, func(i, j int) bool {
+			if got[i].MessageID != got[j].MessageID {
+				return got[i].MessageID < got[j].MessageID
+			}
+			return got[i].SubIndex < got[j].SubIndex
+		})
 		byMessage := map[uint][]anchorEvent{}
 		for _, g := range got {
 			amount, err := decimal.NewFromString(g.Amount)
@@ -441,6 +468,25 @@ func (s *Server) loadRewardMoveAnchors(events []tax.TaxableEvent) (map[eventAt]i
 		return nil
 	})
 	return out, err
+}
+
+// idArray is ids as a Postgres array literal, for unnest(?::bigint[]).
+func idArray(ids []uint) string {
+	parts := make([]string, len(ids))
+	for i, id := range ids {
+		parts[i] = strconv.FormatUint(uint64(id), 10)
+	}
+	return "{" + strings.Join(parts, ",") + "}"
+}
+
+// textArray writes strings as a Postgres text array literal, each element
+// quoted.
+func textArray(xs []string) string {
+	parts := make([]string, len(xs))
+	for i, x := range xs {
+		parts[i] = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(x) + `"`
+	}
+	return "{" + strings.Join(parts, ",") + "}"
 }
 
 // execPositions is what the reader loads for the total order: each
@@ -512,18 +558,19 @@ func (s *Server) loadExecPositions(events []tax.TaxableEvent, fees []feeRec) (ex
 	}
 	sort.Slice(messageIDs, func(i, j int) bool { return messageIDs[i] < messageIDs[j] })
 	sort.Strings(feeHashes)
+	// Each id and hash is one probe of an index, and each transaction's
+	// messages are read once by its id: a long IN list on these tables is
+	// planned as a scan of the whole table.
 	txHash := map[uint64]string{}
 	if err := inChunks(messageIDs, func(chunk []uint) error {
 		var got []struct {
-			ID           uint
-			MessageIndex int
-			TxID         uint64
+			ID   uint
+			TxID uint64
 		}
-		if err := s.db.Table("messages").Select("id, message_index, tx_id").Where("id IN ?", chunk).Scan(&got).Error; err != nil {
+		if err := s.db.Raw(`SELECT m.id, m.tx_id FROM unnest(?::bigint[]) AS u(id) JOIN messages m ON m.id = u.id`, idArray(chunk)).Scan(&got).Error; err != nil {
 			return err
 		}
 		for _, g := range got {
-			out.msgIndex[g.ID] = g.MessageIndex
 			txHash[g.TxID] = hashOf[g.ID]
 		}
 		return nil
@@ -535,7 +582,7 @@ func (s *Server) loadExecPositions(events []tax.TaxableEvent, fees []feeRec) (ex
 			ID   uint64
 			Hash string
 		}
-		if err := s.db.Table("txes").Select("id, hash").Where("hash IN ?", chunk).Scan(&got).Error; err != nil {
+		if err := s.db.Raw(`SELECT t.id, t.hash FROM unnest(?::text[]) AS u(hash) JOIN txes t ON t.hash = u.hash`, textArray(chunk)).Scan(&got).Error; err != nil {
 			return err
 		}
 		for _, g := range got {
@@ -545,21 +592,32 @@ func (s *Server) loadExecPositions(events []tax.TaxableEvent, fees []feeRec) (ex
 	}); err != nil {
 		return execPositions{}, err
 	}
-	txIDs := make([]uint64, 0, len(txHash))
+	wanted := make(map[uint]bool, len(messageIDs))
+	for _, id := range messageIDs {
+		wanted[id] = true
+	}
+	txIDs := make([]uint, 0, len(txHash))
 	for id := range txHash {
-		txIDs = append(txIDs, id)
+		txIDs = append(txIDs, uint(id))
 	}
 	sort.Slice(txIDs, func(i, j int) bool { return txIDs[i] < txIDs[j] })
-	err := inChunks(txIDs, func(chunk []uint64) error {
+	err := inChunks(txIDs, func(chunk []uint) error {
 		var got []struct {
-			TxID  uint64
-			First uint64
+			TxID         uint64
+			ID           uint
+			MessageIndex int
 		}
-		if err := s.db.Table("messages").Select("tx_id, min(id) AS first").Where("tx_id IN ?", chunk).Group("tx_id").Scan(&got).Error; err != nil {
+		if err := s.db.Raw(`SELECT x.tx_id, x.id, x.message_index FROM unnest(?::bigint[]) AS u(id) JOIN messages x ON x.tx_id = u.id`, idArray(chunk)).Scan(&got).Error; err != nil {
 			return err
 		}
 		for _, g := range got {
-			out.txSeq[txHash[g.TxID]] = g.First
+			h := txHash[g.TxID]
+			if first, ok := out.txSeq[h]; !ok || uint64(g.ID) < first {
+				out.txSeq[h] = uint64(g.ID)
+			}
+			if wanted[g.ID] {
+				out.msgIndex[g.ID] = g.MessageIndex
+			}
 		}
 		return nil
 	})

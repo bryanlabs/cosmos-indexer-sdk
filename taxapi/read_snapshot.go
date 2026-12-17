@@ -31,7 +31,8 @@ type walletRows struct {
 	// rewards; the trace must credit that message exactly this much.
 	IndexedRewardCorrections map[uint]decimal.Decimal
 	// MoveAnchors places each withdraw-address move of the cosmoshub-4 rows
-	// after the reward rows it moves (loadRewardMoveAnchors).
+	// after the reward rows it moves (loadRewardMoveAnchors), read over every
+	// wallet of the report together.
 	MoveAnchors map[eventAt]int
 	// Exec places the cosmoshub-4 rows of a block in the chain's
 	// transaction and message order (loadExecPositions), read over every
@@ -178,18 +179,24 @@ func (s *Server) walletInputInSnapshot(chain string, addresses []string, start, 
 		}
 		input.Wallets = append(input.Wallets, rows)
 	}
-	phases.next("exec_positions")
 	var events []tax.TaxableEvent
 	var fees []feeRec
 	for _, w := range input.Wallets {
 		events = append(events, w.Events...)
 		fees = append(fees, w.Fees...)
 	}
+	phases.next("move_anchors")
+	anchors, err := s.loadRewardMoveAnchors(events)
+	if err != nil {
+		return input, err
+	}
+	phases.next("exec_positions")
 	exec, err := s.loadExecPositions(events, fees)
 	if err != nil {
 		return input, err
 	}
 	for i := range input.Wallets {
+		input.Wallets[i].MoveAnchors = anchors
 		input.Wallets[i].Exec = exec
 	}
 	if fingerprint {

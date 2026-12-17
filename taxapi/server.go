@@ -537,12 +537,7 @@ func (s *Server) loadWalletRows(chain, addr string, start, end time.Time, refund
 		events = append(events, blockRows...)
 		sort.SliceStable(events, func(i, j int) bool { return events[i].Timestamp.Before(events[j].Timestamp) })
 	}
-	phases.next("move_anchors")
-	anchors, err := s.loadRewardMoveAnchors(events)
-	if err != nil {
-		return walletRows{}, err
-	}
-	return walletRows{Events: events, Fees: fees, Memos: memos, MoveAnchors: anchors}, nil
+	return walletRows{Events: events, Fees: fees, Memos: memos}, nil
 }
 
 func (s *Server) priceWalletRows(chain, addr string, input walletRows) []Row {
