@@ -2,6 +2,7 @@ package taxapi
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
 	"reflect"
 	"strings"
@@ -478,5 +479,215 @@ func TestOwnTransferParams(t *testing.T) {
 		if err != nil || !reflect.DeepEqual(got, tc.want) {
 			t.Fatalf("%s: got %v %v", name, got, err)
 		}
+	}
+}
+
+// setRowWallet stamps the wallet a row was read for (the history
+// generator's hook).
+var setRowWallet = func(r *Row, w string) { r.wallet = w }
+
+func ownPositionOf(rows []Row, at time.Time, wallet string) Position {
+	p := buildPositions(rows, at, func(string) (decimal.Decimal, bool) { return d(10), true }, true, wallet)
+	if len(p) == 0 {
+		return Position{}
+	}
+	return p[0]
+}
+
+// The result does not depend on the order the wallets were read in: coins
+// sent to B arrive before B's later sale in the same block, whichever wallet
+// comes first.
+func TestOwnTransferWalletOrderDoesNotMatter(t *testing.T) {
+	at := ownDay1.AddDate(0, 0, 2)
+	buy := ownReward(ownWalletA, ownDay1, 1, 2, 1)
+	out, in := ownLeg(ownWalletA, ownWalletA, ownWalletB, "T", at, 1, 3), ownLeg(ownWalletB, ownWalletA, ownWalletB, "T", at, 1, 3)
+	sale := ownSale(ownWalletB, at, 1, 3)
+	for _, rows := range [][]Row{{buy, out, in, sale}, {in, sale, buy, out}} {
+		rows = MarkOwnTransfers(rows, ownTwoWallets())
+		lines := form8949ForWallet(rows, ownWalletB, true)
+		if len(lines) != 1 || !lines[0].CostBasis.Equal(d(2)) || !lines[0].GainLoss.Equal(d(1)) || lines[0].BasisUnknown {
+			t.Fatalf("%s first: B's sale should use A's lot: %+v", rows[0].wallet, lines)
+		}
+		if p := ownPositionOf(rows, at.AddDate(0, 0, 1), ownWalletB); !p.Quantity.IsZero() {
+			t.Fatalf("%s first: B should hold nothing: %+v", rows[0].wallet, p)
+		}
+	}
+}
+
+// A reward arriving at a withdraw address and sent on in the same block is
+// spent from the reward's lot, not from nothing, both across own wallets
+// and in a one-wallet report.
+func TestRewardMoveSpentInSameBlock(t *testing.T) {
+	at := ownDay1.AddDate(0, 0, 2)
+	move := ownLeg(ownWalletA, ownOutside, ownWalletA, "W", at, 1, 3)
+	move.RewardTrigger, move.MessageID = tax.TriggerWithdrawAddress, 6
+	out, in := ownLeg(ownWalletA, ownWalletA, ownWalletB, "T", at, 1, 3), ownLeg(ownWalletB, ownWalletA, ownWalletB, "T", at, 1, 3)
+	rows := MarkOwnTransfers([]Row{move, out, in}, ownTwoWallets())
+	end := at.AddDate(0, 0, 1)
+	a, b := ownPositionOf(rows, end, ownWalletA), ownPositionOf(rows, end, ownWalletB)
+	if !a.Quantity.IsZero() || !b.Quantity.Equal(d(1)) || !b.BasisUnknownQty.IsZero() || !b.CostBasisUSD.Equal(d(3)) {
+		t.Fatalf("moved reward double counted: A %+v B %+v", a, b)
+	}
+
+	sent := ownLeg(ownWalletA, ownWalletA, ownOutside, "S", at, 1, 3)
+	single := []Row{move, sent}
+	if lines := Build8949(single); len(lines) != 1 || lines[0].BasisUnknown || !lines[0].CostBasis.Equal(d(3)) {
+		t.Fatalf("one-wallet send should spend the moved reward: %+v", lines)
+	}
+	if p := BuildPositions(single, end, func(string) (decimal.Decimal, bool) { return d(10), true }); len(p) != 0 {
+		t.Fatalf("one wallet should hold nothing: %+v", p)
+	}
+
+	// The delegator's reward lot leaves with its move before a later row of
+	// the block spends anything.
+	reward := ownReward(ownWalletA, at, 2, 4, 8)
+	away := reward
+	away.Direction, away.Category, away.RewardTrigger, away.From, away.To, away.SubIndex = apiOut, apiTransfer, tax.TriggerWithdrawAddress, ownWalletA, ownOutside, 1
+	spend := ownSale(ownWalletA, at, 1, 5)
+	lines := Build8949([]Row{reward, spend, away})
+	if len(lines) != 1 || !lines[0].BasisUnknown {
+		t.Fatalf("a sale after the reward moved away has no lot: %+v", lines)
+	}
+}
+
+// Positions count an unpriced acquisition as unknown basis, as Form 8949
+// does, also after it moves to another wallet.
+func TestPositionsUnpricedAcquisitionUnknownBasis(t *testing.T) {
+	at := ownDay1.AddDate(0, 0, 2)
+	unpriced := ownReward(ownWalletA, ownDay1, 1, 0, 1)
+	unpriced.PriceMissing = true
+	end := at.AddDate(0, 0, 1)
+	if p := BuildPositions([]Row{unpriced}, end, func(string) (decimal.Decimal, bool) { return d(10), true }); len(p) != 1 || !p[0].BasisUnknownQty.Equal(d(1)) || !p[0].UnrealizedGainUSD.IsZero() {
+		t.Fatalf("one-wallet unpriced lot: %+v", p)
+	}
+	rows := MarkOwnTransfers([]Row{unpriced, ownLeg(ownWalletA, ownWalletA, ownWalletB, "T", at, 1, 3), ownLeg(ownWalletB, ownWalletA, ownWalletB, "T", at, 1, 3)}, ownTwoWallets())
+	if p := ownPositionOf(rows, end, ownWalletB); !p.BasisUnknownQty.Equal(d(1)) || !p.UnrealizedGainUSD.IsZero() {
+		t.Fatalf("moved unpriced lot: %+v", p)
+	}
+	sold := build8949(append(rows, ownSale(ownWalletB, end, 1, 10)), true)
+	if len(sold) != 1 || !sold[0].BasisUnknown {
+		t.Fatalf("Form 8949 should agree: %+v", sold)
+	}
+}
+
+// Positions keep a backdated acquisition in date order, so FIFO moves the
+// lot Form 8949 moves.
+func TestPositionsBackdatedAcquisitionOrder(t *testing.T) {
+	at := ownDay1.AddDate(0, 0, 2)
+	basis, old := d(9), ownDay1.AddDate(-1, 0, 0)
+	manual := ownLeg(ownWalletA, ownOutside, ownWalletA, "M", ownDay1.AddDate(0, 0, 1), 1, 4)
+	manual.ManualBasisUSD, manual.ManualAcquiredDate = &basis, &old
+	buy := ownReward(ownWalletA, ownDay1, 1, 2, 1)
+	end := at.AddDate(0, 0, 1)
+	if p := BuildPositions([]Row{buy, manual}, end, func(string) (decimal.Decimal, bool) { return d(10), true }); len(p) != 1 || p[0].OldestLot != old.Format(apiDateLayout) {
+		t.Fatalf("one-wallet oldest lot: %+v", p)
+	}
+	rows := MarkOwnTransfers([]Row{buy, manual, ownLeg(ownWalletA, ownWalletA, ownWalletB, "T", at, 1, 3), ownLeg(ownWalletB, ownWalletA, ownWalletB, "T", at, 1, 3)}, ownTwoWallets())
+	p := ownPositionOf(rows, end, ownWalletB)
+	sold := build8949(append(rows, ownSale(ownWalletB, end, 1, 10)), true)
+	if !p.CostBasisUSD.Equal(d(9)) || len(sold) != 1 || !sold[0].CostBasis.Equal(d(9)) {
+		t.Fatalf("positions and Form 8949 should move the backdated lot: %+v %+v", p, sold)
+	}
+}
+
+// The network fee of an own transfer is charged where a one-wallet report
+// charges it: after the transaction's messages, as the index reads fees
+// after events. Its Form 8949 line is the one the sender's report alone
+// gives.
+func TestOwnTransferFeeOrderMatchesSingleWallet(t *testing.T) {
+	at := ownDay1.AddDate(0, 0, 2)
+	fee := ownFee(ownWalletA, "T", at)
+	small := ownReward(ownWalletA, ownDay1, 1, 2, 1)
+	small.Amount, small.ValueUSD = fee.Amount, small.PriceUSD.Mul(fee.Amount)
+	big := ownReward(ownWalletA, ownDay1.AddDate(0, 0, 1), 1, 4, 2)
+	out, in := ownLeg(ownWalletA, ownWalletA, ownWalletB, "T", at, 1, 3), ownLeg(ownWalletB, ownWalletA, ownWalletB, "T", at, 1, 3)
+	alone := Build8949([]Row{small, big, out, fee})
+	joint := MarkOwnTransfers([]Row{small, big, out, fee, in}, ownTwoWallets())
+	lines := form8949ForWallet(joint, ownWalletA, true)
+	if len(alone) != 3 || len(lines) != 1 || !lines[0].CostBasis.Equal(alone[2].CostBasis) || !lines[0].GainLoss.Equal(alone[2].GainLoss) {
+		t.Fatalf("fee line differs from the one-wallet report: %+v vs %+v", lines, alone)
+	}
+	if !lines[0].CostBasis.Equal(decimal.RequireFromString("0.04")) {
+		t.Fatalf("fee basis: %+v", lines)
+	}
+	if b := ownPositionOf(joint, at.AddDate(0, 0, 1), ownWalletB); !b.CostBasisUSD.Equal(decimal.RequireFromString("3.98")) {
+		t.Fatalf("receiver basis: %+v", b)
+	}
+}
+
+// A transfer whose rows wait on a classification review is not paired.
+func TestOwnTransferSkipsPendingReview(t *testing.T) {
+	at := ownDay1.AddDate(0, 0, 2)
+	out, in := ownLeg(ownWalletA, ownWalletA, ownWalletB, "T", at, 1, 3), ownLeg(ownWalletB, ownWalletA, ownWalletB, "T", at, 1, 3)
+	out.Detail, in.Detail = `{"review_required":"true"}`, `{"review_required":"true"}`
+	rows, err := applyReviewedRows([]Row{out, in}, nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows = MarkOwnTransfers(rows, ownTwoWallets())
+	if PendingSemanticReviews(rows) != 2 || rows[0].UserTag != "" || rows[1].UserTag != "" || rows[0].OwnTransfer || rows[1].OwnTransfer {
+		t.Fatalf("pending rows should stay unpaired: %+v", rows)
+	}
+}
+
+// For random small histories across three wallets the result is the same
+// for every order the wallets are read in; every wallet ends holding what it
+// received less what it spent, so an own transfer conserves units less its
+// fee; and the known basis that went in is the basis Form 8949 disposed of
+// plus the basis still held.
+func TestOwnTransferPropertyHistories(t *testing.T) {
+	wallets := []string{"cosmos1propa", "cosmos1propb", "cosmos1propc"}
+	orders := [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
+	for seed := int64(1); seed <= 200; seed++ {
+		g := newHistoryGen(seed, wallets)
+		g.shared, g.unpriced, g.manual = true, seed%2 == 0, seed%3 == 0
+		hist := g.history(30)
+		end := g.at.AddDate(0, 0, 1)
+		var first map[string]string
+		for _, order := range orders {
+			var rows []Row
+			for _, i := range order {
+				rows = append(rows, hist[wallets[i]]...)
+			}
+			rows = MarkOwnTransfers(rows, wallets)
+			got := map[string]string{}
+			disposed, held := decimal.Zero, decimal.Zero
+			for _, w := range wallets {
+				lines := form8949ForWallet(rows, w, true)
+				p := ownPositionOf(rows, end, w)
+				got[w] = fmt.Sprintf("%+v|%+v", lines, p)
+				if !p.Quantity.Equal(g.hold[w]) {
+					t.Fatalf("seed %d order %v: %s holds %s, want %s", seed, order, w, p.Quantity, g.hold[w])
+				}
+				for _, l := range lines {
+					if l.BasisUnknown && l.DateAcquired == apiVariousDates {
+						t.Fatalf("seed %d order %v: %s spent coins it had no lot for: %+v", seed, order, w, l)
+					}
+					disposed = disposed.Add(l.CostBasis)
+				}
+				held = held.Add(p.CostBasisUSD)
+			}
+			if !disposed.Add(held).Equal(g.knownBasis()) {
+				t.Fatalf("seed %d order %v: basis %s disposed + %s held, want %s", seed, order, disposed, held, g.knownBasis())
+			}
+			if first == nil {
+				first = got
+				continue
+			}
+			if !reflect.DeepEqual(first, got) {
+				t.Fatalf("seed %d: wallet order %v changed the result", seed, order)
+			}
+		}
+	}
+}
+
+// singleWalletDigestBase is singleWalletDigest on 216fdf3, before own
+// transfers.
+const singleWalletDigestBase = "2bc9f622f7c55088e9555af4ce81a8d14ffe30bbcfa37f7fb838d7067021d6a0"
+
+// A one-wallet report keeps its bytes across random histories.
+func TestSingleWalletDigestUnchanged(t *testing.T) {
+	if got := singleWalletDigest(); got != singleWalletDigestBase {
+		t.Fatalf("one-wallet output changed: %s", got)
 	}
 }

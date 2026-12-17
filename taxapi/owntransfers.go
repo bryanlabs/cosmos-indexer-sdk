@@ -193,17 +193,103 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 }
 
 // ownTransferCandidate reports whether a row can be one leg of an own
-// transfer.
+// transfer. A row waiting on a classification review is left alone until
+// the person classifies it, as a row the asset review holds is.
 func ownTransferCandidate(r Row) bool {
 	return r.Category == apiTransfer && !r.isRewardMove() && r.wallet != "" && r.TxHash != "" &&
 		r.Amount.IsPositive() && !r.Excluded && !r.FeeOutcomeUnknown && r.AssetIdentity == nil &&
-		r.ManualBasisUSD == nil && r.ManualAcquiredDate == nil
+		r.ManualBasisUSD == nil && r.ManualAcquiredDate == nil && semanticReviewReason(r) == ""
 }
 
 // autoTaggable reports whether the person's own tag leaves the row to the
 // automatic one: no tag, or internal_transfer itself.
 func autoTaggable(r Row) bool {
 	return r.UserTag == "" || r.UserTag == TagInternalTransfer
+}
+
+// lotOrder is the order the lot engines replay rows in, a sorted copy. One
+// wallet's rows run in sortLotRows order. With perWallet each wallet's rows
+// keep that same order, so a wallet replays the sequence its single-wallet
+// report does, and the wallets interleave by time in a way that does not
+// depend on the order they were read in: at one instant the wallets take
+// turns in address order, and a receiving leg of an own transfer first runs
+// the sending wallet up to and including the sending leg. The coins then
+// arrive before any later row of the receiving wallet's block spends them,
+// and the network fee keeps its single-wallet place after the sending
+// wallet's events of that block.
+func lotOrder(rows []Row, perWallet bool) []Row {
+	sorted := make([]Row, len(rows))
+	copy(sorted, rows)
+	if !perWallet {
+		sortLotRows(sorted)
+		return sorted
+	}
+	seqs := map[string][]Row{}
+	for _, r := range sorted {
+		w := strings.ToLower(strings.TrimSpace(r.wallet))
+		seqs[w] = append(seqs[w], r)
+	}
+	wallets := make([]string, 0, len(seqs))
+	for w := range seqs {
+		wallets = append(wallets, w)
+		sortLotRows(seqs[w])
+	}
+	sort.Strings(wallets)
+	m := jointMerge{seqs: seqs, next: map[string]int{}, sender: map[int]string{}, sent: map[int]bool{}, busy: map[string]bool{}, out: sorted[:0]}
+	for _, w := range wallets {
+		for _, r := range seqs[w] {
+			if r.ownPair != 0 && r.Direction == apiOut {
+				m.sender[r.ownPair] = w
+			}
+		}
+	}
+	for {
+		pick := ""
+		for _, w := range wallets {
+			if m.next[w] >= len(seqs[w]) {
+				continue
+			}
+			if pick == "" || rowBefore(seqs[w][m.next[w]], seqs[pick][m.next[pick]]) {
+				pick = w
+			}
+		}
+		if pick == "" {
+			return m.out
+		}
+		m.step(pick)
+	}
+}
+
+// jointMerge interleaves the wallets' row sequences for lotOrder.
+type jointMerge struct {
+	seqs   map[string][]Row
+	next   map[string]int
+	sender map[int]string
+	sent   map[int]bool
+	busy   map[string]bool
+	out    []Row
+}
+
+// step emits wallet w's next row. A receiving leg whose sending leg has not
+// run first runs the sending wallet up to that leg. When the sending wallet
+// is itself waiting on w (two own transfers crossing in one block), the leg
+// goes as it is and ownTransferCarry holds it until its lots arrive.
+func (m *jointMerge) step(w string) {
+	r := m.seqs[w][m.next[w]]
+	if r.ownPair != 0 && r.Direction != apiOut && !m.sent[r.ownPair] {
+		if from, ok := m.sender[r.ownPair]; ok && !m.busy[from] {
+			m.busy[w] = true
+			for !m.sent[r.ownPair] && m.next[from] < len(m.seqs[from]) {
+				m.step(from)
+			}
+			m.busy[w] = false
+		}
+	}
+	m.out = append(m.out, r)
+	m.next[w]++
+	if r.ownPair != 0 && r.Direction == apiOut {
+		m.sent[r.ownPair] = true
+	}
 }
 
 // ownTransferCarry moves lots across own transfers inside one engine run.

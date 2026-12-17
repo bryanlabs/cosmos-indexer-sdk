@@ -57,7 +57,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 			sorted = append(sorted, r)
 		}
 	}
-	sort.SliceStable(sorted, func(i, j int) bool { return lotsBefore(sorted[i], sorted[j]) })
+	sorted = lotOrder(sorted, perWallet)
 	lots := map[string][]lot{}
 	denoms := map[string]string{}
 	for _, r := range sorted {
@@ -88,7 +88,9 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 		denoms[k] = r.Denom
 		switch {
 		case r.Direction == "in" && r.Category != apiFee:
-			cost, acquired, unknown := r.PriceUSD, r.Time, basisUnknownForRow(r)
+			// An acquisition with no USD price has no receipt-time value to
+			// stand on, so its basis is unknown, as in Form 8949.
+			cost, acquired, unknown := r.PriceUSD, r.Time, basisUnknownForRow(r) || r.PriceMissing
 			if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil && r.Amount.IsPositive() {
 				cost, acquired, unknown = r.ManualBasisUSD.DivRound(r.Amount, 64), *r.ManualAcquiredDate, false
 			}
@@ -96,7 +98,10 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 			if r.Category == apiReward {
 				l.msgID = r.MessageID
 			}
+			// A backdated acquisition joins the queue at its acquisition
+			// date, as in Form 8949, so FIFO takes the same lot in both.
 			lots[k] = append(lots[k], l)
+			sort.SliceStable(lots[k], func(i, j int) bool { return lots[k][i].date.Before(lots[k][j].date) })
 		case r.Direction == apiOut:
 			remaining := r.Amount
 			for remaining.IsPositive() && len(lots[k]) > 0 {
