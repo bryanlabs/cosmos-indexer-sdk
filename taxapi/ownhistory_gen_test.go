@@ -30,6 +30,11 @@ type historyGen struct {
 	// keeps it off for withdraw-address moves, whose place in a block
 	// changed on purpose.
 	shared bool
+	// exec adds transactions of more than one row: an authz MsgExec that
+	// withdraws a reward to a wallet and sends it on, and two messages, a
+	// receipt then a sale. The single-wallet digest keeps it off, so its
+	// histories stay the ones 216fdf3 hashed.
+	exec bool
 }
 
 func newHistoryGen(seed int64, wallets []string) *historyGen {
@@ -171,6 +176,111 @@ func (g *historyGen) move(w string) {
 	}
 }
 
+// txRow is a row of transaction hash, message msg, at index sub.
+func (g *historyGen) txRow(hash string, msg uint, sub int, w, category, dir string, amount decimal.Decimal, price int64, from, to string) Row {
+	r := Row{
+		Time: g.at, Category: category, Direction: dir, Symbol: apiSymbolATOM, Denom: apiUatom, Amount: amount,
+		PriceUSD: d(price), ValueUSD: amount.Mul(d(price)), From: from, To: to,
+		TxHash: hash, MessageID: msg, SubIndex: sub,
+	}
+	setRowWallet(&r, w)
+	return r
+}
+
+// authz is one MsgExec, as the parser writes it: a delegator's reward
+// withdrawn to w (index 0), w sending those coins to another wallet of the
+// set (index 1), and the withdraw-address move last (index 2), although
+// the chain paid it before the send. The reader gives the move the reward's
+// place (loadRewardMoveAnchors); when the delegator is in the set the rows
+// alone also give it.
+func (g *historyGen) authz(w string) {
+	to := g.other(w)
+	if to == genOutside {
+		g.reward(w)
+		return
+	}
+	delegator := genOutside
+	if g.rng.Intn(2) == 0 {
+		delegator = g.other(w)
+	}
+	amount, price := d(int64(1+g.rng.Intn(5))), int64(1+g.rng.Intn(9))
+	g.msg++
+	hash, msg := fmt.Sprintf("GEN%06d", g.msg), g.msg
+	anchored := delegator == genOutside || g.rng.Intn(2) == 0
+	move := func(owner, dir string) Row {
+		r := g.txRow(hash, msg, 2, owner, apiTransfer, dir, amount, price, delegator, w)
+		r.RewardTrigger = tax.TriggerWithdrawAddress
+		r.moveAnchor, r.hasMoveAnchor = 0, anchored
+		return r
+	}
+	if delegator != genOutside {
+		g.add(delegator, g.txRow(hash, msg, 0, delegator, apiReward, "in", amount, price, "", delegator))
+		g.add(delegator, move(delegator, apiOut))
+	}
+	g.add(w, g.txRow(hash, msg, 1, w, apiTransfer, apiOut, amount, price, w, to))
+	g.add(w, move(w, "in"))
+	g.add(to, g.txRow(hash, msg, 1, to, apiTransfer, "in", amount, price, w, to))
+	g.hold[to] = g.hold[to].Add(amount)
+	if g.hold[w].GreaterThanOrEqual(decimal.RequireFromString("0.01")) {
+		g.fee(w, hash)
+	}
+}
+
+// multi is one transaction of two messages: coins received from outside,
+// then a sale that may spend them.
+func (g *historyGen) multi(w string) {
+	amount := d(int64(1 + g.rng.Intn(5)))
+	g.msg++
+	hash, first := fmt.Sprintf("GEN%06d", g.msg), g.msg
+	g.msg++
+	r := g.txRow(hash, first, 0, w, apiTransfer, "in", amount, int64(1+g.rng.Intn(9)), genOutside, w)
+	if g.manual && g.rng.Intn(4) == 0 {
+		basis := amount.Mul(d(int64(1 + g.rng.Intn(9))))
+		acquired := g.at.AddDate(0, 0, -g.rng.Intn(400))
+		r.ManualBasisUSD, r.ManualAcquiredDate = &basis, &acquired
+	}
+	g.add(w, r)
+	g.hold[w] = g.hold[w].Add(amount)
+	n := g.spendable(w)
+	if n < 1 {
+		return
+	}
+	sold := d(int64(1 + g.rng.Intn(int(n))))
+	g.add(w, g.txRow(hash, g.msg, 0, w, apiSwap, apiOut, sold, int64(1+g.rng.Intn(12)), w, ""))
+	g.hold[w] = g.hold[w].Sub(sold)
+	g.fee(w, hash)
+}
+
+// reinserted is rows with each transaction's rows shuffled among the
+// places they hold, as a repair that deletes and reinserts a message's
+// rows reorders them in the read. Fees stay where they are.
+func reinserted(rows []Row, rng *rand.Rand) []Row {
+	out := append([]Row(nil), rows...)
+	at := map[string][]int{}
+	var hashes []string
+	for i, r := range out {
+		if r.Category == apiFee || r.TxHash == "" {
+			continue
+		}
+		if _, ok := at[r.TxHash]; !ok {
+			hashes = append(hashes, r.TxHash)
+		}
+		at[r.TxHash] = append(at[r.TxHash], i)
+	}
+	for _, h := range hashes {
+		places := at[h]
+		tx := make([]Row, len(places))
+		for j, i := range places {
+			tx[j] = out[i]
+		}
+		rng.Shuffle(len(tx), func(a, b int) { tx[a], tx[b] = tx[b], tx[a] })
+		for j, i := range places {
+			out[i] = tx[j]
+		}
+	}
+	return out
+}
+
 // knownBasis is the known basis the engines hold or have disposed of:
 // every priced reward and manual basis, where a moved reward counts once,
 // at the wallet it ends in.
@@ -199,6 +309,14 @@ func (g *historyGen) history(n int) map[string][]Row {
 	for range n {
 		g.tick()
 		w := g.pick()
+		if g.exec && g.rng.Intn(4) == 0 {
+			if g.rng.Intn(2) == 0 {
+				g.authz(w)
+			} else {
+				g.multi(w)
+			}
+			continue
+		}
 		switch k := g.rng.Intn(10); {
 		case k < 3:
 			g.reward(w)

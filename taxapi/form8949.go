@@ -108,14 +108,9 @@ func moveRewardLots(q []lot, r Row) []lot {
 }
 
 // sortLotRows orders rows for the lot engines: by chain era, then time
-// (rowBefore), keeping the read order within an instant, which is the
-// index's order with fees after the events. A withdraw-address move follows
-// its originating reward: right after the last reward row of the same
-// message and denom, so the reward lot exists and leaves before a later row
-// of the same block can spend it. A move whose reward is not in the rows
-// (the withdraw address's side, with the delegator outside the report) stays
-// where it was read, so a later row of the same block can spend what it
-// brought.
+// (rowBefore). Within an instant the read order stands, which is the index's
+// order with fees after the events, except that the rows of one transaction
+// take the places they were read in in execution order (orderTransactions).
 func sortLotRows(rows []Row) {
 	sort.SliceStable(rows, func(i, j int) bool { return rowBefore(rows[i], rows[j]) })
 	for start := 0; start < len(rows); {
@@ -123,53 +118,9 @@ func sortLotRows(rows []Row) {
 		for end < len(rows) && !rowBefore(rows[start], rows[end]) {
 			end++
 		}
-		placeRewardMoves(rows[start:end])
+		orderTransactions(rows[start:end])
 		start = end
 	}
-}
-
-// rewardMoveKey ties a reward to the withdraw-address moves of its message.
-type rewardMoveKey struct {
-	message uint
-	denom   string
-}
-
-// placeRewardMoves puts each withdraw-address move of one instant right
-// after the last reward row it moves, in place.
-func placeRewardMoves(group []Row) {
-	last := map[rewardMoveKey]int{}
-	for i, r := range group {
-		if r.Category == apiReward && r.Direction == "in" && r.MessageID != 0 {
-			last[rewardMoveKey{r.MessageID, r.Denom}] = i
-		}
-	}
-	if len(last) == 0 {
-		return
-	}
-	anchored := func(r Row) (int, bool) {
-		if !r.isRewardMove() {
-			return 0, false
-		}
-		at, ok := last[rewardMoveKey{r.MessageID, r.Denom}]
-		return at, ok
-	}
-	after := map[int][]Row{}
-	for _, r := range group {
-		if at, ok := anchored(r); ok {
-			after[at] = append(after[at], r)
-		}
-	}
-	if len(after) == 0 {
-		return
-	}
-	out := make([]Row, 0, len(group))
-	for i, r := range group {
-		if _, ok := anchored(r); !ok {
-			out = append(out, r)
-		}
-		out = append(out, after[i]...)
-	}
-	copy(group, out)
 }
 
 // basisUnknownFor reports whether an "in" event establishes a lot whose cost

@@ -3,6 +3,7 @@ package taxapi
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"net/url"
 	"reflect"
 	"strings"
@@ -539,12 +540,12 @@ func TestRewardMoveSpentInSameBlock(t *testing.T) {
 	}
 
 	// The delegator's reward lot leaves with its move before a later row of
-	// the block spends anything.
+	// the block spends anything, also when the move is read first.
 	reward := ownReward(ownWalletA, at, 2, 4, 8)
 	away := reward
 	away.Direction, away.Category, away.RewardTrigger, away.From, away.To, away.SubIndex = apiOut, apiTransfer, tax.TriggerWithdrawAddress, ownWalletA, ownOutside, 1
 	spend := ownSale(ownWalletA, at, 1, 5)
-	lines := Build8949([]Row{reward, spend, away})
+	lines := Build8949([]Row{away, reward, spend})
 	if len(lines) != 1 || !lines[0].BasisUnknown {
 		t.Fatalf("a sale after the reward moved away has no lot: %+v", lines)
 	}
@@ -630,8 +631,10 @@ func TestOwnTransferSkipsPendingReview(t *testing.T) {
 	}
 }
 
-// For random small histories across three wallets the result is the same
-// for every order the wallets are read in; every wallet ends holding what it
+// For random small histories across three wallets, with authz-wrapped and
+// multi-message transactions, the result is the same for every order the
+// wallets are read in and when a repair has reinserted rows out of read
+// order; every wallet ends holding what it
 // received less what it spent, so an own transfer conserves units less its
 // fee; and the known basis that went in is the basis Form 8949 disposed of
 // plus the basis still held.
@@ -640,14 +643,19 @@ func TestOwnTransferPropertyHistories(t *testing.T) {
 	orders := [][]int{{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}
 	for seed := int64(1); seed <= 200; seed++ {
 		g := newHistoryGen(seed, wallets)
-		g.shared, g.unpriced, g.manual = true, seed%2 == 0, seed%3 == 0
+		g.shared, g.unpriced, g.manual, g.exec = true, seed%2 == 0, seed%3 == 0, seed%4 != 0
 		hist := g.history(30)
 		end := g.at.AddDate(0, 0, 1)
+		shuffle := rand.New(rand.NewSource(seed))
 		var first map[string]string
-		for _, order := range orders {
+		for n, order := range append(orders, orders[0]) {
 			var rows []Row
 			for _, i := range order {
-				rows = append(rows, hist[wallets[i]]...)
+				w := hist[wallets[i]]
+				if n == len(orders) {
+					w = reinserted(w, shuffle)
+				}
+				rows = append(rows, w...)
 			}
 			rows = MarkOwnTransfers(rows, wallets)
 			got := map[string]string{}
@@ -675,7 +683,7 @@ func TestOwnTransferPropertyHistories(t *testing.T) {
 				continue
 			}
 			if !reflect.DeepEqual(first, got) {
-				t.Fatalf("seed %d: wallet order %v changed the result", seed, order)
+				t.Fatalf("seed %d: wallet order %v (reinserted %v) changed the result", seed, order, n == len(orders))
 			}
 		}
 	}

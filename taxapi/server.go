@@ -537,7 +537,12 @@ func (s *Server) loadWalletRows(chain, addr string, start, end time.Time, refund
 		events = append(events, blockRows...)
 		sort.SliceStable(events, func(i, j int) bool { return events[i].Timestamp.Before(events[j].Timestamp) })
 	}
-	return walletRows{Events: events, Fees: fees, Memos: memos}, nil
+	phases.next("move_anchors")
+	anchors, err := s.loadRewardMoveAnchors(events)
+	if err != nil {
+		return walletRows{}, err
+	}
+	return walletRows{Events: events, Fees: fees, Memos: memos, MoveAnchors: anchors}, nil
 }
 
 func (s *Server) priceWalletRows(chain, addr string, input walletRows) []Row {
@@ -578,6 +583,9 @@ func (s *Server) priceWalletRows(chain, addr string, input walletRows) []Row {
 		row.Detail = e.Detail
 		row.MessageID = e.MessageID
 		row.SubIndex = e.SubIndex
+		if a, ok := input.MoveAnchors[eventAt{e.MessageID, e.SubIndex}]; ok && e.ChainID == "" && row.isRewardMove() {
+			row.moveAnchor, row.hasMoveAnchor = a, true
+		}
 		attachSpamEvidence(&row, e, chain, addr, memos[e.TxHash])
 		assignSemanticRecordID(&row, e, chain, addr, semanticSeen)
 		row.ChainID = rowChainID(input.stampChain, e.ChainID)

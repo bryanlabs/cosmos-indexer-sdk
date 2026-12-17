@@ -30,6 +30,9 @@ type walletRows struct {
 	// corrections left out because the indexer now stores exactly those
 	// rewards; the trace must credit that message exactly this much.
 	IndexedRewardCorrections map[uint]decimal.Decimal
+	// MoveAnchors places each withdraw-address move of the cosmoshub-4 rows
+	// after the reward rows it moves (loadRewardMoveAnchors).
+	MoveAnchors map[eventAt]int
 }
 
 type reportInput struct {

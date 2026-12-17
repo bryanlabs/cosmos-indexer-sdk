@@ -99,6 +99,11 @@ type Row struct {
 	SubIndex        int `json:"-"`
 	MessageIndex    int `json:"-"`
 	hasMessageIndex bool
+	// moveAnchor is, on a withdraw-address move read from the index, the
+	// SubIndex of the last reward row of the withdrawal it moves
+	// (loadRewardMoveAnchors); hasMoveAnchor says it was read.
+	moveAnchor    int
+	hasMoveAnchor bool
 	// OwnTransfer marks one leg of a transfer between two wallets of the same
 	// report (own_transfers=auto, owntransfers.go). The row is tagged
 	// internal_transfer and its lots move to the receiving wallet at their

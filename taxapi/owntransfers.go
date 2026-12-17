@@ -207,8 +207,10 @@ func autoTaggable(r Row) bool {
 	return r.UserTag == "" || r.UserTag == TagInternalTransfer
 }
 
-// lotOrder is the order the lot engines replay rows in, a sorted copy. One
-// wallet's rows run in sortLotRows order. With perWallet each wallet's rows
+// lotOrder is the order the lot engines replay rows in, a sorted copy. A
+// withdraw-address move the reader gave no place first takes it from the
+// rows of every wallet (anchorRowMoves). One wallet's rows run in
+// sortLotRows order. With perWallet each wallet's rows
 // keep that same order, so a wallet replays the sequence its single-wallet
 // report does, and the wallets interleave by time in a way that does not
 // depend on the order they were read in: at one instant the wallets take
@@ -220,6 +222,7 @@ func autoTaggable(r Row) bool {
 func lotOrder(rows []Row, perWallet bool) []Row {
 	sorted := make([]Row, len(rows))
 	copy(sorted, rows)
+	anchorRowMoves(sorted)
 	if !perWallet {
 		sortLotRows(sorted)
 		return sorted
