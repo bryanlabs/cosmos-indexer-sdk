@@ -217,15 +217,23 @@ func TestUserPricesAreLabelledInEveryExport(t *testing.T) {
 }
 
 func TestPriceSourceNames(t *testing.T) {
-	for want, r := range map[string]Row{
-		"reference":    {},
-		"implied":      {PriceImplied: true},
-		"missing":      {PriceMissing: true},
-		"user":         {PriceUserSupplied: true},
-		"asset_review": {AssetDecision: &AssetDecision{Mode: AssetDecisionExclude}},
+	const reference, implied, missing = priceSourceReference, "implied", "missing"
+	for _, c := range []struct {
+		want string
+		row  Row
+	}{
+		{reference, Row{}},
+		{implied, Row{PriceImplied: true}},
+		{missing, Row{PriceMissing: true}},
+		{"user", Row{PriceUserSupplied: true}},
+		{"asset_review", Row{AssetDecision: &AssetDecision{Mode: AssetDecisionExclude}}},
+		{priceSourceOsmosisDEX, Row{PriceOracleSource: priceSourceOsmosisDEX}},
+		{implied, Row{PriceImplied: true, PriceOracleSource: priceSourceOsmosisDEX}},
+		{missing, Row{PriceMissing: true, PriceOracleSource: priceSourceOsmosisDEX}},
+		{reference, Row{PriceOracleSource: "coingecko"}},
 	} {
-		if got := priceSource(r); got != want {
-			t.Errorf("priceSource = %q, want %q", got, want)
+		if got := priceSource(c.row); got != c.want {
+			t.Errorf("priceSource(%+v) = %q, want %q", c.row, got, c.want)
 		}
 	}
 }
@@ -247,5 +255,43 @@ func TestNobleUSDCPegAllowlistIsExact(t *testing.T) {
 	}
 	if _, found := o.PriceAt("cosmoshub-testnet", cosmosHubNobleDirectUSDCDenom, apiTestReceiptDate); found {
 		t.Fatal("the peg is for the mainnet voucher only")
+	}
+}
+
+func TestOracleSourceReachesRowPriceSource(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(apiContentType, apiJSONContentType)
+		switch r.URL.Query().Get(apiDenom) {
+		case "ustars":
+			_, _ = w.Write([]byte(`{"usd":0.5,"found":true,"date":"2022-01-03","source":"osmosis-dex-daily-open"}`))
+		case apiUatom:
+			_, _ = w.Write([]byte(`{"usd":10,"found":true,"date":"2022-01-03","source":"coingecko"}`))
+		default:
+			_, _ = w.Write([]byte(`{"usd":0,"found":false}`))
+		}
+	}))
+	defer srv.Close()
+	o := NewOracle(srv.URL, "")
+	for denom, want := range map[string]string{"ustars": priceSourceOsmosisDEX, apiUatom: "coingecko", "uunknown": ""} {
+		_, source, _ := o.PriceAtSource(apiMainnet, denom, "2022-01-03")
+		if source != want {
+			t.Errorf("%s source = %q, want %q", denom, source, want)
+		}
+		_, cached, _ := o.PriceAtSource(apiMainnet, denom, "2022-01-03")
+		if cached != want {
+			t.Errorf("%s cached source = %q, want %q", denom, cached, want)
+		}
+	}
+	if usd, found := o.PriceAt(apiMainnet, "ustars", "2022-01-03"); !found || usd != 0.5 {
+		t.Fatalf("PriceAt = %v %v", usd, found)
+	}
+	s := &Server{oracle: o}
+	stars := s.buildRow(apiMainnet, nil, time.Date(2022, 1, 3, 12, 0, 0, 0, time.UTC), "", "receive", "in", "ustars", "1000000", "", "")
+	if got := priceSource(stars); got != priceSourceOsmosisDEX {
+		t.Fatalf("stars price_source = %q", got)
+	}
+	atom := s.buildRow(apiMainnet, nil, time.Date(2022, 1, 3, 12, 0, 0, 0, time.UTC), "", "receive", "in", apiUatom, "1000000", "", "")
+	if got := priceSource(atom); got != priceSourceReference {
+		t.Fatalf("atom price_source = %q", got)
 	}
 }

@@ -767,16 +767,18 @@ func (s *Server) buildRow(chain string, meta map[string]DenomMeta, ts time.Time,
 
 	price := decimal.Zero
 	priceMissing := false
+	oracleSource := ""
 	date := ts.UTC().Format(apiDateLayout)
-	usdF, found := s.oracle.PriceAt(chain, base, date)
+	usdF, source, found := s.oracle.PriceAtSource(chain, base, date)
 	// If denom-trace resolution changed the lookup key, retry the exact voucher.
 	// The oracle may know a price or pinned stablecoin policy for that on-chain
 	// denom even when it has no entry for the trace's base denom.
 	if !found && base != denom {
-		usdF, found = s.oracle.PriceAt(chain, denom, date)
+		usdF, source, found = s.oracle.PriceAtSource(chain, denom, date)
 	}
 	if found && !mismatch {
 		price = decimal.NewFromFloat(usdF)
+		oracleSource = source
 	} else {
 		priceMissing = true
 	}
@@ -785,9 +787,10 @@ func (s *Server) buildRow(chain string, meta map[string]DenomMeta, ts time.Time,
 		Symbol: symbol, Denom: denom, Amount: amt,
 		PriceUSD: price, ValueUSD: amt.Mul(price),
 		From: from, To: to, TxHash: hash, IsIBC: isIBC,
-		DecimalsAssumed: assumed,
-		PriceMissing:    priceMissing,
-		AssetIdentity:   identity,
+		DecimalsAssumed:   assumed,
+		PriceMissing:      priceMissing,
+		PriceOracleSource: oracleSource,
+		AssetIdentity:     identity,
 	}
 }
 

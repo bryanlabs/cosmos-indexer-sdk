@@ -53,6 +53,11 @@ type Row struct {
 	// same swap (same transaction) because the oracle had no price for this
 	// asset: the user gave up X USD of ATOM, so the shares received are worth X.
 	PriceImplied bool
+	// PriceOracleSource is the source the oracle stored for the row's
+	// reference price (such as osmosis-dex-daily-open); empty for the $1 peg
+	// and for every row not priced by the oracle. priceSource names it only
+	// for the sources in namedPriceSources.
+	PriceOracleSource string `json:",omitempty"`
 	// FeeOutcomeUnknown marks a fee row of a failed transaction whose charge
 	// the index has not recorded: the chain charged either DeclaredFee or
 	// nothing. Amount and ValueUSD are 0 and the row is left out of totals,
@@ -236,9 +241,23 @@ func (r Row) description() string {
 // userPriceNote marks a row valued at a price the user entered.
 const userPriceNote = " (user-supplied price, not an oracle price)"
 
+// priceSourceOsmosisDEX is the oracle's source for a daily price read from
+// Osmosis DEX trades: a day is stored only when it had at least 2,000 USD of
+// volume.
+const priceSourceOsmosisDEX = "osmosis-dex-daily-open"
+
+// priceSourceReference is a market reference price: the oracle or the
+// documented USDC peg.
+const priceSourceReference = "reference"
+
+// namedPriceSources are the oracle sources a row's price_source names instead
+// of reference, because their rule differs from the market reference prices.
+var namedPriceSources = map[string]bool{priceSourceOsmosisDEX: true}
+
 // priceSource names where a row's USD price came from: reference (the oracle
-// or the documented USDC peg), implied (the other leg of the swap), user (a
-// price the user entered), asset_review (an identity decision's own value or
+// or the documented USDC peg), an oracle source in namedPriceSources (such as
+// osmosis-dex-daily-open), implied (the other leg of the swap), user (a price
+// the user entered), asset_review (an identity decision's own value or
 // exclusion, or a row the user classified exclude), or missing.
 func priceSource(r Row) string {
 	switch {
@@ -250,8 +269,10 @@ func priceSource(r Row) string {
 		return "missing"
 	case r.PriceImplied:
 		return "implied"
+	case namedPriceSources[r.PriceOracleSource]:
+		return r.PriceOracleSource
 	default:
-		return "reference"
+		return priceSourceReference
 	}
 }
 

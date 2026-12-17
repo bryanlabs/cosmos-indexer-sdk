@@ -80,6 +80,7 @@ func priceSettled(requested, returned string, now time.Time) bool {
 
 type priceCacheEntry struct {
 	usd     float64
+	source  string
 	found   bool
 	settled bool
 	cached  time.Time
@@ -240,27 +241,39 @@ func isPeggedUSDC(chain, denom string) bool {
 // priceUnsettledTTL, and misses for priceMissTTL, so a revised or late price
 // is picked up.
 func (o *Oracle) PriceAt(chain, denom, date string) (float64, bool) {
+	usd, _, found := o.PriceAtSource(chain, denom, date)
+	return usd, found
+}
+
+// PriceAtSource is PriceAt with the source the oracle stored for the price
+// (such as osmosis-dex-daily-open). The source is empty for the $1 peg and
+// for an oracle that does not report one.
+func (o *Oracle) PriceAtSource(chain, denom, date string) (float64, string, bool) {
 	base, _ := ibcBaseDenom(denom)
 	if isUnverifiedJunoFactoryUatom(chain, denom, base) {
-		return 0, false
+		return 0, "", false
 	}
 	key := chain + "|" + denom + "|" + date
 
 	o.mu.Lock()
 	if e, ok := o.prices[key]; ok && e.fresh(nowUTC()) {
 		o.mu.Unlock()
-		return e.usd, e.found
+		return e.usd, e.source, e.found
 	}
 	o.mu.Unlock()
 
 	var body struct {
-		USD   float64 `json:"usd"`
-		Found bool    `json:"found"`
-		Date  string  `json:"date"`
+		USD    float64 `json:"usd"`
+		Found  bool    `json:"found"`
+		Date   string  `json:"date"`
+		Source string  `json:"source"`
 	}
-	usd, found, settled := 0.0, false, false
+	usd, source, found, settled := 0.0, "", false, false
 	if err := o.get(o.base, "/price", url.Values{apiChain: {chain}, apiDenom: {denom}, apiDate: {date}}, &body); err == nil {
 		usd, found = body.USD, body.Found
+		if found {
+			source = body.Source
+		}
 		settled = found && priceSettled(date, body.Date, nowUTC())
 	}
 	if !found {
@@ -268,9 +281,9 @@ func (o *Oracle) PriceAt(chain, denom, date string) (float64, bool) {
 	}
 
 	o.mu.Lock()
-	o.prices[key] = priceCacheEntry{usd: usd, found: found, settled: settled, cached: nowUTC()}
+	o.prices[key] = priceCacheEntry{usd: usd, source: source, found: found, settled: settled, cached: nowUTC()}
 	o.mu.Unlock()
-	return usd, found
+	return usd, source, found
 }
 
 // BankMetaFallback resolves a denom's symbol+decimals directly from the chain's
