@@ -526,7 +526,7 @@ func wasmExecuteEvents(log *indexerTxTypes.LogMessage, sender string) []TaxableE
 		minted[m.Asset] = true
 	}
 	out = append(out, sales...)
-	out = append(out, swapEvents(log)...)
+	out = append(out, swapEvents(log, sender)...)
 	out = append(out, mints...)
 	out = append(out, auctionEscrowEvents(log)...)
 	actions := protocolActionEvents(log)

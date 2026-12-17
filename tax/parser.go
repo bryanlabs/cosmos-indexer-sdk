@@ -605,11 +605,23 @@ func nftSaleEvents(log *indexerTxTypes.LogMessage) []TaxableEvent {
 	return out
 }
 
+// swapHop is one CosmWasm DEX swap event: the address that offered the coin,
+// the address the pool paid, and the two coins.
+type swapHop struct {
+	sender, receiver        string
+	offerDenom, offerAmount string
+	askDenom, returnAmount  string
+}
+
 // swapEvents turns each CosmWasm DEX swap (wasm event, action=swap) into two
-// taxable legs for the receiver: a disposal of the offered asset and an
-// acquisition of the returned asset (a crypto-to-crypto trade).
-func swapEvents(log *indexerTxTypes.LogMessage) []TaxableEvent {
-	var out []TaxableEvent
+// taxable legs: a disposal of the offered asset by its owner and an
+// acquisition of the returned asset by the receiver (a crypto-to-crypto
+// trade). A router's hops are one trade: when a hop pays the router and the
+// router offers that coin to the next hop, the coin in between was never the
+// wallet's, so the hops collapse into the coin the wallet sent and the coin it
+// received.
+func swapEvents(log *indexerTxTypes.LogMessage, signer string) []TaxableEvent {
+	var hops []swapHop
 	for _, ev := range log.Events {
 		if ev.Type != eventWasm {
 			continue
@@ -618,24 +630,57 @@ func swapEvents(log *indexerTxTypes.LogMessage) []TaxableEvent {
 		if a[attributeAction] != string(CategorySwap) {
 			continue
 		}
-		recv := a[attributeReceiver]
-		if recv == "" || a["offer_asset"] == "" || a["ask_asset"] == "" {
+		if a[attributeReceiver] == "" || a["offer_asset"] == "" || a["ask_asset"] == "" {
 			continue
 		}
-		// Disposal: the offered asset leaves the receiver.
+		hops = append(hops, swapHop{
+			sender: a[attributeSender], receiver: a[attributeReceiver],
+			offerDenom: a["offer_asset"], offerAmount: a["offer_amount"],
+			askDenom: a["ask_asset"], returnAmount: a["return_amount"],
+		})
+	}
+	var out []TaxableEvent
+	for i := 0; i < len(hops); i++ {
+		first := hops[i]
+		owner := swapOwner(log, first, signer)
+		for i+1 < len(hops) && routerHop(hops[i], hops[i+1], owner) {
+			i++
+		}
+		last := hops[i]
+		// Disposal: the offered asset leaves its owner.
 		out = append(out, TaxableEvent{
 			Category: string(CategorySwap),
-			FromAddr: recv,
-			Amount:   a["offer_amount"], Denom: a["offer_asset"],
+			FromAddr: owner,
+			Amount:   first.offerAmount, Denom: first.offerDenom,
 		})
 		// Acquisition: the returned asset arrives.
 		out = append(out, TaxableEvent{
 			Category: string(CategorySwap),
-			ToAddr:   recv,
-			Amount:   a["return_amount"], Denom: a["ask_asset"],
+			ToAddr:   last.receiver,
+			Amount:   last.returnAmount, Denom: last.askDenom,
 		})
 	}
 	return out
+}
+
+// swapOwner is the address whose coin a swap hop offered: the hop's sender,
+// or the signer when the sender is a router the signer paid that coin to in
+// this message. A pool that names no sender is read as the receiver's own
+// trade, as before the sender was used.
+func swapOwner(log *indexerTxTypes.LogMessage, h swapHop, signer string) string {
+	if h.sender == "" {
+		return h.receiver
+	}
+	if signer != "" && h.sender != signer && coinsBetween(log, signer, h.sender).AmountOf(h.offerDenom).IsPositive() {
+		return signer
+	}
+	return h.sender
+}
+
+// routerHop reports whether next continues the trade of h: h paid a router
+// other than the trade's owner, and the router offered that coin to next.
+func routerHop(h, next swapHop, owner string) bool {
+	return h.receiver != owner && h.receiver == next.sender && h.askDenom == next.offerDenom
 }
 
 // stargazeMigrationSupervisor is the migration_supervisor of every
