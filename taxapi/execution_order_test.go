@@ -195,9 +195,9 @@ func TestSameTransactionRowsReplayInMessageOrder(t *testing.T) {
 }
 
 // The total order: begin-block rows, then each transaction whole by its
-// position (unplaced ones after, in read order), messages by index, a leg
-// the reader made up right after its stored row, the fee after the
-// messages, then end-block rows.
+// position (unplaced ones after, in read order), its fee first, then
+// messages by index, a leg the reader made up right after its stored row,
+// then end-block rows.
 func TestExecutionOrder(t *testing.T) {
 	at := ownDay1
 	row := func(hash string, msg uint, sub int, cat string) Row {
@@ -223,7 +223,7 @@ func TestExecutionOrder(t *testing.T) {
 	end, begin := block(tax.BlockPhaseEnd, 5), block(tax.BlockPhaseBegin, 9)
 	rows := []Row{leg, end, fill, failed, other, placedFee, first, fee, begin, placed}
 	sortExecution(rows)
-	want := []Row{begin, placed, placedFee, first, fill, leg, fee, failed, other, end}
+	want := []Row{begin, placedFee, placed, fee, first, fill, leg, failed, other, end}
 	for i := range want {
 		if rows[i].TxHash != want[i].TxHash || rows[i].MessageID != want[i].MessageID || rows[i].SubIndex != want[i].SubIndex || rows[i].Category != want[i].Category {
 			t.Fatalf("place %d: got %s/%d/%d/%s, want %s/%d/%d/%s", i, rows[i].TxHash, rows[i].MessageID, rows[i].SubIndex, rows[i].Category, want[i].TxHash, want[i].MessageID, want[i].SubIndex, want[i].Category)

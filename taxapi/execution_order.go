@@ -18,12 +18,12 @@ import (
 //  2. within a block, begin-block rows, then the transactions, then
 //     end-block rows;
 //  3. transactions by their index in the block, each transaction whole;
-//  4. within a transaction, messages by index;
+//  4. within a transaction, its fee first, as the chain takes it before it
+//     runs any message, then messages by index;
 //  5. within a message, rows by their execution position: the stored row
 //     index, a withdraw-address move right after the last reward row of the
 //     withdrawal it moves, and a leg the reader made up right after its
-//     stored row;
-//  6. the transaction's fee after its messages.
+//     stored row.
 //
 // No row id is a key: a repair that deletes and reinserts a message's rows
 // gives them higher ids, and the parser writes a message's withdraw-address
@@ -63,7 +63,8 @@ type execKey struct {
 	unplaced int
 	tx       uint64
 	firstAt  int
-	// rest is 1 for a transaction's rows of no message and 2 for its fee.
+	// rest is 0 for a transaction's fee, 1 for its messages' rows and 2
+	// for its rows of no message.
 	rest  int
 	msg   int
 	msgID uint
@@ -175,11 +176,10 @@ func execKeys(rows []Row) []execKey {
 		}
 		switch {
 		case r.MessageID == 0 && r.Category == apiFee:
-			k.rest = 2
 			keys[i] = k
 			continue
 		case r.MessageID == 0:
-			k.rest = 1
+			k.rest = 2
 			keys[i] = k
 			continue
 		case r.TxHash != "" && byIndex[t]:
@@ -187,6 +187,7 @@ func execKeys(rows []Row) []execKey {
 		default:
 			k.msgID = r.MessageID
 		}
+		k.rest = 1
 		if r.SubIndex < 0 {
 			host, nth := legHost(r.SubIndex)
 			k.pos, k.sub, k.after = host, host, 1+nth

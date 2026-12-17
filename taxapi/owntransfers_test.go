@@ -591,10 +591,10 @@ func TestPositionsBackdatedAcquisitionOrder(t *testing.T) {
 	}
 }
 
-// The network fee of an own transfer is charged where a one-wallet report
-// charges it: after the transaction's messages, as the index reads fees
-// after events. Its Form 8949 line is the one the sender's report alone
-// gives.
+// The network fee of an own transfer is charged where the chain charged it,
+// before the transaction's messages, as a one-wallet report charges it: it
+// spends the oldest lot and the transfer carries the rest. Its Form 8949
+// line is the one the sender's report alone gives.
 func TestOwnTransferFeeOrderMatchesSingleWallet(t *testing.T) {
 	at := ownDay1.AddDate(0, 0, 2)
 	fee := ownFee(ownWalletA, "T", at)
@@ -605,13 +605,19 @@ func TestOwnTransferFeeOrderMatchesSingleWallet(t *testing.T) {
 	alone := Build8949([]Row{small, big, out, fee})
 	joint := MarkOwnTransfers([]Row{small, big, out, fee, in}, ownTwoWallets())
 	lines := form8949ForWallet(joint, ownWalletA, true)
-	if len(alone) != 3 || len(lines) != 1 || !lines[0].CostBasis.Equal(alone[2].CostBasis) || !lines[0].GainLoss.Equal(alone[2].GainLoss) {
+	var feeLine []Form8949Row
+	for _, l := range alone {
+		if l.DateAcquired == lines[0].DateAcquired && l.Description == lines[0].Description {
+			feeLine = append(feeLine, l)
+		}
+	}
+	if len(alone) != 2 || len(lines) != 1 || len(feeLine) != 1 || !lines[0].CostBasis.Equal(feeLine[0].CostBasis) || !lines[0].GainLoss.Equal(feeLine[0].GainLoss) {
 		t.Fatalf("fee line differs from the one-wallet report: %+v vs %+v", lines, alone)
 	}
-	if !lines[0].CostBasis.Equal(decimal.RequireFromString("0.04")) {
+	if !lines[0].CostBasis.Equal(decimal.RequireFromString("0.02")) {
 		t.Fatalf("fee basis: %+v", lines)
 	}
-	if b := ownPositionOf(joint, at.AddDate(0, 0, 1), ownWalletB); !b.CostBasisUSD.Equal(decimal.RequireFromString("3.98")) {
+	if b := ownPositionOf(joint, at.AddDate(0, 0, 1), ownWalletB); !b.CostBasisUSD.Equal(d(4)) {
 		t.Fatalf("receiver basis: %+v", b)
 	}
 }
@@ -689,9 +695,13 @@ func TestOwnTransferPropertyHistories(t *testing.T) {
 	}
 }
 
-// singleWalletDigestBase is singleWalletDigest on 216fdf3, before own
-// transfers.
-const singleWalletDigestBase = "2bc9f622f7c55088e9555af4ce81a8d14ffe30bbcfa37f7fb838d7067021d6a0"
+// singleWalletDigestBase is singleWalletDigest with each fee replayed
+// before its transaction's messages, where the chain took it. On 216fdf3,
+// before own transfers, the digest was
+// 2bc9f622f7c55088e9555af4ce81a8d14ffe30bbcfa37f7fb838d7067021d6a0, and this
+// code gives that digest again when fees are replayed after the messages, so
+// the fee's place is the only change these histories show.
+const singleWalletDigestBase = "2930b916ad5f70e4128cd3bc1a751795e16d98f3862c77440e9db36734365ad3"
 
 // A one-wallet report keeps its bytes across random histories.
 func TestSingleWalletDigestUnchanged(t *testing.T) {

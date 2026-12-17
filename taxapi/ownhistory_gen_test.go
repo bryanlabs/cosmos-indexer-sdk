@@ -65,6 +65,9 @@ func (g *historyGen) row(w, category, dir string, amount decimal.Decimal, price 
 
 func (g *historyGen) add(w string, r Row) { g.events[w] = append(g.events[w], r) }
 
+// fee charges w a transaction's network fee. The chain takes it before the
+// transaction's messages run, so a caller charges it only when w held it
+// before the transaction.
 func (g *historyGen) fee(w, hash string) {
 	f := Row{
 		Time: g.at, Direction: apiOut, Category: apiFee, Symbol: apiSymbolATOM, Denom: apiUatom,
@@ -233,6 +236,7 @@ func (g *historyGen) authz(w string) {
 // multi is one transaction of two messages: coins received from outside,
 // then a sale that may spend them.
 func (g *historyGen) multi(w string) {
+	paid := g.hold[w].GreaterThanOrEqual(decimal.RequireFromString("0.01"))
 	amount := d(int64(1 + g.rng.Intn(5)))
 	g.msg++
 	hash, first := fmt.Sprintf("GEN%06d", g.msg), g.msg
@@ -252,7 +256,9 @@ func (g *historyGen) multi(w string) {
 	sold := d(int64(1 + g.rng.Intn(int(n))))
 	g.add(w, g.txRow(hash, g.msg, 0, w, apiSwap, apiOut, sold, int64(1+g.rng.Intn(12)), w, ""))
 	g.hold[w] = g.hold[w].Sub(sold)
-	g.fee(w, hash)
+	if paid {
+		g.fee(w, hash)
+	}
 }
 
 // placed gives rows the position the reader loads for a transaction.
@@ -299,6 +305,7 @@ func (g *historyGen) authzBatch(w string) {
 		delegator = g.other(w)
 	}
 	price := int64(1 + g.rng.Intn(9))
+	paid := g.hold[w].GreaterThanOrEqual(decimal.RequireFromString("0.01"))
 	g.msg++
 	hash, msg := fmt.Sprintf("GEN%06d", g.msg), g.msg
 	anchored := delegator == genOutside || g.rng.Intn(2) == 0
@@ -319,7 +326,7 @@ func (g *historyGen) authzBatch(w string) {
 	g.add(to, g.txRow(hash, msg, 2, to, apiTransfer, "in", d(2), price, w, to))
 	g.hold[w] = g.hold[w].Add(d(1))
 	g.hold[to] = g.hold[to].Add(d(2))
-	if g.hold[w].GreaterThanOrEqual(decimal.RequireFromString("0.01")) {
+	if paid {
 		g.fee(w, hash)
 	}
 }
@@ -436,10 +443,9 @@ func (g *historyGen) history(n int) map[string][]Row {
 }
 
 // singleWalletDigest hashes the Form 8949, positions and preview of many
-// random one-wallet histories. The same generator run on the code before own
-// transfers gives singleWalletDigestBase, so a one-wallet report keeps its
-// bytes. Positions are hashed only for histories without unpriced or
-// backdated receipts, whose positions were corrected on purpose.
+// random one-wallet histories (see singleWalletDigestBase). Positions are
+// hashed only for histories without unpriced or backdated receipts, whose
+// positions were corrected on purpose.
 func singleWalletDigest() string {
 	h := sha256.New()
 	price := func(string) (decimal.Decimal, bool) { return d(10), true }
