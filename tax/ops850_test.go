@@ -1,9 +1,14 @@
 package tax
 
 import (
+	"bytes"
 	"testing"
 
+	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
 	indexerTxTypes "github.com/DefiantLabs/cosmos-indexer/cosmos/modules/tx"
+	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
+	"github.com/cosmos/cosmos-sdk/types/bech32"
+	"github.com/cosmos/cosmos-sdk/x/authz"
 )
 
 const (
@@ -30,13 +35,13 @@ func swapEv(pool, sender, receiver, offer, offerAmount, ask, returnAmount string
 func wantSwapLegs(t *testing.T, out []TaxableEvent, want ...TaxableEvent) {
 	t.Helper()
 	if len(out) != len(want) {
-		t.Fatalf("want %d swap legs, got %d: %+v", len(want), len(out), out)
+		t.Fatalf("want %d swap legs, got %d:\n%s", len(want), len(out), summary(out))
 	}
 	for i := range want {
 		w := want[i]
 		w.Category = string(CategorySwap)
 		if got := summary(out[i : i+1]); got != summary([]TaxableEvent{w}) {
-			t.Fatalf("leg %d: want %+v, got %s", i, w, got)
+			t.Fatalf("leg %d: want %s, got %s", i, summary([]TaxableEvent{w}), got)
 		}
 	}
 }
@@ -141,4 +146,130 @@ func TestSwapToAnotherReceiver(t *testing.T) {
 		TaxableEvent{FromAddr: del, Amount: "500", Denom: fixtureNativeDenom},
 		TaxableEvent{ToAddr: other, Amount: "70", Denom: swapIBCA},
 	)
+}
+
+// Offer assets that are not valid SDK denoms, such as a pool's LP label or a
+// CW20 contract address, never stop the parser.
+func TestRouterSwapOddOfferAssets(t *testing.T) {
+	for _, asset := range []string{"LP", "x", "1abc", "ibc/", "a b", "", swapRouter} {
+		log := &indexerTxTypes.LogMessage{Events: []indexerTxTypes.LogMessageEvent{
+			transferEv(del, swapRouter, "330000uatom"),
+			swapEv(swapPoolA, swapRouter, swapRouter, asset, "330000", swapIBCA, "15362"),
+			swapEv(swapPoolB, swapRouter, del, swapIBCA, "15362", asset, "not-a-number"),
+			swapEv(swapPoolB, swapRouter, del, swapIBCA, "-1", asset, "5"),
+		}}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("offer asset %q panics: %v", asset, r)
+				}
+			}()
+			swapEvents(log, del)
+		}()
+	}
+}
+
+// Two router hops whose amounts do not join are not shown to be one trade:
+// the signer still owns the hop it paid for, and the next hop keeps its
+// receiver as owner, as before hops were collapsed.
+func TestRouterHopsWithUnjoinedAmountsStaySeparate(t *testing.T) {
+	log := &indexerTxTypes.LogMessage{Events: []indexerTxTypes.LogMessageEvent{
+		transferEv(del, swapRouter, "900"+swapIBCA),
+		swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "900", fixtureNativeDenom, "600"),
+		swapEv(swapPoolB, swapRouter, del, fixtureNativeDenom, "500", swapIBCB, "70"),
+	}}
+	wantSwapLegs(t, swapEvents(log, del),
+		TaxableEvent{FromAddr: del, Amount: "900", Denom: swapIBCA},
+		TaxableEvent{ToAddr: swapRouter, Amount: "600", Denom: fixtureNativeDenom},
+		TaxableEvent{FromAddr: del, Amount: "500", Denom: fixtureNativeDenom},
+		TaxableEvent{ToAddr: del, Amount: "70", Denom: swapIBCB},
+	)
+}
+
+// A router paid less than it offered was funded by more than the signer, so
+// the rows stay as they were before the sender was read.
+func TestRouterSwapUnderpaidBySignerKeepsReceiver(t *testing.T) {
+	log := &indexerTxTypes.LogMessage{Events: []indexerTxTypes.LogMessageEvent{
+		transferEv(del, swapRouter, "1"+swapIBCA),
+		swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "900", fixtureNativeDenom, "500"),
+		swapEv(swapPoolB, swapRouter, other, fixtureNativeDenom, "500", swapIBCB, "70"),
+	}}
+	wantSwapLegs(t, swapEvents(log, del),
+		TaxableEvent{FromAddr: swapRouter, Amount: "900", Denom: swapIBCA},
+		TaxableEvent{ToAddr: swapRouter, Amount: "500", Denom: fixtureNativeDenom},
+		TaxableEvent{FromAddr: other, Amount: "500", Denom: fixtureNativeDenom},
+		TaxableEvent{ToAddr: other, Amount: "70", Denom: swapIBCB},
+	)
+}
+
+// A router funded with a CW20 send moves no bank coins to the router, so
+// nothing in the log shows whose coin it offered: the receiver keeps the
+// disposal, as before the sender was read, and never the router.
+func TestCW20FundedRouterSwapKeepsReceiver(t *testing.T) {
+	cw20 := "cosmos1cw20tokenxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+	log := &indexerTxTypes.LogMessage{Events: []indexerTxTypes.LogMessageEvent{
+		swapEv(swapPoolA, swapRouter, other, cw20, "330000", swapIBCA, "15362"),
+		transferEv(swapPoolA, other, "15362"+swapIBCA),
+	}}
+	wantSwapLegs(t, swapEvents(log, del),
+		TaxableEvent{FromAddr: other, Amount: "330000", Denom: cw20},
+		TaxableEvent{ToAddr: other, Amount: "15362", Denom: swapIBCA},
+	)
+}
+
+// A router swap inside a MsgExec. The indexer and the repair give the
+// supplement only the stored log, so the swap's owner must come from the log
+// alone; otherwise the granter's payment to the router is booked again as a
+// fallback transfer.
+func TestAuthzRouterSwapBooksTheGranterOnce(t *testing.T) {
+	granter, err := bech32.ConvertAndEncode("cosmos", bytes.Repeat([]byte{7}, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	grantee, err := bech32.ConvertAndEncode("cosmos", bytes.Repeat([]byte{9}, 20))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag := func(e indexerTxTypes.LogMessageEvent) indexerTxTypes.LogMessageEvent {
+		e.Attributes = append(e.Attributes, indexerTxTypes.Attribute{Key: attributeAuthzMsgIndex, Value: "0"})
+		return e
+	}
+	for _, hops := range [][]indexerTxTypes.LogMessageEvent{
+		{
+			transferEv(granter, swapRouter, "330000uatom"),
+			transferEv(swapRouter, swapPoolA, "330000uatom"),
+			swapEv(swapPoolA, swapRouter, granter, fixtureNativeDenom, "330000", swapIBCA, "15362"),
+			transferEv(swapPoolA, granter, "15362"+swapIBCA),
+		},
+		{
+			transferEv(granter, swapRouter, "900"+swapIBCA),
+			transferEv(swapRouter, swapPoolA, "900"+swapIBCA),
+			swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "900", fixtureNativeDenom, "500"),
+			transferEv(swapPoolA, swapRouter, "500uatom"),
+			transferEv(swapRouter, swapPoolB, "500uatom"),
+			swapEv(swapPoolB, swapRouter, granter, fixtureNativeDenom, "500", swapIBCB, "70"),
+			transferEv(swapPoolB, granter, "70"+swapIBCB),
+		},
+	} {
+		log := &indexerTxTypes.LogMessage{}
+		for _, e := range hops {
+			log.Events = append(log.Events, tag(e))
+		}
+		inner, err := codectypes.NewAnyWithValue(&wasmtypes.MsgExecuteContract{Sender: granter, Contract: swapRouter})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := parseFixtureMsg(t, &authz.MsgExec{Grantee: grantee, Msgs: []*codectypes.Any{inner}}, log)
+		for _, e := range out {
+			if e.Category != string(CategorySwap) {
+				t.Fatalf("authz router swap books more than its two legs: %s", summary(out))
+			}
+		}
+		if extra := AuthzWasmSupplementForLog(log); len(extra) != 0 {
+			t.Fatalf("repair supplement adds rows: %s", summary(extra))
+		}
+		if len(out) != 2 || out[0].FromAddr != granter || out[1].ToAddr != granter {
+			t.Fatalf("authz router swap rows wrong: %s", summary(out))
+		}
+	}
 }

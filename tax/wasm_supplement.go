@@ -91,7 +91,7 @@ func WasmSupplementForLog(log *indexerTxTypes.LogMessage, sender string) []Taxab
 	if log == nil {
 		return nil
 	}
-	return wasmSupplementEvents(log, sender, wasmExecuteEvents(log, sender))
+	return wasmSupplementEvents(log, sender, wasmExecuteEvents(log, sender, sender))
 }
 
 // AuthzWasmSupplementForLog is the supplement rows the indexer writes for

@@ -496,13 +496,14 @@ func classifyWithState(cosmosMsg sdk.Msg, log *indexerTxTypes.LogMessage, state 
 // inside a MsgExec gets the supplement the stored log alone gives, with no
 // signer, so the repair, which never sees the granter, writes the same rows.
 func wasmEvents(log *indexerTxTypes.LogMessage, sender string, state *classificationState) []TaxableEvent {
-	known := wasmExecuteEvents(log, sender)
 	if state.authz > 0 {
+		known := wasmExecuteEvents(log, sender, "")
 		if !state.unsplitAuthz {
 			state.late = append(state.late, WasmSupplementForLog(log, "")...)
 		}
 		return known
 	}
+	known := wasmExecuteEvents(log, sender, sender)
 	state.late = append(state.late, wasmSupplementEvents(log, sender, known)...)
 	return known
 }
@@ -616,10 +617,13 @@ type swapHop struct {
 // swapEvents turns each CosmWasm DEX swap (wasm event, action=swap) into two
 // taxable legs: a disposal of the offered asset by its owner and an
 // acquisition of the returned asset by the receiver (a crypto-to-crypto
-// trade). A router's hops are one trade: when a hop pays the router and the
-// router offers that coin to the next hop, the coin in between was never the
-// wallet's, so the hops collapse into the coin the wallet sent and the coin it
-// received.
+// trade). A router's hops are one trade: when a hop pays the router exactly
+// the coin the router offers to the next hop, the coin in between was never
+// the wallet's, so the hops collapse into the coin the wallet sent and the
+// coin it received. The signer is empty when only the stored log is known (an
+// authz inner message), and the owner then comes from the log alone.
+// Whenever the log does not show who paid for the offer, a hop keeps the
+// receiver as its owner and is not collapsed, as before the sender was read.
 func swapEvents(log *indexerTxTypes.LogMessage, signer string) []TaxableEvent {
 	var hops []swapHop
 	for _, ev := range log.Events {
@@ -640,13 +644,11 @@ func swapEvents(log *indexerTxTypes.LogMessage, signer string) []TaxableEvent {
 		})
 	}
 	var out []TaxableEvent
-	for i := 0; i < len(hops); i++ {
+	for i := 0; i < len(hops); {
 		first := hops[i]
-		owner := swapOwner(log, first, signer)
-		for i+1 < len(hops) && routerHop(hops[i], hops[i+1], owner) {
-			i++
-		}
-		last := hops[i]
+		owner, n := swapTrade(log, hops[i:], signer)
+		last := hops[i+n-1]
+		i += n
 		// Disposal: the offered asset leaves its owner.
 		out = append(out, TaxableEvent{
 			Category: string(CategorySwap),
@@ -663,24 +665,67 @@ func swapEvents(log *indexerTxTypes.LogMessage, signer string) []TaxableEvent {
 	return out
 }
 
-// swapOwner is the address whose coin a swap hop offered: the hop's sender,
-// or the signer when the sender is a router the signer paid that coin to in
-// this message. A pool that names no sender is read as the receiver's own
-// trade, as before the sender was used.
-func swapOwner(log *indexerTxTypes.LogMessage, h swapHop, signer string) string {
-	if h.sender == "" {
-		return h.receiver
+// swapTrade is the owner of the trade that starts at hops[0] and how many
+// hops it spans. With a signer, the signer owns it when it was the first
+// hop's sender or paid that sender at least the offer. Without one, the last
+// receiver owns it when it was the first sender or paid that sender at least
+// the offer. Otherwise it is the first hop alone, owned by its receiver.
+func swapTrade(log *indexerTxTypes.LogMessage, hops []swapHop, signer string) (string, int) {
+	first := hops[0]
+	if signer != "" {
+		if first.sender == "" || (first.sender != signer && !paidOffer(log, signer, first)) {
+			return first.receiver, 1
+		}
+		n := 1
+		for n < len(hops) && hops[n-1].receiver != signer && routerHop(hops[n-1], hops[n]) {
+			n++
+		}
+		return signer, n
 	}
-	if signer != "" && h.sender != signer && coinsBetween(log, signer, h.sender).AmountOf(h.offerDenom).IsPositive() {
-		return signer
+	n := 1
+	for n < len(hops) && routerHop(hops[n-1], hops[n]) {
+		n++
 	}
-	return h.sender
+	for ; n > 1; n-- {
+		owner := hops[n-1].receiver
+		if first.sender == "" || (first.sender != owner && !paidOffer(log, owner, first)) {
+			continue
+		}
+		through := false
+		for _, h := range hops[:n-1] {
+			through = through || h.receiver == owner
+		}
+		if !through {
+			return owner, n
+		}
+	}
+	return first.receiver, 1
 }
 
-// routerHop reports whether next continues the trade of h: h paid a router
-// other than the trade's owner, and the router offered that coin to next.
-func routerHop(h, next swapHop, owner string) bool {
-	return h.receiver != owner && h.receiver == next.sender && h.askDenom == next.offerDenom
+// paidOffer reports whether payer sent the hop's sender at least the offered
+// amount of the offered coin in this message.
+func paidOffer(log *indexerTxTypes.LogMessage, payer string, h swapHop) bool {
+	offer, ok := sdkmath.NewIntFromString(h.offerAmount)
+	if !ok || !offer.IsPositive() {
+		return false
+	}
+	paid := sdkmath.ZeroInt()
+	for _, c := range coinsBetween(log, payer, h.sender) {
+		if c.Denom == h.offerDenom {
+			paid = paid.Add(c.Amount)
+		}
+	}
+	return paid.GTE(offer)
+}
+
+// routerHop reports whether next continues the trade of h: h paid a router,
+// and the router offered exactly that coin to next.
+func routerHop(h, next swapHop) bool {
+	if h.receiver == "" || h.receiver != next.sender || h.askDenom != next.offerDenom {
+		return false
+	}
+	got, ok := sdkmath.NewIntFromString(h.returnAmount)
+	return ok && got.IsPositive() && h.returnAmount == next.offerAmount
 }
 
 // stargazeMigrationSupervisor is the migration_supervisor of every
