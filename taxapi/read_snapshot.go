@@ -30,10 +30,6 @@ type walletRows struct {
 	// corrections left out because the indexer now stores exactly those
 	// rewards; the trace must credit that message exactly this much.
 	IndexedRewardCorrections map[uint]decimal.Decimal
-	// MoveAnchors places each withdraw-address move of the cosmoshub-4 rows
-	// after the reward rows it moves (loadRewardMoveAnchors), read over every
-	// wallet of the report together.
-	MoveAnchors map[eventAt]int
 	// Exec places the cosmoshub-4 rows of a block in the chain's
 	// transaction and message order (loadExecPositions), read over every
 	// wallet of the report together.
@@ -185,18 +181,12 @@ func (s *Server) walletInputInSnapshot(chain string, addresses []string, start, 
 		events = append(events, w.Events...)
 		fees = append(fees, w.Fees...)
 	}
-	phases.next("move_anchors")
-	anchors, err := s.loadRewardMoveAnchors(events)
-	if err != nil {
-		return input, err
-	}
 	phases.next("exec_positions")
 	exec, err := s.loadExecPositions(events, fees)
 	if err != nil {
 		return input, err
 	}
 	for i := range input.Wallets {
-		input.Wallets[i].MoveAnchors = anchors
 		input.Wallets[i].Exec = exec
 	}
 	if fingerprint {
@@ -218,6 +208,11 @@ func (s *Server) reviewedInputRows(chain string, addresses []string, input repor
 			priced[j].wallet = addr
 		}
 		rows = append(rows, priced...)
+	}
+	// Lots of several wallets pooled in one replay also need the order
+	// between the wallets' transactions.
+	if len(addresses) > 1 {
+		markOrderUnconfirmed(rows)
 	}
 	// A user price for one row is keyed by its row key, which needs the
 	// message index.

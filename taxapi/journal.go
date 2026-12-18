@@ -78,7 +78,6 @@ const (
 func BuildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 	// The ledger lists rows in the order the chain ran them in.
 	rows := append([]Row(nil), input...)
-	anchorRowMoves(rows)
 	sortExecution(rows)
 	var out []JournalLine
 	// Each row's lines carry its chain; stamped counts the lines done.

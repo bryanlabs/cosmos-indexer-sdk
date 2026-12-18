@@ -209,19 +209,17 @@ func autoTaggable(r Row) bool {
 
 // lotOrder is the order the lot engines replay rows in, a sorted copy: the
 // total order of execBefore, with each row's place in it stamped as replay.
-// A withdraw-address move the reader gave no place first takes it from the
-// rows of every wallet (anchorRowMoves). With perWallet each wallet's rows
-// are ordered on their own, exactly as in its single-wallet report, and the
-// wallets merge by the same order. Where it cannot compare two wallets' rows
-// (two transactions the index gives no position, or none of an earlier
-// chain), the wallets take turns in address order, and a receiving leg of an
+// With perWallet each wallet's rows are ordered on their own, exactly as in
+// its single-wallet report, and the wallets merge by the same order. Where
+// it cannot compare two wallets' rows (two transactions the index gives no
+// position, or none of an earlier chain), the wallets take turns in address
+// order, rows of unconfirmed groups by orderRank, and a receiving leg of an
 // own transfer first runs the sending wallet up to and including the sending
 // leg, so the coins arrive before a later row of the receiving wallet spends
 // them.
 func lotOrder(rows []Row, perWallet bool) []Row {
 	sorted := make([]Row, len(rows))
 	copy(sorted, rows)
-	anchorRowMoves(sorted)
 	if !perWallet {
 		sortExecution(sorted)
 		for i := range sorted {
@@ -273,10 +271,14 @@ func lotOrder(rows []Row, perWallet bool) []Row {
 // walletRowBefore compares the next rows of two wallets by the total order,
 // leaving out what only orders one wallet's own rows: the read place of a
 // transaction the index gives no position, unless both rows belong to that
-// one transaction.
+// one transaction, and the read place of a row of an unconfirmed group,
+// where only orderRank compares.
 func walletRowBefore(a Row, ka execKey, b Row, kb execKey) bool {
-	if ka.unplaced == 1 && kb.unplaced == 1 && ka.era == kb.era && ka.time.Equal(kb.time) && ka.phase == kb.phase {
-		if a.TxHash == "" || a.TxHash != b.TxHash || a.ChainID != b.ChainID {
+	if ka.unplaced != 0 && kb.unplaced != 0 && ka.era == kb.era && ka.time.Equal(kb.time) && ka.phase == kb.phase {
+		if ka.unplaced == 2 && kb.unplaced == 2 {
+			return ka.rank < kb.rank
+		}
+		if ka.unplaced != kb.unplaced || a.TxHash == "" || a.TxHash != b.TxHash || a.ChainID != b.ChainID {
 			return false
 		}
 		ka.firstAt, kb.firstAt = 0, 0

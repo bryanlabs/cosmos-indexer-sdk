@@ -39,6 +39,11 @@ type ReportReadiness struct {
 	// FeeOutcomeUnknown counts fee rows of failed transactions whose charge
 	// is not recorded; each is counted as 0 (OPS-810).
 	FeeOutcomeUnknown int `json:"fee_outcome_unknown"`
+	// OrderUnconfirmed counts rows replayed without a stored place, receipts
+	// first (execution_order.go). Each wallet holds what the chain left it;
+	// which lot a spend took can differ, so the rows are shown for review.
+	// It does not hold export or close.
+	OrderUnconfirmed int `json:"order_unconfirmed"`
 }
 
 // semanticReviewReason is the review a row still waits on: its
@@ -97,8 +102,11 @@ func PendingSemanticReviews(rows []Row) int {
 func readinessForRows(rows []Row) ReportReadiness {
 	assets, semantics := PendingAssetReviews(rows), PendingSemanticReviews(rows)
 	reasons := map[string]bool{}
-	unknownFees := 0
+	unknownFees, unconfirmed := 0, 0
 	for _, row := range rows {
+		if row.OrderUnconfirmed {
+			unconfirmed++
+		}
 		if reason := semanticReviewReason(row); reason != "" {
 			reasons[reason] = true
 		}
@@ -115,8 +123,8 @@ func readinessForRows(rows []Row) ReportReadiness {
 		ReviewRequired: required,
 		ExportReady:    assets == 0 && semantics == 0, ParserDecodeComplete: true,
 		PendingAssetReviews: assets, PendingSemanticReviews: semantics,
-		FeeOutcomeUnknown: unknownFees,
-		Scope:             "requested chain, wallets and period; review and retained parser/decode evidence only, not archive coverage, prices or basis",
+		FeeOutcomeUnknown: unknownFees, OrderUnconfirmed: unconfirmed,
+		Scope: "requested chain, wallets and period; review and retained parser/decode evidence only, not archive coverage, prices or basis",
 	}
 }
 

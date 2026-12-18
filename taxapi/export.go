@@ -107,11 +107,10 @@ type Row struct {
 	// replay is the row's place in the lot engines' replay (lotOrder). A
 	// lot keeps the place of the row that acquired it.
 	replay int
-	// moveAnchor is, on a withdraw-address move read from the index, the
-	// SubIndex of the last reward row of the withdrawal it moves
-	// (loadRewardMoveAnchors); hasMoveAnchor says it was read.
-	moveAnchor    int
-	hasMoveAnchor bool
+	// OrderUnconfirmed marks a row whose place in the replay the stored
+	// facts do not give (execution_order.go): it is replayed in the order it
+	// was read, receipts first, and is shown for review.
+	OrderUnconfirmed bool `json:",omitempty"`
 	// OwnTransfer marks one leg of a transfer between two wallets of the same
 	// report (own_transfers=auto, owntransfers.go). The row is tagged
 	// internal_transfer and its lots move to the receiving wallet at their
@@ -130,6 +129,16 @@ type Row struct {
 // on the delegator's reward row.
 func (r Row) isRewardMove() bool {
 	return r.RewardTrigger == tax.TriggerWithdrawAddress && r.Category == apiTransfer
+}
+
+// moveRewardSub is, on a withdraw-address move, the SubIndex of the last
+// reward row of the withdrawal it moves, as the parser stored it
+// (tax.MoveRewardSub).
+func (r Row) moveRewardSub() (int, bool) {
+	if !r.isRewardMove() || !strings.Contains(r.Detail, `"reward_sub"`) {
+		return 0, false
+	}
+	return tax.MoveRewardSub(tax.TaxableEvent{RewardTrigger: r.RewardTrigger, Category: string(tax.CategoryTransfer), Detail: r.Detail})
 }
 
 // takeRewardLots removes a withdraw-address move from the lots its reward
@@ -330,12 +339,13 @@ func WriteCSV(out io.Writer, format string, rows []Row) error {
 // Internal preview transport retains pending and user-excluded receipts. It is
 // not a tax-software download; the tax export entrypoint always gates reviews.
 func WritePreviewCSV(out io.Writer, format string, rows []Row) error {
-	return writePreviewCSV(out, format, rows, hasOwnTransfer(rows))
+	return writePreviewCSV(out, format, rows, hasOwnTransfer(rows), hasOrderUnconfirmed(rows))
 }
 
-// writePreviewCSV is WritePreviewCSV with the Own Transfer column set by the
-// caller, so every wallet of a report carries the same header.
-func writePreviewCSV(out io.Writer, format string, rows []Row, withOwn bool) error {
+// writePreviewCSV is WritePreviewCSV with the Own Transfer and Order
+// Unconfirmed columns set by the caller, so every wallet of a report carries
+// the same header.
+func writePreviewCSV(out io.Writer, format string, rows []Row, withOwn, withOrder bool) error {
 	if format != apiCryptotaxcalculator && format != apiSumm {
 		return fmt.Errorf("preview format must be cryptotaxcalculator or summ")
 	}
@@ -363,6 +373,11 @@ func writePreviewCSV(out io.Writer, format string, rows []Row, withOwn bool) err
 	if withOwn {
 		records[0] = append(records[0], "Own Transfer")
 	}
+	// Likewise the order column, only when a row's replay order is
+	// unconfirmed (OrderUnconfirmed).
+	if withOrder {
+		records[0] = append(records[0], "Order Unconfirmed")
+	}
 	for i, row := range rows {
 		records[i+1] = append(records[i+1], assetIdentityJSON(row.reviewIdentity()), stakingMetadataJSON(row), row.Category, previewTaxableText(row), row.Detail, boolStr(row.PriceImplied), row.UserTag, row.RewardTrigger, boolStr(row.FeeOutcomeUnknown), row.DeclaredFee, row.Denom, row.rowKey(), priceSource(row), row.UserPriceKey)
 		if withChain {
@@ -370,6 +385,9 @@ func writePreviewCSV(out io.Writer, format string, rows []Row, withOwn bool) err
 		}
 		if withOwn {
 			records[i+1] = append(records[i+1], ownTransferText(row))
+		}
+		if withOrder {
+			records[i+1] = append(records[i+1], boolStr(row.OrderUnconfirmed))
 		}
 	}
 	return csv.NewWriter(out).WriteAll(records)

@@ -184,7 +184,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeTaxError(w, err)
 		return
 	}
-	ownColumn := hasOwnTransfer(rows)
+	ownColumn, orderColumn := hasOwnTransfer(rows), hasOrderUnconfirmed(rows)
 	if joint {
 		rows = rowsOfWallet(rows, addr)
 	}
@@ -203,7 +203,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	// with the category, taxable flag, detail and user tag appended, for the
 	// site's public JSON API rather than a tax-software import.
 	if preview {
-		_ = writePreviewCSV(w, format, rows, ownColumn)
+		_ = writePreviewCSV(w, format, rows, ownColumn, orderColumn)
 		return
 	}
 	_ = WriteCSV(w, format, rows)
@@ -578,9 +578,6 @@ func (s *Server) priceWalletRows(chain, addr string, input walletRows) []Row {
 		row.Detail = e.Detail
 		row.MessageID = e.MessageID
 		row.SubIndex = e.SubIndex
-		if a, ok := input.MoveAnchors[eventAt{e.MessageID, e.SubIndex}]; ok && e.ChainID == "" && row.isRewardMove() {
-			row.moveAnchor, row.hasMoveAnchor = a, true
-		}
 		if e.ChainID == "" {
 			row.txSeq, row.hasTxSeq = input.Exec.txSeq[e.TxHash]
 			if mi, ok := input.Exec.msgIndex[e.MessageID]; ok && e.MessageID != 0 {
@@ -604,7 +601,7 @@ func (s *Server) priceWalletRows(chain, addr string, input walletRows) []Row {
 		}
 		out = append(out, row)
 	}
-
+	markOrderUnconfirmed(out)
 	return out
 }
 

@@ -197,9 +197,9 @@ func (g *historyGen) txRow(hash string, msg uint, sub int, w, category, dir stri
 // authz is one MsgExec, as the parser writes it: a delegator's reward
 // withdrawn to w (index 0), w sending those coins to another wallet of the
 // set (index 1), and the withdraw-address move last (index 2), although
-// the chain paid it before the send. The reader gives the move the reward's
-// place (loadRewardMoveAnchors); when the delegator is in the set the rows
-// alone also give it.
+// the chain paid it before the send. The parser stores the move's reward row
+// (tax.MoveRewardSub); a move stored before it did has none, and the
+// message's rows replay receipts first.
 func (g *historyGen) authz(w string) {
 	to := g.other(w)
 	if to == genOutside {
@@ -217,7 +217,9 @@ func (g *historyGen) authz(w string) {
 	move := func(owner, dir string) Row {
 		r := g.txRow(hash, msg, 2, owner, apiTransfer, dir, amount, price, delegator, w)
 		r.RewardTrigger = tax.TriggerWithdrawAddress
-		r.moveAnchor, r.hasMoveAnchor = 0, anchored
+		if anchored {
+			r.Detail = anchoredMove(0)
+		}
 		return r
 	}
 	if delegator != genOutside {
@@ -313,7 +315,9 @@ func (g *historyGen) authzBatch(w string) {
 		move := func(owner, dir string) Row {
 			r := g.txRow(hash, msg, 4+i, owner, apiTransfer, dir, d(1), price, delegator, w)
 			r.RewardTrigger = tax.TriggerWithdrawAddress
-			r.moveAnchor, r.hasMoveAnchor = sub, anchored
+			if anchored {
+				r.Detail = anchoredMove(sub)
+			}
 			return r
 		}
 		if delegator != genOutside {

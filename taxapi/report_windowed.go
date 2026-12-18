@@ -173,16 +173,20 @@ type windowedReview struct {
 	// FeeOutcomeUnknown counts every row of the report whose fee outcome is
 	// unknown, kept or not.
 	FeeOutcomeUnknown int
+	// OrderUnconfirmed counts every row of the report whose replay order is
+	// unconfirmed, kept or not.
+	OrderUnconfirmed int
 	// Used holds every decision key a row of the report was decided by.
 	Used map[string]bool
 }
 
 // readiness is readinessForRows over every row of the report: the counts
 // and reasons it reads come only from kept rows, except the unknown fee
-// outcomes, counted across all of them.
+// outcomes and the unconfirmed orders, counted across all of them.
 func (r windowedReview) readiness() ReportReadiness {
 	readiness := readinessForRows(r.Rows)
 	readiness.FeeOutcomeUnknown = r.FeeOutcomeUnknown
+	readiness.OrderUnconfirmed = r.OrderUnconfirmed
 	return readiness
 }
 
@@ -223,6 +227,9 @@ func (s *Server) reviewedWindows(reader *Server, chain string, addresses []strin
 			sizes[i] = len(priced)
 			rows = append(rows, priced...)
 		}
+		if len(addresses) > 1 {
+			markOrderUnconfirmed(rows)
+		}
 		input = reportInput{}
 		if hasUserPriceRowKeys(decisions) {
 			if err := reader.loadMessageIndexes(rows); err != nil {
@@ -238,6 +245,9 @@ func (s *Server) reviewedWindows(reader *Server, chain string, addresses []strin
 			for j, row := range rows[offset : offset+sizes[i]] {
 				if row.FeeOutcomeUnknown {
 					review.FeeOutcomeUnknown++
+				}
+				if row.OrderUnconfirmed {
+					review.OrderUnconfirmed++
 				}
 				if !keptForReview(row) {
 					continue

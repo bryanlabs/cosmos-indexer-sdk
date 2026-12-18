@@ -440,10 +440,10 @@ func TestOwnTransferPreviewColumn(t *testing.T) {
 func TestOwnTransferPreviewColumnSharedAcrossWallets(t *testing.T) {
 	rows := []Row{ownReward(ownOutside, ownDay1, 10, 5, 1)}
 	var plain, shared strings.Builder
-	if err := writePreviewCSV(&plain, apiSumm, rows, false); err != nil {
+	if err := writePreviewCSV(&plain, apiSumm, rows, false, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := writePreviewCSV(&shared, apiSumm, rows, true); err != nil {
+	if err := writePreviewCSV(&shared, apiSumm, rows, true, false); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(plain.String(), "Own Transfer") {
