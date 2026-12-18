@@ -123,11 +123,12 @@ type Row struct {
 	// OwnTransferUnpaired marks one leg of a transfer, or one row of a
 	// withdraw-address move, between two wallets of the same report that was
 	// not paired, with the reason: order_unconfirmed when a leg names no
-	// message or the stored facts do not show that the carry comes out the
-	// same under every order the chain allows (the transaction order is not
-	// stored yet, a row of the block is order unconfirmed, a wallet's
-	// transaction there has two or more rows besides its fee that name no
-	// message, or the lots carried depend on an order nobody stored),
+	// message or the carry does not come out the same under every order the
+	// chain allows (the transaction order is not stored yet, a row of the
+	// block is order unconfirmed, a wallet's transaction there has two or
+	// more rows besides its fee that name no message, or replaying the
+	// orders the stored facts allow gives the lots it touches more than one
+	// result, or more orders than the check replays),
 	// reward_move_in_block when an own transfer of its block was left
 	// unpaired because a wallet of the report moves a reward of the same
 	// asset class to a withdraw address there, and move_not_carried for a
@@ -144,6 +145,9 @@ type Row struct {
 	ownPair  int
 	movePair int
 	ownTag   string
+	// oracleID is the row's place in the rows the carry check
+	// (order_oracle.go) was given, set only on its own copies.
+	oracleID int
 }
 
 // isRewardMove reports whether the row moves a reward the chain paid to the

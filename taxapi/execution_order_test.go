@@ -65,8 +65,10 @@ func TestConsecutiveAuthzWithdrawalsKeepHoldings(t *testing.T) {
 // A sends A's first coin of a transaction to B and gets it back: of two
 // lots acquired at one time, the sale still spends the earlier one. Without
 // the message indexes the transaction's two messages have no order the
-// stored facts give, so the transfers are not paired and their legs carry
-// order_unconfirmed (twelfth review).
+// stored facts give, so which coin left first is not known and the transfer
+// out is not paired: its legs carry order_unconfirmed (twelfth review). The
+// transfer back carries the lot B received, whatever the order, so the carry
+// check keeps it.
 func TestRoundTripKeepsEqualTimeFIFO(t *testing.T) {
 	at := ownDay1
 	for _, indexed := range []bool{true, false} {
@@ -82,9 +84,9 @@ func TestRoundTripKeepsEqualTimeFIFO(t *testing.T) {
 		rows = append(rows, leg(ownWalletB, ownWalletA, "Y", 2)...)
 		rows = append(rows, ownSale(ownWalletA, at.Add(3*time.Hour), 1, 3))
 		if !indexed {
-			for _, r := range sameAsOwnOff(t, "no message indexes", rows, ownTwoWallets()) {
-				if r.Category == apiTransfer && r.TxHash != "T" && r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed {
-					t.Fatalf("no message indexes: %s/%s marked %q", r.wallet, r.TxHash, r.OwnTransferUnpaired)
+			for _, r := range MarkOwnTransfers(rows, ownTwoWallets()) {
+				if r.TxHash == "X" && (r.OwnTransfer || r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed) || r.TxHash == "Y" && !r.OwnTransfer {
+					t.Fatalf("no message indexes: %s/%s paired %v, marked %q", r.wallet, r.TxHash, r.OwnTransfer, r.OwnTransferUnpaired)
 				}
 			}
 			continue

@@ -329,7 +329,7 @@ func TestOwnTransferSingleWalletIdentical(t *testing.T) {
 	if got := (reportJobOptions{}).keySuffix(ownTwoWallets()); got != "" {
 		t.Fatalf("default report key changed: %q", got)
 	}
-	if got := (reportJobOptions{ownTransfers: true}).keySuffix(ownTwoWallets()); got != "|own:auto|match:2" {
+	if got := (reportJobOptions{ownTransfers: true}).keySuffix(ownTwoWallets()); got != "|own:auto|match:3" {
 		t.Fatalf("own transfer key: %q", got)
 	}
 

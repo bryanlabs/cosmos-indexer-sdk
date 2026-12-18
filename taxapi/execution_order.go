@@ -94,8 +94,10 @@ import (
 // message whose order is not given, is not carried and is marked
 // order_unconfirmed, and any other move between two wallets of the report
 // that is not carried, its reward lot included where the sending wallet
-// holds none, is marked move_not_carried. A carry that is paired is checked
-// once more against every order the stored facts allow (carry_check.go).
+// holds none, is marked move_not_carried. Those rules only refuse early. A
+// carry they leave is kept only where the lot engines, replayed under every
+// order the stored facts allow (chainOrders, order_oracle.go), give the lots
+// it touches the report's own figures.
 
 // Phases of a block, in execution order.
 const (

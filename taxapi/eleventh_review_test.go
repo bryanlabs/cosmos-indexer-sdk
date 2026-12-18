@@ -304,7 +304,12 @@ func randomJointChain(rng *rand.Rand) jointChain {
 // atomPositionOf is the wallet's ATOM position after rows are replayed
 // jointly up to at.
 func atomPositionOf(rows []Row, at time.Time, wallet string) Position {
-	for _, p := range buildPositions(rows, at, func(string) (decimal.Decimal, bool) { return d(10), true }, true, wallet) {
+	return atomPositionIn(positionsAsOf(rows, at, true), wallet)
+}
+
+// atomPositionIn is the wallet's ATOM position in e.
+func atomPositionIn(e *enginePositions, wallet string) Position {
+	for _, p := range e.positions(wallet, func(string) (decimal.Decimal, bool) { return d(10), true }) {
 		if p.Asset == apiSymbolATOM {
 			return p
 		}
@@ -411,8 +416,9 @@ func TestEleventhReviewJointResultIsOneOrder(t *testing.T) {
 						return fmt.Sprintf("read order %d: %s move in %s: carried %v, mark %q", i, r.wallet, r.TxHash, r.movePair != 0, r.OwnTransferUnpaired)
 					}
 				}
+				held := positionsAsOf(marked, ownDay1.AddDate(0, 0, 1), true)
 				for _, w := range jc.wallets {
-					if p := atomPositionOf(marked, ownDay1.AddDate(0, 0, 1), w); !p.Quantity.Equal(jc.held[w]) {
+					if p := atomPositionIn(held, w); !p.Quantity.Equal(jc.held[w]) {
 						return fmt.Sprintf("read order %d: %s holds %s, the chain left it %s", i, w, p.Quantity, jc.held[w])
 					}
 				}

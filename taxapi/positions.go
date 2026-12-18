@@ -45,105 +45,147 @@ func BuildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 
 // buildPositions is BuildPositions. With perWallet it replays every wallet's
 // lots apart, carries own transfers between them as Form 8949 does, and
-// reports the open lots of wallet alone.
+// reports the open lots of wallet alone. Own transfers are paired on the
+// rows up to asOf alone (MarkOwnTransfers), so a row after asOf never
+// changes a position as of asOf.
 func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (decimal.Decimal, bool), perWallet bool, wallet string) []Position {
-	return buildPositionsChecked(rows, asOf, priceAt, perWallet, wallet, nil)
+	return positionsAsOf(rows, asOf, perWallet).positions(wallet, priceAt)
 }
 
-// buildPositionsChecked is buildPositions, run under check when it is not
-// nil.
-func buildPositionsChecked(rows []Row, asOf time.Time, priceAt func(denom string) (decimal.Decimal, bool), perWallet bool, wallet string, check *carryCheck) []Position {
-	key := func(r Row, asset string) string {
-		if perWallet {
-			return strings.ToLower(r.wallet) + walletKeySep + asset
-		}
-		return asset
-	}
-	symbol := positionAsset
-	carry := newOwnTransferCarry()
-	carry.check = check
-	receiverKey := func(in Row) string { return key(in, symbol(in)) }
-	sorted := make([]Row, 0, len(rows))
+// positionsAsOf is the positions engine buildPositions reads, with every
+// row up to asOf replayed, so one engine gives each wallet's positions.
+func positionsAsOf(rows []Row, asOf time.Time, perWallet bool) *enginePositions {
+	cut := make([]Row, 0, len(rows))
 	for _, r := range rows {
 		if !r.Time.After(asOf) {
-			sorted = append(sorted, r)
+			cut = append(cut, r)
 		}
 	}
-	sorted = lotOrder(sorted, perWallet)
-	check.begin(sorted, receiverKey)
-	lots := map[string][]lot{}
-	denoms := map[string]string{}
-	for _, r := range sorted {
-		carry.before(lots, r, receiverKey)
-		if engineSkips(r) {
-			continue
-		}
-		// A reward move takes exactly the reward lot to the withdraw address
-		// at its basis and receipt time, as in Form 8949, and between two
-		// wallets of the rows the receiving wallet holds the lots taken.
-		if r.isRewardMove() {
-			k := key(r, symbol(r))
-			denoms[k] = r.Denom
-			if perWallet && r.movePair != 0 {
-				carry.apply(lots, r, k, receiverKey)
-				continue
-			}
-			if r.Direction == apiOut && r.MessageID != 0 {
-				check.take(r, k, lots[k], rewardLotsOf(lots[k], r, perWallet), false, r.Amount, 0)
-			}
-			lots[k] = moveRewardLots(lots[k], r, perWallet)
-			check.stamp(lots[k], r, k)
-			continue
-		}
-		if perWallet && r.ownPair != 0 {
-			k := key(r, symbol(r))
-			denoms[k] = r.Denom
-			carry.apply(lots, r, k, receiverKey)
-			continue
-		}
-		if !r.isTaxable() || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam {
-			continue
-		}
-		if r.Category == apiNFTSale || r.Category == apiNFTMint {
-			continue
-		}
-		k := key(r, symbol(r))
-		denoms[k] = r.Denom
-		switch {
-		case r.Direction == "in" && r.Category != apiFee:
-			// An acquisition with no USD price has no receipt-time value to
-			// stand on, so its basis is unknown, as in Form 8949.
-			cost, acquired, unknown := r.PriceUSD, r.Time, basisUnknownForRow(r) || r.PriceMissing
-			if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil && r.Amount.IsPositive() {
-				cost, acquired, unknown = r.ManualBasisUSD.DivRound(r.Amount, 64), *r.ManualAcquiredDate, false
-			}
-			l := lot{qty: r.Amount, cost: cost, date: acquired, basisUnknown: unknown, denom: r.Denom, tie: r.tie}
-			if r.Category == apiReward {
-				l.msgID, l.rewardWallet, l.rewardSub = r.MessageID, rowWalletKey(r), r.SubIndex
-			}
-			// A backdated acquisition joins the queue at its acquisition
-			// date, as in Form 8949, so FIFO takes the same lot in both.
-			lots[k] = append(lots[k], l)
-			check.stamp(lots[k], r, k)
-			sortLots(lots[k])
-		case r.Direction == apiOut:
-			check.takeFront(r, k, lots[k], r.Amount, 0)
-			remaining := r.Amount
-			for remaining.IsPositive() && len(lots[k]) > 0 {
-				q := lots[k]
-				take := decimal.Min(remaining, q[0].qty)
-				remaining = remaining.Sub(take)
-				if take.Equal(q[0].qty) {
-					lots[k] = q[1:]
-				} else {
-					q[0].qty = q[0].qty.Sub(take)
-				}
-			}
-		}
-	}
-	carry.close(lots, receiverKey)
-	prefix := ""
 	if perWallet {
+		seen := map[string]bool{}
+		var wallets []string
+		for _, r := range cut {
+			if w := rowWalletKey(r); !seen[w] {
+				seen[w] = true
+				wallets = append(wallets, w)
+			}
+		}
+		cut = MarkOwnTransfers(cut, wallets)
+	}
+	e := newEnginePositions(perWallet)
+	for _, r := range lotOrder(cut, perWallet) {
+		e.step(r)
+	}
+	e.close()
+	return e
+}
+
+// enginePositions is the positions lot engine, run one row at a time in
+// replay order (step) and ended by close, as engine8949 is.
+type enginePositions struct {
+	perWallet bool
+	lots      map[string][]lot
+	denoms    map[string]string
+	carry     *ownTransferCarry
+}
+
+func newEnginePositions(perWallet bool) *enginePositions {
+	return &enginePositions{perWallet: perWallet, lots: map[string][]lot{}, denoms: map[string]string{}, carry: newOwnTransferCarry()}
+}
+
+func (e *enginePositions) key(r Row) string {
+	if e.perWallet {
+		return strings.ToLower(r.wallet) + walletKeySep + positionAsset(r)
+	}
+	return positionAsset(r)
+}
+
+func (e *enginePositions) receiverKey(in Row) string { return e.key(in) }
+
+func (e *enginePositions) close() { e.carry.close(e.lots, e.receiverKey) }
+
+// clone is a copy of e that shares no lot with it.
+func (e *enginePositions) clone() *enginePositions {
+	c := *e
+	c.lots, c.carry = cloneLots(e.lots), e.carry.clone()
+	c.denoms = make(map[string]string, len(e.denoms))
+	for k, v := range e.denoms {
+		c.denoms[k] = v
+	}
+	return &c
+}
+
+// step replays one row.
+func (e *enginePositions) step(r Row) {
+	lots, denoms, perWallet, receiverKey := e.lots, e.denoms, e.perWallet, e.receiverKey
+	e.carry.before(lots, r, receiverKey)
+	if engineSkips(r) {
+		return
+	}
+	// A reward move takes exactly the reward lot to the withdraw address
+	// at its basis and receipt time, as in Form 8949, and between two
+	// wallets of the rows the receiving wallet holds the lots taken.
+	if r.isRewardMove() {
+		k := e.key(r)
+		denoms[k] = r.Denom
+		if perWallet && r.movePair != 0 {
+			e.carry.apply(lots, r, k, receiverKey)
+			return
+		}
+		lots[k] = moveRewardLots(lots[k], r, perWallet)
+		return
+	}
+	if perWallet && r.ownPair != 0 {
+		k := e.key(r)
+		denoms[k] = r.Denom
+		e.carry.apply(lots, r, k, receiverKey)
+		return
+	}
+	if !r.isTaxable() || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam {
+		return
+	}
+	if r.Category == apiNFTSale || r.Category == apiNFTMint {
+		return
+	}
+	k := e.key(r)
+	denoms[k] = r.Denom
+	switch {
+	case r.Direction == "in" && r.Category != apiFee:
+		// An acquisition with no USD price has no receipt-time value to
+		// stand on, so its basis is unknown, as in Form 8949.
+		cost, acquired, unknown := r.PriceUSD, r.Time, basisUnknownForRow(r) || r.PriceMissing
+		if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil && r.Amount.IsPositive() {
+			cost, acquired, unknown = r.ManualBasisUSD.DivRound(r.Amount, 64), *r.ManualAcquiredDate, false
+		}
+		l := lot{qty: r.Amount, cost: cost, date: acquired, basisUnknown: unknown, denom: r.Denom, tie: r.tie}
+		if r.Category == apiReward {
+			l.msgID, l.rewardWallet, l.rewardSub = r.MessageID, rowWalletKey(r), r.SubIndex
+		}
+		// A backdated acquisition joins the queue at its acquisition
+		// date, as in Form 8949, so FIFO takes the same lot in both.
+		lots[k] = append(lots[k], l)
+		sortLots(lots[k])
+	case r.Direction == apiOut:
+		remaining := r.Amount
+		for remaining.IsPositive() && len(lots[k]) > 0 {
+			q := lots[k]
+			take := decimal.Min(remaining, q[0].qty)
+			remaining = remaining.Sub(take)
+			if take.Equal(q[0].qty) {
+				lots[k] = q[1:]
+			} else {
+				q[0].qty = q[0].qty.Sub(take)
+			}
+		}
+	}
+}
+
+// positions is the open lots of wallet (every lot without perWallet), one
+// position per asset, priced by priceAt.
+func (e *enginePositions) positions(wallet string, priceAt func(denom string) (decimal.Decimal, bool)) []Position {
+	lots, denoms := e.lots, e.denoms
+	prefix := ""
+	if e.perWallet {
 		prefix = strings.ToLower(strings.TrimSpace(wallet)) + walletKeySep
 	}
 	assets := make([]string, 0, len(lots))
@@ -195,13 +237,15 @@ func (s *Server) handlePositions(w http.ResponseWriter, r *http.Request) {
 	// caller can pass the same asset_decisions a full report carries even when
 	// some flagged receipts fall after the as-of date. BuildPositions applies
 	// the date cut itself.
-	rows, joint, err := s.walletRowsForRequest(r, chain, addr, time.Time{}, nowUTC().AddDate(0, 0, 1))
+	// buildPositions pairs own transfers on the rows up to the as-of date
+	// alone, so the rows are read unmarked.
+	rows, wallets, err := s.reportWalletRows(r, chain, addr, time.Time{}, nowUTC().AddDate(0, 0, 1))
 	if err != nil {
 		writeTaxError(w, err)
 		return
 	}
 	day := asOf.UTC().Format(apiDateLayout)
-	positions := buildPositions(rows, asOf.AddDate(0, 0, 1), s.positionPrice(chain, day), joint, addr)
+	positions := buildPositions(rows, asOf.AddDate(0, 0, 1), s.positionPrice(chain, day), wallets != nil, addr)
 	if q.Get(apiFormat) == apiCSV {
 		w.Header().Set(apiContentType, apiCSVContentType)
 		w.Header().Set(apiContentDisposition, "attachment; filename=positions.csv")

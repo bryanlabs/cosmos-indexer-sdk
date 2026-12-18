@@ -349,7 +349,7 @@ func TestTwelfthReviewCarryWithAPassedByLegIsUnpaired(t *testing.T) {
 			t.Fatalf("%s: not carried to begin with", name)
 		}
 		rows[c.leg].Excluded = true
-		uncarryUnproven(rows, scopesOf(rows))
+		decideCarries(rows, assetClasses(rows))
 		for _, r := range rows {
 			if r.Category == apiReward {
 				continue
@@ -541,10 +541,9 @@ func TestTwelfthReviewCarryBesideAnUnorderedBlockIsNotPaired(t *testing.T) {
 // The check as a property: MarkOwnTransfers leaves no carry the check would
 // still unpair. Unpairing one carry changes the lots another one meets, so
 // in some histories a carry is found unproven only once an earlier culprit
-// is unpaired; marking checks again until nothing is left.
+// is unpaired; marking checks again until nothing is left, and checking the
+// marked rows once more unpairs nothing.
 func TestTwelfthReviewMarkingLeavesNoUnprovenCarry(t *testing.T) {
-	end := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
-	noPrice := func(string) (decimal.Decimal, bool) { return decimal.Zero, false }
 	cases, carried := 0, 0
 	for seed := int64(0); seed < 2000; seed++ {
 		rng := rand.New(rand.NewSource(seed))
@@ -563,11 +562,12 @@ func TestTwelfthReviewMarkingLeavesNoUnprovenCarry(t *testing.T) {
 					break
 				}
 			}
-			check := newCarryCheck(scopesOf(rows))
-			build8949Checked(rows, true, check)
-			buildPositionsChecked(rows, end, noPrice, true, "", check)
-			if len(check.culprits) > 0 {
-				t.Fatalf("seed %d set %d: %d carries left unproven", seed, i, len(check.culprits))
+			again := append([]Row(nil), rows...)
+			decideCarries(again, assetClasses(again))
+			for k := range rows {
+				if again[k].carryPair() != rows[k].carryPair() || again[k].OwnTransferUnpaired != rows[k].OwnTransferUnpaired {
+					t.Fatalf("seed %d set %d: row %d carried %d marked %q, checked again carried %d marked %q", seed, i, k, rows[k].carryPair(), rows[k].OwnTransferUnpaired, again[k].carryPair(), again[k].OwnTransferUnpaired)
+				}
 			}
 		}
 	}
@@ -602,4 +602,24 @@ func TestTwelfthReviewOwnReportMarksAs762a031(t *testing.T) {
 	if !hasOrderUnconfirmed(MarkOwnTransfers(append([]Row(nil), rows...), ownTwoWallets())) {
 		t.Fatal("with own transfers on the message should be marked")
 	}
+}
+
+// checkAcquisition is the acquisition date of the lot a row adds to its
+// queue in the lot engines, other than by a carry.
+func checkAcquisition(r Row) (time.Time, bool) {
+	switch {
+	case engineSkips(r) || r.ownPair != 0 || r.movePair != 0:
+	case r.isRewardMove():
+		if r.Direction != apiOut && r.MessageID != 0 {
+			return moveLot(r).date, true
+		}
+	case !r.isTaxable() || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam:
+	case r.Category == apiNFTSale || r.Category == apiNFTMint || r.Category == apiNFTTransfer:
+	case r.Direction == "in" && r.Category != apiFee:
+		if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil {
+			return *r.ManualAcquiredDate, true
+		}
+		return r.Time, true
+	}
+	return time.Time{}, false
 }

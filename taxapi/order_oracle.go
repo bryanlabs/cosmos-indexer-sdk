@@ -1,0 +1,1358 @@
+package taxapi
+
+import (
+	"sort"
+	"strconv"
+	"strings"
+	"sync/atomic"
+
+	"github.com/shopspring/decimal"
+)
+
+// The carry check decides whether a carry, an own transfer or a
+// withdraw-address move whose lots go from one wallet of a report to
+// another, is kept, by computing, not by rules. MarkOwnTransfers first
+// refuses the carries whose legs sit where the stored facts give no order
+// (orderScopes, a block with a reward move of the class): a fast refusal
+// only. Every carry left is then judged by replay:
+//
+//   - The report's own figures: the lot engines exactly as a report runs
+//     them (lotOrder), once with the carries under test paired and once with
+//     none, give each row its Form 8949 figures and each lot queue its
+//     position.
+//   - The chain's figures: the same engines replay the rows of the lot
+//     queues the carries join (a component: each wallet and asset class
+//     a carry touches, and every other one a carry of the set joins to
+//     them) under every order of execution the stored facts allow
+//     (chainOrders), with the carries paired (on) and with none (off).
+//   - A carry set passes when, under every such order and for every row's
+//     Form 8949 figures and every queue's position, the paired replay gives
+//     the report's paired figure, or the carries do not touch that figure
+//     under that order (paired and unpaired replays agree) and the report
+//     gives it as it would with nothing paired.
+//
+// Figures are a row's lines merged by acquisition date, sale date, holding
+// term and flags, with quantity, proceeds, basis and gain summed, and a
+// queue's quantity, basis, quantity of unknown basis and oldest lot.
+//
+// The replay walks the blocks in order. Inside a block it keeps every state
+// the lot engines can be in after each set of pieces the order model allows
+// to have run (a downset of its partial order), merging equal states, so it
+// enumerates orders without listing them. Where that takes more than
+// oracleMaxStates states at one point, oracleMaxDownsets sets of pieces in
+// one block, oracleMaxChoices placings of one message's moves, or more than
+// oracleMaxSteps row steps beyond one pass, the carries are not judged safe:
+// a bound never samples.
+//
+// MarkOwnTransfers (decideCarries) first judges every carry at once, and
+// keeps each component that passes. In one that fails it tries the carries
+// one at a time, in the order of their chain facts, keeping each one that
+// passes together with those kept before it, so the result depends on no
+// wallet address or read order; a carry that fails is unpaired with
+// order_unconfirmed, or with move_not_carried where the engines could not
+// carry it whole (ownTransferCarry.failed).
+const (
+	oracleMaxStates   = 64
+	oracleMaxDownsets = 4096
+	oracleMaxChoices  = 64
+	oracleMaxSteps    = 2_000_000
+)
+
+// oracleStats counts the carry check's replays and the ones a bound
+// stopped, for the tests' cost report.
+var oracleStats struct {
+	replays, trips atomic.Int64
+	// by is the trips by bound: states, downsets, choices, steps.
+	by [4]atomic.Int64
+}
+
+const (
+	tripStates = iota
+	tripDownsets
+	tripChoices
+	tripSteps
+)
+
+// orderNode is one piece of the order model (chainOrders). A leaf runs its
+// rows, one chain event read for one or more wallets, in the order given:
+// the sending side first. Otherwise kids each run whole, one after another,
+// in every order in which each kid runs after the kids its after entry
+// lists, or alts are the pieces any one of which may be the order. tooMany
+// says the piece has more placings than the check replays.
+type orderNode struct {
+	rows    []int
+	kids    []*orderNode
+	after   [][]int
+	alts    []*orderNode
+	tooMany bool
+}
+
+// rankedNode runs the groups in order, the kids of one group in any order,
+// and the free kids anywhere among them.
+func rankedNode(groups [][]*orderNode, free []*orderNode) *orderNode {
+	var kids []*orderNode
+	var after [][]int
+	var prev []int
+	for _, g := range groups {
+		var cur []int
+		for _, k := range g {
+			if k == nil {
+				continue
+			}
+			cur = append(cur, len(kids))
+			kids = append(kids, k)
+			after = append(after, prev)
+		}
+		if len(cur) > 0 {
+			prev = cur
+		}
+	}
+	for _, k := range free {
+		if k != nil {
+			kids = append(kids, k)
+			after = append(after, nil)
+		}
+	}
+	switch len(kids) {
+	case 0:
+		return nil
+	case 1:
+		return kids[0]
+	}
+	return &orderNode{kids: kids, after: after}
+}
+
+func chainNode(kids ...*orderNode) *orderNode {
+	groups := make([][]*orderNode, len(kids))
+	for i, k := range kids {
+		groups[i] = []*orderNode{k}
+	}
+	return rankedNode(groups, nil)
+}
+
+func freeNode(kids []*orderNode) *orderNode { return rankedNode(nil, kids) }
+
+// isChain reports whether n's kids run in exactly one order, as listed.
+func (n *orderNode) isChain() bool {
+	for i, a := range n.after {
+		if (i == 0 && len(a) != 0) || (i > 0 && (len(a) != 1 || a[0] != i-1)) {
+			return false
+		}
+	}
+	return true
+}
+
+// chainOrders is the order model of the carry check: the one definition of
+// the orders of execution the chain allows for rows, used by the check and
+// by its tests. It gives one piece per block, in the order execBefore runs
+// blocks (chain era, then block time), and every order of a block's pieces
+// it allows is a possible order of the chain. It allows some orders the
+// chain could not have run, never leaves one out that it could:
+//
+//   - a block runs its begin-block rows, then its transactions, then its
+//     end-block rows; rows of one phase of no transaction run in any order;
+//   - each transaction runs whole. Transactions with a stored position keep
+//     their order, and every other one, a row of no transaction among the
+//     transactions and the rows of a message of no transaction, runs
+//     anywhere among them;
+//   - inside a transaction its fee runs first. Messages whose rows all carry
+//     one stored index keep the order of their indexes and every other
+//     message runs anywhere among them. A transaction with two or more rows
+//     that name no message besides its fee, or one beside messages, runs
+//     every row other than its fee in any order;
+//   - inside a message rows run by their execution position (execKeys: the
+//     stored row index, a withdraw-address move right after the reward row
+//     it names, a leg the reader made up right after its stored row), rows
+//     of equal position in any order. A move that names no reward row runs
+//     right after the last reward row of its withdrawal: a reward row of the
+//     sending wallet and denom where the run of its rewards back from it
+//     sums exactly to the move, with no other of its rows inside, each move
+//     of one wallet and denom after a different one. A move no reward row
+//     can end runs anywhere in its message.
+//
+// The rows of one chain event read for two wallets (the two legs of a
+// transfer, the two sides of a move) are one leaf. The model says nothing of
+// which reward lots a move takes when its rows do not identify them
+// (rewardSpans): that is not an order, and MarkOwnTransfers pairs nothing in
+// such a block.
+func chainOrders(rows []Row) []*orderNode {
+	type blockID struct {
+		era   int
+		at    int64
+		chain string
+	}
+	byBlock := map[blockID][]int{}
+	var ids []blockID
+	for i, r := range rows {
+		id := blockID{eraRank(r.ChainID), r.Time.UnixNano(), r.ChainID}
+		if byBlock[id] == nil {
+			ids = append(ids, id)
+		}
+		byBlock[id] = append(byBlock[id], i)
+	}
+	sort.Slice(ids, func(a, b int) bool {
+		x, y := ids[a], ids[b]
+		switch {
+		case x.era != y.era:
+			return x.era < y.era
+		case x.at != y.at:
+			return x.at < y.at
+		}
+		return x.chain < y.chain
+	})
+	out := make([]*orderNode, 0, len(ids))
+	for _, id := range ids {
+		if n := blockOrder(rows, byBlock[id]); n != nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// blockOrder is the piece of one block's rows (chainOrders).
+func blockOrder(rows []Row, idx []int) *orderNode {
+	var begin, end, loose []int
+	txs := map[string][]int{}
+	var hashOrder []string
+	msgs := map[uint][]int{}
+	var msgOrder []uint
+	for _, i := range idx {
+		r := rows[i]
+		switch {
+		case r.TxHash != "":
+			h := strings.ToUpper(r.TxHash)
+			if txs[h] == nil {
+				hashOrder = append(hashOrder, h)
+			}
+			txs[h] = append(txs[h], i)
+		case r.MessageID != 0:
+			if msgs[r.MessageID] == nil {
+				msgOrder = append(msgOrder, r.MessageID)
+			}
+			msgs[r.MessageID] = append(msgs[r.MessageID], i)
+		default:
+			switch rowPhase(r) {
+			case execBeginBlock:
+				begin = append(begin, i)
+			case execEndBlock:
+				end = append(end, i)
+			default:
+				loose = append(loose, i)
+			}
+		}
+	}
+	type placed struct {
+		seq  uint64
+		node *orderNode
+	}
+	var positioned []placed
+	var free []*orderNode
+	for _, h := range hashOrder {
+		n := txOrder(rows, txs[h])
+		seq, ok := uint64(0), false
+		for _, i := range txs[h] {
+			if rows[i].hasTxSeq {
+				seq, ok = rows[i].txSeq, true
+				break
+			}
+		}
+		if ok {
+			positioned = append(positioned, placed{seq, n})
+		} else {
+			free = append(free, n)
+		}
+	}
+	sort.SliceStable(positioned, func(a, b int) bool { return positioned[a].seq < positioned[b].seq })
+	var groups [][]*orderNode
+	for j, p := range positioned {
+		if j > 0 && positioned[j-1].seq == p.seq {
+			groups[len(groups)-1] = append(groups[len(groups)-1], p.node)
+			continue
+		}
+		groups = append(groups, []*orderNode{p.node})
+	}
+	for _, id := range msgOrder {
+		free = append(free, messageOrder(rows, msgs[id]))
+	}
+	free = append(free, events(rows, loose)...)
+	return chainNode(freeNode(events(rows, begin)), rankedNode(groups, free), freeNode(events(rows, end)))
+}
+
+// txOrder is the piece of one transaction's rows (chainOrders).
+func txOrder(rows []Row, idx []int) *orderNode {
+	var fees, zero, others []int
+	msgs := map[uint][]int{}
+	var ids []uint
+	for _, i := range idx {
+		r := rows[i]
+		switch {
+		case r.MessageID == 0 && r.Category == apiFee:
+			fees = append(fees, i)
+			continue
+		case r.MessageID == 0:
+			zero = append(zero, i)
+		default:
+			if msgs[r.MessageID] == nil {
+				ids = append(ids, r.MessageID)
+			}
+			msgs[r.MessageID] = append(msgs[r.MessageID], i)
+		}
+		others = append(others, i)
+	}
+	var rest *orderNode
+	switch {
+	case len(zero) > 1 || (len(zero) == 1 && len(ids) > 0):
+		rest = freeNode(events(rows, others))
+	case len(zero) == 1:
+		rest = freeNode(events(rows, zero))
+	default:
+		type placed struct {
+			at   int
+			node *orderNode
+		}
+		var indexed []placed
+		var free []*orderNode
+		for _, id := range ids {
+			n := messageOrder(rows, msgs[id])
+			if at, ok := messageIndexOf(rows, msgs[id]); ok {
+				indexed = append(indexed, placed{at, n})
+			} else {
+				free = append(free, n)
+			}
+		}
+		sort.SliceStable(indexed, func(a, b int) bool { return indexed[a].at < indexed[b].at })
+		var groups [][]*orderNode
+		for j, p := range indexed {
+			if j > 0 && indexed[j-1].at == p.at {
+				groups[len(groups)-1] = append(groups[len(groups)-1], p.node)
+				continue
+			}
+			groups = append(groups, []*orderNode{p.node})
+		}
+		rest = rankedNode(groups, free)
+	}
+	return chainNode(freeNode(events(rows, fees)), rest)
+}
+
+// messageIndexOf is the stored index of a message's rows, when every row
+// carries the same one.
+func messageIndexOf(rows []Row, idx []int) (int, bool) {
+	for _, i := range idx {
+		if !rows[i].hasMessageIndex || rows[i].MessageIndex != rows[idx[0]].MessageIndex {
+			return 0, false
+		}
+	}
+	return rows[idx[0]].MessageIndex, len(idx) > 0
+}
+
+// execPlace is a row's execution position inside its message, as execKeys
+// gives it to a placed row: position, tier, sub index and leg.
+func execPlace(r Row) [4]int {
+	if r.SubIndex < 0 {
+		host, nth := legHost(r.SubIndex)
+		return [4]int{host, 0, host, 1 + nth}
+	}
+	if a, ok := r.moveRewardSub(); ok {
+		return [4]int{a, 1, r.SubIndex, 0}
+	}
+	return [4]int{r.SubIndex, 0, r.SubIndex, 0}
+}
+
+func placeBefore(a, b [4]int) bool {
+	for i := range a {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return false
+}
+
+// messageOrder is the piece of one message's rows (chainOrders).
+func messageOrder(rows []Row, idx []int) *orderNode {
+	type keyed struct {
+		place [4]int
+		node  *orderNode
+	}
+	var fixed []keyed
+	type move struct {
+		node    *orderNode
+		group   string
+		sub     int
+		anchors []int
+	}
+	var moves []move
+	for _, e := range events(rows, idx) {
+		r := rows[e.rows[0]]
+		if _, anchored := r.moveRewardSub(); r.isRewardMove() && !anchored {
+			sender := strings.ToLower(strings.TrimSpace(r.From))
+			if r.Direction == apiOut {
+				sender = rowWalletKey(r)
+			}
+			moves = append(moves, move{node: e, group: sender + walletKeySep + r.Denom, sub: r.SubIndex, anchors: moveAnchors(rows, idx, r, sender)})
+			continue
+		}
+		fixed = append(fixed, keyed{execPlace(r), e})
+	}
+	build := func(anchor []int) *orderNode {
+		all := append([]keyed(nil), fixed...)
+		var free []*orderNode
+		for k, m := range moves {
+			if anchor[k] < 0 {
+				free = append(free, m.node)
+				continue
+			}
+			all = append(all, keyed{[4]int{anchor[k], 1, m.sub, 0}, m.node})
+		}
+		sort.SliceStable(all, func(a, b int) bool { return placeBefore(all[a].place, all[b].place) })
+		var groups [][]*orderNode
+		for j, k := range all {
+			if j > 0 && all[j-1].place == k.place {
+				groups[len(groups)-1] = append(groups[len(groups)-1], k.node)
+				continue
+			}
+			groups = append(groups, []*orderNode{k.node})
+		}
+		return rankedNode(groups, free)
+	}
+	var alts []*orderNode
+	anchor := make([]int, len(moves))
+	used := map[string]bool{}
+	tooMany := false
+	var place func(k int)
+	place = func(k int) {
+		if tooMany {
+			return
+		}
+		if k == len(moves) {
+			if len(alts) == oracleMaxChoices {
+				tooMany = true
+				return
+			}
+			alts = append(alts, build(append([]int(nil), anchor...)))
+			return
+		}
+		m := moves[k]
+		if len(m.anchors) == 0 {
+			anchor[k] = -1
+			place(k + 1)
+			return
+		}
+		for _, a := range m.anchors {
+			u := m.group + walletKeySep + strconv.Itoa(a)
+			if used[u] {
+				continue
+			}
+			used[u], anchor[k] = true, a
+			place(k + 1)
+			used[u] = false
+		}
+	}
+	place(0)
+	switch {
+	case tooMany:
+		return &orderNode{tooMany: true}
+	case len(alts) == 0:
+		for k := range anchor {
+			anchor[k] = -1
+		}
+		return build(anchor)
+	case len(alts) == 1:
+		return alts[0]
+	}
+	return &orderNode{alts: alts}
+}
+
+// moveAnchors is the sub indexes of the reward rows a move m that names no
+// reward row may follow (chainOrders): rewards of the sending wallet and
+// m's denom in the message, the run of which back from the row sums
+// exactly to m's amount, with no other row of the wallet in the message
+// inside it, as rewardSpans finds a named row's run.
+func moveAnchors(rows []Row, idx []int, m Row, sender string) []int {
+	type reward struct {
+		sub    int
+		amount decimal.Decimal
+	}
+	var q []reward
+	var others []int
+	for _, i := range idx {
+		r := rows[i]
+		if rowWalletKey(r) != sender {
+			continue
+		}
+		switch {
+		case r.Category == apiReward && r.Direction == "in" && r.Denom == m.Denom:
+			q = append(q, reward{r.SubIndex, r.Amount})
+		case r.Category != apiReward:
+			others = append(others, r.SubIndex)
+		}
+	}
+	sort.SliceStable(q, func(a, b int) bool { return q[a].sub < q[b].sub })
+	var out []int
+	for j := range q {
+		if len(out) > 0 && out[len(out)-1] == q[j].sub {
+			continue
+		}
+		sum := decimal.Zero
+		for i := j; i >= 0; i-- {
+			sum = sum.Add(q[i].amount)
+			if sum.LessThan(m.Amount) {
+				continue
+			}
+			inside := false
+			for _, s := range others {
+				inside = inside || (s >= q[i].sub && s <= q[j].sub)
+			}
+			if sum.Equal(m.Amount) && m.Amount.IsPositive() && !inside {
+				out = append(out, q[j].sub)
+			}
+			break
+		}
+	}
+	return out
+}
+
+// events gives each chain event among the rows its leaf: rows read for
+// different wallets of one transaction, message, sub index, category,
+// denom, amount, sender and receiver are one event, sending side first.
+func events(rows []Row, idx []int) []*orderNode {
+	type key struct {
+		hash                                  string
+		msg                                   uint
+		sub                                   int
+		denom, amount, from, to, cat, trigger string
+	}
+	at := map[key][]int{}
+	var groups [][]int
+	for _, i := range idx {
+		r := rows[i]
+		k := key{
+			strings.ToUpper(r.TxHash), r.MessageID, r.SubIndex, r.Denom, r.Amount.String(),
+			strings.ToLower(strings.TrimSpace(r.From)), strings.ToLower(strings.TrimSpace(r.To)), r.Category, r.RewardTrigger,
+		}
+		joined := false
+		for _, g := range at[k] {
+			free := true
+			for _, j := range groups[g] {
+				free = free && rowWalletKey(rows[j]) != rowWalletKey(r)
+			}
+			if free {
+				groups[g] = append(groups[g], i)
+				joined = true
+				break
+			}
+		}
+		if !joined {
+			at[k] = append(at[k], len(groups))
+			groups = append(groups, []int{i})
+		}
+	}
+	out := make([]*orderNode, 0, len(groups))
+	for _, g := range groups {
+		sort.SliceStable(g, func(a, b int) bool { return rows[g[a]].Direction == apiOut && rows[g[b]].Direction != apiOut })
+		out = append(out, &orderNode{rows: g})
+	}
+	return out
+}
+
+// pruneNode drops from n the rows live does not keep, and every piece left
+// with none, keeping the order of the rest.
+func pruneNode(n *orderNode, live func(int) bool) *orderNode {
+	switch {
+	case n == nil:
+		return nil
+	case n.tooMany:
+		return n
+	case len(n.alts) > 0:
+		var alts []*orderNode
+		for _, a := range n.alts {
+			if p := pruneNode(a, live); p != nil {
+				alts = append(alts, p)
+			}
+		}
+		switch len(alts) {
+		case 0:
+			return nil
+		case 1:
+			return alts[0]
+		}
+		return &orderNode{alts: alts}
+	case len(n.kids) > 0:
+		kept := make([]*orderNode, len(n.kids))
+		for i, k := range n.kids {
+			kept[i] = pruneNode(k, live)
+		}
+		memo := map[int][]int{}
+		var preds func(i int) []int
+		preds = func(i int) []int {
+			if p, ok := memo[i]; ok {
+				return p
+			}
+			var out []int
+			for _, p := range n.after[i] {
+				if kept[p] != nil {
+					out = append(out, p)
+				} else {
+					out = append(out, preds(p)...)
+				}
+			}
+			memo[i] = out
+			return out
+		}
+		at := make([]int, len(kept))
+		var kids []*orderNode
+		for i, k := range kept {
+			at[i] = len(kids)
+			if k != nil {
+				kids = append(kids, k)
+			}
+		}
+		after := make([][]int, 0, len(kids))
+		for i, k := range kept {
+			if k == nil {
+				continue
+			}
+			seen := map[int]bool{}
+			var a []int
+			for _, p := range preds(i) {
+				if !seen[at[p]] {
+					seen[at[p]] = true
+					a = append(a, at[p])
+				}
+			}
+			sort.Ints(a)
+			after = append(after, a)
+		}
+		switch len(kids) {
+		case 0:
+			return nil
+		case 1:
+			return kids[0]
+		}
+		return &orderNode{kids: kids, after: after}
+	}
+	var rows []int
+	for _, i := range n.rows {
+		if live(i) {
+			rows = append(rows, i)
+		}
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	return &orderNode{rows: rows}
+}
+
+// lotInert reports whether the fungible lot engines leave a row's lots as
+// they are: a row they pass by, a record-only or tagged row, an NFT row.
+func lotInert(r Row) bool {
+	switch {
+	case engineSkips(r):
+		return true
+	case r.isRewardMove(), r.carryPair() != 0:
+		return false
+	case r.Category == apiNFTTransfer || r.Category == apiNFTSale || r.Category == apiNFTMint:
+		return true
+	}
+	return !r.isTaxable() || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam
+}
+
+// lineFigures is the figures of one row's Form 8949 lines: merged by
+// acquisition date, sale date, holding term, flags and description after
+// the quantity, with quantity, proceeds, basis and gain summed.
+func lineFigures(lines []Form8949Row) string {
+	if len(lines) == 0 {
+		return ""
+	}
+	type sums struct{ qty, proceeds, basis, gain decimal.Decimal }
+	by := map[string]*sums{}
+	var keys []string
+	for _, l := range lines {
+		k := l.DateAcquired + "|" + l.DateSold + "|" + strconv.FormatBool(l.LongTerm) + "|" + strconv.FormatBool(l.BasisUnknown) + "|" + strconv.FormatBool(l.ProceedsUnknown) + "|"
+		qty := decimal.Zero
+		n, rest, _ := strings.Cut(l.Description, " ")
+		if d, err := decimal.NewFromString(n); err == nil {
+			qty, k = d, k+rest
+		} else {
+			k += l.Description
+		}
+		s := by[k]
+		if s == nil {
+			s = &sums{}
+			by[k] = s
+			keys = append(keys, k)
+		}
+		s.qty, s.proceeds, s.basis, s.gain = s.qty.Add(qty), s.proceeds.Add(l.Proceeds), s.basis.Add(l.CostBasis), s.gain.Add(l.GainLoss)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		s := by[k]
+		b.WriteString(k + "=" + s.qty.String() + "," + s.proceeds.String() + "," + s.basis.String() + "," + s.gain.String() + ";")
+	}
+	return b.String()
+}
+
+// posFigures is the figures of one lot queue's position: quantity, basis,
+// quantity of unknown basis and oldest lot.
+func posFigures(q []lot) string {
+	if len(q) == 0 {
+		return ""
+	}
+	var qty, basis, unknown decimal.Decimal
+	for _, l := range q {
+		qty = qty.Add(l.qty)
+		if l.basisUnknown {
+			unknown = unknown.Add(l.qty)
+		} else {
+			basis = basis.Add(l.qty.Mul(l.cost))
+		}
+	}
+	return qty.String() + "|" + basis.String() + "|" + unknown.String() + "|" + q[0].date.UTC().Format(apiDateLayout)
+}
+
+// oracleActual runs the lot engines over rows as a report does: each row's
+// Form 8949 figures by oracleID, each queue's position figures, and the
+// carries the engines could not carry whole.
+func oracleActual(rows []Row) (lines map[int]string, pos map[string]string, failed map[int]string) {
+	e, p := newEngine8949(true), newEnginePositions(true)
+	lines = map[int]string{}
+	for _, r := range lotOrder(rows, true) {
+		e.step(r)
+		if len(e.out) > 0 {
+			lines[r.oracleID] = lineFigures(e.out)
+			e.out, e.stamped = e.out[:0], 0
+		}
+		p.step(r)
+	}
+	e.close()
+	p.close()
+	pos = map[string]string{}
+	for k, q := range p.lots {
+		if f := posFigures(q); f != "" {
+			pos[k] = f
+		}
+	}
+	failed = e.carry.failed
+	for k, reason := range p.carry.failed {
+		if _, ok := failed[k]; !ok {
+			failed[k] = reason
+		}
+	}
+	return lines, pos, failed
+}
+
+// unpairCarry clears a row's carry, restoring the person's tag, and marks
+// it with reason.
+func unpairCarry(r *Row, reason string) {
+	if r.OwnTransfer {
+		r.UserTag = r.ownTag
+	}
+	r.OwnTransfer, r.ownPair, r.movePair, r.ownTag, r.OwnTransferUnpaired = false, 0, 0, "", reason
+}
+
+// checkCarries is the carry check MarkOwnTransfers runs last; the tests
+// swap it to see what the fast refusals alone would pair.
+var checkCarries = decideCarries
+
+// decideCarries runs the carry check over the carries MarkOwnTransfers
+// paired (see above) and unpairs every one it does not keep, in place.
+func decideCarries(rows []Row, class func(Row) string) {
+	o := newOwnOracle(rows, class)
+	if len(o.pairs) == 0 {
+		return
+	}
+	reasons := o.decide()
+	for i := range rows {
+		if reason, ok := reasons[rows[i].carryPair()]; ok && rows[i].carryPair() != 0 {
+			unpairCarry(&rows[i], reason)
+		}
+	}
+}
+
+// ownOracle is the carry check over one set of rows.
+type ownOracle struct {
+	// base is a copy of the rows, each with its oracleID and rewardSpan,
+	// and off the same with no carry paired.
+	base, off []Row
+	// node is each row's lot node: its wallet and asset class.
+	node []string
+	legs map[int][]int
+	// pairs is the carries, in the order of their chain facts.
+	pairs         []int
+	offLines      map[int]string
+	offPos        map[string]string
+	componentsRun int
+}
+
+func newOwnOracle(rows []Row, class func(Row) string) *ownOracle {
+	o := &ownOracle{legs: map[int][]int{}}
+	for i, r := range rows {
+		if p := r.carryPair(); p != 0 {
+			if len(o.legs[p]) == 0 {
+				o.pairs = append(o.pairs, p)
+			}
+			o.legs[p] = append(o.legs[p], i)
+		}
+	}
+	if len(o.pairs) == 0 {
+		return o
+	}
+	o.base = append([]Row(nil), rows...)
+	spans := rewardSpans(o.base)
+	o.node = make([]string, len(rows))
+	for i := range o.base {
+		o.base[i].oracleID, o.base[i].rewardSpan = i, spans[i]
+		o.node[i] = rowWalletKey(o.base[i]) + walletKeySep + class(o.base[i])
+	}
+	o.off = append([]Row(nil), o.base...)
+	for i := range o.off {
+		if o.off[i].carryPair() != 0 {
+			unpairCarry(&o.off[i], "")
+		}
+	}
+	o.offLines, o.offPos, _ = oracleActual(o.off)
+	sort.SliceStable(o.pairs, func(a, b int) bool { return o.carryBefore(o.pairs[a], o.pairs[b]) })
+	return o
+}
+
+// carryBefore orders two carries by the chain facts of their sending legs,
+// then of their receiving legs, then by sender and receiver.
+func (o *ownOracle) carryBefore(p, q int) bool {
+	leg := func(pair int, out bool) Row {
+		for _, i := range o.legs[pair] {
+			if (o.base[i].Direction == apiOut) == out {
+				return o.base[i]
+			}
+		}
+		return o.base[o.legs[pair][0]]
+	}
+	for _, out := range []bool{true, false} {
+		if c := factsOf(leg(p, out)).compare(factsOf(leg(q, out))); c != 0 {
+			return c < 0
+		}
+	}
+	a, b := leg(p, true), leg(q, true)
+	if x, y := strings.ToLower(a.From)+" "+strings.ToLower(a.To), strings.ToLower(b.From)+" "+strings.ToLower(b.To); x != y {
+		return x < y
+	}
+	return p < q
+}
+
+// oracleVerdict is the check's verdict on one component of a carry set.
+type oracleVerdict struct {
+	pairs []int
+	ok    bool
+	// failed is the carries the engines could not carry whole.
+	failed map[int]string
+}
+
+func (v oracleVerdict) reason(p int) string {
+	if r := v.failed[p]; r != "" {
+		return r
+	}
+	return ownUnpairedOrderUnconfirmed
+}
+
+// decide judges the carries (see above) and gives each one it does not
+// keep its reason.
+func (o *ownOracle) decide() map[int]string {
+	reasons := map[int]string{}
+	kept := map[int]bool{}
+	all := map[int]bool{}
+	for _, p := range o.pairs {
+		all[p] = true
+	}
+	var retry []oracleVerdict
+	for _, v := range o.judge(all, 0) {
+		if !v.ok {
+			retry = append(retry, v)
+			continue
+		}
+		for _, p := range v.pairs {
+			kept[p] = true
+		}
+	}
+	if len(retry) == 0 {
+		return reasons
+	}
+	for _, v := range retry {
+		for _, p := range v.pairs {
+			set := map[int]bool{p: true}
+			for q := range kept {
+				set[q] = true
+			}
+			if w := o.judge(set, p); len(w) == 1 && w[0].ok {
+				kept[p] = true
+			} else if len(w) == 1 {
+				reasons[p] = w[0].reason(p)
+			} else {
+				reasons[p] = ownUnpairedOrderUnconfirmed
+			}
+		}
+	}
+	for {
+		again := false
+		for _, v := range o.judge(kept, 0) {
+			if v.ok {
+				continue
+			}
+			again = true
+			for _, p := range v.pairs {
+				delete(kept, p)
+				reasons[p] = v.reason(p)
+			}
+		}
+		if !again || len(kept) == 0 {
+			return reasons
+		}
+	}
+}
+
+// withCarries is the rows with only the carries of set paired.
+func (o *ownOracle) withCarries(set map[int]bool) []Row {
+	rows := append([]Row(nil), o.base...)
+	for i := range rows {
+		if p := rows[i].carryPair(); p != 0 && !set[p] {
+			unpairCarry(&rows[i], "")
+		}
+	}
+	return rows
+}
+
+// components splits set by the lot nodes its carries join, each with its
+// carries in chain-fact order.
+func (o *ownOracle) components(set map[int]bool) []struct {
+	pairs []int
+	nodes map[string]bool
+} {
+	parent := map[string]string{}
+	var find func(string) string
+	find = func(x string) string {
+		p, ok := parent[x]
+		if !ok || p == x {
+			parent[x] = x
+			return x
+		}
+		root := find(p)
+		parent[x] = root
+		return root
+	}
+	for _, p := range o.pairs {
+		if !set[p] {
+			continue
+		}
+		legs := o.legs[p]
+		for _, i := range legs[1:] {
+			if a, b := find(o.node[legs[0]]), find(o.node[i]); a != b {
+				parent[b] = a
+			}
+		}
+	}
+	at := map[string]int{}
+	var out []struct {
+		pairs []int
+		nodes map[string]bool
+	}
+	for _, p := range o.pairs {
+		if !set[p] {
+			continue
+		}
+		root := find(o.node[o.legs[p][0]])
+		n, ok := at[root]
+		if !ok {
+			n = len(out)
+			at[root] = n
+			out = append(out, struct {
+				pairs []int
+				nodes map[string]bool
+			}{nodes: map[string]bool{}})
+		}
+		out[n].pairs = append(out[n].pairs, p)
+	}
+	for x := range parent {
+		if n, ok := at[find(x)]; ok {
+			out[n].nodes[x] = true
+		}
+	}
+	return out
+}
+
+// judge gives the verdict on each component of set, or on only the one
+// that holds carry only when it is not 0.
+func (o *ownOracle) judge(set map[int]bool, only int) []oracleVerdict {
+	rows := o.withCarries(set)
+	lines, pos, failed := oracleActual(rows)
+	var out []oracleVerdict
+	for _, c := range o.components(set) {
+		if only != 0 && !containsInt(c.pairs, only) {
+			continue
+		}
+		v := oracleVerdict{pairs: c.pairs, ok: true, failed: failed}
+		for _, p := range c.pairs {
+			v.ok = v.ok && failed[p] == ""
+		}
+		if v.ok {
+			v.ok, _ = o.replay(rows, c.nodes, lines, pos)
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
+func containsInt(xs []int, x int) bool {
+	for _, y := range xs {
+		if y == x {
+			return true
+		}
+	}
+	return false
+}
+
+// oracleState is the four lot engines of one replay: Form 8949 and
+// positions, with the carries paired (on) and with none (off), and the next
+// tie.
+type oracleState struct {
+	on, off       *engine8949
+	onPos, offPos *enginePositions
+	seq           int
+}
+
+func (s *oracleState) clone() *oracleState {
+	return &oracleState{on: s.on.clone(), off: s.off.clone(), onPos: s.onPos.clone(), offPos: s.offPos.clone(), seq: s.seq}
+}
+
+// key is the state's lots, every tie by its rank among the state's ties,
+// so two states that order every lot alike are one. text writes a decimal
+// (oracleRun.text).
+func (s *oracleState) key(text func(decimal.Decimal) string) string {
+	maps := []map[string][]lot{s.on.lots, s.off.lots, s.onPos.lots, s.offPos.lots}
+	var ties []int
+	for _, m := range maps {
+		for _, q := range m {
+			for _, l := range q {
+				ties = append(ties, l.tie.seq)
+			}
+		}
+	}
+	for _, c := range []*ownTransferCarry{s.on.carry, s.off.carry, s.onPos.carry, s.offPos.carry} {
+		for _, sent := range c.sent {
+			for _, l := range sent.lots {
+				ties = append(ties, l.tie.seq)
+			}
+		}
+	}
+	sort.Ints(ties)
+	rank := map[int]int{}
+	for _, t := range ties {
+		if _, ok := rank[t]; !ok {
+			rank[t] = len(rank)
+		}
+	}
+	var b []byte
+	writeLot := func(l lot) {
+		b = append(b, text(l.qty)...)
+		b = append(b, ',')
+		b = append(b, text(l.cost)...)
+		b = append(b, ',')
+		b = strconv.AppendInt(b, l.date.UnixNano(), 10)
+		b = append(b, ',')
+		b = strconv.AppendBool(b, l.manual)
+		b = strconv.AppendBool(b, l.basisUnknown)
+		b = strconv.AppendBool(b, l.userPriced)
+		b = append(b, ',')
+		b = strconv.AppendUint(b, uint64(l.msgID), 10)
+		b = append(b, ',')
+		b = append(b, l.rewardWallet...)
+		b = append(b, ',')
+		b = strconv.AppendInt(b, int64(l.rewardSub), 10)
+		b = append(b, ',')
+		b = append(b, l.denom...)
+		b = append(b, ',')
+		b = strconv.AppendInt(b, int64(l.tie.unit), 10)
+		b = append(b, ':')
+		b = strconv.AppendInt(b, int64(rank[l.tie.seq]), 10)
+		b = append(b, ';')
+	}
+	for _, m := range maps {
+		keys := make([]string, 0, len(m))
+		for k, q := range m {
+			if len(q) > 0 {
+				keys = append(keys, k)
+			}
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			b = append(b, k...)
+			b = append(b, '{')
+			for _, l := range m[k] {
+				writeLot(l)
+			}
+			b = append(b, '}')
+		}
+		b = append(b, '#')
+	}
+	for _, c := range []*ownTransferCarry{s.on.carry, s.off.carry, s.onPos.carry, s.offPos.carry} {
+		pairs := make([]int, 0, len(c.sent))
+		for p := range c.sent {
+			pairs = append(pairs, p)
+		}
+		sort.Ints(pairs)
+		for _, p := range pairs {
+			b = strconv.AppendInt(b, int64(p), 10)
+			b = append(b, '<')
+			for _, l := range c.sent[p].lots {
+				writeLot(l)
+			}
+			b = append(b, text(c.sent[p].short)...)
+		}
+		waiting := make([]int, 0, len(c.waiting))
+		for p := range c.waiting {
+			waiting = append(waiting, p)
+		}
+		sort.Ints(waiting)
+		for _, p := range waiting {
+			b = strconv.AppendInt(b, int64(p), 10)
+			b = append(b, '>')
+		}
+		b = append(b, '#')
+	}
+	return string(b)
+}
+
+// oracleRun is one replay of a component's rows under the order model.
+type oracleRun struct {
+	on, off       []Row
+	actOn, actOff map[int]string
+	steps, limit  int
+	failed, trip  bool
+	texts         map[decimal.Decimal]string
+}
+
+// stop ends the replay at bound kind.
+func (o *oracleRun) stop(kind int) {
+	o.failed, o.trip = true, true
+	oracleStats.by[kind].Add(1)
+}
+
+// step runs row i in s and checks its Form 8949 figures.
+func (o *oracleRun) step(s *oracleState, i int) bool {
+	if o.steps++; o.steps > o.limit {
+		o.stop(tripSteps)
+		return false
+	}
+	on, off := o.on[i], o.off[i]
+	on.tie, off.tie = lotTie{seq: s.seq}, lotTie{seq: s.seq}
+	s.seq++
+	s.on.step(on)
+	s.onPos.step(on)
+	s.off.step(off)
+	s.offPos.step(off)
+	a, b := lineFigures(s.on.out), lineFigures(s.off.out)
+	s.on.out, s.on.stamped, s.off.out, s.off.stamped = s.on.out[:0], 0, s.off.out[:0], 0
+	if act := o.actOn[on.oracleID]; a != act && (a != b || act != o.actOff[on.oracleID]) {
+		o.failed = true
+		return false
+	}
+	return true
+}
+
+// text is d.String(), kept for the replay: a Decimal never changes and
+// lots copied between states share theirs, so most are written once.
+func (o *oracleRun) text(d decimal.Decimal) string {
+	if t, ok := o.texts[d]; ok {
+		return t
+	}
+	if o.texts == nil {
+		o.texts = map[decimal.Decimal]string{}
+	}
+	t := d.String()
+	o.texts[d] = t
+	return t
+}
+
+// dedup merges equal states.
+func (o *oracleRun) dedup(states []*oracleState) []*oracleState {
+	if len(states) > 1 {
+		seen := map[string]bool{}
+		out := states[:0]
+		for _, s := range states {
+			if k := s.key(o.text); !seen[k] {
+				seen[k] = true
+				out = append(out, s)
+			}
+		}
+		states = out
+	}
+	if len(states) > oracleMaxStates {
+		o.stop(tripStates)
+	}
+	return states
+}
+
+// run replays piece n from each of the states in. It owns in when owned,
+// and leaves it as it is otherwise.
+func (o *oracleRun) run(n *orderNode, in []*oracleState, owned bool) []*oracleState {
+	if o.failed {
+		return nil
+	}
+	switch {
+	case n.tooMany:
+		o.stop(tripChoices)
+		return nil
+	case len(n.alts) > 0:
+		var out []*oracleState
+		for j, a := range n.alts {
+			out = append(out, o.run(a, in, owned && j == len(n.alts)-1)...)
+			if o.failed {
+				return nil
+			}
+		}
+		return o.dedup(out)
+	case len(n.kids) > 0:
+		return o.poset(n, in, owned)
+	}
+	states := in
+	if !owned {
+		states = make([]*oracleState, len(in))
+		for j, s := range in {
+			states[j] = s.clone()
+		}
+	}
+	for _, s := range states {
+		for _, i := range n.rows {
+			if !o.step(s, i) {
+				return nil
+			}
+		}
+	}
+	return states
+}
+
+// poset replays n's kids in every order n allows, keeping the states after
+// each downset of kids.
+func (o *oracleRun) poset(n *orderNode, in []*oracleState, owned bool) []*oracleState {
+	if n.isChain() {
+		cur, own := in, owned
+		for _, k := range n.kids {
+			if cur = o.run(k, cur, own); o.failed {
+				return nil
+			}
+			own = true
+		}
+		return cur
+	}
+	k := len(n.kids)
+	words := (k + 63) / 64
+	keyOf := func(m []uint64) string {
+		b := make([]byte, 0, 8*len(m))
+		for _, w := range m {
+			b = strconv.AppendUint(b, w, 36)
+			b = append(b, '.')
+		}
+		return string(b)
+	}
+	has := func(m []uint64, j int) bool { return m[j/64]&(1<<(j%64)) != 0 }
+	type entry struct {
+		mask   []uint64
+		states []*oracleState
+		owned  bool
+	}
+	level := []*entry{{mask: make([]uint64, words), states: in, owned: owned}}
+	downsets := 1
+	for size := 0; size < k; size++ {
+		next := map[string]*entry{}
+		var order []*entry
+		for _, e := range level {
+			var add []int
+			for j := 0; j < k; j++ {
+				if has(e.mask, j) {
+					continue
+				}
+				ready := true
+				for _, p := range n.after[j] {
+					ready = ready && has(e.mask, p)
+				}
+				if ready {
+					add = append(add, j)
+				}
+			}
+			for x, j := range add {
+				res := o.run(n.kids[j], e.states, e.owned && x == len(add)-1)
+				if o.failed {
+					return nil
+				}
+				m := append([]uint64(nil), e.mask...)
+				m[j/64] |= 1 << (j % 64)
+				key := keyOf(m)
+				ne := next[key]
+				if ne == nil {
+					if downsets++; downsets > oracleMaxDownsets {
+						o.stop(tripDownsets)
+						return nil
+					}
+					ne = &entry{mask: m, owned: true}
+					next[key] = ne
+					order = append(order, ne)
+				}
+				ne.states = append(ne.states, res...)
+			}
+		}
+		for _, ne := range order {
+			if ne.states = o.dedup(ne.states); o.failed {
+				return nil
+			}
+		}
+		level = order
+	}
+	if len(level) != 1 {
+		o.failed = true
+		return nil
+	}
+	return level[0].states
+}
+
+// replay judges one component: the rows of its lot nodes, replayed under
+// every order chainOrders allows, against the report's figures lines and
+// pos, with the carries paired in rows. trip says a bound stopped it.
+func (o *ownOracle) replay(rows []Row, nodes map[string]bool, lines map[int]string, pos map[string]string) (ok, trip bool) {
+	oracleStats.replays.Add(1)
+	o.componentsRun++
+	r := &oracleRun{actOn: lines, actOff: o.offLines}
+	keys := map[string]bool{}
+	for i := range rows {
+		if nodes[o.node[i]] {
+			r.on, r.off = append(r.on, rows[i]), append(r.off, o.off[i])
+			keys[strings.ToLower(rows[i].wallet)+walletKeySep+positionAsset(rows[i])] = true
+		}
+	}
+	r.limit = len(r.on) + oracleMaxSteps
+	live := func(i int) bool { return !lotInert(r.on[i]) || !lotInert(r.off[i]) }
+	states := []*oracleState{{on: newEngine8949(true), off: newEngine8949(true), onPos: newEnginePositions(true), offPos: newEnginePositions(true)}}
+	for _, b := range chainOrders(r.on) {
+		if b = pruneNode(b, live); b == nil {
+			continue
+		}
+		if states = r.run(b, states, true); r.failed {
+			break
+		}
+	}
+	if r.failed {
+		if r.trip {
+			oracleStats.trips.Add(1)
+		}
+		return false, r.trip
+	}
+	for _, s := range states {
+		s.on.close()
+		s.off.close()
+		s.onPos.close()
+		s.offPos.close()
+		for k := range keys {
+			a, b, act := posFigures(s.onPos.lots[k]), posFigures(s.offPos.lots[k]), pos[k]
+			if a != act && (a != b || act != o.offPos[k]) {
+				return false, false
+			}
+		}
+	}
+	return true, false
+}

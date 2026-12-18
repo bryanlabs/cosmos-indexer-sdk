@@ -86,19 +86,30 @@ func ownTransferWallets(q url.Values, addr string) ([]string, error) {
 // the whole set, which the lot engines need to carry lots across, and
 // rowsOfWallet picks the address's own rows.
 func (s *Server) walletRowsForRequest(r *http.Request, chain, addr string, start, end time.Time) (rows []Row, joint bool, err error) {
-	wallets, err := ownTransferWallets(r.URL.Query(), addr)
+	rows, wallets, err := s.reportWalletRows(r, chain, addr, start, end)
+	if err != nil || wallets == nil {
+		return rows, false, err
+	}
+	return MarkOwnTransfers(rows, wallets), true, nil
+}
+
+// reportWalletRows is walletRowsForRequest without the marking: the rows of
+// addr, or with own_transfers=auto and a wallets set the rows of every
+// wallet in the set, and the set.
+func (s *Server) reportWalletRows(r *http.Request, chain, addr string, start, end time.Time) (rows []Row, wallets []string, err error) {
+	wallets, err = ownTransferWallets(r.URL.Query(), addr)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
 	if wallets == nil {
 		rows, err = s.rowsForRequest(r, chain, []string{addr}, start, end)
-		return rows, false, err
+		return rows, nil, err
 	}
 	rows, err = s.rowsForRequest(r, chain, wallets, start, end)
 	if err != nil {
-		return nil, false, err
+		return nil, nil, err
 	}
-	return MarkOwnTransfers(rows, wallets), true, nil
+	return rows, wallets, nil
 }
 
 // rowsOfWallet is the rows read for addr.
@@ -178,11 +189,13 @@ func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
 // pass by or whose other side was not read, is marked
 // ownUnpairedMoveNotCarried.
 //
-// Last the carry check (uncarryUnproven) replays the set and unpairs every
-// carry whose lots depend on a choice the facts do not give, and every
-// move whose reward the sending wallet holds no lot for (the reward was
-// tagged, excluded or held, or booked under another asset), until none is
-// left.
+// Last the carry check (decideCarries, order_oracle.go) computes, for the
+// lot queues the carries touch, the lot engines' figures under every order
+// of execution the stored facts allow (chainOrders), and keeps a carry only
+// where they all agree with the report's own; it unpairs every other carry,
+// every carry the check cannot replay within its bounds, and every move
+// whose reward the sending wallet holds no lot for (the reward was tagged,
+// excluded or held, or booked under another asset).
 //
 // Marking again gives what marking once gives: every pairing and mark an
 // earlier call made is cleared first and the tag a paired leg had before is
@@ -304,42 +317,8 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 			r.OwnTransferUnpaired = ownUnpairedMoveNotCarried
 		}
 	}
-	uncarryUnproven(rows, scopes)
+	checkCarries(rows, class)
 	return rows
-}
-
-// uncarryUnproven unpairs every carry whose result the check (carryCheck)
-// cannot show is the same under every order the stored facts allow, until
-// none is left.
-func uncarryUnproven(rows []Row, scopes orderScopes) {
-	end := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
-	noPrice := func(string) (decimal.Decimal, bool) { return decimal.Zero, false }
-	for {
-		carried := false
-		for _, r := range rows {
-			carried = carried || r.carryPair() != 0
-		}
-		if !carried {
-			return
-		}
-		check := newCarryCheck(scopes)
-		build8949Checked(rows, true, check)
-		buildPositionsChecked(rows, end, noPrice, true, "", check)
-		if len(check.culprits) == 0 {
-			return
-		}
-		for i := range rows {
-			r := &rows[i]
-			reason, ok := check.culprits[r.carryPair()]
-			if r.carryPair() == 0 || !ok {
-				continue
-			}
-			if r.OwnTransfer {
-				r.UserTag = r.ownTag
-			}
-			r.OwnTransfer, r.ownPair, r.movePair, r.ownTag, r.OwnTransferUnpaired = false, 0, 0, "", reason
-		}
-	}
 }
 
 // classBlock is a block and an asset class.
@@ -585,7 +564,11 @@ func (m *jointMerge) step(w string) {
 // reward lot for, and a receiving leg whose sending leg never ran, is booked
 // as a move to a wallet outside the rows is (moveLot).
 type ownTransferCarry struct {
-	check   *carryCheck
+	// failed is the carries the run could not carry whole, with the reason
+	// the carry check (order_oracle.go) unpairs them by: a move whose reward
+	// the sending wallet holds no lot for, and a carry one of whose legs
+	// never ran.
+	failed  map[int]string
 	sent    map[int]ownTransferSent
 	waiting map[int]Row
 	// block is the chain and time of the receiving legs waiting, which all
@@ -604,7 +587,30 @@ type ownTransferSent struct {
 }
 
 func newOwnTransferCarry() *ownTransferCarry {
-	return &ownTransferCarry{sent: map[int]ownTransferSent{}, waiting: map[int]Row{}}
+	return &ownTransferCarry{failed: map[int]string{}, sent: map[int]ownTransferSent{}, waiting: map[int]Row{}}
+}
+
+// clone is a copy of c that shares no lot with it.
+func (c *ownTransferCarry) clone() *ownTransferCarry {
+	out := &ownTransferCarry{failed: map[int]string{}, sent: map[int]ownTransferSent{}, waiting: map[int]Row{}, block: c.block}
+	for p, reason := range c.failed {
+		out.failed[p] = reason
+	}
+	for p, s := range c.sent {
+		s.lots = append([]lot(nil), s.lots...)
+		out.sent[p] = s
+	}
+	for p, r := range c.waiting {
+		out.waiting[p] = r
+	}
+	return out
+}
+
+// fail records the first reason carry pair could not be carried whole.
+func (c *ownTransferCarry) fail(pair int, reason string) {
+	if _, ok := c.failed[pair]; !ok {
+		c.failed[pair] = reason
+	}
 }
 
 // apply runs one leg of an own transfer or of a paired reward move against
@@ -618,14 +624,15 @@ func (c *ownTransferCarry) apply(lots map[string][]lot, r Row, k string, receive
 		var kept, taken []lot
 		var short decimal.Decimal
 		if r.isRewardMove() {
-			c.check.take(r, k, lots[k], rewardLotsOf(lots[k], r, true), false, r.Amount, pair)
 			kept, taken = takeRewardLots(lots[k], r, true)
 			short = r.Amount
 			for _, l := range taken {
 				short = short.Sub(l.qty)
 			}
+			if short.IsPositive() {
+				c.fail(pair, ownUnpairedMoveNotCarried)
+			}
 		} else {
-			c.check.takeFront(r, k, lots[k], r.Amount, pair)
 			kept, taken, short = takeLotsFIFO(lots[k], r.Amount)
 		}
 		lots[k] = kept
@@ -633,7 +640,7 @@ func (c *ownTransferCarry) apply(lots map[string][]lot, r Row, k string, receive
 		if in, ok := c.waiting[pair]; ok {
 			delete(c.waiting, pair)
 			rk := receiverKey(in)
-			lots[rk] = c.receive(lots[rk], sent, in, rk)
+			lots[rk] = receiveOwnLots(lots[rk], sent, in)
 			return
 		}
 		c.sent[pair] = sent
@@ -641,34 +648,26 @@ func (c *ownTransferCarry) apply(lots map[string][]lot, r Row, k string, receive
 	}
 	if sent, ok := c.sent[pair]; ok {
 		delete(c.sent, pair)
-		lots[k] = c.receive(lots[k], sent, r, k)
+		lots[k] = receiveOwnLots(lots[k], sent, r)
 		return
 	}
 	c.waiting[pair] = r
 }
 
-// receive books the receiving leg in of a carry into its queue q, kept
-// under key k.
-func (c *ownTransferCarry) receive(q []lot, sent ownTransferSent, in Row, k string) []lot {
-	c.check.received(in, k, sent.from, in.carryPair())
-	q = receiveOwnLots(q, sent, in)
-	c.check.stamp(q, in, k)
-	return q
+// unmatched is the reason a carry one of whose legs never ran is unpaired.
+func unmatched(pair int) string {
+	if pair < 0 {
+		return ownUnpairedMoveNotCarried
+	}
+	return ownUnpairedOrderUnconfirmed
 }
 
-// close ends an engine run: it books the receiving legs still waiting, and
-// under a check reports each carry one of whose legs never ran.
+// close ends an engine run: it books the receiving legs still waiting and
+// records each carry one of whose legs never ran.
 func (c *ownTransferCarry) close(lots map[string][]lot, receiverKey func(Row) string) {
 	c.finish(lots, receiverKey)
-	if c.check == nil {
-		return
-	}
 	for p := range c.sent {
-		reason := ownUnpairedOrderUnconfirmed
-		if p < 0 {
-			reason = ownUnpairedMoveNotCarried
-		}
-		c.check.blame(p, reason)
+		c.fail(p, unmatched(p))
 	}
 }
 
@@ -696,8 +695,8 @@ func (c *ownTransferCarry) finish(lots map[string][]lot, receiverKey func(Row) s
 	for _, p := range pairs {
 		in := c.waiting[p]
 		rk := receiverKey(in)
-		c.check.unmatched(in)
-		lots[rk] = c.receive(lots[rk], ownTransferSent{short: in.Amount}, in, rk)
+		c.fail(p, unmatched(p))
+		lots[rk] = receiveOwnLots(lots[rk], ownTransferSent{short: in.Amount}, in)
 	}
 	c.waiting = map[int]Row{}
 }

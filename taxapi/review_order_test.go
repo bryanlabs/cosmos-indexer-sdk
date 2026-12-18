@@ -257,8 +257,9 @@ func TestReviewUnanchoredMovesReceiptsFirstAndMarked(t *testing.T) {
 func engineText(rows []Row, wallets []string) string {
 	end := ownDay1.AddDate(0, 0, 1)
 	var lines []string
+	e := positionsAsOf(rows, end, true)
 	for _, w := range wallets {
-		for _, p := range buildPositions(rows, end, func(string) (decimal.Decimal, bool) { return d(10), true }, true, w) {
+		for _, p := range e.positions(w, func(string) (decimal.Decimal, bool) { return d(10), true }) {
 			lines = append(lines, strings.Join([]string{"position", w, p.Asset, p.Quantity.String(), p.CostBasisUSD.String(), p.BasisUnknownQty.String(), strconv.Itoa(p.Lots), p.OldestLot}, " "))
 		}
 	}

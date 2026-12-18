@@ -132,7 +132,7 @@ func (o reportJobOptions) keySuffix(addresses []string) string {
 // cached under an earlier version paired by other rules, so it is never
 // served for this one. Raise it with every change to which carries are
 // paired or how they are marked.
-const ownTransfersMatchVersion = "2"
+const ownTransfersMatchVersion = "3"
 
 func (s *Server) getOrStartReportJobWith(chain string, addresses []string, start, end time.Time, startStr, endStr, format string, resync bool, decisions AssetDecisions, tags UserTags, opts reportJobOptions) (*ReportJob, error) {
 	addresses = normalizedWalletScope(addresses)

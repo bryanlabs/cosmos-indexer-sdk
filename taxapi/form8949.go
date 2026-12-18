@@ -72,11 +72,6 @@ type lot struct {
 	// tie is the tie of the row that acquired the lot (lotOrder), which
 	// orders lots of one date.
 	tie lotTie
-	// org is the facts of the row that acquired the lot and taint says the
-	// replay's choice decided what is left of it, both kept only while
-	// MarkOwnTransfers checks its carries (carryCheck).
-	org   *lotOrigin
-	taint bool
 }
 
 // sortLots puts a lot queue in FIFO order: by acquisition date, and lots of
@@ -181,275 +176,304 @@ func Build8949(rows []Row) []Form8949Row {
 // the receiving one (owntransfers.go). One wallet's rows give the lines
 // Build8949 gives them.
 func build8949(rows []Row, perWallet bool) []Form8949Row {
-	return build8949Checked(rows, perWallet, nil)
+	e := newEngine8949(perWallet)
+	for _, r := range lotOrder(rows, perWallet) {
+		e.step(r)
+	}
+	return e.close()
 }
 
-// build8949Checked is build8949, run under check when it is not nil.
-func build8949Checked(rows []Row, perWallet bool, check *carryCheck) []Form8949Row {
-	sorted := lotOrder(rows, perWallet)
-
-	lots := map[string][]lot{}    // asset -> FIFO lots (fungible)
-	nftLots := map[string][]lot{} // "<collection>/<token>" -> FIFO lots (qty always 1, cost in total USD)
-	key := func(r Row, asset string) string {
-		if perWallet {
-			return r.wallet + walletKeySep + asset
-		}
-		return asset
-	}
-	carry := newOwnTransferCarry()
-	carry.check = check
-	receiverKey := func(in Row) string { return key(in, lotAsset(in)) }
-	check.begin(sorted, receiverKey)
-	var out []Form8949Row
+// engine8949 is the Form 8949 lot engine, run one row at a time in replay
+// order (step) and ended by close. clone copies it, so the carry check
+// (order_oracle.go) can run it on from one state under several orders.
+type engine8949 struct {
+	perWallet bool
+	// lots holds each fungible asset's FIFO lots and nftLots each
+	// "<collection>/<token>"'s, of quantity 1 and cost in total USD.
+	lots, nftLots map[string][]lot
+	carry         *ownTransferCarry
+	out           []Form8949Row
 	// Each disposal line carries the chain of the row that sold; stamped
 	// counts the lines done.
-	stamped, rowChain, rowWallet := 0, "", ""
-	stamp := func() {
-		for ; stamped < len(out); stamped++ {
-			out[stamped].ChainID = rowChain
-			if perWallet {
-				out[stamped].Address = rowWallet
-			}
+	stamped             int
+	rowChain, rowWallet string
+}
+
+func newEngine8949(perWallet bool) *engine8949 {
+	return &engine8949{perWallet: perWallet, lots: map[string][]lot{}, nftLots: map[string][]lot{}, carry: newOwnTransferCarry()}
+}
+
+func (e *engine8949) key(r Row, asset string) string {
+	if e.perWallet {
+		return r.wallet + walletKeySep + asset
+	}
+	return asset
+}
+
+func (e *engine8949) receiverKey(in Row) string { return e.key(in, lotAsset(in)) }
+
+func (e *engine8949) stamp() {
+	for ; e.stamped < len(e.out); e.stamped++ {
+		e.out[e.stamped].ChainID = e.rowChain
+		if e.perWallet {
+			e.out[e.stamped].Address = e.rowWallet
 		}
 	}
+}
 
-	for _, r := range sorted {
-		stamp()
-		rowChain, rowWallet = r.ChainID, r.wallet
-		carry.before(lots, r, receiverKey)
-		if engineSkips(r) {
-			continue
-		}
-		// A reward paid to the withdraw address is no disposal: the delegator
-		// side drops exactly the reward lot of that message, with no 8949
-		// line, and the receiving side holds it at the reward's basis and
-		// receipt time (INF-213). Between two wallets of the rows the
-		// receiving wallet holds the very lots the delegator side dropped.
-		if r.isRewardMove() {
-			k := key(r, lotAsset(r))
-			if perWallet && r.movePair != 0 {
-				carry.apply(lots, r, k, receiverKey)
-				continue
-			}
-			if r.Direction == apiOut && r.MessageID != 0 {
-				check.take(r, k, lots[k], rewardLotsOf(lots[k], r, perWallet), false, r.Amount, 0)
-			}
-			lots[k] = moveRewardLots(lots[k], r, perWallet)
-			check.stamp(lots[k], r, k)
-			continue
-		}
-		// An own transfer is no disposal either: the sending wallet's lots
-		// move to the receiving wallet with their dates and basis.
-		if perWallet && r.ownPair != 0 {
-			carry.apply(lots, r, key(r, lotAsset(r)), receiverKey)
-			continue
-		}
-		// A Stargaze migration mint is record-only, but the NFT keeps the
-		// holder's Stargaze lot, so a later sale says where its basis is.
-		if r.Category == apiNFTTransfer && r.RewardTrigger == tax.TriggerStargazeMigration && r.Direction == "in" && r.UserTag == "" {
-			k := key(r, r.Asset)
-			nftLots[k] = append(nftLots[k], lot{qty: decimal.NewFromInt(1), date: r.Time, basisUnknown: true})
-			continue
-		}
-		// Record-only rows describe where the user's own assets went; they
-		// are neither acquisitions nor disposals. The same holds for rows the
-		// user tagged as an internal transfer, a protocol deposit or spam.
-		if !r.isTaxable() || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam {
-			continue
-		}
-		// NFT acquisition via mint: establishes the NFT's cost basis.
-		if r.Category == apiNFTMint {
-			k := key(r, r.Asset)
-			nftLots[k] = append(nftLots[k], lot{qty: decimal.NewFromInt(1), cost: r.ValueUSD, date: r.Time, userPriced: r.PriceUserSupplied})
-			continue
-		}
+// close ends the run and returns every line.
+func (e *engine8949) close() []Form8949Row {
+	e.carry.close(e.lots, e.receiverKey)
+	e.stamp()
+	return e.out
+}
 
-		// NFT marketplace sale: dispose/acquire the NFT, valued in USD.
-		if r.Category == apiNFTSale {
-			nk := key(r, r.Asset)
-			desc := "NFT " + r.Asset
-			switch r.Direction {
-			case "in": // buyer acquires the NFT; basis = USD paid
-				nftLots[nk] = append(nftLots[nk], lot{qty: decimal.NewFromInt(1), cost: r.ValueUSD, date: r.Time, userPriced: r.PriceUserSupplied})
-			case apiOut:
-				proceeds := r.ValueUSD
-				if r.PriceMissing {
-					desc += proceedsUnknownNote
-				} else if r.PriceUserSupplied {
-					desc += userSalePriceNote
-				}
-				q := nftLots[nk]
-				if len(q) == 0 {
-					// No recorded mint/buy: this NFT's acquisition is outside our
-					// view (bought elsewhere, or minted before the indexed window).
-					out = append(out, Form8949Row{
-						Description:     desc + basisUnknownNote,
-						DateAcquired:    apiVariousDates,
-						DateSold:        r.Time.UTC().Format(apiUSDateLayout),
-						Proceeds:        proceeds,
-						CostBasis:       decimal.Zero,
-						GainLoss:        proceeds,
-						LongTerm:        false,
-						BasisUnknown:    true,
-						ProceedsUnknown: r.PriceMissing,
-					})
-				} else if l := q[0]; l.basisUnknown {
-					out = append(out, Form8949Row{
-						Description:     desc + stargazeBasisNote,
-						DateAcquired:    apiVariousDates,
-						DateSold:        r.Time.UTC().Format(apiUSDateLayout),
-						Proceeds:        proceeds,
-						CostBasis:       decimal.Zero,
-						GainLoss:        proceeds,
-						LongTerm:        false,
-						BasisUnknown:    true,
-						ProceedsUnknown: r.PriceMissing,
-					})
-					nftLots[nk] = q[1:]
-				} else {
-					if l.userPriced {
-						desc += userReceiptPriceNote
-					}
-					out = append(out, Form8949Row{
-						Description:     desc,
-						DateAcquired:    l.date.UTC().Format(apiUSDateLayout),
-						DateSold:        r.Time.UTC().Format(apiUSDateLayout),
-						Proceeds:        proceeds,
-						CostBasis:       l.cost,
-						GainLoss:        proceeds.Sub(l.cost),
-						LongTerm:        r.Time.Sub(l.date) > 365*24*time.Hour,
-						ProceedsUnknown: r.PriceMissing,
-					})
-					nftLots[nk] = q[1:]
-				}
-			}
-			continue
+// clone is a copy of e that shares no lot with it.
+func (e *engine8949) clone() *engine8949 {
+	c := *e
+	c.lots, c.nftLots, c.carry = cloneLots(e.lots), cloneLots(e.nftLots), e.carry.clone()
+	c.out = append([]Form8949Row(nil), e.out...)
+	return &c
+}
+
+// cloneLots copies every queue of lots into a slice of its own.
+func cloneLots(m map[string][]lot) map[string][]lot {
+	out := make(map[string][]lot, len(m))
+	for k, q := range m {
+		out[k] = append([]lot(nil), q...)
+	}
+	return out
+}
+
+// step replays one row.
+func (e *engine8949) step(r Row) {
+	lots, nftLots, perWallet, key, receiverKey := e.lots, e.nftLots, e.perWallet, e.key, e.receiverKey
+	e.stamp()
+	e.rowChain, e.rowWallet = r.ChainID, r.wallet
+	e.carry.before(lots, r, receiverKey)
+	if engineSkips(r) {
+		return
+	}
+	// A reward paid to the withdraw address is no disposal: the delegator
+	// side drops exactly the reward lot of that message, with no 8949
+	// line, and the receiving side holds it at the reward's basis and
+	// receipt time (INF-213). Between two wallets of the rows the
+	// receiving wallet holds the very lots the delegator side dropped.
+	if r.isRewardMove() {
+		k := key(r, lotAsset(r))
+		if perWallet && r.movePair != 0 {
+			e.carry.apply(lots, r, k, receiverKey)
+			return
 		}
+		lots[k] = moveRewardLots(lots[k], r, perWallet)
+		return
+	}
+	// An own transfer is no disposal either: the sending wallet's lots
+	// move to the receiving wallet with their dates and basis.
+	if perWallet && r.ownPair != 0 {
+		e.carry.apply(lots, r, key(r, lotAsset(r)), receiverKey)
+		return
+	}
+	// A Stargaze migration mint is record-only, but the NFT keeps the
+	// holder's Stargaze lot, so a later sale says where its basis is.
+	if r.Category == apiNFTTransfer && r.RewardTrigger == tax.TriggerStargazeMigration && r.Direction == "in" && r.UserTag == "" {
+		k := key(r, r.Asset)
+		nftLots[k] = append(nftLots[k], lot{qty: decimal.NewFromInt(1), date: r.Time, basisUnknown: true})
+		return
+	}
+	// Record-only rows describe where the user's own assets went; they
+	// are neither acquisitions nor disposals. The same holds for rows the
+	// user tagged as an internal transfer, a protocol deposit or spam.
+	if !r.isTaxable() || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam {
+		return
+	}
+	// NFT acquisition via mint: establishes the NFT's cost basis.
+	if r.Category == apiNFTMint {
+		k := key(r, r.Asset)
+		nftLots[k] = append(nftLots[k], lot{qty: decimal.NewFromInt(1), cost: r.ValueUSD, date: r.Time, userPriced: r.PriceUserSupplied})
+		return
+	}
 
-		asset := lotAsset(r)
-		k := key(r, asset)
-		switch {
-		case r.Direction == "in" && r.Category != apiFee:
-			// acquisition
-			// An acquisition with no USD price has no receipt-time value to
-			// stand on, so its basis is unknown whatever kind of receipt it was.
-			cost, acquired, unknown := r.PriceUSD, r.Time, basisUnknownForRow(r) || r.PriceMissing
-			if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil {
-				cost = r.ManualBasisUSD.DivRound(r.Amount, 64)
-				acquired = *r.ManualAcquiredDate
-				unknown = false
+	// NFT marketplace sale: dispose/acquire the NFT, valued in USD.
+	if r.Category == apiNFTSale {
+		nk := key(r, r.Asset)
+		desc := "NFT " + r.Asset
+		switch r.Direction {
+		case "in": // buyer acquires the NFT; basis = USD paid
+			nftLots[nk] = append(nftLots[nk], lot{qty: decimal.NewFromInt(1), cost: r.ValueUSD, date: r.Time, userPriced: r.PriceUserSupplied})
+		case apiOut:
+			proceeds := r.ValueUSD
+			if r.PriceMissing {
+				desc += proceedsUnknownNote
+			} else if r.PriceUserSupplied {
+				desc += userSalePriceNote
 			}
-			l := lot{
-				qty: r.Amount, cost: cost, date: acquired,
-				basisUnknown: unknown, manual: r.ManualBasisUSD != nil, denom: r.Denom,
-				userPriced: r.PriceUserSupplied && r.ManualBasisUSD == nil, tie: r.tie,
-			}
-			if r.Category == apiReward {
-				l.msgID, l.rewardWallet, l.rewardSub = r.MessageID, rowWalletKey(r), r.SubIndex
-			}
-			lots[k] = append(lots[k], l)
-			check.stamp(lots[k], r, k)
-			sortLots(lots[k])
-
-		case r.Direction == apiOut:
-			check.takeFront(r, k, lots[k], r.Amount, 0)
-			if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil {
-				remaining := r.Amount
-				for remaining.IsPositive() && len(lots[k]) > 0 {
-					q := lots[k]
-					take := decimal.Min(remaining, q[0].qty)
-					remaining = remaining.Sub(take)
-					if take.Equal(q[0].qty) {
-						lots[k] = q[1:]
-					} else {
-						q[0].qty = q[0].qty.Sub(take)
-					}
-				}
-				desc := r.Amount.String() + " " + asset + " (user-supplied basis/value)"
-				if r.PriceMissing {
-					desc += proceedsUnknownNote
-				}
-				out = append(out, Form8949Row{Description: desc, DateAcquired: r.ManualAcquiredDate.UTC().Format(apiUSDateLayout), DateSold: r.Time.UTC().Format(apiUSDateLayout), Proceeds: r.ValueUSD, CostBasis: *r.ManualBasisUSD, GainLoss: r.ValueUSD.Sub(*r.ManualBasisUSD), LongTerm: r.Time.Sub(*r.ManualAcquiredDate) > 365*24*time.Hour, ProceedsUnknown: r.PriceMissing})
-				break
-			}
-			// disposal (incl. fee spends): consume FIFO
-			remaining := r.Amount
-			disposalPrice := r.PriceUSD
-			proceedsUnknown := r.PriceMissing
-			if r.Category == "gov_deposit_burn" {
-				// Burned by the chain: the coins are gone for nothing.
-				disposalPrice = decimal.Zero
-				proceedsUnknown = false
-			}
-			priceNote := ""
-			if proceedsUnknown {
-				priceNote = proceedsUnknownNote
-			} else if r.PriceUserSupplied && r.Category != "gov_deposit_burn" {
-				priceNote = userSalePriceNote
-			}
-			for remaining.IsPositive() {
-				q := lots[k]
-				if len(q) == 0 {
-					// no known lot at all: basis unknown
-					proceeds := remaining.Mul(disposalPrice)
-					out = append(out, Form8949Row{
-						Description:     remaining.String() + " " + asset + basisUnknownNote + priceNote,
-						DateAcquired:    apiVariousDates,
-						DateSold:        r.Time.UTC().Format(apiUSDateLayout),
-						Proceeds:        proceeds,
-						CostBasis:       decimal.Zero,
-						GainLoss:        proceeds,
-						LongTerm:        false,
-						BasisUnknown:    true,
-						ProceedsUnknown: proceedsUnknown,
-					})
-					break
-				}
-				l := q[0]
-				take := decimal.Min(remaining, l.qty)
-				proceeds := take.Mul(disposalPrice)
-				desc := take.String() + " " + asset
-				if l.manual {
-					desc += " (user-supplied basis)"
-				}
-				if l.userPriced && !l.basisUnknown {
+			q := nftLots[nk]
+			if len(q) == 0 {
+				// No recorded mint/buy: this NFT's acquisition is outside our
+				// view (bought elsewhere, or minted before the indexed window).
+				e.out = append(e.out, Form8949Row{
+					Description:     desc + basisUnknownNote,
+					DateAcquired:    apiVariousDates,
+					DateSold:        r.Time.UTC().Format(apiUSDateLayout),
+					Proceeds:        proceeds,
+					CostBasis:       decimal.Zero,
+					GainLoss:        proceeds,
+					LongTerm:        false,
+					BasisUnknown:    true,
+					ProceedsUnknown: r.PriceMissing,
+				})
+			} else if l := q[0]; l.basisUnknown {
+				e.out = append(e.out, Form8949Row{
+					Description:     desc + stargazeBasisNote,
+					DateAcquired:    apiVariousDates,
+					DateSold:        r.Time.UTC().Format(apiUSDateLayout),
+					Proceeds:        proceeds,
+					CostBasis:       decimal.Zero,
+					GainLoss:        proceeds,
+					LongTerm:        false,
+					BasisUnknown:    true,
+					ProceedsUnknown: r.PriceMissing,
+				})
+				nftLots[nk] = q[1:]
+			} else {
+				if l.userPriced {
 					desc += userReceiptPriceNote
 				}
-				var cost, gain decimal.Decimal
-				if l.basisUnknown {
-					// We saw this lot arrive (transfer/IBC-in) but not its true
-					// origin, so its receipt-time FMV is not a defensible basis —
-					// mark it rather than silently treat it as known (INF-205).
-					cost = decimal.Zero
-					gain = proceeds
-					desc += basisUnknownNote
-				} else {
-					cost = take.Mul(l.cost)
-					gain = proceeds.Sub(cost)
-				}
-				out = append(out, Form8949Row{
-					Description:     desc + priceNote,
+				e.out = append(e.out, Form8949Row{
+					Description:     desc,
 					DateAcquired:    l.date.UTC().Format(apiUSDateLayout),
 					DateSold:        r.Time.UTC().Format(apiUSDateLayout),
 					Proceeds:        proceeds,
-					CostBasis:       cost,
-					GainLoss:        gain,
+					CostBasis:       l.cost,
+					GainLoss:        proceeds.Sub(l.cost),
 					LongTerm:        r.Time.Sub(l.date) > 365*24*time.Hour,
-					BasisUnknown:    l.basisUnknown,
-					ProceedsUnknown: proceedsUnknown,
+					ProceedsUnknown: r.PriceMissing,
 				})
+				nftLots[nk] = q[1:]
+			}
+		}
+		return
+	}
+
+	asset := lotAsset(r)
+	k := key(r, asset)
+	switch {
+	case r.Direction == "in" && r.Category != apiFee:
+		// acquisition
+		// An acquisition with no USD price has no receipt-time value to
+		// stand on, so its basis is unknown whatever kind of receipt it was.
+		cost, acquired, unknown := r.PriceUSD, r.Time, basisUnknownForRow(r) || r.PriceMissing
+		if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil {
+			cost = r.ManualBasisUSD.DivRound(r.Amount, 64)
+			acquired = *r.ManualAcquiredDate
+			unknown = false
+		}
+		l := lot{
+			qty: r.Amount, cost: cost, date: acquired,
+			basisUnknown: unknown, manual: r.ManualBasisUSD != nil, denom: r.Denom,
+			userPriced: r.PriceUserSupplied && r.ManualBasisUSD == nil, tie: r.tie,
+		}
+		if r.Category == apiReward {
+			l.msgID, l.rewardWallet, l.rewardSub = r.MessageID, rowWalletKey(r), r.SubIndex
+		}
+		lots[k] = append(lots[k], l)
+		sortLots(lots[k])
+
+	case r.Direction == apiOut:
+		if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil {
+			remaining := r.Amount
+			for remaining.IsPositive() && len(lots[k]) > 0 {
+				q := lots[k]
+				take := decimal.Min(remaining, q[0].qty)
 				remaining = remaining.Sub(take)
-				if l.qty.Equal(take) {
+				if take.Equal(q[0].qty) {
 					lots[k] = q[1:]
 				} else {
-					q[0].qty = l.qty.Sub(take)
+					q[0].qty = q[0].qty.Sub(take)
 				}
+			}
+			desc := r.Amount.String() + " " + asset + " (user-supplied basis/value)"
+			if r.PriceMissing {
+				desc += proceedsUnknownNote
+			}
+			e.out = append(e.out, Form8949Row{Description: desc, DateAcquired: r.ManualAcquiredDate.UTC().Format(apiUSDateLayout), DateSold: r.Time.UTC().Format(apiUSDateLayout), Proceeds: r.ValueUSD, CostBasis: *r.ManualBasisUSD, GainLoss: r.ValueUSD.Sub(*r.ManualBasisUSD), LongTerm: r.Time.Sub(*r.ManualAcquiredDate) > 365*24*time.Hour, ProceedsUnknown: r.PriceMissing})
+			break
+		}
+		// disposal (incl. fee spends): consume FIFO
+		remaining := r.Amount
+		disposalPrice := r.PriceUSD
+		proceedsUnknown := r.PriceMissing
+		if r.Category == "gov_deposit_burn" {
+			// Burned by the chain: the coins are gone for nothing.
+			disposalPrice = decimal.Zero
+			proceedsUnknown = false
+		}
+		priceNote := ""
+		if proceedsUnknown {
+			priceNote = proceedsUnknownNote
+		} else if r.PriceUserSupplied && r.Category != "gov_deposit_burn" {
+			priceNote = userSalePriceNote
+		}
+		for remaining.IsPositive() {
+			q := lots[k]
+			if len(q) == 0 {
+				// no known lot at all: basis unknown
+				proceeds := remaining.Mul(disposalPrice)
+				e.out = append(e.out, Form8949Row{
+					Description:     remaining.String() + " " + asset + basisUnknownNote + priceNote,
+					DateAcquired:    apiVariousDates,
+					DateSold:        r.Time.UTC().Format(apiUSDateLayout),
+					Proceeds:        proceeds,
+					CostBasis:       decimal.Zero,
+					GainLoss:        proceeds,
+					LongTerm:        false,
+					BasisUnknown:    true,
+					ProceedsUnknown: proceedsUnknown,
+				})
+				break
+			}
+			l := q[0]
+			take := decimal.Min(remaining, l.qty)
+			proceeds := take.Mul(disposalPrice)
+			desc := take.String() + " " + asset
+			if l.manual {
+				desc += " (user-supplied basis)"
+			}
+			if l.userPriced && !l.basisUnknown {
+				desc += userReceiptPriceNote
+			}
+			var cost, gain decimal.Decimal
+			if l.basisUnknown {
+				// We saw this lot arrive (transfer/IBC-in) but not its true
+				// origin, so its receipt-time FMV is not a defensible basis:
+				// mark it rather than silently treat it as known (INF-205).
+				cost = decimal.Zero
+				gain = proceeds
+				desc += basisUnknownNote
+			} else {
+				cost = take.Mul(l.cost)
+				gain = proceeds.Sub(cost)
+			}
+			e.out = append(e.out, Form8949Row{
+				Description:     desc + priceNote,
+				DateAcquired:    l.date.UTC().Format(apiUSDateLayout),
+				DateSold:        r.Time.UTC().Format(apiUSDateLayout),
+				Proceeds:        proceeds,
+				CostBasis:       cost,
+				GainLoss:        gain,
+				LongTerm:        r.Time.Sub(l.date) > 365*24*time.Hour,
+				BasisUnknown:    l.basisUnknown,
+				ProceedsUnknown: proceedsUnknown,
+			})
+			remaining = remaining.Sub(take)
+			if l.qty.Equal(take) {
+				lots[k] = q[1:]
+			} else {
+				q[0].qty = l.qty.Sub(take)
 			}
 		}
 	}
-	carry.close(lots, receiverKey)
-	stamp()
-	return out
 }
 
 // CountUnknownBasis returns how many 8949 lines have an unresolved cost basis.
