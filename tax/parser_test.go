@@ -95,7 +95,7 @@ func TestClassifyRewardRedirectedToWithdrawAddressMainnetFixture(t *testing.T) {
 	// The chain paid the withdraw address, so the coins move on from the
 	// delegator in a row after the reward.
 	if m := out[1]; m.Category != string(CategoryTransfer) || m.FromAddr != delegator || m.ToAddr != withdrawAddr || m.Amount != "627" ||
-		m.RewardTrigger != TriggerWithdrawAddress || m.Detail != `{"protocol":"distribution","reward_trigger":"claim"}` {
+		m.RewardTrigger != TriggerWithdrawAddress || m.Detail != `{"protocol":"distribution","reward_sub":"0","reward_trigger":"claim"}` {
 		t.Fatalf("mainnet redirected reward should move to the withdraw address: %+v", m)
 	}
 }

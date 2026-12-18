@@ -206,7 +206,7 @@ func TestWithdrawAddressLoadIntegration(t *testing.T) {
 			t.Fatalf("apply part %d: %d %v", p.N, n, err)
 		}
 	}
-	if n := waRowCount(t, db, "reward_trigger = 'withdraw_address' AND sub_index = 1 AND from_addr = '"+waLoadDelegator+"' AND to_addr = '"+waLoadWithdraw+"' AND amount = '627' AND denom = 'uatom' AND detail = '{\"protocol\":\"distribution\",\"reward_trigger\":\"claim\"}'"); n != 3 {
+	if n := waRowCount(t, db, "reward_trigger = 'withdraw_address' AND sub_index = 1 AND from_addr = '"+waLoadDelegator+"' AND to_addr = '"+waLoadWithdraw+"' AND amount = '627' AND denom = 'uatom' AND detail = '{\"protocol\":\"distribution\",\"reward_sub\":\"0\",\"reward_trigger\":\"claim\"}'"); n != 3 {
 		t.Fatalf("%d moves", n)
 	}
 

@@ -70,7 +70,7 @@ func TestWithdrawAddressPlanAppendsParserMoves(t *testing.T) {
 	}
 	r := rows[0]
 	if r.MessageID != 50 || r.SubIndex != 1 || r.Category != string(tax.CategoryTransfer) || r.FromAddr != waDelegator || r.ToAddr != waWithdraw ||
-		r.Amount != "627" || r.Denom != waDenom || r.RewardTrigger != tax.TriggerWithdrawAddress || r.Detail != `{"protocol":"distribution","reward_trigger":"claim"}` ||
+		r.Amount != "627" || r.Denom != waDenom || r.RewardTrigger != tax.TriggerWithdrawAddress || r.Detail != `{"protocol":"distribution","reward_sub":"0","reward_trigger":"claim"}` ||
 		r.BlockHeight != 24000000 || !r.Timestamp.Equal(stamp) || r.TxHash != waTestHash || r.ValidatorAddress != "" {
 		t.Fatalf("planned row %+v", r)
 	}
@@ -113,6 +113,14 @@ func TestWithdrawAddressPlanClasses(t *testing.T) {
 	otherAmount[0].Amount = "600"
 	gap := waStored(51)
 	gap[0].SubIndex = 1
+	unanchoredMove := append(waStored(51), tax.WithMoveRewardSub(planned[0], 0, false))
+	unanchoredDrift := append(waStored(51), tax.WithMoveRewardSub(planned[0], 0, false))
+	unanchoredDrift[0].Detail = `{"old":"1"}`
+	extraReward := waStored(51)[0]
+	extraReward.SubIndex, extraReward.ToAddr, extraReward.Amount = 1, "cosmos1other", "1"
+	moveAfterExtra := tax.WithMoveRewardSub(planned[0], 0, false)
+	moveAfterExtra.SubIndex = 2
+	unanchoredOtherRewards := append(waStored(51), extraReward, moveAfterExtra)
 	for _, c := range []struct {
 		name   string
 		m      waMessage
@@ -125,6 +133,9 @@ func TestWithdrawAddressPlanClasses(t *testing.T) {
 		{"rerun", m, waClaimLog(waWithdraw), moved, waAlreadyExact, 0},
 		{"rerun, other rows predate the parser", m, waClaimLog(waWithdraw), movedDrift, waAlreadyMoves, 0},
 		{"rerun, stored move differs", m, waClaimLog(waWithdraw), wrongMove, waAlreadyMismatch, 0},
+		{"rerun, stored move names no reward row", m, waClaimLog(waWithdraw), unanchoredMove, waAlreadyAnchor, 1},
+		{"rerun, no anchor, other rows predate the parser", m, waClaimLog(waWithdraw), unanchoredDrift, waAlreadyAnchor, 1},
+		{"rerun, no anchor, stored reward rows differ", m, waClaimLog(waWithdraw), unanchoredOtherRewards, waAlreadyUnanchored, 0},
 		{"rerun, authz without bytes", waMessage{ID: 51, Type: typeURLAuthzExec}, waClaimLog(waWithdraw), moved, waAlready, 0},
 		{"other stored row differs", m, waClaimLog(waWithdraw), otherDetail, waRewardsEqual, 1},
 		{"stored reward differs", m, waClaimLog(waWithdraw), otherAmount, waRewardsDrift, 0},

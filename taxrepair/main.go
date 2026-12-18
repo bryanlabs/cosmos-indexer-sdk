@@ -197,6 +197,9 @@ func run() int {
 	if len(os.Args) > 1 && os.Args[1] == "withdraw-address-load" {
 		return runWithdrawAddressLoad(os.Args[2:])
 	}
+	if len(os.Args) > 1 && os.Args[1] == "withdraw-anchor-load" {
+		return runWithdrawAnchorLoad(os.Args[2:])
+	}
 	if len(os.Args) > 1 && os.Args[1] == "message-bodies-load" {
 		return runMessageBodiesLoad(os.Args[2:])
 	}

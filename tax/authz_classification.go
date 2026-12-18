@@ -40,6 +40,9 @@ type classificationState struct {
 	// refused names, per delegator with rewards, why no transfer was booked
 	// for its rewards: the payments in the message do not say where they went.
 	refused []string
+	// withdrawals counts the reward withdrawals whose coins the module paid
+	// to a withdraw address (TaxableEvent.withdrawal).
+	withdrawals int
 	// unsplitAuthz is set inside a MsgExec whose log has no
 	// authz_msg_index. Its contract messages get no supplement rows, since
 	// the repair cannot split that log without the transaction body.

@@ -488,6 +488,9 @@ func classifyWithState(cosmosMsg sdk.Msg, log *indexerTxTypes.LogMessage, state 
 		events = append(events, state.paid...)
 		state.paid = nil
 	}
+	if depth == 0 && state.withdrawals != 0 {
+		anchorWithdrawalMoves(events)
+	}
 	return events
 }
 

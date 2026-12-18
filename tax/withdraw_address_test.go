@@ -1,9 +1,11 @@
 package tax
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -12,6 +14,7 @@ import (
 	txlog "github.com/DefiantLabs/cosmos-indexer/cosmos/modules/tx"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/cosmos-sdk/x/authz"
+	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 	disttypes "github.com/cosmos/cosmos-sdk/x/distribution/types"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 	chantypes "github.com/cosmos/ibc-go/v7/modules/core/04-channel/types"
@@ -63,9 +66,45 @@ func assertMovedLast(t *testing.T, out []TaxableEvent, want []TaxableEvent) {
 			t.Fatalf("move at %d before other rows: %s", i, hashedRows(out))
 		}
 	}
-	if !reflect.DeepEqual(out[n:], want) {
-		t.Fatalf("moves %s, want %s", hashedRows(out[n:]), hashedRows(want))
+	for _, m := range out[n:] {
+		sub, err := strconv.Atoi(detailOf(m)[detailRewardSub])
+		if err != nil || sub < 0 || sub >= n || out[sub].Category != string(CategoryReward) || out[sub].ToAddr != m.FromAddr {
+			t.Fatalf("move %s names no reward row of its delegator: %q", hashedRows([]TaxableEvent{m}), m.Detail)
+		}
 	}
+	if got := anchorless(out[n:]); !reflect.DeepEqual(got, want) {
+		t.Fatalf("moves %s, want %s", hashedRows(got), hashedRows(want))
+	}
+}
+
+// untagged is rows without the withdrawal numbers a message inside an Exec
+// carries until the top-level message anchors its moves.
+func untagged(rows []TaxableEvent) []TaxableEvent {
+	out := append([]TaxableEvent(nil), rows...)
+	for i := range out {
+		out[i].withdrawal = 0
+	}
+	return out
+}
+
+func detailOf(e TaxableEvent) map[string]string {
+	d := map[string]string{}
+	_ = json.Unmarshal([]byte(e.Detail), &d)
+	return d
+}
+
+// anchorless is rows without the moves' reward_sub, which assertMovedLast
+// and TestWithdrawAddressAnchorsOwnRewards check on their own.
+func anchorless(rows []TaxableEvent) []TaxableEvent {
+	out := make([]TaxableEvent, len(rows))
+	for i, e := range rows {
+		if d := detailOf(e); d[detailRewardSub] != "" {
+			delete(d, detailRewardSub)
+			e.Detail = detailJSON(d)
+		}
+		out[i] = e
+	}
+	return out
 }
 
 func moved(from, to, amount, denom, trigger string) TaxableEvent {
@@ -144,7 +183,7 @@ func TestWithdrawAddressCappedAtBookedReward(t *testing.T) {
 	moves := func(log *txlog.LogMessage) []TaxableEvent {
 		t.Helper()
 		out := classify(msg, log)
-		return out[len(withoutWithdrawAddress(out)):]
+		return anchorless(out[len(withoutWithdrawAddress(out)):])
 	}
 	got := moves(&txlog.LogMessage{Events: []txlog.LogMessageEvent{
 		distTransfer(withdrawTo, "300uatom,9uosmo"),
@@ -388,7 +427,7 @@ func TestLegacyLSMWrappersShareStateOnlyForMoves(t *testing.T) {
 			if len(state.issues) != 0 || len(state.late) != 0 {
 				t.Fatalf("issues %v late %+v", state.issues, state.late)
 			}
-			if !reflect.DeepEqual(inExec, withoutWithdrawAddress(alone)) || !reflect.DeepEqual(state.paid, alone[len(withoutWithdrawAddress(alone)):]) {
+			if !reflect.DeepEqual(untagged(inExec), withoutWithdrawAddress(alone)) || !reflect.DeepEqual(anchorless(untagged(state.paid)), anchorless(alone[len(withoutWithdrawAddress(alone)):])) {
 				t.Fatalf("in an Exec %+v queued %+v, alone %+v", inExec, state.paid, alone)
 			}
 			if top := classify(tc.wrapped, log); !reflect.DeepEqual(top, alone) {
@@ -423,4 +462,57 @@ func TestLegacyLSMWrappersShareStateOnlyForMoves(t *testing.T) {
 		t.Fatalf("exec rows %+v, tokenize alone %+v", got, own)
 	}
 	assertMovedLast(t, out, []TaxableEvent{moved(del, withdrawTo, "500", fixtureNativeDenom, actionTokenize)})
+}
+
+// Each move names the last reward row of its own withdrawal, read from the
+// chain's events, never matched by amount: an Exec redelegates (paying both
+// validators' rewards in two denoms), sends from the withdraw address, then
+// claims the same denom again. The first withdrawal's moves follow its own
+// rewards, so the send can spend them; the claim's move follows the claim.
+func TestWithdrawAddressAnchorsOwnRewards(t *testing.T) {
+	inner := []sdk.Msg{
+		&stakingtypes.MsgBeginRedelegate{DelegatorAddress: del, ValidatorSrcAddress: val, ValidatorDstAddress: otherValidator, Amount: sdk.NewInt64Coin(fixtureNativeDenom, 1000)},
+		&banktypes.MsgSend{FromAddress: withdrawTo, ToAddress: otherDelegator, Amount: sdk.NewCoins(sdk.NewInt64Coin(fixtureNativeDenom, 300))},
+		&disttypes.MsgWithdrawDelegatorReward{DelegatorAddress: del, ValidatorAddress: val},
+	}
+	exec := authz.NewMsgExec(sdk.AccAddress("grantee"), inner)
+	i0, i2 := [2]string{attributeAuthzMsgIndex, "0"}, [2]string{attributeAuthzMsgIndex, "2"}
+	log := &txlog.LogMessage{Events: []txlog.LogMessageEvent{
+		distTransfer(withdrawTo, "250uatom,7"+sdk50IBCDenom, i0),
+		withdrawRewards(del, val, "250uatom,7"+sdk50IBCDenom, i0),
+		distTransfer(withdrawTo, fixtureTenthMilliAtom, i0),
+		withdrawRewards(del, otherValidator, fixtureTenthMilliAtom, i0),
+		ev(string(CategoryRedelegate), [2]string{"source_validator", val}, [2]string{"destination_validator", otherValidator}, milliAtom, i0),
+		distTransfer(withdrawTo, "400uatom", i2),
+		withdrawRewards(del, val, "400uatom", i2),
+	}}
+	out := parseLegacy(t, &exec, log)
+	rows := withoutWithdrawAddress(out)
+	redelegated, send, claim := -1, -1, -1
+	for i, r := range rows {
+		switch {
+		case r.Category == string(CategoryReward) && r.RewardTrigger == "redelegate":
+			redelegated = i
+		case r.Category == string(CategoryTransfer) && r.FromAddr == withdrawTo:
+			send = i
+		case r.Category == string(CategoryReward) && r.RewardTrigger == actionClaim:
+			claim = i
+		}
+	}
+	if redelegated < 1 || send <= redelegated || claim <= send {
+		t.Fatalf("rows %s", hashedRows(rows))
+	}
+	assertMovedLast(t, out, []TaxableEvent{
+		moved(del, withdrawTo, "7", sdk50IBCDenom, "redelegate"),
+		moved(del, withdrawTo, "350", fixtureNativeDenom, "redelegate"),
+		moved(del, withdrawTo, "400", fixtureNativeDenom, actionClaim),
+	})
+	got := []string{}
+	for _, m := range out[len(rows):] {
+		got = append(got, detailOf(m)[detailRewardSub])
+	}
+	lastRedelegate := strconv.Itoa(redelegated)
+	if want := []string{lastRedelegate, lastRedelegate, strconv.Itoa(claim)}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("anchors %v, want %v (rows %s)", got, want, hashedRows(out))
+	}
 }

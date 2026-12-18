@@ -244,7 +244,15 @@ func icaStakingBatch(msgs []*codectypes.Any, log *txlog.LogMessage, state *class
 		}
 	}
 	if len(owners) == 1 {
+		before := len(state.paid)
 		withdrawAddressPaid(state, log, owners[0], trigger, rewardRows[owners[0]])
+		if len(state.paid) != before {
+			for i := range out {
+				if out[i].Category == string(CategoryReward) && out[i].ToAddr == owners[0] {
+					out[i].withdrawal = state.withdrawals
+				}
+			}
+		}
 		return out, true
 	}
 	if !distributionPaidSelf(log, rewards) {

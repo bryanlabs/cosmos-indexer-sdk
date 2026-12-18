@@ -127,4 +127,10 @@ type TaxableEvent struct {
 	// (cosmoshub-1 to 3, the legacy schema). It is not stored in this table,
 	// which holds the current chain only.
 	ChainID string `gorm:"-" json:"-"`
+
+	// withdrawal numbers, while one top-level message is classified, the
+	// reward withdrawal a reward row or withdraw-address move came from, so
+	// each move can name its own rewards (detailRewardSub). Zero outside
+	// that and on every other row.
+	withdrawal int
 }

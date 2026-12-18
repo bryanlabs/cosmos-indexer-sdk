@@ -44,6 +44,14 @@ const (
 	waAlreadyExact    = "already_exact"
 	waAlreadyMoves    = "already_moves_equal"
 	waAlreadyMismatch = "already_mismatch"
+	// A message whose stored moves are the parser's except that they do not
+	// yet name the reward row each one follows (tax.MoveRewardSub): the plan
+	// rows are those moves, at their stored sub index, with the anchor
+	// (withdraw-anchor-load). already_unanchored is the same where the
+	// stored reward rows differ from the parser's, so no anchor is written
+	// and the replay keeps the move's order unconfirmed.
+	waAlreadyAnchor     = "already_anchor"
+	waAlreadyUnanchored = "already_unanchored"
 	waNoBody          = "no_body"        // authz without stored bytes: the parser cannot rerun it
 	waRecoveredBody   = "recovered_body" // counted with its class: planned from archive bytes
 	waParseError      = "parse_error"
@@ -94,6 +102,7 @@ func runWithdrawAddressPlan(args []string) int {
 	out := fs.String("out", "", "new plan file (TSV), never overwritten")
 	batch := fs.Int("batch", 200, "messages per read batch")
 	refusedFile := fs.String("refused-out", "", "optional new file listing each refused message as message id and reason, with no addresses")
+	anchorsFile := fs.String("anchors-out", "", "optional new plan file (TSV) for withdraw-anchor-load: the stored moves of already_anchor messages with the reward row each follows; without it those rows are only counted")
 	bodiesFile := fs.String("bodies", "", "optional archive file of message id, message index, tx hash and hex tx bytes (the message-bodies-load plan); a body is used only where no bytes are stored and the tx hashes to the stored hash with a MsgExec at the stored index")
 	_ = fs.Parse(args)
 	if *idsFile == "" || *out == "" || *batch < 1 || *batch > 2000 {
@@ -141,6 +150,14 @@ func runWithdrawAddressPlan(args []string) int {
 		}
 		defer refusedOut.Close()
 	}
+	var anchorsOut *os.File
+	var aw *bufio.Writer
+	if *anchorsFile != "" {
+		if anchorsOut, err = os.OpenFile(*anchorsFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err != nil {
+			fatal(err.Error())
+		}
+		aw = bufio.NewWriter(anchorsOut)
+	}
 	classes := map[string]int{}
 	for start := 0; start < len(ids); start += *batch {
 		end := min(start+*batch, len(ids))
@@ -158,7 +175,14 @@ func runWithdrawAddressPlan(args []string) int {
 			}
 		}
 		for _, p := range plans {
-			if _, err := w.WriteString(waPlanLine(p)); err != nil {
+			to := w
+			if p.Class == waAlreadyAnchor {
+				if aw == nil {
+					continue
+				}
+				to = aw
+			}
+			if _, err := to.WriteString(waPlanLine(p)); err != nil {
 				fatal(err.Error())
 			}
 		}
@@ -175,6 +199,17 @@ func runWithdrawAddressPlan(args []string) int {
 	}
 	if err := f.Close(); err != nil {
 		fatal(err.Error())
+	}
+	if aw != nil {
+		if err := aw.Flush(); err != nil {
+			fatal(err.Error())
+		}
+		if err := anchorsOut.Sync(); err != nil {
+			fatal(err.Error())
+		}
+		if err := anchorsOut.Close(); err != nil {
+			fatal(err.Error())
+		}
 	}
 	fmt.Println(jsonClasses(classes))
 	return 0
@@ -414,7 +449,7 @@ func planWithdrawAddressMessage(codec codectypes.AnyUnpacker, m waMessage, log *
 		return waParseError, nil, nil
 	}
 	if already {
-		_, storedMoves, ok := splitMoves(stored)
+		storedBase, storedMoves, ok := splitMoves(stored)
 		switch {
 		case !ok:
 			return waAlreadyMismatch, nil, nil
@@ -422,8 +457,23 @@ func planWithdrawAddressMessage(codec codectypes.AnyUnpacker, m waMessage, log *
 			return waAlreadyExact, nil, nil
 		case sameContent(moves, storedMoves):
 			return waAlreadyMoves, nil, nil
+		case !unanchored(storedMoves) || !sameContent(withoutAnchors(moves), storedMoves):
+			return waAlreadyMismatch, nil, nil
 		}
-		return waAlreadyMismatch, nil, nil
+		anchored, ok := anchorOnto(base, storedBase, moves)
+		if !ok {
+			return waAlreadyUnanchored, nil, nil
+		}
+		for i := range anchored {
+			tax.BoundIndexedFields(&anchored[i])
+			anchored[i].ID = 0
+			anchored[i].MessageID = m.ID
+			anchored[i].SubIndex = storedMoves[i].SubIndex
+			anchored[i].BlockHeight = m.Height
+			anchored[i].Timestamp = m.Stamp
+			anchored[i].TxHash = m.Hash
+		}
+		return waAlreadyAnchor, anchored, nil
 	}
 	refused := tax.WithdrawAddressRefusals(msg, log)
 	if len(moves) == 0 {
@@ -441,6 +491,11 @@ func planWithdrawAddressMessage(codec codectypes.AnyUnpacker, m waMessage, log *
 			return waRewardsDrift, nil, refused
 		}
 		class = waRewardsEqual
+		if anchored, ok := anchorOnto(base, stored, moves); ok {
+			moves = anchored
+		} else {
+			moves = withoutAnchors(moves)
+		}
 	}
 	for i := range moves {
 		tax.BoundIndexedFields(&moves[i])
@@ -452,6 +507,72 @@ func planWithdrawAddressMessage(codec codectypes.AnyUnpacker, m waMessage, log *
 		moves[i].TxHash = m.Hash
 	}
 	return class, moves, refused
+}
+
+// unanchored reports whether no move names its reward row.
+func unanchored(moves []tax.TaxableEvent) bool {
+	for _, m := range moves {
+		if _, ok := tax.MoveRewardSub(m); ok {
+			return false
+		}
+	}
+	return true
+}
+
+func withoutAnchors(moves []tax.TaxableEvent) []tax.TaxableEvent {
+	out := make([]tax.TaxableEvent, len(moves))
+	for i, m := range moves {
+		out[i] = tax.WithMoveRewardSub(m, 0, false)
+	}
+	return out
+}
+
+// anchorOnto renumbers the reward row each fresh move names onto the stored
+// rows. Where the parser's other rows are the stored ones the numbers stand.
+// Otherwise the k-th reward row of the parse must be the k-th stored reward
+// row (same receiver, validator, amount and denom), or no move is anchored:
+// an anchor is never moved onto a row by guess.
+func anchorOnto(freshBase, storedBase, moves []tax.TaxableEvent) ([]tax.TaxableEvent, bool) {
+	identity := sameContent(freshBase, storedBase)
+	at := map[int]int{}
+	if !identity {
+		var fr, st []int
+		for i, e := range freshBase {
+			if e.Category == categoryReward {
+				fr = append(fr, i)
+			}
+		}
+		for i, e := range storedBase {
+			if e.Category == categoryReward {
+				st = append(st, i)
+			}
+		}
+		if len(fr) != len(st) {
+			return nil, false
+		}
+		for k := range fr {
+			x, y := freshBase[fr[k]], storedBase[st[k]]
+			tax.BoundIndexedFields(&x)
+			if x.ToAddr != y.ToAddr || x.ValidatorAddress != y.ValidatorAddress || x.Amount != y.Amount || x.Denom != y.Denom {
+				return nil, false
+			}
+			at[fr[k]] = st[k]
+		}
+	}
+	out := make([]tax.TaxableEvent, len(moves))
+	for i, m := range moves {
+		sub, ok := tax.MoveRewardSub(m)
+		if !ok {
+			return nil, false
+		}
+		if !identity {
+			if sub, ok = at[sub]; !ok {
+				return nil, false
+			}
+		}
+		out[i] = tax.WithMoveRewardSub(m, sub, true)
+	}
+	return out, true
 }
 
 func isMove(e tax.TaxableEvent) bool {

@@ -94,10 +94,11 @@ type waVerdict struct {
 	State     int
 	Booked    int
 	Paid      int
+	Anchor    int
 	MovedIDs  string
 }
 
-func (v waVerdict) failures() int { return v.Shape + v.Numbering + v.State + v.Booked + v.Paid }
+func (v waVerdict) failures() int { return v.Shape + v.Numbering + v.State + v.Booked + v.Paid + v.Anchor }
 
 var waCopyUnescape = strings.NewReplacer(`\\`, `\`, `\t`, "\t", `\n`, "\n", `\r`, "\r")
 
@@ -270,7 +271,7 @@ SELECT (SELECT count(*) FROM w) AS messages, (SELECT count(*) FROM p) AS rows,
     WHERE category IS DISTINCT FROM 'transfer' OR reward_trigger IS DISTINCT FROM 'withdraw_address' OR amount !~ '^[1-9][0-9]*$'
        OR coalesce(denom, '') = '' OR coalesce(asset, '') <> '' OR coalesce(validator_address, '') <> ''
        OR from_addr !~ '^cosmos1[0-9a-z]{38,}$' OR to_addr !~ '^cosmos1[0-9a-z]{38,}$' OR from_addr = to_addr
-       OR detail !~ '^\{"protocol":"distribution","reward_trigger":"[a-z_]+"\}$'
+       OR detail !~ '^\{"protocol":"distribution",("reward_sub":"(0|[1-9][0-9]{0,8})",){0,1}"reward_trigger":"[a-z_]+"\}$'
        OR class NOT IN ('exact', 'rewards_equal') OR message_id = @private) AS shape,
   (SELECT count(*) FROM w
     WHERE stored_rows <> stored_rows2 OR finger <> finger2 OR lo <> stored_rows OR hi <> stored_rows + n - 1
@@ -281,6 +282,11 @@ SELECT (SELECT count(*) FROM w) AS messages, (SELECT count(*) FROM p) AS rows,
        OR n.block_height IS DISTINCT FROM w.h OR n.tx_hash IS DISTINCT FROM w.hash OR n.stamp IS DISTINCT FROM w.ts)) AS state,
   (SELECT count(*) FROM booked WHERE planned > booked) AS booked,
   (SELECT count(*) FROM paid WHERE triples = 0 OR planned > paid) AS paid,
+  (SELECT count(*) FROM todo t CROSS JOIN LATERAL (
+      SELECT count(*) AS ok FROM taxable_events te
+       WHERE te.message_id = t.message_id AND te.sub_index = substring(t.detail FROM '"reward_sub":"([0-9]{1,9})"')::bigint AND te.sub_index < t.stored_rows
+         AND te.category = 'reward' AND te.to_addr = t.from_addr OFFSET 0) a
+    WHERE t.detail ~ '"reward_sub":"[0-9]{1,9}"' AND a.ok = 0) AS anchor,
   (SELECT coalesce(string_agg(message_id::text, ',' ORDER BY message_id), '') FROM now WHERE moved <> 0) AS moved_ids`
 
 const waInsertSQL = `INSERT INTO taxable_events (message_id, sub_index, category, amount, denom, asset, from_addr, to_addr, block_height,
@@ -539,8 +545,8 @@ func runWaCheck(db *gorm.DB, parts []waLoadPart, explain bool) int {
 		if v.failures() != 0 {
 			failed++
 		}
-		fmt.Printf("part %d messages %d..%d sha256 %s: %d messages, %d rows, %d already moved, refused shape %d numbering %d state %d booked %d paid %d, %.1fs\n",
-			p.N, p.First, p.Last, p.Sum, v.Messages, v.Rows, v.Moved, v.Shape, v.Numbering, v.State, v.Booked, v.Paid, time.Since(start).Seconds())
+		fmt.Printf("part %d messages %d..%d sha256 %s: %d messages, %d rows, %d already moved, refused shape %d numbering %d state %d booked %d paid %d anchor %d, %.1fs\n",
+			p.N, p.First, p.Last, p.Sum, v.Messages, v.Rows, v.Moved, v.Shape, v.Numbering, v.State, v.Booked, v.Paid, v.Anchor, time.Since(start).Seconds())
 	}
 	if failed != 0 {
 		fmt.Printf("%d parts would be refused\n", failed)
