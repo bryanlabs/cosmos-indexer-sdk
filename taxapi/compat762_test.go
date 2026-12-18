@@ -340,3 +340,145 @@ func TestOwnOffMatches762a031(t *testing.T) {
 		t.Fatalf("%d of %d histories differ from 762a031", failed, compat762Histories)
 	}
 }
+
+const compat762WindowedFile = "testdata/compat762a031-windowed.txt"
+
+// compat762Server is a server whose oracle answers ATOM and OSMO for every
+// day of the random histories from its cache, so no request leaves it.
+func compat762Server() *Server {
+	o := NewOracle("", "")
+	o.at[apiMainnet] = time.Now()
+	o.denoms[apiMainnet] = map[string]DenomMeta{apiUatom: {Symbol: apiSymbolATOM, Decimals: 6}, "uosmo": {Symbol: "OSMO", Decimals: 6}}
+	for day := compat762Day.AddDate(0, 0, -520); !day.After(compat762Day.AddDate(0, 0, 3)); day = day.AddDate(0, 0, 1) {
+		for _, denom := range []string{apiUatom, "uosmo"} {
+			o.prices[apiMainnet+"|"+denom+"|"+day.Format(apiDateLayout)] = priceCacheEntry{usd: 4, found: true, settled: true}
+		}
+	}
+	return &Server{oracle: o}
+}
+
+// compat762Inputs is seed's history as the stored events, fees and
+// positions each wallet reads, split into the window before compat762Day
+// and the window from it on.
+func compat762Inputs(seed int64) ([]string, []reportWindow, map[reportWindow]reportInput) {
+	rows, wallets := compat762History(seed)
+	windows := []reportWindow{{End: compat762Day}, {Start: compat762Day}}
+	exec := execPositions{txSeq: map[string]uint64{}, msgIndex: map[uint]int{}}
+	for _, r := range rows {
+		if r.hasTxSeq && r.ChainID == "" && r.TxHash != "" {
+			exec.txSeq[r.TxHash] = r.txSeq
+		}
+		if r.hasMessageIndex && r.MessageID != 0 {
+			exec.msgIndex[r.MessageID] = r.MessageIndex
+		}
+	}
+	inputs := map[reportWindow]reportInput{}
+	for _, window := range windows {
+		input := reportInput{Wallets: make([]walletRows, len(wallets))}
+		for i, w := range wallets {
+			input.Wallets[i].Exec = exec
+			for _, r := range rows {
+				if r.wallet != w || r.Time.Before(window.Start) || (!window.End.IsZero() && !r.Time.Before(window.End)) {
+					continue
+				}
+				amount := r.Amount.Shift(6).String()
+				if r.Category == apiFee {
+					input.Wallets[i].Fees = append(input.Wallets[i].Fees, feeRec{Amount: amount, Denom: r.Denom, Ts: r.Time, Hash: r.TxHash, ChainID: r.ChainID, OutcomeUnknown: r.FeeOutcomeUnknown})
+					continue
+				}
+				input.Wallets[i].Events = append(input.Wallets[i].Events, tax.TaxableEvent{
+					MessageID: r.MessageID, SubIndex: r.SubIndex, Category: r.Category, Amount: amount, Denom: r.Denom,
+					FromAddr: r.From, ToAddr: r.To, RewardTrigger: r.RewardTrigger, Detail: r.Detail,
+					Timestamp: r.Time, TxHash: r.TxHash, ChainID: r.ChainID,
+				})
+			}
+		}
+		inputs[window] = input
+	}
+	return wallets, windows, inputs
+}
+
+// compat762WindowedText is the asset review of seed's history read in two
+// windows: its readiness counts and the rows it keeps, in order, with their
+// order marks.
+func compat762WindowedText(seed int64) string {
+	wallets, windows, inputs := compat762Inputs(seed)
+	s := compat762Server()
+	review, err := s.reviewedWindows(s, apiMainnet, wallets, windows, nil, func(window reportWindow) (reportInput, error) {
+		return inputs[window], nil
+	})
+	if err != nil {
+		return "error " + err.Error() + "\n"
+	}
+	var b strings.Builder
+	readiness := review.readiness()
+	fmt.Fprintf(&b, "readiness order unconfirmed %d fee outcome unknown %d\n", readiness.OrderUnconfirmed, readiness.FeeOutcomeUnknown)
+	for _, r := range review.Rows {
+		fmt.Fprintf(&b, "kept %s %s %s %d %d %s %s %v\n", r.TxHash, r.Category, r.Direction, r.MessageID, r.SubIndex, r.Amount, r.Denom, r.OrderUnconfirmed)
+	}
+	return b.String()
+}
+
+// Every asset review read in windows, one wallet or several with own
+// transfers off, counts and keeps the rows 762a031 did, across random
+// histories. COMPAT762_WRITE and COMPAT762_SEED work as in
+// TestOwnOffMatches762a031, writing or logging the windowed text.
+func TestOwnOffWindowedReviewMatches762a031(t *testing.T) {
+	digest := func(seed int64) (string, string) {
+		text := compat762WindowedText(seed)
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(text)))[:16], text
+	}
+	if s := os.Getenv("COMPAT762_SEED"); s != "" {
+		seed, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d, text := digest(seed)
+		t.Logf("seed %d windowed digest %s\n%s", seed, d, text)
+		return
+	}
+	if path := os.Getenv("COMPAT762_WRITE"); path != "" {
+		var b strings.Builder
+		for seed := int64(0); seed < compat762Histories; seed++ {
+			d, _ := digest(seed)
+			fmt.Fprintf(&b, "%d %s\n", seed, d)
+		}
+		if err := os.WriteFile(path+"-windowed", []byte(b.String()), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	data, err := os.ReadFile(compat762WindowedFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[int64]string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var seed int64
+		var d string
+		if _, err := fmt.Sscanf(line, "%d %s", &seed, &d); err != nil {
+			t.Fatalf("%s: %v", compat762WindowedFile, err)
+		}
+		want[seed] = d
+	}
+	if len(want) != compat762Histories {
+		t.Fatalf("%s holds %d histories, want %d", compat762WindowedFile, len(want), compat762Histories)
+	}
+	marked, failed := 0, 0
+	for seed := int64(0); seed < compat762Histories; seed++ {
+		d, text := digest(seed)
+		if !strings.HasPrefix(text, "readiness order unconfirmed 0 ") {
+			marked++
+		}
+		if d != want[seed] {
+			failed++
+			if failed <= 3 {
+				t.Errorf("seed %d windowed review differs from 762a031:\n%s", seed, text)
+			}
+		}
+	}
+	t.Logf("%d histories, %d with rows whose order is unconfirmed, %d differ", compat762Histories, marked, failed)
+	if failed > 0 {
+		t.Fatalf("%d of %d windowed reviews differ from 762a031", failed, compat762Histories)
+	}
+}

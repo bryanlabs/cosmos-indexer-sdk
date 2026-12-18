@@ -118,13 +118,21 @@ type reportJobOptions struct {
 
 // keySuffix is the options' part of the cache key. A report with every
 // option at its default keeps the key it had before the option existed, and
-// own transfers change nothing for a single wallet.
+// own transfers change nothing for a single wallet. A report over several
+// wallets with own transfers on is keyed by ownTransfersMatchVersion too.
 func (o reportJobOptions) keySuffix(addresses []string) string {
 	if o.ownTransfers && len(addresses) > 1 {
-		return "|own:" + ownTransfersAuto
+		return "|own:" + ownTransfersAuto + "|match:" + ownTransfersMatchVersion
 	}
 	return ""
 }
+
+// ownTransfersMatchVersion is the version of how a report over several
+// wallets pairs and carries own transfers (MarkOwnTransfers). A report
+// cached under an earlier version paired by other rules, so it is never
+// served for this one. Raise it with every change to which carries are
+// paired or how they are marked.
+const ownTransfersMatchVersion = "2"
 
 func (s *Server) getOrStartReportJobWith(chain string, addresses []string, start, end time.Time, startStr, endStr, format string, resync bool, decisions AssetDecisions, tags UserTags, opts reportJobOptions) (*ReportJob, error) {
 	addresses = normalizedWalletScope(addresses)
