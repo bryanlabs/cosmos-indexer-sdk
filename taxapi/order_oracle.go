@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/DefiantLabs/cosmos-indexer/tax"
 	"github.com/shopspring/decimal"
 )
 
@@ -171,7 +172,10 @@ func (n *orderNode) isChain() bool {
 //     sending wallet and denom where the run of its rewards back from it
 //     sums exactly to the move, with no other of its rows inside, each move
 //     of one wallet and denom after a different one. A move no reward row
-//     can end runs anywhere in its message.
+//     can end runs anywhere in its message;
+//   - a message with a row of a contract message (contractWritten) runs all
+//     its rows in any order: the parser does not write them in the order the
+//     chain ran them.
 //
 // The rows of one chain event read for two wallets (the two legs of a
 // transfer, the two sides of a move) are one leaf. The model says nothing of
@@ -370,8 +374,32 @@ func placeBefore(a, b [4]int) bool {
 	return false
 }
 
+// contractWritten reports a row of a contract message. The parser writes a
+// contract message's rows by kind (sales, swaps, mints, protocol actions,
+// NFT transfers), not in the order the contract ran them, and its
+// supplement rows after every other row of the top-level message, the later
+// inner messages of a MsgExec included (tax/parser.go, wasmEvents), so the
+// stored sub indexes of such a message are no execution order. Every row a
+// contract message gets is a supplement row (tax.SupplementRow), names its
+// contract in its detail, or is a swap, NFT sale or NFT mint.
+func contractWritten(r Row) bool {
+	if s, _ := tax.SupplementRow(tax.TaxableEvent{Category: r.Category, RewardTrigger: r.RewardTrigger, Detail: r.Detail}); s {
+		return true
+	}
+	switch r.Category {
+	case apiSwap, apiNFTSale, apiNFTMint:
+		return true
+	}
+	return detailValue(r.Detail, "contract") != ""
+}
+
 // messageOrder is the piece of one message's rows (chainOrders).
 func messageOrder(rows []Row, idx []int) *orderNode {
+	for _, i := range idx {
+		if contractWritten(rows[i]) {
+			return freeNode(events(rows, idx))
+		}
+	}
 	type keyed struct {
 		place [4]int
 		node  *orderNode

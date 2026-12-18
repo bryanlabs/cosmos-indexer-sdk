@@ -75,6 +75,13 @@ type parsedTx struct {
 // block at at.
 func parsedRows(t *testing.T, at time.Time, wallets []string, txs []parsedTx) []Row {
 	t.Helper()
+	return parsedRowsWith(t, at, wallets, txs, nil)
+}
+
+// parsedRowsWith is parsedRows with the block's begin- and end-block rows
+// (tax.ClassifyBlockLifecycle) read beside the transactions.
+func parsedRowsWith(t *testing.T, at time.Time, wallets []string, txs []parsedTx, block []tax.TaxableEvent) []Row {
+	t.Helper()
 	oracle := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(apiContentType, apiJSONContentType)
 		if r.URL.Path == "/denoms" {
@@ -107,6 +114,7 @@ func parsedRows(t *testing.T, at time.Time, wallets []string, txs []parsedTx) []
 			exec.msgIndex[m.id] = i
 		}
 	}
+	events = append(events, block...)
 	var rows []Row
 	for _, w := range wallets {
 		var mine []tax.TaxableEvent
