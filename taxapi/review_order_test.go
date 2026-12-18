@@ -460,6 +460,42 @@ func TestReviewFeeBesideWaitingTransferIsPaid(t *testing.T) {
 	}
 }
 
+// Finding 3: one message pays two equal rewards to A and moves one of them
+// out to another address, the move naming no reward row. Only the first
+// reward has a price, the person's, and which reward the move took decides
+// the basis A keeps. The message is marked. With the move naming its
+// reward row, or with one reward, it is not.
+func TestReviewUnanchoredOutgoingMoveBesideTwoRewardsMarked(t *testing.T) {
+	a, h, x := ownWalletA, ownDay1, strings.Repeat("A", 64)
+	build := func(rewards int, detail string) []Row {
+		var rows []Row
+		for i := 0; i < rewards; i++ {
+			rows = append(rows, ownReward(a, h, 1, 0, 7))
+		}
+		rows = append(rows, ownLeg(a, a, ownOutside, "T", h, 1, 0))
+		for i := range rows {
+			rows[i].TxHash, rows[i].SubIndex, rows[i].PriceMissing, rows[i].hasMessageIndex = x, i, true, true
+		}
+		move := &rows[len(rows)-1]
+		move.RewardTrigger, move.Detail = tax.TriggerWithdrawAddress, detail
+		rows = append(rows, ownSale(a, h.Add(time.Hour), 1, 5))
+		markOrderUnconfirmed(rows)
+		return rows
+	}
+	rows := build(2, "")
+	for i, r := range rows {
+		if r.OrderUnconfirmed != (i < 3) {
+			t.Fatalf("row %d (%s %s) marked %v", i, r.Category, r.Direction, r.OrderUnconfirmed)
+		}
+	}
+	if hasOrderUnconfirmed(build(2, anchoredMove(1))) {
+		t.Fatal("the move names its reward row")
+	}
+	if hasOrderUnconfirmed(build(1, "")) {
+		t.Fatal("the move has one reward lot to take")
+	}
+}
+
 // netBlock is a random block for TestOwnTransferBlockFundsNetFlows: rows
 // of earlier blocks that give the wallets their lots, then one block of two
 // or more transactions without positions mixing own transfers both ways,

@@ -44,11 +44,13 @@ import (
 //     without a stored position: all its transaction rows;
 //   - a message with a withdraw-address move that names no reward row and
 //     other rows than rewards and moves, or in which a wallet receives such
-//     a move beside another acquisition of the same asset: that message's
-//     rows. Otherwise a message of only rewards and moves needs no mark:
-//     each move goes after every reward, the sending side takes exactly its
-//     reward's lots, and a receiving wallet acquires nothing else of the
-//     asset in the message whose place before or after the move would
+//     a move beside another acquisition of the same asset, or sends one
+//     beside two or more rewards of the same asset: that message's rows.
+//     Otherwise a message of only rewards and moves needs no mark: each move
+//     goes after every reward, the sending side takes exactly its reward's
+//     lots, with no other reward lot of the asset in the message it could
+//     have taken instead, and a receiving wallet acquires nothing else of
+//     the asset in the message whose place before or after the move would
 //     change which lot a later spend takes first.
 //
 // A block where the rows name one transaction needs no stored position.
@@ -233,11 +235,13 @@ const (
 	orderBlockOpen
 	// orderMessageOpen: a row of a message with a move that names no reward
 	// row and rows other than rewards and moves, or with a wallet that
-	// receives such a move and acquires the same asset again in the message.
+	// receives such a move and acquires the same asset again in the message,
+	// or sends one and has two or more rewards of the asset in it.
 	orderMessageOpen
 	// orderMessageRanked: a row of a message of only rewards and moves, one
 	// of which names no reward row, where no wallet receives such a move
-	// beside another acquisition of its asset. Ranking it is exact.
+	// beside another acquisition of its asset or sends one beside a second
+	// reward of it. Ranking it is exact.
 	orderMessageRanked
 )
 
@@ -255,13 +259,13 @@ func orderGroupsOf(rows []Row) []int {
 		hashes   map[string]bool
 		unplaced bool
 	}
-	// ins counts a message's acquisitions by wallet and asset, and
-	// unanchoredIn holds the wallets and assets that receive a move naming
-	// no reward row.
+	// ins counts a message's acquisitions by wallet and asset and rewards its
+	// rewards; unanchoredIn holds the wallets and assets that receive a move
+	// naming no reward row, and unanchoredOut those that send one.
 	type message struct {
-		unanchored, other bool
-		ins               map[string]int
-		unanchoredIn      map[string]bool
+		unanchored, other           bool
+		ins, rewards                map[string]int
+		unanchoredIn, unanchoredOut map[string]bool
 	}
 	blocks := map[blockID]*block{}
 	messages := map[msgID]*message{}
@@ -282,7 +286,7 @@ func orderGroupsOf(rows []Row) []int {
 		id := msgID{r.ChainID, r.MessageID}
 		m := messages[id]
 		if m == nil {
-			m = &message{ins: map[string]int{}, unanchoredIn: map[string]bool{}}
+			m = &message{ins: map[string]int{}, rewards: map[string]int{}, unanchoredIn: map[string]bool{}, unanchoredOut: map[string]bool{}}
 			messages[id] = m
 		}
 		_, anchored := r.moveRewardSub()
@@ -292,17 +296,28 @@ func orderGroupsOf(rows []Row) []int {
 		case r.Category != apiReward:
 			m.other = true
 		}
-		if r.Direction == "in" {
-			k := strings.ToLower(strings.TrimSpace(r.wallet)) + walletKeySep + lotAsset(r)
+		k := strings.ToLower(strings.TrimSpace(r.wallet)) + walletKeySep + lotAsset(r)
+		switch {
+		case r.Direction == "in":
 			m.ins[k]++
+			if r.Category == apiReward {
+				m.rewards[k]++
+			}
 			if r.isRewardMove() && !anchored {
 				m.unanchoredIn[k] = true
 			}
+		case r.isRewardMove() && !anchored:
+			m.unanchoredOut[k] = true
 		}
 	}
 	competes := func(m *message) bool {
 		for k := range m.unanchoredIn {
 			if m.ins[k] > 1 {
+				return true
+			}
+		}
+		for k := range m.unanchoredOut {
+			if m.rewards[k] > 1 {
 				return true
 			}
 		}
