@@ -107,7 +107,10 @@ func TestReviewUnplacedBlockReceiptsFirstAndMarked(t *testing.T) {
 
 // Finding 4: a failed transaction that paid only its fee ran before the
 // transfer in the same block. Its stored index places its fee first, so the
-// fee takes the older lot.
+// fee takes the older lot. The positions are loaded before the own
+// transfers are marked, as priceWalletRows stamps them on the rows it
+// builds: with both transactions placed the block's order is proven and
+// the transfer is paired.
 func TestReviewFailedTransactionFeeKeepsBlockOrder(t *testing.T) {
 	a, b, at := ownWalletA, ownWalletB, ownDay1
 	out, in := ownLeg(a, a, b, "T", at, 1, 3), ownLeg(b, a, b, "T", at, 1, 3)
@@ -115,12 +118,16 @@ func TestReviewFailedTransactionFeeKeepsBlockOrder(t *testing.T) {
 	old := ownReward(a, at.Add(-48*time.Hour), 1, 2, 1)
 	old.Amount = fee.Amount
 	newer := ownReward(a, at.Add(-24*time.Hour), 1, 4, 2)
-	rows := MarkOwnTransfers([]Row{old, newer, out, in, fee}, ownTwoWallets())
+	rows := []Row{old, newer, out, in, fee}
 	reviewPlaces(t, []string{
 		`INSERT INTO txes VALUES (1, 'T'), (3, 'F')`,
 		`INSERT INTO messages VALUES (7, 1, 0)`,
 		`INSERT INTO tx_block_positions VALUES (1, 7), (3, 3)`,
 	}, []tax.TaxableEvent{{Timestamp: at, TxHash: "T", MessageID: 7}}, []feeRec{{Hash: "F", Ts: at}}, rows)
+	rows = MarkOwnTransfers(rows, ownTwoWallets())
+	if !hasOwnTransfer(rows) || hasOwnTransferUnpaired(rows) {
+		t.Fatal("both transactions of the block are placed, so the transfer is paired")
+	}
 	f := build8949(rows, true)
 	if len(f) == 0 || !f[0].CostBasis.Equal(decimal.RequireFromString("0.02")) {
 		t.Fatalf("fee lines %+v, want the older lot's 0.02 basis", f)
