@@ -28,6 +28,15 @@ type Position struct {
 	OldestLot         string          `json:"oldest_lot,omitempty"`
 }
 
+// positionAsset is the asset positions key a row's lots by: its export
+// symbol, else its denom.
+func positionAsset(r Row) string {
+	if asset := r.exportSymbol(); asset != "" {
+		return asset
+	}
+	return r.Denom
+}
+
 // BuildPositions replays the same FIFO Form 8949 uses and reports what is
 // left. priceAt returns the reference price for a denom on the as-of date.
 func BuildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (decimal.Decimal, bool)) []Position {
@@ -44,12 +53,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 		}
 		return asset
 	}
-	symbol := func(r Row) string {
-		if asset := r.exportSymbol(); asset != "" {
-			return asset
-		}
-		return r.Denom
-	}
+	symbol := positionAsset
 	carry := newOwnTransferCarry()
 	receiverKey := func(in Row) string { return key(in, symbol(in)) }
 	sorted := make([]Row, 0, len(rows))
@@ -101,7 +105,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 			if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil && r.Amount.IsPositive() {
 				cost, acquired, unknown = r.ManualBasisUSD.DivRound(r.Amount, 64), *r.ManualAcquiredDate, false
 			}
-			l := lot{qty: r.Amount, cost: cost, date: acquired, basisUnknown: unknown, denom: r.Denom, seq: r.replay}
+			l := lot{qty: r.Amount, cost: cost, date: acquired, basisUnknown: unknown, denom: r.Denom, tie: r.tie}
 			if r.Category == apiReward {
 				l.msgID, l.rewardWallet, l.rewardSub = r.MessageID, rowWalletKey(r), r.SubIndex
 			}

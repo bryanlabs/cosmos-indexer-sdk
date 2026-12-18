@@ -69,11 +69,13 @@ import (
 //
 // Inside one wallet's queue, lots go by acquisition date, and lots of the
 // same date in the order the replay ran the rows that acquired them, as a
-// single-wallet report has always taken them. A lot an own transfer or a
-// withdraw-address move carries to another wallet keeps the replay place of
-// the row that first acquired it. The joint calculation keeps each wallet's
-// own rows in that wallet's single-wallet order, so where nothing is
-// carried each wallet's ties fall exactly as in its report on its own.
+// single-wallet report has always taken them. The joint calculation keeps
+// each wallet's own rows in that wallet's single-wallet order and gives
+// each row a tie (joint_order.go) that rises along it, so where nothing is
+// carried each wallet's ties fall exactly as in its report on its own. A
+// lot an own transfer or a withdraw-address move carries to another wallet
+// keeps the tie of the row that first acquired it, which orders it against
+// the receiving wallet's lots of the same date by chain facts alone.
 //
 // A withdraw-address move between two wallets of the report carries the
 // reward lots it takes, with their basis, date and reward, to the receiving
@@ -82,8 +84,10 @@ import (
 // marked OwnTransferUnpaired with reward_move_in_block. Where that walls off
 // an own transfer, the block's moves between two wallets are not carried
 // either and carry the same mark, so the block's lots move exactly as with
-// own transfers off. A move in a block whose order is not given, or in an
-// unconfirmed message, is not carried and is marked order_unconfirmed.
+// own transfers off. A move in a block whose order is not given, in an
+// unconfirmed message, or with no message, is not carried and is marked
+// order_unconfirmed, and any other move between two wallets of the report
+// that is not carried is marked move_not_carried.
 
 // Phases of a block, in execution order.
 const (
@@ -201,15 +205,7 @@ func execKeys(rows []Row) []execKey {
 			keys[i] = k
 			continue
 		case r.TxHash == "" && r.MessageID == 0:
-			if detailValue(r.Detail, "source") == "block_event" {
-				switch detailValue(r.Detail, "phase") {
-				case tax.BlockPhaseBegin:
-					k.phase = execBeginBlock
-				case tax.BlockPhaseEnd:
-					k.phase = execEndBlock
-				}
-			}
-			if k.phase == execTransactions {
+			if k.phase = rowPhase(r); k.phase == execTransactions {
 				k.unplaced, k.firstAt = 1, i
 			}
 			k.pos = r.SubIndex
@@ -254,6 +250,21 @@ func execKeys(rows []Row) []execKey {
 		keys[i] = k
 	}
 	return keys
+}
+
+// rowPhase is the phase of the block a row ran in: a block event of no
+// transaction and no message in its begin or end phase, and any other row
+// among the transactions.
+func rowPhase(r Row) int {
+	if r.TxHash == "" && r.MessageID == 0 && detailValue(r.Detail, "source") == "block_event" {
+		switch detailValue(r.Detail, "phase") {
+		case tax.BlockPhaseBegin:
+			return execBeginBlock
+		case tax.BlockPhaseEnd:
+			return execEndBlock
+		}
+	}
+	return execTransactions
 }
 
 // How orderGroupsOf places a row.

@@ -33,6 +33,10 @@ const (
 	// paired: a wallet of the set moves a reward to a withdraw address in
 	// its block.
 	ownUnpairedRewardMove = "reward_move_in_block"
+	// ownUnpairedMoveNotCarried is why a withdraw-address move between two
+	// wallets of the set was not carried although its block's order is
+	// given: the engines pass its rows by, or its other side was not read.
+	ownUnpairedMoveNotCarried = "move_not_carried"
 )
 
 // ownTransfersFromQuery reads own_transfers: auto or off, and off when absent.
@@ -154,13 +158,21 @@ func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
 // meet in one queue, so the block comes out exactly as with own transfers
 // off, and both legs carry ownUnpairedRewardMove.
 //
+// A block in which a wallet's rows of one transaction include two or more
+// that name no message, besides the fee (unplacedRowBlocks), is such a block
+// too: the stored facts do not say whether a reward among them was paid
+// before a transfer beside it.
+//
 // Last it pairs the withdraw-address moves from one wallet of the set to
 // another (pairRewardMoves), whose reward lots the lot engines then carry to
-// the receiving wallet. A move in a block whose order is not given carries
-// nothing and both its rows are marked ownUnpairedOrderUnconfirmed; a move
-// in a block where an own transfer was left unpaired for a reward move
-// carries nothing either and both rows are marked ownUnpairedRewardMove, so
-// such a block comes out exactly as with own transfers off.
+// the receiving wallet. A move in a block whose order is not given, or that
+// names no message, carries nothing and its rows are marked
+// ownUnpairedOrderUnconfirmed; a move in a block where an own transfer was
+// left unpaired for a reward move carries nothing either and its rows are
+// marked ownUnpairedRewardMove, so such a block comes out exactly as with
+// own transfers off. Every other row of a move between two wallets of the
+// set that is not carried, one the lot engines pass by or whose other side
+// was not read, is marked ownUnpairedMoveNotCarried.
 //
 // Marking again gives what marking once gives: every pairing and mark an
 // earlier call made is cleared first and the tag a paired leg had before is
@@ -211,7 +223,7 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 			ins[k] = append(ins[k], i)
 		}
 	}
-	open, moves := map[execBlock]bool{}, map[execBlock]bool{}
+	open, moves := unplacedRowBlocks(rows), map[execBlock]bool{}
 	for i, g := range orderGroupsOf(rows) {
 		if orderMarked(g) || rows[i].OrderUnconfirmed {
 			open[blockOf(rows[i])] = true
@@ -261,7 +273,43 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 		}
 		return false
 	})
+	for i := range rows {
+		r := &rows[i]
+		from, to := strings.ToLower(r.From), strings.ToLower(r.To)
+		if !r.isRewardMove() || from == to || !set[from] || !set[to] || r.movePair != 0 || r.OwnTransferUnpaired != "" {
+			continue
+		}
+		switch {
+		case r.MessageID == 0 || open[blockOf(*r)]:
+			r.OwnTransferUnpaired = ownUnpairedOrderUnconfirmed
+		case walled[blockOf(*r)]:
+			r.OwnTransferUnpaired = ownUnpairedRewardMove
+		default:
+			r.OwnTransferUnpaired = ownUnpairedMoveNotCarried
+		}
+	}
 	return rows
+}
+
+// unplacedRowBlocks is the blocks in which a wallet's rows of one
+// transaction include two or more that name no message and are not its fee,
+// as on rows of an earlier Hub chain: the stored facts give those rows no
+// place against each other, so which lots an own transfer among them
+// carries is not given. Rows the lot engines pass by do not count.
+func unplacedRowBlocks(rows []Row) map[execBlock]bool {
+	type view struct{ wallet, chain, hash string }
+	count := map[view]int{}
+	open := map[execBlock]bool{}
+	for _, r := range rows {
+		if r.TxHash == "" || r.MessageID != 0 || r.Category == apiFee || engineSkips(r) {
+			continue
+		}
+		v := view{rowWalletKey(r), r.ChainID, strings.ToUpper(r.TxHash)}
+		if count[v]++; count[v] > 1 {
+			open[blockOf(r)] = true
+		}
+	}
+	return open
 }
 
 // ownTransferCandidate reports whether a row can be one leg of an own
@@ -280,18 +328,15 @@ func autoTaggable(r Row) bool {
 }
 
 // lotOrder is the order the lot engines replay rows in, a sorted copy: the
-// total order of execBefore, with each row's place in it stamped as replay
-// and each move's rewards as rewardSpan.
+// total order of execBefore, with each row's lot tie stamped (its replay
+// place in a single replay) and each move's rewards as rewardSpan.
 // With perWallet each wallet's rows are ordered on their own, exactly as in
-// its single-wallet report, and the wallets merge by the same order. Where
-// it cannot compare two wallets' rows (two transactions the index gives no
-// position, or none of an earlier chain), rows of unconfirmed groups go by
-// orderRank and otherwise by their own facts (rowFactsBefore), never by
-// wallet address, and a receiving leg of an
-// own transfer or of a reward move between two wallets of the rows
-// (MarkOwnTransfers) first runs the sending wallet up to and including the
-// sending leg, so the coins arrive before a later row of the receiving
-// wallet spends them.
+// its single-wallet report, and the wallets merge by one strict order of
+// chain facts (jointWallets, joint_order.go), never by wallet address or
+// read order, and a receiving leg of an own transfer or of a reward move
+// between two wallets of the rows (MarkOwnTransfers) first runs the sending
+// wallet up to and including the sending leg, so the coins arrive before a
+// later row of the receiving wallet spends them.
 func lotOrder(rows []Row, perWallet bool) []Row {
 	sorted := make([]Row, len(rows))
 	copy(sorted, rows)
@@ -301,21 +346,16 @@ func lotOrder(rows []Row, perWallet bool) []Row {
 	if !perWallet {
 		sortExecution(sorted)
 		for i := range sorted {
-			sorted[i].replay = i
+			sorted[i].tie = lotTie{seq: i}
 		}
 		return sorted
 	}
+	joint := jointWallets(sorted)
 	seqs := map[string][]Row{}
-	for _, r := range sorted {
-		w := strings.ToLower(strings.TrimSpace(r.wallet))
-		seqs[w] = append(seqs[w], r)
-	}
-	wallets := make([]string, 0, len(seqs))
-	keys := map[string][]execKey{}
-	for w := range seqs {
+	wallets := make([]string, 0, len(joint))
+	for w, jw := range joint {
 		wallets = append(wallets, w)
-		sortExecution(seqs[w])
-		keys[w] = execKeys(seqs[w])
+		seqs[w] = jw.rows
 	}
 	sort.Strings(wallets)
 	m := jointMerge{seqs: seqs, next: map[string]int{}, sender: map[int]string{}, sent: map[int]bool{}, busy: map[string]bool{}, out: sorted[:0]}
@@ -332,14 +372,11 @@ func lotOrder(rows []Row, perWallet bool) []Row {
 			if m.next[w] >= len(seqs[w]) {
 				continue
 			}
-			if pick == "" || walletRowBefore(seqs[w][m.next[w]], keys[w][m.next[w]], seqs[pick][m.next[pick]], keys[pick][m.next[pick]]) {
+			if pick == "" || joint[w].places[m.next[w]].before(joint[pick].places[m.next[pick]]) {
 				pick = w
 			}
 		}
 		if pick == "" {
-			for i := range m.out {
-				m.out[i].replay = i
-			}
 			return m.out
 		}
 		m.step(pick)
@@ -411,50 +448,6 @@ func (r Row) carryPair() int {
 // fee of unknown outcome, or an asset the review still holds.
 func engineSkips(r Row) bool {
 	return r.Excluded || r.FeeOutcomeUnknown || (r.AssetIdentity != nil && r.AssetDecision == nil)
-}
-
-// walletRowBefore compares the next rows of two wallets by the total order,
-// leaving out what only orders one wallet's own rows: the read place of a
-// transaction the index gives no position, unless both rows belong to that
-// one transaction, and the read place of a row of an unconfirmed group,
-// where only orderRank compares. Two rows these leave unordered go by their
-// own facts (rowFactsBefore), so a lot acquired there keeps one place against
-// another wallet's whichever wallet's address sorts first.
-func walletRowBefore(a Row, ka execKey, b Row, kb execKey) bool {
-	if ka.unplaced != 0 && kb.unplaced != 0 && ka.era == kb.era && ka.time.Equal(kb.time) && ka.phase == kb.phase {
-		if ka.unplaced == 2 && kb.unplaced == 2 {
-			if ka.rank != kb.rank {
-				return ka.rank < kb.rank
-			}
-			return rowFactsBefore(a, b)
-		}
-		if ka.unplaced != kb.unplaced || a.TxHash == "" || a.TxHash != b.TxHash || a.ChainID != b.ChainID {
-			return rowFactsBefore(a, b)
-		}
-		ka.firstAt, kb.firstAt = 0, 0
-	}
-	if ka.same(kb) {
-		return false
-	}
-	return ka.placeBefore(kb)
-}
-
-// rowFactsBefore orders two wallets' rows that the stored order leaves
-// unordered by the rows' own facts, never by wallet or read order: chain,
-// transaction hash, message, position, then a sending row before a
-// receiving one.
-func rowFactsBefore(a, b Row) bool {
-	switch ha, hb := strings.ToUpper(a.TxHash), strings.ToUpper(b.TxHash); {
-	case a.ChainID != b.ChainID:
-		return a.ChainID < b.ChainID
-	case ha != hb:
-		return ha < hb
-	case a.MessageID != b.MessageID:
-		return a.MessageID < b.MessageID
-	case a.SubIndex != b.SubIndex:
-		return a.SubIndex < b.SubIndex
-	}
-	return a.Direction == apiOut && b.Direction != apiOut
 }
 
 // jointMerge interleaves the wallets' row sequences for lotOrder.
@@ -631,7 +624,7 @@ func receiveOwnLots(q []lot, sent ownTransferSent, in Row) []lot {
 		l.qty = sent.short
 		q = append(q, l)
 	default:
-		q = append(q, lot{qty: sent.short, cost: in.PriceUSD, date: in.Time, basisUnknown: true, userPriced: in.PriceUserSupplied, denom: in.Denom, seq: in.replay})
+		q = append(q, lot{qty: sent.short, cost: in.PriceUSD, date: in.Time, basisUnknown: true, userPriced: in.PriceUserSupplied, denom: in.Denom, tie: in.tie})
 	}
 	sortLots(q)
 	return q

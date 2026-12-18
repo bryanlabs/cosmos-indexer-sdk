@@ -109,7 +109,7 @@ func TestNinthReviewRewardMoveCarriesTheRewardLot(t *testing.T) {
 // first); with it in the next block it is paired and C's reward lot reaches
 // B keeping its place in message 7. In every read order and whichever wallet
 // is called A, B's sale takes A's reward at 2 where the move to B is carried:
-// lots of one date go by the replay place of the row that acquired them, and
+// lots of one date go by the chain facts of the row that acquired them, and
 // A's sub 0 comes before C's sub 1. Without anchors the message is marked in
 // every wallet, B's rows too, since which of A's rewards reached B sets B's
 // basis; its order is not given, so the move to B is not carried, both its

@@ -104,9 +104,9 @@ type Row struct {
 	// hasTxSeq says it was loaded.
 	txSeq    uint64
 	hasTxSeq bool
-	// replay is the row's place in the lot engines' replay (lotOrder). A
-	// lot keeps the place of the row that acquired it.
-	replay int
+	// tie orders the lot the row acquires among lots of one date (lotOrder,
+	// joint_order.go). A lot keeps the tie of the row that acquired it.
+	tie lotTie
 	// rewardSpan is, on an outgoing withdraw-address move that names a
 	// reward row, the rewards of its withdrawal it takes (rewardSpans),
 	// stamped by lotOrder.
@@ -124,10 +124,13 @@ type Row struct {
 	// withdraw-address move, between two wallets of the same report that was
 	// not paired, with the reason: order_unconfirmed when the order of its
 	// block is not given (the transaction order is not stored yet, or a row
-	// of the block is order unconfirmed), and reward_move_in_block when an
-	// own transfer of its block was left unpaired because a wallet of the
-	// report moves a reward to a withdraw address there. The row stays as it
-	// is with own transfers off.
+	// of the block is order unconfirmed, or a wallet's transaction there has
+	// two or more rows besides its fee that name no message, or a move names
+	// none), reward_move_in_block when an own transfer of its block was left
+	// unpaired because a wallet of the report moves a reward to a withdraw
+	// address there, and move_not_carried for a move between two wallets of
+	// the report that the lot engines pass by or whose other side was not
+	// read. The row stays as it is with own transfers off.
 	OwnTransferUnpaired string `json:",omitempty"`
 	// wallet is the report wallet whose history the row was read for, and
 	// ownPair numbers the own transfer whose two legs share it. movePair

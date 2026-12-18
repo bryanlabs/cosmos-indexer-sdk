@@ -69,21 +69,24 @@ type lot struct {
 	rewardWallet string
 	rewardSub    int
 	denom        string // the on-chain denom, which a withdraw-address move matches
-	// seq is the replay place of the row that acquired the lot (lotOrder),
-	// which orders lots of one date.
-	seq int
+	// tie is the tie of the row that acquired the lot (lotOrder), which
+	// orders lots of one date.
+	tie lotTie
 }
 
 // sortLots puts a lot queue in FIFO order: by acquisition date, and lots of
 // one date in the order they were acquired, which they keep across own
 // transfers and reward moves.
 func sortLots(q []lot) {
-	sort.SliceStable(q, func(i, j int) bool {
-		if !q[i].date.Equal(q[j].date) {
-			return q[i].date.Before(q[j].date)
-		}
-		return q[i].seq < q[j].seq
-	})
+	sort.SliceStable(q, func(i, j int) bool { return lotBefore(q[i], q[j]) })
+}
+
+// lotBefore is the FIFO order of two lots: acquisition date, then tie.
+func lotBefore(a, b lot) bool {
+	if !a.date.Equal(b.date) {
+		return a.date.Before(b.date)
+	}
+	return a.tie.before(b.tie)
 }
 
 // lotAsset is the fungible lot key Form 8949 uses for a row.
@@ -101,7 +104,7 @@ func lotAsset(r Row) string {
 // moveLot is the lot a withdraw address receives from a reward move: the
 // reward's receipt-time value is its basis and the receipt its acquisition.
 func moveLot(r Row) lot {
-	l := lot{qty: r.Amount, cost: r.PriceUSD, date: r.Time, basisUnknown: r.PriceMissing, userPriced: r.PriceUserSupplied, denom: r.Denom, seq: r.replay}
+	l := lot{qty: r.Amount, cost: r.PriceUSD, date: r.Time, basisUnknown: r.PriceMissing, userPriced: r.PriceUserSupplied, denom: r.Denom, tie: r.tie}
 	if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil && r.Amount.IsPositive() {
 		l.cost, l.date, l.basisUnknown, l.manual = r.ManualBasisUSD.DivRound(r.Amount, 64), *r.ManualAcquiredDate, false, true
 	}
@@ -323,7 +326,7 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 			l := lot{
 				qty: r.Amount, cost: cost, date: acquired,
 				basisUnknown: unknown, manual: r.ManualBasisUSD != nil, denom: r.Denom,
-				userPriced: r.PriceUserSupplied && r.ManualBasisUSD == nil, seq: r.replay,
+				userPriced: r.PriceUserSupplied && r.ManualBasisUSD == nil, tie: r.tie,
 			}
 			if r.Category == apiReward {
 				l.msgID, l.rewardWallet, l.rewardSub = r.MessageID, rowWalletKey(r), r.SubIndex

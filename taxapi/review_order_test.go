@@ -306,11 +306,11 @@ func walletText(rows []Row, w string, joint bool) string {
 // ownOffDiff compares rows, read and marked as given, with own transfers on
 // against each wallet's own report with them off (rowsOfWallet, then the
 // one-wallet engines). With them on, no leg may be paired and no reward move
-// carried, every leg MarkOwnTransfers declines carries the order_unconfirmed
-// or reward_move_in_block mark, and each wallet's replay order, positions
-// and Form 8949 lines must equal its report on its own. It returns the rows
-// with own transfers on, how many legs carry the mark, and what differs, if
-// anything.
+// carried, every leg MarkOwnTransfers declines carries the order_unconfirmed,
+// reward_move_in_block or move_not_carried mark, and each wallet's replay
+// order, positions and Form 8949 lines must equal its report on its own. It
+// returns the rows with own transfers on, how many legs carry the mark, and
+// what differs, if anything.
 func ownOffDiff(rows []Row, wallets []string) ([]Row, int, string) {
 	off := append([]Row(nil), rows...)
 	on := MarkOwnTransfers(append([]Row(nil), rows...), wallets)
@@ -320,7 +320,7 @@ func ownOffDiff(rows []Row, wallets []string) ([]Row, int, string) {
 			return on, unpaired, fmt.Sprintf("%s/%s paired or carried in a block whose order is not given or that holds a reward move", r.wallet, r.TxHash)
 		}
 		if r.OwnTransferUnpaired != "" {
-			if r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed && r.OwnTransferUnpaired != ownUnpairedRewardMove {
+			if r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed && r.OwnTransferUnpaired != ownUnpairedRewardMove && r.OwnTransferUnpaired != ownUnpairedMoveNotCarried {
 				return on, unpaired, "unpaired reason " + r.OwnTransferUnpaired
 			}
 			unpaired++
