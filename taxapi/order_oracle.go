@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/DefiantLabs/cosmos-indexer/tax"
 	"github.com/shopspring/decimal"
@@ -781,17 +782,69 @@ func unpairCarry(r *Row, reason string) {
 // swap it to see what the fast refusals alone would pair.
 var checkCarries = decideCarries
 
+// reportDay is the UTC day t falls on, as the Unix time of its midnight.
+func reportDay(t time.Time) int64 { return utcDay(t).Unix() }
+
 // decideCarries runs the carry check over the carries MarkOwnTransfers
-// paired (see above) and unpairs every one it does not keep, in place.
-func decideCarries(rows []Row, class func(Row) string) {
-	o := newOwnOracle(rows, class)
-	if len(o.pairs) == 0 {
-		return
+// paired (see above) and unpairs every one it does not keep, in place. It
+// decides them one UTC day at a time, in time order: a day's carries are
+// judged on the rows up to the end of that day, with the carries of every
+// earlier day as already decided, so rows of a later day never change a
+// carry, or any figure or mark it gives, of an earlier one. The UTC day is
+// the finest period a report or a period close can end on: their dates are
+// UTC days (dateParam), and a report reads the rows before its end date, so
+// any report holds the rows that decided each carry it shows.
+//
+// A later block whose order is not given and that takes a carried lot runs
+// as every other lot of such a block runs: in the order its rows were read,
+// each wallet's transaction rows by their facts (txOrdered), and with its
+// rows marked order_unconfirmed (markOrderUnconfirmed), exactly as with own
+// transfers off.
+func decideCarries(rows []Row) {
+	days := map[int64]bool{}
+	dayOf := map[int]int64{}
+	for _, r := range rows {
+		if p := r.carryPair(); p != 0 {
+			if d, seen := dayOf[p]; !seen || reportDay(r.Time) > d {
+				dayOf[p] = reportDay(r.Time)
+			}
+		}
 	}
-	reasons := o.decide()
-	for i := range rows {
-		if reason, ok := reasons[rows[i].carryPair()]; ok && rows[i].carryPair() != 0 {
-			unpairCarry(&rows[i], reason)
+	for _, d := range dayOf {
+		days[d] = true
+	}
+	order := make([]int64, 0, len(days))
+	for d := range days {
+		order = append(order, d)
+	}
+	sort.Slice(order, func(a, b int) bool { return order[a] < order[b] })
+	for _, day := range order {
+		end := time.Unix(day, 0).UTC().AddDate(0, 0, 1)
+		var idx []int
+		for i := range rows {
+			if rows[i].Time.Before(end) {
+				idx = append(idx, i)
+			}
+		}
+		sub := make([]Row, len(idx))
+		for n, i := range idx {
+			sub[n] = rows[i]
+		}
+		o := newOwnOracle(sub, assetClasses(sub))
+		if len(o.pairs) == 0 {
+			continue
+		}
+		o.fixed = map[int]bool{}
+		for _, p := range o.pairs {
+			if dayOf[p] < day {
+				o.fixed[p] = true
+			}
+		}
+		reasons := o.decide()
+		for _, i := range idx {
+			if reason, ok := reasons[rows[i].carryPair()]; ok && rows[i].carryPair() != 0 {
+				unpairCarry(&rows[i], reason)
+			}
 		}
 	}
 }
@@ -809,6 +862,9 @@ type ownOracle struct {
 	offLines      map[int]string
 	offPos        map[string]string
 	componentsRun int
+	// fixed is the carries an earlier day decided: they stay paired, and
+	// only a component that holds an undecided carry is judged.
+	fixed map[int]bool
 }
 
 func newOwnOracle(rows []Row, class func(Row) string) *ownOracle {
@@ -880,14 +936,17 @@ func (v oracleVerdict) reason(p int) string {
 	return ownUnpairedOrderUnconfirmed
 }
 
-// decide judges the carries (see above) and gives each one it does not
-// keep its reason.
+// decide judges the carries not fixed (see above) and gives each one it
+// does not keep its reason.
 func (o *ownOracle) decide() map[int]string {
 	reasons := map[int]string{}
 	kept := map[int]bool{}
 	all := map[int]bool{}
 	for _, p := range o.pairs {
 		all[p] = true
+		if o.fixed[p] {
+			kept[p] = true
+		}
 	}
 	var retry []oracleVerdict
 	for _, v := range o.judge(all, 0) {
@@ -904,6 +963,9 @@ func (o *ownOracle) decide() map[int]string {
 	}
 	for _, v := range retry {
 		for _, p := range v.pairs {
+			if o.fixed[p] {
+				continue
+			}
 			set := map[int]bool{p: true}
 			for q := range kept {
 				set[q] = true
@@ -923,13 +985,15 @@ func (o *ownOracle) decide() map[int]string {
 			if v.ok {
 				continue
 			}
-			again = true
 			for _, p := range v.pairs {
-				delete(kept, p)
-				reasons[p] = v.reason(p)
+				if !o.fixed[p] {
+					again = true
+					delete(kept, p)
+					reasons[p] = v.reason(p)
+				}
 			}
 		}
-		if !again || len(kept) == 0 {
+		if !again {
 			return reasons
 		}
 	}
@@ -1004,14 +1068,21 @@ func (o *ownOracle) components(set map[int]bool) []struct {
 	return out
 }
 
-// judge gives the verdict on each component of set, or on only the one
-// that holds carry only when it is not 0.
+// judge gives the verdict on each component of set that holds a carry not
+// fixed, or on only the one that holds carry only when it is not 0.
 func (o *ownOracle) judge(set map[int]bool, only int) []oracleVerdict {
 	rows := o.withCarries(set)
 	lines, pos, failed := oracleActual(rows)
 	var out []oracleVerdict
 	for _, c := range o.components(set) {
 		if only != 0 && !containsInt(c.pairs, only) {
+			continue
+		}
+		open := false
+		for _, p := range c.pairs {
+			open = open || !o.fixed[p]
+		}
+		if !open {
 			continue
 		}
 		v := oracleVerdict{pairs: c.pairs, ok: true, failed: failed}

@@ -89,12 +89,15 @@ func TestFourteenthPeriod(t *testing.T) {
 }
 
 // fourteenthDenomRows is finding 3's history: A sends B three ATOM bought at
-// 5, B receives a voucher overridden to ATOM, and the next day B spends one
-// native ATOM and one voucher in two transactions with no stored position,
-// read in the order given.
-func fourteenthDenomRows(voucherFirst bool) []Row {
+// 5, B receives a voucher overridden to ATOM, and later that day, or the
+// next day with nextDay, B spends one native ATOM and one voucher in two
+// transactions with no stored position, read in the order given.
+func fourteenthDenomRows(voucherFirst, nextDay bool) []Row {
 	a, b, h := ownWalletA, ownWalletB, ownDay1
-	u, next := h.Add(time.Minute), h.AddDate(0, 0, 1)
+	u, next := h.Add(time.Minute), h.Add(time.Hour)
+	if nextDay {
+		next = h.AddDate(0, 0, 1)
+	}
 	voucher := ownReward(b, h, 1, 5, 4)
 	voucher.TxHash, voucher.Denom = "V", "ibc/X"
 	native, spentVoucher := ownSale(b, next, 1, 9), ownSale(b, next, 1, 9)
@@ -114,7 +117,7 @@ func TestFourteenthDenom(t *testing.T) {
 	var got []string
 	paired := 0
 	for _, first := range []bool{false, true} {
-		rows := fourteenthDenomRows(first)
+		rows := fourteenthDenomRows(first, false)
 		markOrderUnconfirmed(rows)
 		rows = MarkOwnTransfers(rows, ownTwoWallets())
 		if hasOwnTransfer(rows) {
@@ -127,6 +130,33 @@ func TestFourteenthDenom(t *testing.T) {
 	}
 	if paired == 1 {
 		t.Fatal("paired in one read order of the spends only")
+	}
+}
+
+// Finding 3 a day later: the transfer is decided on its own day, before the
+// spends exist, so it is paired in both read orders. The spends' block runs
+// as any block whose order is not given runs with own transfers off: in
+// read order, every row marked order_unconfirmed, and B's position follows
+// the read order exactly as it does with own transfers off.
+func TestFourteenthDenomLaterDay(t *testing.T) {
+	var on, off []string
+	for _, first := range []bool{false, true} {
+		rows := fourteenthDenomRows(first, true)
+		markOrderUnconfirmed(rows)
+		off = append(off, fourteenthPositions(rowsOfWallet(rows, ownWalletB), ownDay1.AddDate(0, 0, 3), ownWalletB))
+		rows = MarkOwnTransfers(rows, ownTwoWallets())
+		if !hasOwnTransfer(rows) {
+			t.Fatalf("voucher first %v: the transfer should be paired on its own day", first)
+		}
+		for _, r := range rows {
+			if (r.TxHash == "S1" || r.TxHash == "S2") && !r.OrderUnconfirmed {
+				t.Fatalf("voucher first %v: spend %s not marked order_unconfirmed", first, r.TxHash)
+			}
+		}
+		on = append(on, fourteenthPositions(rows, ownDay1.AddDate(0, 0, 3), ownWalletB))
+	}
+	if (on[0] != on[1]) != (off[0] != off[1]) {
+		t.Fatalf("B's position follows the read order with own transfers on %v, off %v:\non %s\n   %s\noff %s\n    %s", on[0] != on[1], off[0] != off[1], on[0], on[1], off[0], off[1])
 	}
 }
 

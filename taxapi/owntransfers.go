@@ -246,22 +246,22 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 			ins[k] = append(ins[k], i)
 		}
 	}
-	scopes, class := scopesOf(rows), assetClasses(rows)
+	scopes, class := scopesOf(rows), dayClasses(rows)
 	open, moves := unplacedRowBlocks(rows), map[classBlock]bool{}
 	for i, g := range orderGroups(rows, true) {
 		if orderMarked(g) {
 			rows[i].OrderUnconfirmed = true
 		}
 		if rows[i].OrderUnconfirmed {
-			open[blockOf(rows[i])] = true
+			open[instantOf(rows[i])] = true
 		}
 		if rows[i].isRewardMove() && set[strings.ToLower(strings.TrimSpace(rows[i].wallet))] {
-			moves[classBlock{blockOf(rows[i]), class(rows[i])}] = true
+			moves[classBlock{instantOf(rows[i]), class(rows[i])}] = true
 		}
 	}
-	unclear := func(r Row) bool { return r.MessageID == 0 || open[blockOf(r)] || len(scopes.of(r)) > 0 }
+	unclear := func(r Row) bool { return r.MessageID == 0 || open[instantOf(r)] || len(scopes.of(r)) > 0 }
 	walled := map[classBlock]bool{}
-	hit := func(m map[classBlock]bool, r Row) bool { return m[classBlock{blockOf(r), class(r)}] }
+	hit := func(m map[classBlock]bool, r Row) bool { return m[classBlock{instantOf(r), class(r)}] }
 	pair := 0
 	for _, k := range order {
 		o, in := outs[k], ins[k]
@@ -280,9 +280,9 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 				sent.OwnTransferUnpaired, got.OwnTransferUnpaired = ownUnpairedOrderUnconfirmed, ownUnpairedOrderUnconfirmed
 				continue
 			}
-			if moves[classBlock{blockOf(*sent), class(*sent)}] || moves[classBlock{blockOf(*got), class(*got)}] {
+			if moves[classBlock{instantOf(*sent), class(*sent)}] || moves[classBlock{instantOf(*got), class(*got)}] {
 				sent.OwnTransferUnpaired, got.OwnTransferUnpaired = ownUnpairedRewardMove, ownUnpairedRewardMove
-				walled[classBlock{blockOf(*sent), class(*sent)}], walled[classBlock{blockOf(*got), class(*got)}] = true, true
+				walled[classBlock{instantOf(*sent), class(*sent)}], walled[classBlock{instantOf(*got), class(*got)}] = true, true
 				continue
 			}
 			pair++
@@ -317,7 +317,7 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 			r.OwnTransferUnpaired = ownUnpairedMoveNotCarried
 		}
 	}
-	checkCarries(rows, class)
+	checkCarries(rows)
 	return rows
 }
 
@@ -326,6 +326,12 @@ type classBlock struct {
 	block execBlock
 	class string
 }
+
+// instantOf is the block a row's chain ran it in, for a row of no
+// transaction too (blockOf gives every such row one zero block), so an
+// unordered block or a reward move refuses only the carries of its own
+// block, never those of a block before or after it.
+func instantOf(r Row) execBlock { return execBlock{r.ChainID, r.Time.UnixNano()} }
 
 // assetClasses gives each row its asset class: assets the lot engines key
 // a row's lots by (lotAsset for Form 8949, positionAsset for positions) are
@@ -351,6 +357,53 @@ func assetClasses(rows []Row) func(Row) string {
 		}
 	}
 	return func(r Row) string { return find("l " + lotAsset(r)) }
+}
+
+// dayClasses is assetClasses as of each row's UTC day: a row's class joins
+// the assets the rows up to the end of its day join, so rows of a later day
+// never change it (see decideCarries).
+func dayClasses(rows []Row) func(Row) string {
+	type dayAsset struct {
+		day   int64
+		asset string
+	}
+	order := make([]int, len(rows))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool { return reportDay(rows[order[a]].Time) < reportDay(rows[order[b]].Time) })
+	parent := map[string]string{}
+	var find func(string) string
+	find = func(x string) string {
+		p, ok := parent[x]
+		if !ok || p == x {
+			parent[x] = x
+			return x
+		}
+		root := find(p)
+		parent[x] = root
+		return root
+	}
+	roots := map[dayAsset]string{}
+	for start := 0; start < len(order); {
+		day, end := reportDay(rows[order[start]].Time), start
+		for ; end < len(order) && reportDay(rows[order[end]].Time) == day; end++ {
+			r := rows[order[end]]
+			if a, b := find("l "+lotAsset(r)), find("p "+positionAsset(r)); a != b {
+				parent[b] = a
+			}
+		}
+		for _, i := range order[start:end] {
+			roots[dayAsset{day, lotAsset(rows[i])}] = find("l " + lotAsset(rows[i]))
+		}
+		start = end
+	}
+	return func(r Row) string {
+		if c, ok := roots[dayAsset{reportDay(r.Time), lotAsset(r)}]; ok {
+			return c
+		}
+		return find("l " + lotAsset(r))
+	}
 }
 
 // unplacedRowBlocks is the blocks in which a wallet's rows of one

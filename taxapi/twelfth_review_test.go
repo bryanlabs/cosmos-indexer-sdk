@@ -122,7 +122,7 @@ func twelfthHistories(seed int64) ([]Row, []string) {
 		nb := randomNetBlock(rng, rng.Intn(2) == 0)
 		rows, wallets = append(append([]Row(nil), nb.start...), nb.block...), nb.wallets
 	}
-	if rng.Intn(2) == 0 {
+	if len(rows) > 0 && rng.Intn(2) == 0 {
 		at := rows[rng.Intn(len(rows))]
 		z := ownReward(wallets[rng.Intn(len(wallets))], at.Time, 1, 3, 9000)
 		z.ChainID, z.Symbol, z.Denom, z.TxHash = at.ChainID, "Z", "uz", "ZU"
@@ -349,7 +349,7 @@ func TestTwelfthReviewCarryWithAPassedByLegIsUnpaired(t *testing.T) {
 			t.Fatalf("%s: not carried to begin with", name)
 		}
 		rows[c.leg].Excluded = true
-		decideCarries(rows, assetClasses(rows))
+		decideCarries(rows)
 		for _, r := range rows {
 			if r.Category == apiReward {
 				continue
@@ -563,7 +563,7 @@ func TestTwelfthReviewMarkingLeavesNoUnprovenCarry(t *testing.T) {
 				}
 			}
 			again := append([]Row(nil), rows...)
-			decideCarries(again, assetClasses(again))
+			decideCarries(again)
 			for k := range rows {
 				if again[k].carryPair() != rows[k].carryPair() || again[k].OwnTransferUnpaired != rows[k].OwnTransferUnpaired {
 					t.Fatalf("seed %d set %d: row %d carried %d marked %q, checked again carried %d marked %q", seed, i, k, rows[k].carryPair(), rows[k].OwnTransferUnpaired, again[k].carryPair(), again[k].OwnTransferUnpaired)

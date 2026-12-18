@@ -26,7 +26,7 @@ import (
 // withoutCheck runs f with the carry check swapped out.
 func withoutCheck(f func()) {
 	saved := checkCarries
-	checkCarries = func([]Row, func(Row) string) {}
+	checkCarries = func([]Row) {}
 	defer func() { checkCarries = saved }()
 	f()
 }
