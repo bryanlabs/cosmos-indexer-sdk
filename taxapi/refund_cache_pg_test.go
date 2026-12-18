@@ -41,6 +41,7 @@ func refundCachePGFixture(t *testing.T) *Server {
 		"CREATE TEMP TABLE blocks (id bigint, chain_id bigint, time_stamp timestamptz, height bigint)",
 		"CREATE TEMP TABLE txes (id bigint, block_id bigint, hash text, code bigint, memo text)",
 		"CREATE TEMP TABLE messages (id bigint, tx_id bigint, opaque boolean, message_index bigint NOT NULL DEFAULT 0)",
+		"CREATE TEMP TABLE tx_block_positions (tx_id bigint PRIMARY KEY, block_index int NOT NULL)",
 		"CREATE TEMP TABLE message_types (id bigint, message_type text)",
 		"CREATE TEMP TABLE message_parser_errors (message_id bigint)",
 		"CREATE TEMP TABLE failed_messages (tx_id bigint)",
