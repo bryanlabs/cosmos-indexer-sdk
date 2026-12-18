@@ -339,3 +339,100 @@ func fifteenthResumeNeedsSame(o *ownOracle, rows []Row, nodes map[string]bool, k
 	}
 	return ""
 }
+
+// A memo entry shares nothing with the replay it was taken from: on
+// components of random histories, an entry taken after the first block keeps
+// its states and figures seen while the replay runs on through the later
+// blocks and closes its engines.
+func TestFifteenthMemoSharesNothing(t *testing.T) {
+	text := (&oracleRun{}).text
+	keys := func(states []*oracleState) string {
+		var out []string
+		for _, s := range states {
+			out = append(out, s.key(text))
+		}
+		sort.Strings(out)
+		return strings.Join(out, "\n")
+	}
+	seenText := func(seen map[int]*oracleSeen) string {
+		var out []string
+		for id, v := range seen {
+			out = append(out, fmt.Sprintf("%d %+v", id, *v))
+		}
+		sort.Strings(out)
+		return strings.Join(out, "\n")
+	}
+	checked := 0
+	for seed := int64(0); seed < 40 && checked < 50; seed++ {
+		hists := fifteenthHists(seed)
+		names := make([]string, 0, len(hists))
+		for n := range hists {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			rows := append([]Row(nil), hists[name].rows...)
+			markOrderUnconfirmed(rows)
+			withoutCheck(func() { MarkOwnTransfers(rows, hists[name].wallets) })
+			o := newOwnOracle(rows, assetClasses(rows))
+			all := map[int]bool{}
+			for _, p := range o.pairs {
+				all[p] = true
+			}
+			with := o.withCarries(all)
+			for _, c := range o.components(all) {
+				r := &oracleRun{seen: map[int]*oracleSeen{}}
+				for i := range with {
+					if c.nodes[o.node[i]] {
+						r.on, r.off = append(r.on, with[i]), append(r.off, o.off[i])
+					}
+				}
+				r.limit = len(r.on) + oracleMaxSteps
+				live := func(i int) bool { return !lotInert(r.on[i]) || !lotInert(r.off[i]) }
+				var blocks []*orderNode
+				for _, b := range chainOrders(r.on) {
+					if b = pruneNode(b, live); b != nil {
+						blocks = append(blocks, b)
+					}
+				}
+				if len(blocks) < 2 {
+					continue
+				}
+				texts := make([]string, len(blocks))
+				for j, b := range blocks {
+					texts[j] = nodeText(b, r.on)
+				}
+				states := []*oracleState{{on: newEngine8949(true), off: newEngine8949(true), onPos: newEnginePositions(true), offPos: newEnginePositions(true)}}
+				if states = r.run(blocks[0], states, true); r.failed {
+					continue
+				}
+				m := snapshot(texts[:1], blocks[:1], r, states, r.steps)
+				wantKeys, wantSeen := keys(m.states), seenText(m.seen)
+				for _, b := range blocks[1:] {
+					if states = r.run(b, states, true); r.failed {
+						break
+					}
+				}
+				if r.failed {
+					continue
+				}
+				for _, s := range states {
+					s.on.close()
+					s.off.close()
+					s.onPos.close()
+					s.offPos.close()
+				}
+				if keys(states) == wantKeys {
+					continue
+				}
+				checked++
+				if keys(m.states) != wantKeys || seenText(m.seen) != wantSeen {
+					t.Fatalf("seed %d %s: the memo entry changed as the replay ran on", seed, name)
+				}
+			}
+		}
+	}
+	if checked < 50 {
+		t.Fatalf("%d components checked", checked)
+	}
+}
