@@ -104,6 +104,9 @@ type Row struct {
 	// hasTxSeq says it was loaded.
 	txSeq    uint64
 	hasTxSeq bool
+	// replay is the row's place in the lot engines' replay (lotOrder). A
+	// lot keeps the place of the row that acquired it.
+	replay int
 	// rewardSpan is, on an outgoing withdraw-address move that names a
 	// reward row, the rewards of its withdrawal it takes (rewardSpans),
 	// stamped by lotOrder.
@@ -117,20 +120,24 @@ type Row struct {
 	// internal_transfer and its lots move to the receiving wallet at their
 	// own basis and acquisition date.
 	OwnTransfer bool `json:",omitempty"`
-	// OwnTransferUnpaired marks one leg of a transfer between two wallets of
-	// the same report that was not paired, with the reason: order_unconfirmed
-	// when the transaction order of its block is not stored yet, and
-	// reward_move_in_block when a wallet of the report moves a reward to a
-	// withdraw address in its block. The row stays as it is with own
-	// transfers off.
+	// OwnTransferUnpaired marks one leg of a transfer, or one row of a
+	// withdraw-address move, between two wallets of the same report that was
+	// not paired, with the reason: order_unconfirmed when the order of its
+	// block is not given (the transaction order is not stored yet, or a row
+	// of the block is order unconfirmed), and reward_move_in_block when an
+	// own transfer of its block was left unpaired because a wallet of the
+	// report moves a reward to a withdraw address there. The row stays as it
+	// is with own transfers off.
 	OwnTransferUnpaired string `json:",omitempty"`
 	// wallet is the report wallet whose history the row was read for, and
 	// ownPair numbers the own transfer whose two legs share it. movePair
 	// numbers the reward move between two wallets of the rows whose two
-	// rows share it (pairRewardMoves), stamped by lotOrder.
+	// rows share it (pairRewardMoves). ownTag is the person's tag a paired
+	// leg had before MarkOwnTransfers set internal_transfer.
 	wallet   string
 	ownPair  int
 	movePair int
+	ownTag   string
 }
 
 // isRewardMove reports whether the row moves a reward the chain paid to the
@@ -153,21 +160,27 @@ func (r Row) moveRewardSub() (int, bool) {
 }
 
 // takeRewardLots removes a withdraw-address move from the lots its reward
-// booked: the lots of the same message and denom booked for the move's own
-// wallet, never by time. A reward lot an own transfer carried in from
-// another wallet of the message is not the one the move takes. A move whose
-// rows identify the rewards of its withdrawal (rewardSpan) takes only their
-// lots, not an earlier reward lot of the wallet that left and came back. It
-// reports the lots taken, which the receiving side would hold.
-func takeRewardLots(q []lot, r Row) (kept, taken []lot) {
+// booked: the lots of the same message and denom, never by time. In the
+// joint calculation of a wallet set (joint) it takes only the lots booked
+// for the move's own wallet: a reward lot an own transfer carried in from
+// another wallet of the message is not the one the move takes. A move
+// carried to another wallet of the set (movePair) whose rows identify the
+// rewards of its withdrawal (rewardSpan) takes only their lots, not an
+// earlier reward lot of the wallet that left and came back. Any other move
+// takes the lots exactly as a single-wallet report does. It reports the
+// lots taken, which the receiving side would hold.
+func takeRewardLots(q []lot, r Row, joint bool) (kept, taken []lot) {
 	remaining := r.Amount
 	wallet := rowWalletKey(r)
 	span := r.rewardSpan
 	for i := range q {
-		if !remaining.IsPositive() || r.MessageID == 0 || q[i].msgID != r.MessageID || q[i].denom != r.Denom || q[i].rewardWallet != wallet {
+		if !remaining.IsPositive() || r.MessageID == 0 || q[i].msgID != r.MessageID || q[i].denom != r.Denom {
 			continue
 		}
-		if span.known && (q[i].rewardSub < span.from || q[i].rewardSub > span.to) {
+		if joint && q[i].rewardWallet != wallet {
+			continue
+		}
+		if r.movePair != 0 && span.known && (q[i].rewardSub < span.from || q[i].rewardSub > span.to) {
 			continue
 		}
 		take := decimal.Min(remaining, q[i].qty)

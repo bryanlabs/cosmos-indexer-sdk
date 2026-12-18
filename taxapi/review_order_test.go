@@ -278,20 +278,46 @@ func replayOrderText(rows []Row) string {
 	return strings.Join(keys, "\n")
 }
 
+// walletText is wallet w's replay order, positions the day after ownDay1
+// and Form 8949 lines, in the order the engines give them. With joint the
+// rows are the wallet set's, own transfers on; without it they are w's own,
+// computed as w's report with own transfers off computes them.
+func walletText(rows []Row, w string, joint bool) string {
+	var lines []string
+	for _, r := range lotOrder(rows, joint) {
+		if r.wallet == w {
+			lines = append(lines, strings.Join([]string{"replay", r.TxHash, r.Direction, r.Category, r.Symbol, r.Amount.String(), strconv.Itoa(int(r.MessageID)), strconv.Itoa(r.SubIndex)}, " "))
+		}
+	}
+	price := func(string) (decimal.Decimal, bool) { return d(10), true }
+	positions := buildPositions(rows, ownDay1.AddDate(0, 0, 1), price, joint, w)
+	if !joint {
+		positions = BuildPositions(rows, ownDay1.AddDate(0, 0, 1), price)
+	}
+	for _, p := range positions {
+		lines = append(lines, fmt.Sprintf("position %+v", p))
+	}
+	for _, f := range form8949ForWallet(rows, w, joint) {
+		lines = append(lines, fmt.Sprintf("line %+v", f))
+	}
+	return strings.Join(lines, "\n")
+}
+
 // ownOffDiff compares rows, read and marked as given, with own transfers on
-// and off. With them on, no leg may be paired, every leg MarkOwnTransfers
-// declines carries the order_unconfirmed or reward_move_in_block mark, and
-// the replay order,
-// positions and Form 8949 lines must equal those with them off. It returns
-// the rows with own transfers on, how many legs carry the mark, and what
-// differs, if anything.
+// against each wallet's own report with them off (rowsOfWallet, then the
+// one-wallet engines). With them on, no leg may be paired and no reward move
+// carried, every leg MarkOwnTransfers declines carries the order_unconfirmed
+// or reward_move_in_block mark, and each wallet's replay order, positions
+// and Form 8949 lines must equal its report on its own. It returns the rows
+// with own transfers on, how many legs carry the mark, and what differs, if
+// anything.
 func ownOffDiff(rows []Row, wallets []string) ([]Row, int, string) {
 	off := append([]Row(nil), rows...)
 	on := MarkOwnTransfers(append([]Row(nil), rows...), wallets)
 	unpaired := 0
 	for _, r := range on {
-		if r.OwnTransfer || r.ownPair != 0 {
-			return on, unpaired, fmt.Sprintf("%s/%s paired in a block whose order is not given or that holds a reward move", r.wallet, r.TxHash)
+		if r.OwnTransfer || r.ownPair != 0 || r.movePair != 0 {
+			return on, unpaired, fmt.Sprintf("%s/%s paired or carried in a block whose order is not given or that holds a reward move", r.wallet, r.TxHash)
 		}
 		if r.OwnTransferUnpaired != "" {
 			if r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed && r.OwnTransferUnpaired != ownUnpairedRewardMove {
@@ -300,11 +326,10 @@ func ownOffDiff(rows []Row, wallets []string) ([]Row, int, string) {
 			unpaired++
 		}
 	}
-	if a, b := replayOrderText(on), replayOrderText(off); a != b {
-		return on, unpaired, fmt.Sprintf("replay order with own transfers on:\n%s\noff:\n%s", a, b)
-	}
-	if a, b := engineText(on, wallets), engineText(off, wallets); a != b {
-		return on, unpaired, fmt.Sprintf("with own transfers on:\n%s\noff:\n%s", a, b)
+	for _, w := range wallets {
+		if a, b := walletText(on, w, true), walletText(rowsOfWallet(off, w), w, false); a != b {
+			return on, unpaired, fmt.Sprintf("%s with own transfers on:\n%s\non its own:\n%s", w, a, b)
+		}
 	}
 	return on, unpaired, ""
 }
@@ -1230,16 +1255,20 @@ func TestSeventhReviewMoveTakesOwnRewardLot(t *testing.T) {
 }
 
 // A carried reward lot keeps its message and wallet, so evidence can still
-// trace it to its reward, and an anchored move takes only its own wallet's
-// lot of the message.
+// trace it to its reward, and in the joint calculation a move takes only its
+// own wallet's lot of the message. A single-wallet report holds no lot of
+// another wallet and takes the first lot of the message, as at 762a031.
 func TestTakeRewardLotsMatchesTheMovesWallet(t *testing.T) {
 	carried := lot{qty: d(1), cost: d(2), denom: "ux", msgID: 7, rewardWallet: ownWalletB}
 	own := lot{qty: d(1), cost: d(5), denom: "ux", msgID: 7, rewardWallet: ownWalletA}
 	move := ownLeg(ownWalletA, ownWalletA, "cosmos1ownc", "M", ownDay1, 1, 0)
 	move.Denom, move.RewardTrigger = "ux", tax.TriggerWithdrawAddress
-	kept, taken := takeRewardLots([]lot{carried, own}, move)
+	kept, taken := takeRewardLots([]lot{carried, own}, move, true)
 	if len(taken) != 1 || !taken[0].cost.Equal(d(5)) || len(kept) != 1 || kept[0].rewardWallet != ownWalletB || kept[0].msgID != 7 {
 		t.Fatalf("taken %+v kept %+v, want A's own lot taken and B's kept with its message", taken, kept)
+	}
+	if _, taken = takeRewardLots([]lot{carried, own}, move, false); len(taken) != 1 || !taken[0].cost.Equal(d(2)) {
+		t.Fatalf("one wallet's report took %+v, want the first lot of the message", taken)
 	}
 }
 

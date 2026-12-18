@@ -44,8 +44,9 @@ type ReportReadiness struct {
 	// which lot a spend took can differ, so the rows are shown for review.
 	// It does not hold export or close.
 	OrderUnconfirmed int `json:"order_unconfirmed"`
-	// OwnTransferUnpaired counts own-transfer legs left unpaired because
-	// their block's transaction order is not stored yet or a wallet of the
+	// OwnTransferUnpaired counts own-transfer legs, and rows of
+	// withdraw-address moves between two wallets of the report, left
+	// unpaired because their block's order is not given or a wallet of the
 	// report moves a reward to a withdraw address in their block
 	// (MarkOwnTransfers); each stays as it is with own transfers off. It
 	// does not hold export or close.

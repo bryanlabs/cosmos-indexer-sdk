@@ -54,7 +54,12 @@ import (
 //     sending side takes exactly its reward's lots, or one of reward lots
 //     that are alike in everything a figure reads, and a receiving wallet
 //     acquires nothing else of the asset in the message whose place before
-//     or after the move would change which lot a later spend takes first.
+//     or after the move would change which lot a later spend takes first;
+//   - a message with a withdraw-address move whose named reward row does not
+//     identify the rewards it moves (rewardSpans): that message's rows are
+//     marked, and where every move of it names its reward row they keep the
+//     places the stored facts give, as a single-wallet report always
+//     replayed them.
 //
 // The asset is the lot asset, so the marks are made again once the asset
 // review's decisions have set it (applyReviewedRows): two flagged denoms
@@ -63,20 +68,22 @@ import (
 // A block where the rows name one transaction needs no stored position.
 //
 // Inside one wallet's queue, lots go by acquisition date, and lots of the
-// same date by the place of the row that acquired them in this order
-// (lotPlace): era, chain, block time, phase, a stored transaction position
-// before none, the transaction position, the hash, the fee before the
-// message rows, the message index, then the row's sub index. A lot an own
-// transfer or a withdraw-address move carries to another wallet keeps the
-// place of the row that first acquired it. Read order and wallet name never
-// decide a tie.
+// same date in the order the replay ran the rows that acquired them, as a
+// single-wallet report has always taken them. A lot an own transfer or a
+// withdraw-address move carries to another wallet keeps the replay place of
+// the row that first acquired it. The joint calculation keeps each wallet's
+// own rows in that wallet's single-wallet order, so where nothing is
+// carried each wallet's ties fall exactly as in its report on its own.
 //
 // A withdraw-address move between two wallets of the report carries the
 // reward lots it takes, with their basis, date and reward, to the receiving
 // wallet. In a block that holds such a move, or a withdraw-address move into
 // or out of a wallet of the report, no own transfer is paired: each leg is
-// marked OwnTransferUnpaired with reward_move_in_block and the block's lots
-// move as with own transfers off.
+// marked OwnTransferUnpaired with reward_move_in_block. Where that walls off
+// an own transfer, the block's moves between two wallets are not carried
+// either and carry the same mark, so the block's lots move exactly as with
+// own transfers off. A move in a block whose order is not given, or in an
+// unconfirmed message, is not carried and is marked order_unconfirmed.
 
 // Phases of a block, in execution order.
 const (
@@ -231,7 +238,7 @@ func execKeys(rows []Row) []execKey {
 			k.msgID = r.MessageID
 		}
 		k.rest = 1
-		if groups[i] != orderPlaced {
+		if groups[i] != orderPlaced && groups[i] != orderMessageMarked {
 			k.rank = orderRank(r)
 		}
 		if r.SubIndex < 0 {
@@ -241,7 +248,7 @@ func execKeys(rows []Row) []execKey {
 			continue
 		}
 		k.pos, k.sub = r.SubIndex, r.SubIndex
-		if a, ok := r.moveRewardSub(); ok && groups[i] == orderPlaced {
+		if a, ok := r.moveRewardSub(); ok && (groups[i] == orderPlaced || groups[i] == orderMessageMarked) {
 			k.pos, k.tier = a, 1
 		}
 		keys[i] = k
@@ -262,14 +269,21 @@ const (
 	// or sends one and has two or more rewards of the asset in it that differ
 	// in look (rewardLook), of which the moves leave some behind, sit beside
 	// another acquisition of it or reach two receivers, or sends one beside a
-	// move naming a reward row. A message with a move whose named reward row
-	// does not identify the rewards it moves (rewardSpans) is open too.
+	// move naming a reward row, and a message of such moves with a move whose
+	// named reward row does not identify the rewards it moves (rewardSpans).
 	orderMessageOpen
 	// orderMessageRanked: a row of a message of only rewards and moves, one
 	// of which names no reward row, where no wallet receives such a move
 	// beside another acquisition of its asset or sends one where the choice
 	// of reward lot could change a figure. Ranking it is exact.
 	orderMessageRanked
+	// orderMessageMarked: a row of a message whose moves all name their
+	// reward rows, one of which does not identify the rewards it moves
+	// (rewardSpans). The row is replayed as a placed row, exactly as a
+	// single-wallet report always replayed it, but which reward lot a move
+	// takes is not given, so it is marked like an open one, and its block
+	// carries no lot between wallets.
+	orderMessageMarked
 )
 
 // orderGroupsOf gives each row its group (see the order above).
@@ -391,12 +405,12 @@ func orderGroupsOf(rows []Row) []int {
 			continue
 		}
 		switch m := messages[msgID{r.ChainID, r.MessageID}]; {
-		case m.unidentified:
-			out[i] = orderMessageOpen
-		case m.unanchored && (m.other || competes(m)):
+		case m.unanchored && (m.other || m.unidentified || competes(m)):
 			out[i] = orderMessageOpen
 		case m.unanchored:
 			out[i] = orderMessageRanked
+		case m.unidentified:
+			out[i] = orderMessageMarked
 		}
 	}
 	return out
@@ -562,10 +576,15 @@ func orderRank(r Row) int {
 // give (orderGroupsOf), among rows ordered together. It only adds marks.
 func markOrderUnconfirmed(rows []Row) {
 	for i, g := range orderGroupsOf(rows) {
-		if g == orderBlockOpen || g == orderMessageOpen {
+		if orderMarked(g) {
 			rows[i].OrderUnconfirmed = true
 		}
 	}
+}
+
+// orderMarked reports whether rows of group g are marked OrderUnconfirmed.
+func orderMarked(g int) bool {
+	return g == orderBlockOpen || g == orderMessageOpen || g == orderMessageMarked
 }
 
 // hasOrderUnconfirmed reports whether any row is OrderUnconfirmed.
@@ -587,109 +606,6 @@ func legHost(sub int) (host, nth int) {
 		return n / limitLegSpan, n % limitLegSpan
 	}
 	return streamLegBase - sub, 0
-}
-
-// lotPlace is where the row that acquired a lot ran, from that row's own
-// stored facts: its chain era and chain, its block time and phase, its
-// transaction's stored index in the block (or, where none is stored, its
-// hash), the fee before the messages, its message's stored index (or, where
-// none is loaded, its id), and its position in the message, with a
-// withdraw-address move right after the reward row it names. It never
-// depends on the order the rows were read in or on the wallet, so lots
-// acquired at one time keep one order in every wallet's queue and every
-// read.
-type lotPlace struct {
-	era      int
-	chain    string
-	at       time.Time
-	phase    int
-	unplaced int
-	tx       uint64
-	hash     string
-	rest     int
-	indexed  int
-	msg      int
-	msgID    uint
-	pos      int
-	tier     int
-	sub      int
-	after    int
-}
-
-// placeOf is the place a lot acquired by r keeps.
-func placeOf(r Row) lotPlace {
-	p := lotPlace{era: eraRank(r.ChainID), chain: r.ChainID, at: r.Time, phase: execTransactions, hash: strings.ToUpper(r.TxHash), pos: r.SubIndex, sub: r.SubIndex}
-	if !r.hasTxSeq {
-		p.unplaced = 1
-	}
-	p.tx = r.txSeq
-	switch {
-	case r.TxHash == "" && r.MessageID == 0:
-		if detailValue(r.Detail, "source") == "block_event" {
-			switch detailValue(r.Detail, "phase") {
-			case tax.BlockPhaseBegin:
-				p.phase = execBeginBlock
-			case tax.BlockPhaseEnd:
-				p.phase = execEndBlock
-			}
-		}
-		return p
-	case r.MessageID == 0 && r.Category == apiFee:
-		return p
-	case r.MessageID == 0:
-		p.rest = 2
-		return p
-	}
-	p.rest = 1
-	if r.hasMessageIndex {
-		p.msg = r.MessageIndex
-	} else {
-		p.indexed, p.msgID = 1, r.MessageID
-	}
-	if r.SubIndex < 0 {
-		host, nth := legHost(r.SubIndex)
-		p.pos, p.sub, p.after = host, host, 1+nth
-		return p
-	}
-	if a, ok := r.moveRewardSub(); ok {
-		p.pos, p.tier = a, 1
-	}
-	return p
-}
-
-// before orders two places.
-func (p lotPlace) before(o lotPlace) bool {
-	switch {
-	case p.era != o.era:
-		return p.era < o.era
-	case p.chain != o.chain:
-		return p.chain < o.chain
-	case !p.at.Equal(o.at):
-		return p.at.Before(o.at)
-	case p.phase != o.phase:
-		return p.phase < o.phase
-	case p.unplaced != o.unplaced:
-		return p.unplaced < o.unplaced
-	case p.tx != o.tx:
-		return p.tx < o.tx
-	case p.hash != o.hash:
-		return p.hash < o.hash
-	case p.rest != o.rest:
-		return p.rest < o.rest
-	case p.indexed != o.indexed:
-		return p.indexed < o.indexed
-	case p.msg != o.msg:
-		return p.msg < o.msg
-	case p.msgID != o.msgID:
-		return p.msgID < o.msgID
-	case p.pos != o.pos:
-		return p.pos < o.pos
-	case p.tier != o.tier:
-		return p.tier < o.tier
-	case p.sub != o.sub:
-		return p.sub < o.sub
-	}
-	return p.after < o.after
 }
 
 // sortExecution sorts rows into the total order.

@@ -69,20 +69,20 @@ type lot struct {
 	rewardWallet string
 	rewardSub    int
 	denom        string // the on-chain denom, which a withdraw-address move matches
-	// place is where the row that acquired the lot ran (placeOf), which
-	// orders lots of one date.
-	place lotPlace
+	// seq is the replay place of the row that acquired the lot (lotOrder),
+	// which orders lots of one date.
+	seq int
 }
 
 // sortLots puts a lot queue in FIFO order: by acquisition date, and lots of
-// one date by where the row that acquired each ran (lotPlace), which they
-// keep across own transfers and reward moves, never by read order or wallet.
+// one date in the order they were acquired, which they keep across own
+// transfers and reward moves.
 func sortLots(q []lot) {
 	sort.SliceStable(q, func(i, j int) bool {
 		if !q[i].date.Equal(q[j].date) {
 			return q[i].date.Before(q[j].date)
 		}
-		return q[i].place.before(q[j].place)
+		return q[i].seq < q[j].seq
 	})
 }
 
@@ -101,7 +101,7 @@ func lotAsset(r Row) string {
 // moveLot is the lot a withdraw address receives from a reward move: the
 // reward's receipt-time value is its basis and the receipt its acquisition.
 func moveLot(r Row) lot {
-	l := lot{qty: r.Amount, cost: r.PriceUSD, date: r.Time, basisUnknown: r.PriceMissing, userPriced: r.PriceUserSupplied, denom: r.Denom, place: placeOf(r)}
+	l := lot{qty: r.Amount, cost: r.PriceUSD, date: r.Time, basisUnknown: r.PriceMissing, userPriced: r.PriceUserSupplied, denom: r.Denom, seq: r.replay}
 	if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil && r.Amount.IsPositive() {
 		l.cost, l.date, l.basisUnknown, l.manual = r.ManualBasisUSD.DivRound(r.Amount, 64), *r.ManualAcquiredDate, false, true
 	}
@@ -109,18 +109,19 @@ func moveLot(r Row) lot {
 }
 
 // moveRewardLots applies a withdraw-address move to the asset's lots: the
-// delegator side drops the reward lot of its message (takeRewardLots), and the
-// receiving side holds it at the reward's basis and receipt time. A move with
-// no message (MessageID 0, as on rows of an earlier Hub chain) cannot name its
-// reward lot, so it changes neither side: the delegator keeps the one lot and
-// the receiver books none. semanticReviewReason holds such a row for review,
-// so no download uses the result.
-func moveRewardLots(q []lot, r Row) []lot {
+// delegator side drops the reward lot of its message (takeRewardLots, joint
+// in the joint calculation of a wallet set), and the receiving side holds it
+// at the reward's basis and receipt time. A move with no message (MessageID
+// 0, as on rows of an earlier Hub chain) cannot name its reward lot, so it
+// changes neither side: the delegator keeps the one lot and the receiver
+// books none. semanticReviewReason holds such a row for review, so no
+// download uses the result.
+func moveRewardLots(q []lot, r Row, joint bool) []lot {
 	if r.MessageID == 0 {
 		return q
 	}
 	if r.Direction == apiOut {
-		kept, _ := takeRewardLots(q, r)
+		kept, _ := takeRewardLots(q, r, joint)
 		return kept
 	}
 	q = append(q, moveLot(r))
@@ -215,7 +216,7 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 				carry.apply(lots, r, k, receiverKey)
 				continue
 			}
-			lots[k] = moveRewardLots(lots[k], r)
+			lots[k] = moveRewardLots(lots[k], r, perWallet)
 			continue
 		}
 		// An own transfer is no disposal either: the sending wallet's lots
@@ -322,7 +323,7 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 			l := lot{
 				qty: r.Amount, cost: cost, date: acquired,
 				basisUnknown: unknown, manual: r.ManualBasisUSD != nil, denom: r.Denom,
-				userPriced: r.PriceUserSupplied && r.ManualBasisUSD == nil, place: placeOf(r),
+				userPriced: r.PriceUserSupplied && r.ManualBasisUSD == nil, seq: r.replay,
 			}
 			if r.Category == apiReward {
 				l.msgID, l.rewardWallet, l.rewardSub = r.MessageID, rowWalletKey(r), r.SubIndex
