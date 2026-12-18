@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"os"
@@ -286,9 +287,59 @@ func enumerateOrders(n *orderNode, limit int) (out [][]int, ok bool) {
 	return out, walk(nil, len(n.kids))
 }
 
+// brutePrice prices some denoms and not others, so a position's pricing
+// denom shows in its market fields as well as its Denom.
+func brutePrice(denom string) (decimal.Decimal, bool) {
+	if len(denom)%3 == 0 {
+		return decimal.Zero, false
+	}
+	return decimal.NewFromInt(int64(len(denom))).Add(decimal.New(37, -2)), true
+}
+
+// bruteRun runs fresh lot engines over rows in the order given and writes
+// the report's outputs with none of the carry check's helpers: each row's
+// Form 8949 lines as the engine stamps them, printed whole, each queue of
+// keys as its wallet's position JSON under brutePrice, and how many carries
+// the engines could not carry whole.
+func bruteRun(rows []Row, keys map[string]bool, ties bool) (lines map[int]string, pos map[string]string, marks int) {
+	e, p := newEngine8949(true), newEnginePositions(true)
+	lines = map[int]string{}
+	for seq, r := range rows {
+		if ties {
+			r.tie = lotTie{seq: seq}
+		}
+		n := len(e.out)
+		e.step(r)
+		e.stamp()
+		if len(e.out) > n {
+			lines[r.oracleID] = fmt.Sprintf("%+v", e.out[n:])
+		}
+		p.step(r)
+	}
+	e.close()
+	p.close()
+	pos = map[string]string{}
+	for k := range keys {
+		wallet, asset, _ := strings.Cut(k, walletKeySep)
+		for _, x := range p.positions(wallet, brutePrice) {
+			if x.Asset == asset {
+				b, _ := json.Marshal(x)
+				pos[k] = string(b)
+			}
+		}
+	}
+	return lines, pos, len(e.carry.failed) + len(p.carry.failed)
+}
+
+// bruteLimit is how many orders bruteReplay lists, past the 20,160 of the
+// fourteenth review's split-receipt history.
+const bruteLimit = 25000
+
 // bruteReplay is ownOracle.replay by listing every order chainOrders allows
-// and replaying each one from scratch. ok is false past limit orders.
-func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, lines map[int]string, pos map[string]string, limit int) (safe, ok bool, orders int) {
+// and replaying each one from scratch, judged on the report's whole outputs
+// from the ordinary engines (bruteRun), not on the check's own texts. ok is
+// false past limit orders.
+func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, limit int) (safe, ok bool, orders int) {
 	var on, off []Row
 	keys := map[string]bool{}
 	for i := range rows {
@@ -297,6 +348,8 @@ func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, lines map[int]
 			keys[strings.ToLower(rows[i].wallet)+walletKeySep+positionAsset(rows[i])] = true
 		}
 	}
+	lines, pos, _ := bruteRun(lotOrder(rows, true), keys, false)
+	offLines, offPos, _ := bruteRun(lotOrder(o.off, true), keys, false)
 	live := func(i int) bool { return !lotInert(on[i]) || !lotInert(off[i]) }
 	var blocks [][][]int
 	total := 1
@@ -313,31 +366,24 @@ func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, lines map[int]
 	}
 	pick := make([]int, len(blocks))
 	for {
-		e, eo, p, po := newEngine8949(true), newEngine8949(true), newEnginePositions(true), newEnginePositions(true)
-		seq := 0
+		var x, y []Row
 		for b, listed := range blocks {
 			for _, i := range listed[pick[b]] {
-				r, x := on[i], off[i]
-				r.tie, x.tie = lotTie{seq: seq}, lotTie{seq: seq}
-				seq++
-				e.step(r)
-				eo.step(x)
-				p.step(r)
-				po.step(x)
-				a, b := lineFigures(e.out), lineFigures(eo.out)
-				e.out, e.stamped, eo.out, eo.stamped = e.out[:0], 0, eo.out[:0], 0
-				if act := lines[r.oracleID]; a != act && (a != b || act != o.offLines[r.oracleID]) {
-					return false, true, total
-				}
+				x, y = append(x, on[i]), append(y, off[i])
 			}
 		}
-		e.close()
-		eo.close()
-		p.close()
-		po.close()
+		a, ap, marks := bruteRun(x, keys, true)
+		b, bp, _ := bruteRun(y, keys, true)
+		if marks > 0 {
+			return false, true, total
+		}
+		for _, r := range x {
+			if id := r.oracleID; a[id] != lines[id] && (a[id] != b[id] || lines[id] != offLines[id]) {
+				return false, true, total
+			}
+		}
 		for k := range keys {
-			a, b, act := posFigures(p.lots[k]), posFigures(po.lots[k]), pos[k]
-			if a != act && (a != b || act != o.offPos[k]) {
+			if ap[k] != pos[k] && (ap[k] != bp[k] || pos[k] != offPos[k]) {
 				return false, true, total
 			}
 		}
@@ -377,7 +423,7 @@ func TestThirteenthReviewReplayMatchesEveryOrder(t *testing.T) {
 			lines, pos, _ := oracleActual(with)
 			for _, c := range o.components(all) {
 				dp, trip := o.replay(with, c.nodes, lines, pos)
-				brute, listed, orders := bruteReplay(o, with, c.nodes, lines, pos, 20000)
+				brute, listed, orders := bruteReplay(o, with, c.nodes, bruteLimit)
 				if trip || !listed {
 					skipped++
 					continue
@@ -570,7 +616,7 @@ func TestThirteenthReviewBoundRefusesWithoutSampling(t *testing.T) {
 	if len(comps) != 1 {
 		t.Fatalf("%d components, want 1", len(comps))
 	}
-	safe, listed, orders := bruteReplay(o, with, comps[0].nodes, lines, pos, 20000)
+	safe, listed, orders := bruteReplay(o, with, comps[0].nodes, bruteLimit)
 	if !listed || !safe || orders != 1<<7 {
 		t.Fatalf("listing every order: listed %v, safe %v, %d orders", listed, safe, orders)
 	}

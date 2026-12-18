@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,9 +32,11 @@ import (
 //     under that order (paired and unpaired replays agree) and the report
 //     gives it as it would with nothing paired.
 //
-// Figures are a row's lines merged by acquisition date, sale date, holding
-// term and flags, with quantity, proceeds, basis and gain summed, and a
-// queue's quantity, basis, quantity of unknown basis and oldest lot.
+// Figures are whole outputs, not sums: a row's Form 8949 lines, each with
+// every field the report writes, in order (lineText), and a queue's
+// position, every field, its pricing denom included, with its exact basis
+// (positionText). A replay in which the engines could not carry a carry
+// whole (a mark the report would show) fails too.
 //
 // The replay walks the blocks in order. Inside a block it keeps every state
 // the lot engines can be in after each set of pieces the order model allows
@@ -656,71 +659,67 @@ func lotInert(r Row) bool {
 	return !r.isTaxable() || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam
 }
 
-// lineFigures is the figures of one row's Form 8949 lines: merged by
-// acquisition date, sale date, holding term, flags and description after
-// the quantity, with quantity, proceeds, basis and gain summed.
-func lineFigures(lines []Form8949Row) string {
+// lineText is one row's Form 8949 lines as the report writes them: every
+// field of every line (oracleLineFields), in the order the engine wrote
+// them, so two lines of one ATOM are not one line of two.
+func lineText(lines []Form8949Row) string {
 	if len(lines) == 0 {
 		return ""
 	}
-	type sums struct{ qty, proceeds, basis, gain decimal.Decimal }
-	by := map[string]*sums{}
-	var keys []string
+	var b []byte
 	for _, l := range lines {
-		k := l.DateAcquired + "|" + l.DateSold + "|" + strconv.FormatBool(l.LongTerm) + "|" + strconv.FormatBool(l.BasisUnknown) + "|" + strconv.FormatBool(l.ProceedsUnknown) + "|"
-		qty := decimal.Zero
-		n, rest, _ := strings.Cut(l.Description, " ")
-		if d, err := decimal.NewFromString(n); err == nil {
-			qty, k = d, k+rest
-		} else {
-			k += l.Description
+		for _, f := range []string{l.Address, l.Description, l.DateAcquired, l.DateSold, l.Proceeds.String(), l.CostBasis.String(), l.GainLoss.String(), strconv.FormatBool(l.LongTerm), strconv.FormatBool(l.BasisUnknown), strconv.FormatBool(l.ProceedsUnknown), l.ChainID} {
+			b = append(b, f...)
+			b = append(b, 0)
 		}
-		s := by[k]
-		if s == nil {
-			s = &sums{}
-			by[k] = s
-			keys = append(keys, k)
-		}
-		s.qty, s.proceeds, s.basis, s.gain = s.qty.Add(qty), s.proceeds.Add(l.Proceeds), s.basis.Add(l.CostBasis), s.gain.Add(l.GainLoss)
+		b = append(b, '\n')
 	}
-	sort.Strings(keys)
-	var b strings.Builder
-	for _, k := range keys {
-		s := by[k]
-		b.WriteString(k + "=" + s.qty.String() + "," + s.proceeds.String() + "," + s.basis.String() + "," + s.gain.String() + ";")
-	}
-	return b.String()
+	return string(b)
 }
 
-// posFigures is the figures of one lot queue's position: quantity, basis,
-// quantity of unknown basis and oldest lot.
-func posFigures(q []lot) string {
+// takeLines is the lines e wrote for the row it just ran, stamped with the
+// row's chain and wallet as the report stamps them, and clears them. It
+// clears the row's chain and wallet too: only stamp reads them, and step
+// sets them again, so two states that hold the same lots are one state
+// (oracleState.key).
+func takeLines(e *engine8949) string {
+	e.stamp()
+	t := lineText(e.out)
+	e.out, e.stamped, e.rowChain, e.rowWallet = e.out[:0], 0, "", ""
+	return t
+}
+
+// noPrice prices nothing.
+func noPrice(string) (decimal.Decimal, bool) { return decimal.Zero, false }
+
+// positionText is one open position as the report computes it, every field
+// (positionOf), unpriced, and the exact basis it rounds. With any price the
+// position's market fields follow from its denom, quantity, quantity of
+// unknown basis and exact basis, which the text holds
+// (oraclePositionFields).
+func positionText(asset, denom string, q []lot) string {
 	if len(q) == 0 {
 		return ""
 	}
-	var qty, basis, unknown decimal.Decimal
+	basis := decimal.Zero
 	for _, l := range q {
-		qty = qty.Add(l.qty)
-		if l.basisUnknown {
-			unknown = unknown.Add(l.qty)
-		} else {
+		if !l.basisUnknown {
 			basis = basis.Add(l.qty.Mul(l.cost))
 		}
 	}
-	return qty.String() + "|" + basis.String() + "|" + unknown.String() + "|" + q[0].date.UTC().Format(apiDateLayout)
+	return fmt.Sprintf("%+v|%s", positionOf(asset, denom, q, noPrice), basis)
 }
 
 // oracleActual runs the lot engines over rows as a report does: each row's
-// Form 8949 figures by oracleID, each queue's position figures, and the
-// carries the engines could not carry whole.
+// Form 8949 lines by oracleID, each queue's position, and the carries the
+// engines could not carry whole.
 func oracleActual(rows []Row) (lines map[int]string, pos map[string]string, failed map[int]string) {
 	e, p := newEngine8949(true), newEnginePositions(true)
 	lines = map[int]string{}
 	for _, r := range lotOrder(rows, true) {
 		e.step(r)
-		if len(e.out) > 0 {
-			lines[r.oracleID] = lineFigures(e.out)
-			e.out, e.stamped = e.out[:0], 0
+		if t := takeLines(e); t != "" {
+			lines[r.oracleID] = t
 		}
 		p.step(r)
 	}
@@ -728,7 +727,7 @@ func oracleActual(rows []Row) (lines map[int]string, pos map[string]string, fail
 	p.close()
 	pos = map[string]string{}
 	for k, q := range p.lots {
-		if f := posFigures(q); f != "" {
+		if f := positionText(k, p.denoms[k], q); f != "" {
 			pos[k] = f
 		}
 	}
@@ -1021,102 +1020,189 @@ func (s *oracleState) clone() *oracleState {
 	return &oracleState{on: s.on.clone(), off: s.off.clone(), onPos: s.onPos.clone(), offPos: s.offPos.clone(), seq: s.seq}
 }
 
-// key is the state's lots, every tie by its rank among the state's ties,
-// so two states that order every lot alike are one. text writes a decimal
+// key is one canonical text of the state's every field (oracleKeyFields),
+// every tie by its rank among the state's ties, so two states the engines
+// cannot tell apart from here on are one. text writes a decimal
 // (oracleRun.text).
 func (s *oracleState) key(text func(decimal.Decimal) string) string {
-	maps := []map[string][]lot{s.on.lots, s.off.lots, s.onPos.lots, s.offPos.lots}
+	k := stateKey{text: text, rank: map[int]int{}}
 	var ties []int
-	for _, m := range maps {
+	s.eachTie(func(t lotTie) { ties = append(ties, t.seq) })
+	sort.Ints(ties)
+	for _, t := range ties {
+		if _, ok := k.rank[t]; !ok {
+			k.rank[t] = len(k.rank)
+		}
+	}
+	k.int(s.seq)
+	for _, e := range []*engine8949{s.on, s.off} {
+		k.bool(e.perWallet)
+		k.queues(e.lots)
+		k.queues(e.nftLots)
+		k.carry(e.carry)
+		k.str(lineText(e.out))
+		k.int(e.stamped)
+		k.str(e.rowChain)
+		k.str(e.rowWallet)
+	}
+	for _, e := range []*enginePositions{s.onPos, s.offPos} {
+		k.bool(e.perWallet)
+		k.queues(e.lots)
+		names := make([]string, 0, len(e.denoms))
+		for n := range e.denoms {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			k.str(n)
+			k.str(e.denoms[n])
+		}
+		k.sep('#')
+		k.carry(e.carry)
+	}
+	return string(k.b)
+}
+
+// eachTie calls f with the tie of every lot and waiting leg of s.
+func (s *oracleState) eachTie(f func(lotTie)) {
+	queues := func(m map[string][]lot) {
 		for _, q := range m {
 			for _, l := range q {
-				ties = append(ties, l.tie.seq)
+				f(l.tie)
 			}
 		}
 	}
-	for _, c := range []*ownTransferCarry{s.on.carry, s.off.carry, s.onPos.carry, s.offPos.carry} {
+	carry := func(c *ownTransferCarry) {
 		for _, sent := range c.sent {
 			for _, l := range sent.lots {
-				ties = append(ties, l.tie.seq)
+				f(l.tie)
 			}
 		}
-	}
-	sort.Ints(ties)
-	rank := map[int]int{}
-	for _, t := range ties {
-		if _, ok := rank[t]; !ok {
-			rank[t] = len(rank)
+		for _, r := range c.waiting {
+			f(r.tie)
 		}
 	}
-	var b []byte
-	writeLot := func(l lot) {
-		b = append(b, text(l.qty)...)
-		b = append(b, ',')
-		b = append(b, text(l.cost)...)
-		b = append(b, ',')
-		b = strconv.AppendInt(b, l.date.UnixNano(), 10)
-		b = append(b, ',')
-		b = strconv.AppendBool(b, l.manual)
-		b = strconv.AppendBool(b, l.basisUnknown)
-		b = strconv.AppendBool(b, l.userPriced)
-		b = append(b, ',')
-		b = strconv.AppendUint(b, uint64(l.msgID), 10)
-		b = append(b, ',')
-		b = append(b, l.rewardWallet...)
-		b = append(b, ',')
-		b = strconv.AppendInt(b, int64(l.rewardSub), 10)
-		b = append(b, ',')
-		b = append(b, l.denom...)
-		b = append(b, ',')
-		b = strconv.AppendInt(b, int64(l.tie.unit), 10)
-		b = append(b, ':')
-		b = strconv.AppendInt(b, int64(rank[l.tie.seq]), 10)
-		b = append(b, ';')
+	for _, e := range []*engine8949{s.on, s.off} {
+		queues(e.lots)
+		queues(e.nftLots)
+		carry(e.carry)
 	}
-	for _, m := range maps {
-		keys := make([]string, 0, len(m))
-		for k, q := range m {
-			if len(q) > 0 {
-				keys = append(keys, k)
-			}
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			b = append(b, k...)
-			b = append(b, '{')
-			for _, l := range m[k] {
-				writeLot(l)
-			}
-			b = append(b, '}')
-		}
-		b = append(b, '#')
+	for _, e := range []*enginePositions{s.onPos, s.offPos} {
+		queues(e.lots)
+		carry(e.carry)
 	}
-	for _, c := range []*ownTransferCarry{s.on.carry, s.off.carry, s.onPos.carry, s.offPos.carry} {
-		pairs := make([]int, 0, len(c.sent))
+}
+
+// stateKey writes oracleState.key.
+type stateKey struct {
+	b    []byte
+	text func(decimal.Decimal) string
+	rank map[int]int
+}
+
+func (k *stateKey) sep(c byte) { k.b = append(k.b, c) }
+
+func (k *stateKey) str(s string) {
+	k.b = append(k.b, s...)
+	k.b = append(k.b, 0)
+}
+
+func (k *stateKey) int(n int) {
+	k.b = strconv.AppendInt(k.b, int64(n), 10)
+	k.b = append(k.b, ',')
+}
+
+func (k *stateKey) bool(v bool) {
+	k.b = strconv.AppendBool(k.b, v)
+	k.b = append(k.b, ',')
+}
+
+func (k *stateKey) tie(t lotTie) {
+	k.int(t.unit)
+	k.int(k.rank[t.seq])
+}
+
+func (k *stateKey) lot(l lot) {
+	k.str(k.text(l.qty))
+	k.str(k.text(l.cost))
+	k.b = strconv.AppendInt(k.b, l.date.UnixNano(), 10)
+	k.sep(',')
+	k.bool(l.manual)
+	k.bool(l.basisUnknown)
+	k.bool(l.userPriced)
+	k.int(int(l.msgID))
+	k.str(l.rewardWallet)
+	k.int(l.rewardSub)
+	k.str(l.denom)
+	k.tie(l.tie)
+	k.sep(';')
+}
+
+// queues writes every queue that holds a lot: an empty queue and none are
+// the same to the engines.
+func (k *stateKey) queues(m map[string][]lot) {
+	names := make([]string, 0, len(m))
+	for n, q := range m {
+		if len(q) > 0 {
+			names = append(names, n)
+		}
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		k.str(n)
+		k.sep('{')
+		for _, l := range m[n] {
+			k.lot(l)
+		}
+		k.sep('}')
+	}
+	k.sep('#')
+}
+
+// carry writes a carry's marks, the lots sent and the legs waiting. A
+// waiting leg is its row, which oracleID names, with its tie.
+func (k *stateKey) carry(c *ownTransferCarry) {
+	pairs := func(n int, each func(func(int))) []int {
+		out := make([]int, 0, n)
+		each(func(p int) { out = append(out, p) })
+		sort.Ints(out)
+		return out
+	}
+	for _, p := range pairs(len(c.failed), func(f func(int)) {
+		for p := range c.failed {
+			f(p)
+		}
+	}) {
+		k.int(p)
+		k.str(c.failed[p])
+	}
+	k.sep('<')
+	for _, p := range pairs(len(c.sent), func(f func(int)) {
 		for p := range c.sent {
-			pairs = append(pairs, p)
+			f(p)
 		}
-		sort.Ints(pairs)
-		for _, p := range pairs {
-			b = strconv.AppendInt(b, int64(p), 10)
-			b = append(b, '<')
-			for _, l := range c.sent[p].lots {
-				writeLot(l)
-			}
-			b = append(b, text(c.sent[p].short)...)
+	}) {
+		sent := c.sent[p]
+		k.int(p)
+		for _, l := range sent.lots {
+			k.lot(l)
 		}
-		waiting := make([]int, 0, len(c.waiting))
-		for p := range c.waiting {
-			waiting = append(waiting, p)
-		}
-		sort.Ints(waiting)
-		for _, p := range waiting {
-			b = strconv.AppendInt(b, int64(p), 10)
-			b = append(b, '>')
-		}
-		b = append(b, '#')
+		k.str(k.text(sent.short))
+		k.str(sent.from)
 	}
-	return string(b)
+	k.sep('>')
+	for _, p := range pairs(len(c.waiting), func(f func(int)) {
+		for p := range c.waiting {
+			f(p)
+		}
+	}) {
+		k.int(p)
+		k.int(c.waiting[p].oracleID)
+		k.tie(c.waiting[p].tie)
+	}
+	k.str(c.block.chain)
+	k.b = strconv.AppendInt(k.b, c.block.at.UnixNano(), 10)
+	k.sep('#')
 }
 
 // oracleRun is one replay of a component's rows under the order model.
@@ -1147,8 +1233,7 @@ func (o *oracleRun) step(s *oracleState, i int) bool {
 	s.onPos.step(on)
 	s.off.step(off)
 	s.offPos.step(off)
-	a, b := lineFigures(s.on.out), lineFigures(s.off.out)
-	s.on.out, s.on.stamped, s.off.out, s.off.stamped = s.on.out[:0], 0, s.off.out[:0], 0
+	a, b := takeLines(s.on), takeLines(s.off)
 	if act := o.actOn[on.oracleID]; a != act && (a != b || act != o.actOff[on.oracleID]) {
 		o.failed = true
 		return false
@@ -1347,8 +1432,11 @@ func (o *ownOracle) replay(rows []Row, nodes map[string]bool, lines map[int]stri
 		s.off.close()
 		s.onPos.close()
 		s.offPos.close()
+		if len(s.on.carry.failed) > 0 || len(s.onPos.carry.failed) > 0 {
+			return false, false
+		}
 		for k := range keys {
-			a, b, act := posFigures(s.onPos.lots[k]), posFigures(s.offPos.lots[k]), pos[k]
+			a, b, act := positionText(k, s.onPos.denoms[k], s.onPos.lots[k]), positionText(k, s.offPos.denoms[k], s.offPos.lots[k]), pos[k]
 			if a != act && (a != b || act != o.offPos[k]) {
 				return false, false
 			}

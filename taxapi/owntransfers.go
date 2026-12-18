@@ -619,6 +619,7 @@ func (c *ownTransferCarry) fail(pair int, reason string) {
 func (c *ownTransferCarry) apply(lots map[string][]lot, r Row, k string, receiverKey func(Row) string) {
 	c.before(lots, r, receiverKey)
 	c.block.chain, c.block.at = r.ChainID, r.Time
+	defer c.clearBlock()
 	pair := r.carryPair()
 	if r.Direction == apiOut {
 		var kept, taken []lot
@@ -699,6 +700,17 @@ func (c *ownTransferCarry) finish(lots map[string][]lot, receiverKey func(Row) s
 		lots[rk] = receiveOwnLots(lots[rk], ownTransferSent{short: in.Amount}, in)
 	}
 	c.waiting = map[int]Row{}
+	c.clearBlock()
+}
+
+// clearBlock forgets the block of the waiting legs once none is left. Only
+// a waiting leg reads it, and the next carried leg sets it again, so this
+// changes no figure; it keeps two runs that hold the same lots in one
+// state for the carry check's merge key.
+func (c *ownTransferCarry) clearBlock() {
+	if len(c.waiting) == 0 {
+		c.block.chain, c.block.at = "", time.Time{}
+	}
 }
 
 // takeLotsFIFO takes amount from the front of q, splitting the last lot it

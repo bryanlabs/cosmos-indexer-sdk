@@ -197,30 +197,37 @@ func (e *enginePositions) positions(wallet string, priceAt func(denom string) (d
 	sort.Strings(assets)
 	out := make([]Position, 0, len(assets))
 	for _, k := range assets {
-		a := strings.TrimPrefix(k, prefix)
-		p := Position{Asset: a, Denom: denoms[k], Lots: len(lots[k])}
-		for i, l := range lots[k] {
-			p.Quantity = p.Quantity.Add(l.qty)
-			if l.basisUnknown {
-				p.BasisUnknownQty = p.BasisUnknownQty.Add(l.qty)
-			} else {
-				p.CostBasisUSD = p.CostBasisUSD.Add(l.qty.Mul(l.cost))
-			}
-			if i == 0 {
-				p.OldestLot = l.date.UTC().Format(apiDateLayout)
-			}
-		}
-		if price, ok := priceAt(denoms[k]); ok {
-			p.MarketPriceUSD = price.Round(8)
-			p.MarketValueUSD = p.Quantity.Mul(price).Round(2)
-			p.UnrealizedGainUSD = p.Quantity.Sub(p.BasisUnknownQty).Mul(price).Sub(p.CostBasisUSD).Round(2)
-		} else {
-			p.PriceMissing = true
-		}
-		p.CostBasisUSD = p.CostBasisUSD.Round(2)
-		out = append(out, p)
+		out = append(out, positionOf(strings.TrimPrefix(k, prefix), denoms[k], lots[k], priceAt))
 	}
 	return out
+}
+
+// positionOf is the position of one queue of open lots of asset, priced in
+// denom by priceAt. Every field follows from denom, the number of lots,
+// their quantity, the quantity of unknown basis, the exact basis of the
+// rest and the first lot's date (positionText).
+func positionOf(asset, denom string, q []lot, priceAt func(denom string) (decimal.Decimal, bool)) Position {
+	p := Position{Asset: asset, Denom: denom, Lots: len(q)}
+	for i, l := range q {
+		p.Quantity = p.Quantity.Add(l.qty)
+		if l.basisUnknown {
+			p.BasisUnknownQty = p.BasisUnknownQty.Add(l.qty)
+		} else {
+			p.CostBasisUSD = p.CostBasisUSD.Add(l.qty.Mul(l.cost))
+		}
+		if i == 0 {
+			p.OldestLot = l.date.UTC().Format(apiDateLayout)
+		}
+	}
+	if price, ok := priceAt(denom); ok {
+		p.MarketPriceUSD = price.Round(8)
+		p.MarketValueUSD = p.Quantity.Mul(price).Round(2)
+		p.UnrealizedGainUSD = p.Quantity.Sub(p.BasisUnknownQty).Mul(price).Sub(p.CostBasisUSD).Round(2)
+	} else {
+		p.PriceMissing = true
+	}
+	p.CostBasisUSD = p.CostBasisUSD.Round(2)
+	return p
 }
 
 // GET /positions?address=&chain=&date=YYYY-MM-DD&format=csv|json
