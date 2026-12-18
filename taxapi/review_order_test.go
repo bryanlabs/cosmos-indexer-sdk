@@ -2,6 +2,7 @@ package taxapi
 
 import (
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -335,5 +336,41 @@ func TestReviewRoundTripWithoutLotsMakesUpOneCoin(t *testing.T) {
 		if len(sold) != 1 || !sold[0].BasisUnknown || sold[0].DateAcquired != ownDay1US {
 			t.Fatalf("reverse %v: the holder's next-day sale %+v, want the coin made up in the block", reverse, sold)
 		}
+	}
+}
+
+// Finding 3: one MsgExec pays another delegator's reward to B, then B's own
+// reward, both one unit of an unpriced asset, and only the incoming move has
+// a price, the person's. The move names no reward row, so whether B got it
+// before or after its own reward is not stored, and that decides which lot
+// B's later sale takes. The message is marked. The same rows with the move
+// naming its reward row are not, nor is a message in which B acquires
+// nothing else of the moved asset.
+func TestReviewUnanchoredIncomingMoveBesideRewardMarked(t *testing.T) {
+	b, at, x := ownWalletB, ownDay1, strings.Repeat("A", 64)
+	build := func(detail string, rewardDenom, rewardSymbol string) []Row {
+		rows := []Row{ownReward(b, at, 1, 0, 7), ownLeg(b, ownOutside, b, x, at, 1, 0), ownSale(b, at.Add(time.Hour), 1, 5)}
+		rows[0].Denom, rows[0].Symbol = rewardDenom, rewardSymbol
+		for i := 0; i < 2; i++ {
+			rows[i].TxHash, rows[i].SubIndex, rows[i].PriceMissing, rows[i].hasMessageIndex = x, i+1, true, true
+		}
+		rows[1].RewardTrigger, rows[1].Detail = tax.TriggerWithdrawAddress, detail
+		applyUserPrices(rows, AssetDecisions{DecisionKeyPricePrefix + rows[1].rowKey(): {ValueUSD: "4"}})
+		markOrderUnconfirmed(rows)
+		return rows
+	}
+	rows := build("", apiUatom, apiSymbolATOM)
+	if !rows[0].OrderUnconfirmed || !rows[1].OrderUnconfirmed || rows[2].OrderUnconfirmed {
+		t.Fatalf("marks %v %v %v, want the message's two rows", rows[0].OrderUnconfirmed, rows[1].OrderUnconfirmed, rows[2].OrderUnconfirmed)
+	}
+	anchored := build(anchoredMove(0), apiUatom, apiSymbolATOM)
+	if hasOrderUnconfirmed(anchored) {
+		t.Fatal("the move names its reward row")
+	}
+	if f := Build8949(anchored); len(f) != 1 || f[0].BasisUnknown || !f[0].CostBasis.Equal(d(4)) {
+		t.Fatalf("with the move placed first the sale takes its lot: %+v", f)
+	}
+	if hasOrderUnconfirmed(build("", ibcX, "X")) {
+		t.Fatal("B's reward is another asset, so the move's place changes no lot")
 	}
 }
