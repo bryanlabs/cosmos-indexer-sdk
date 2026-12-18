@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"testing"
 
+	cmttypes "github.com/cometbft/cometbft/types"
 	"gorm.io/gorm"
 )
 
@@ -26,7 +28,9 @@ func writeCachedBlock(t *testing.T, cache string, height int64, txs ...string) [
 		t.Fatal(err)
 	}
 	var enc, hashes []string
+	var list cmttypes.Txs
 	for _, tx := range txs {
+		list = append(list, cmttypes.Tx(tx))
 		enc = append(enc, base64.StdEncoding.EncodeToString([]byte(tx)))
 		sum := sha256.Sum256([]byte(tx))
 		hashes = append(hashes, strings.ToUpper(hex.EncodeToString(sum[:])))
@@ -35,7 +39,11 @@ func writeCachedBlock(t *testing.T, cache string, height int64, txs ...string) [
 		Result struct {
 			Block struct {
 				Header struct {
-					Height string `json:"height"`
+					Version struct {
+						Block string `json:"block"`
+					} `json:"version"`
+					Height   string `json:"height"`
+					DataHash string `json:"data_hash"`
 				} `json:"header"`
 				Data struct {
 					Txs []string `json:"txs"`
@@ -43,7 +51,9 @@ func writeCachedBlock(t *testing.T, cache string, height int64, txs ...string) [
 			} `json:"block"`
 		} `json:"result"`
 	}
+	body.Result.Block.Header.Version.Block = "11"
 	body.Result.Block.Header.Height = strconv.FormatInt(height, 10)
+	body.Result.Block.Header.DataHash = fmt.Sprintf("%X", list.Hash())
 	body.Result.Block.Data.Txs = enc
 	f, err := os.Create(filepath.Join(dir, strconv.FormatInt(height, 10)+"-block.raw.gz"))
 	if err != nil {
@@ -167,5 +177,64 @@ func TestBlockPositionsLoadIntegration(t *testing.T) {
 	}
 	if hs, err := readHeights(path); err != nil || len(hs) != 2 || hs[0] != 120001 {
 		t.Fatalf("heights %v %v", hs, err)
+	}
+}
+
+// blockJSON is an RPC /block response for height with the given block
+// version, data_hash and transaction list.
+func blockJSON(height int64, version, dataHash string, txs ...string) string {
+	enc := make([]string, len(txs))
+	for i, tx := range txs {
+		enc[i] = `"` + base64.StdEncoding.EncodeToString([]byte(tx)) + `"`
+	}
+	return fmt.Sprintf(`{"result":{"block":{"header":{"version":{"block":"%s"},"height":"%d","data_hash":"%s"},"data":{"txs":[%s]}}}}`, version, height, dataHash, strings.Join(enc, ","))
+}
+
+// The fifth review of OPS-827: a cached block whose transactions are listed
+// in another order than the block's has the right hashes and the wrong
+// positions. The header's data_hash is the merkle root of the list in the
+// block's order, so the reordered list is refused, as are a list missing or
+// repeating a transaction and a header without a data_hash. The block's own
+// list, repeats included, is taken. Version 10 blocks build the same root
+// and leave an empty block's data_hash empty, which is taken for an empty
+// list only; a block of a version the loader does not know is refused.
+func TestBlockPositionsRefuseOrderTheHeaderDoesNotHave(t *testing.T) {
+	root := fmt.Sprintf("%X", cmttypes.Txs{cmttypes.Tx("A"), cmttypes.Tx("B")}.Hash())
+	empty := fmt.Sprintf("%X", cmttypes.Txs{}.Hash())
+	for name, body := range map[string]string{
+		"reordered":              blockJSON(10, "11", root, "B", "A"),
+		"missing":                blockJSON(10, "11", root, "A"),
+		"added":                  blockJSON(10, "11", root, "A", "B", "C"),
+		"no data hash":           blockJSON(10, "11", "", "A", "B"),
+		"bad hex":                blockJSON(10, "11", "XYZ", "A", "B"),
+		"empty, no data hash":    blockJSON(10, "11", ""),
+		"v10, no data hash":      blockJSON(10, "10", "", "A"),
+		"v10 reordered":          blockJSON(10, "10", root, "B", "A"),
+		"unknown version":        blockJSON(10, "9", root, "A", "B"),
+		"no version":             blockJSON(10, "", root, "A", "B"),
+		"unknown version, empty": blockJSON(10, "12", ""),
+	} {
+		if p, err := decodeBlockPositions(strings.NewReader(body), 10); err == nil {
+			t.Fatalf("%s: accepted %+v", name, p)
+		}
+	}
+	b := sha256.Sum256([]byte("B"))
+	for _, version := range []string{"10", "11"} {
+		p, err := decodeBlockPositions(strings.NewReader(blockJSON(10, version, strings.ToLower(root), "A", "B")), 10)
+		if err != nil || len(p.hashes) != 2 || p.hashes[1] != strings.ToUpper(hex.EncodeToString(b[:])) || p.index[1] != 1 {
+			t.Fatalf("version %s, the block's own order: %+v %v", version, p, err)
+		}
+	}
+	repeat := fmt.Sprintf("%X", cmttypes.Txs{cmttypes.Tx("A"), cmttypes.Tx("A"), cmttypes.Tx("B")}.Hash())
+	if p, err := decodeBlockPositions(strings.NewReader(blockJSON(10, "11", repeat, "A", "A", "B")), 10); err != nil || len(p.hashes) != 2 || p.index[1] != 2 {
+		t.Fatalf("a repeated transaction counts in the root and keeps its first place: %+v %v", p, err)
+	}
+	if _, err := decodeBlockPositions(strings.NewReader(blockJSON(10, "11", repeat, "A", "B")), 10); err == nil {
+		t.Fatal("a list with its repeat dropped was accepted")
+	}
+	for _, body := range []string{blockJSON(10, "11", empty), blockJSON(10, "10", "")} {
+		if p, err := decodeBlockPositions(strings.NewReader(body), 10); err != nil || len(p.hashes) != 0 {
+			t.Fatalf("an empty block: %+v %v", p, err)
+		}
 	}
 }

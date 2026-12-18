@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	dbpkg "github.com/DefiantLabs/cosmos-indexer/db"
+	cmttypes "github.com/cometbft/cometbft/types"
 	"gorm.io/gorm"
 )
 
@@ -30,12 +32,24 @@ import (
 // reads: <cache>/<height/10000>/<height>-block.raw.gz, the RPC /block
 // response whole), takes every transaction's index in the block's list and
 // its hash (the sha256 of its bytes), and writes the index for the stored
-// transaction of that hash in that block. It never changes a position already
-// stored: one that differs refuses the part, as two readings of the same
-// block cannot disagree. A stored transaction the block does not list stays
-// without a position, and the replay marks its order unconfirmed. A height
-// missing from the cache is read from --rpc when one is given (at most
-// --rpc-rate calls a second), otherwise listed and skipped for a rerun.
+// transaction of that hash in that block. The list is taken only in the
+// block's own order: the merkle root of the whole list, in the order given
+// and before any repeat is dropped, must equal the header's data_hash, so a
+// cached file whose transactions are reordered, missing or added is refused.
+// The root is CometBFT's (types.Txs.Hash: an RFC 6962 tree whose leaves are
+// the sha256 of each transaction). Two block versions are known: version 11
+// (cosmoshub-4, Tendermint v0.34 at genesis and CometBFT since) gives an
+// empty block the root of the empty tree, and version 10 (cosmoshub-1 to 3)
+// builds the same root but leaves an empty block's data_hash empty, as cached
+// blocks of cosmoshub-1, 2 and 4 show. So a missing data_hash is taken only
+// for a version 10 block that lists no transactions; any other block without
+// one, and a block of any other version, is refused, never placed. It never
+// changes a position already stored: one that differs refuses the part, as
+// two readings of the same block cannot disagree. A stored transaction the
+// block does not list stays without a position, and the replay marks its
+// order unconfirmed. A height missing from the cache is read from --rpc when
+// one is given (at most --rpc-rate calls a second), otherwise listed and
+// skipped for a rerun.
 // Each part is one transaction; a dry run rolls every part back.
 
 type blockPositions struct {
@@ -93,7 +107,11 @@ func decodeBlockPositions(r io.Reader, height int64) (blockPositions, error) {
 		Result struct {
 			Block struct {
 				Header struct {
-					Height string `json:"height"`
+					Version struct {
+						Block string `json:"block"`
+					} `json:"version"`
+					Height   string `json:"height"`
+					DataHash string `json:"data_hash"`
 				} `json:"header"`
 				Data struct {
 					Txs []string `json:"txs"`
@@ -107,12 +125,34 @@ func decodeBlockPositions(r io.Reader, height int64) (blockPositions, error) {
 	if h := blk.Result.Block.Header.Height; h != strconv.FormatInt(height, 10) {
 		return out, fmt.Errorf("block %d: response is for height %q", height, h)
 	}
-	seen := map[string]bool{}
+	version := blk.Result.Block.Header.Version.Block
+	if version != "10" && version != "11" {
+		return out, fmt.Errorf("block %d: block version %q is not one whose transaction root this loader knows; refused", height, version)
+	}
+	txs := make(cmttypes.Txs, len(blk.Result.Block.Data.Txs))
 	for i, raw := range blk.Result.Block.Data.Txs {
 		b, err := base64.StdEncoding.DecodeString(raw)
 		if err != nil {
 			return out, fmt.Errorf("block %d tx %d: %w", height, i, err)
 		}
+		txs[i] = b
+	}
+	header := strings.TrimSpace(blk.Result.Block.Header.DataHash)
+	switch {
+	case header == "" && version == "10" && len(txs) == 0:
+		return out, nil
+	case header == "":
+		return out, fmt.Errorf("block %d: header has no data_hash, so the order of its %d transactions cannot be checked; refused", height, len(txs))
+	}
+	want, err := hex.DecodeString(header)
+	if err != nil {
+		return out, fmt.Errorf("block %d: data_hash %q: %w", height, header, err)
+	}
+	if got := txs.Hash(); !bytes.Equal(got, want) {
+		return out, fmt.Errorf("block %d: the merkle root of its %d listed transactions is %X but the header's data_hash is %X: the list is out of order, incomplete or not this block's; refused", height, len(txs), got, want)
+	}
+	seen := map[string]bool{}
+	for i, b := range txs {
 		sum := sha256.Sum256(b)
 		hash := strings.ToUpper(hex.EncodeToString(sum[:]))
 		if seen[hash] {
