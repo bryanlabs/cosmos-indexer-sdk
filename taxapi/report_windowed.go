@@ -223,6 +223,9 @@ func (s *Server) reviewedWindows(reader *Server, chain string, addresses []strin
 		sizes := make([]int, len(addresses))
 		for i, addr := range addresses {
 			priced := s.priceWalletRows(chain, addr, input.Wallets[i])
+			for j := range priced {
+				priced[j].wallet = addr
+			}
 			events[i] = len(priced) - len(input.Wallets[i].Fees)
 			sizes[i] = len(priced)
 			rows = append(rows, priced...)
