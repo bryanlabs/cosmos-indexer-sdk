@@ -58,7 +58,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 			sorted = append(sorted, r)
 		}
 	}
-	sorted = lotOrder(sorted, perWallet)
+	sorted = lotOrder(sorted, perWallet, symbol)
 	lots := map[string][]lot{}
 	denoms := map[string]string{}
 	for _, r := range sorted {

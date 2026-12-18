@@ -164,7 +164,7 @@ func Build8949(rows []Row) []Form8949Row {
 // the receiving one (owntransfers.go). One wallet's rows give the lines
 // Build8949 gives them.
 func build8949(rows []Row, perWallet bool) []Form8949Row {
-	sorted := lotOrder(rows, perWallet)
+	sorted := lotOrder(rows, perWallet, lotAsset)
 
 	lots := map[string][]lot{}    // asset -> FIFO lots (fungible)
 	nftLots := map[string][]lot{} // "<collection>/<token>" -> FIFO lots (qty always 1, cost in total USD)
