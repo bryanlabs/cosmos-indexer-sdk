@@ -262,6 +262,7 @@ func TestFourteenthPeriodCarriesHoldOnTheirDay(t *testing.T) {
 				}
 				with := o.withCarries(all)
 				lines, pos, failed := oracleActual(with)
+				offLines, offPos, _ := oracleActual(o.offRows(with))
 				for _, c := range o.components(all) {
 					today, earlier := false, false
 					for _, p := range c.pairs {
@@ -274,7 +275,7 @@ func TestFourteenthPeriodCarriesHoldOnTheirDay(t *testing.T) {
 					if !today {
 						continue
 					}
-					if ok, _ := o.replay(with, c.nodes, lines, pos); !ok {
+					if ok, _ := o.replay(with, c.nodes, lines, pos, offLines, offPos); !ok {
 						return fmt.Sprintf("%s through %s: carries %v kept, not the same in every order", name, end.Format(apiDateLayout), c.pairs)
 					}
 					judged.Add(1)

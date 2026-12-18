@@ -132,9 +132,13 @@ func twelfthHistories(seed int64) ([]Row, []string) {
 }
 
 // Finding 1 as a property: wherever the rows of each transaction keep their
-// stored facts, the figures and marks of a report with own transfers on are
-// the same in every read order that changes only the order inside
-// transactions, whether or not the block as a whole has a given order.
+// stored facts, the marks of a report with own transfers on, and the figures
+// of every asset class that holds a carry, are the same in every read order
+// that changes only the order inside transactions, whether or not the block
+// as a whole has a given order. A class that holds no carry gives exactly
+// what the wallet's report with own transfers off gives
+// (TestFourteenthUnpairedEqualsOff), which in a block whose order is not
+// given follows the read order and marks the rows order_unconfirmed.
 func TestTwelfthReviewReadOrderInsideTransactionsKeepsFigures(t *testing.T) {
 	const cases = 1500
 	var unordered, paired int
@@ -150,7 +154,7 @@ func TestTwelfthReviewReadOrderInsideTransactionsKeepsFigures(t *testing.T) {
 			read = append([]Row(nil), read...)
 			markOrderUnconfirmed(read)
 			on := MarkOwnTransfers(read, wallets)
-			text := engineText(on, wallets) + "\n" + markText(on)
+			text := carriedText(on, wallets) + "\n" + markText(on)
 			if i == 0 {
 				first = text
 				if hasOrderUnconfirmed(on) {

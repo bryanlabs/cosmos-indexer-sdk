@@ -299,8 +299,9 @@ func TestFourteenthBruteForceCoversSplitHistory(t *testing.T) {
 			}
 			with := o.withCarries(all)
 			lines, pos, _ := oracleActual(with)
+			offLines, offPos, _ := oracleActual(o.offRows(with))
 			for _, c := range o.components(all) {
-				dp, trip := o.replay(with, c.nodes, lines, pos)
+				dp, trip := o.replay(with, c.nodes, lines, pos, offLines, offPos)
 				brute, listed, orders := bruteReplay(o, with, c.nodes, bruteLimit)
 				label := fmt.Sprintf("two first %v, sale %v", twoFirst, sale)
 				if trip || !listed {

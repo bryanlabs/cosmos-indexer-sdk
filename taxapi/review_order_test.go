@@ -306,9 +306,9 @@ func walletText(rows []Row, w string, joint bool) string {
 
 // ownOffDiff compares rows, read and marked as given, with own transfers on
 // against each wallet's own report with them off (rowsOfWallet, then the
-// one-wallet engines) on the same rows with each transaction's rows in the
-// order of their facts (txOrdered), the read order the joint calculation
-// replays. With them on, no leg may be paired and no reward move
+// one-wallet engines) on the same rows in the order they were read: with
+// nothing carried the joint calculation replays every row in its read place
+// (carriedRows). With them on, no leg may be paired and no reward move
 // carried, every leg MarkOwnTransfers declines carries the order_unconfirmed,
 // reward_move_in_block or move_not_carried mark, and each wallet's replay
 // order, positions and Form 8949 lines must equal its report on its own. It
@@ -316,7 +316,6 @@ func walletText(rows []Row, w string, joint bool) string {
 // what differs, if anything.
 func ownOffDiff(rows []Row, wallets []string) ([]Row, int, string) {
 	off := append([]Row(nil), rows...)
-	txOrdered(off)
 	on := MarkOwnTransfers(append([]Row(nil), rows...), wallets)
 	unpaired := 0
 	for _, r := range on {

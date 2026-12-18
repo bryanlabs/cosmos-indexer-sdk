@@ -129,7 +129,6 @@ func TestThirteenthReviewLaterUnorderedRowsUnpairAnEarlierCarry(t *testing.T) {
 			}
 		}
 		off := thirteenthSales(two, -1)
-		txOrdered(off)
 		if a, b := walletText(rows, ownWalletB, true), walletText(rowsOfWallet(off, ownWalletB), ownWalletB, false); a != b {
 			t.Fatalf("two sales %v: B with own transfers on:\n%s\non its own:\n%s", two, a, b)
 		}
@@ -349,7 +348,7 @@ func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, limit int) (sa
 		}
 	}
 	lines, pos, _ := bruteRun(lotOrder(rows, true), keys, false)
-	offLines, offPos, _ := bruteRun(lotOrder(o.off, true), keys, false)
+	offLines, offPos, _ := bruteRun(lotOrder(o.offRows(rows), true), keys, false)
 	live := func(i int) bool { return !lotInert(on[i]) || !lotInert(off[i]) }
 	var blocks [][][]int
 	total := 1
@@ -421,8 +420,9 @@ func TestThirteenthReviewReplayMatchesEveryOrder(t *testing.T) {
 			}
 			with := o.withCarries(all)
 			lines, pos, _ := oracleActual(with)
+			offLines, offPos, _ := oracleActual(o.offRows(with))
 			for _, c := range o.components(all) {
-				dp, trip := o.replay(with, c.nodes, lines, pos)
+				dp, trip := o.replay(with, c.nodes, lines, pos, offLines, offPos)
 				brute, listed, orders := bruteReplay(o, with, c.nodes, bruteLimit)
 				if trip || !listed {
 					skipped++
@@ -491,9 +491,10 @@ func TestThirteenthReviewChainOrdersListsTheAllowedOrders(t *testing.T) {
 	}
 }
 
-// The check's cost: every random history of the earlier rounds, and
-// histories made of up to 64 of them in a row, marked with the check and
-// timed, with how often a bound stopped a replay.
+// The check's cost: every random history of the earlier rounds, each also
+// spread over several days (fourteenthSpread), and histories made of up to
+// 64 of them in a row, marked with the check and timed, with how often a
+// bound stopped a replay.
 func TestThirteenthReviewCarryCheckCost(t *testing.T) {
 	type tally struct {
 		histories, carried, tripped int
@@ -503,7 +504,14 @@ func TestThirteenthReviewCarryCheckCost(t *testing.T) {
 	by := map[string]*tally{}
 	replays0, trips0 := oracleStats.replays.Load(), oracleStats.trips.Load()
 	for seed := int64(0); seed < thirteenthSeeds(1000); seed++ {
-		for name, hist := range thirteenthGenerated(seed) {
+		hists := map[string]fourteenthHist{}
+		for name, h := range thirteenthGenerated(seed) {
+			hists[name] = fourteenthHist{h.rows, h.wallets}
+		}
+		for name, h := range fourteenthSpread(seed) {
+			hists["spread "+name] = h
+		}
+		for name, hist := range hists {
 			tl := by[name]
 			if tl == nil {
 				tl = &tally{}
@@ -612,6 +620,7 @@ func TestThirteenthReviewBoundRefusesWithoutSampling(t *testing.T) {
 	}
 	with := o.withCarries(all)
 	lines, pos, _ := oracleActual(with)
+	offLines, offPos, _ := oracleActual(o.offRows(with))
 	comps := o.components(all)
 	if len(comps) != 1 {
 		t.Fatalf("%d components, want 1", len(comps))
@@ -621,7 +630,7 @@ func TestThirteenthReviewBoundRefusesWithoutSampling(t *testing.T) {
 		t.Fatalf("listing every order: listed %v, safe %v, %d orders", listed, safe, orders)
 	}
 	before := oracleStats.by[tripStates].Load()
-	if ok, trip := o.replay(with, comps[0].nodes, lines, pos); ok || !trip {
+	if ok, trip := o.replay(with, comps[0].nodes, lines, pos, offLines, offPos); ok || !trip {
 		t.Fatalf("replay ok %v, stopped by a bound %v", ok, trip)
 	}
 	if oracleStats.by[tripStates].Load() == before {

@@ -25,14 +25,19 @@ import (
 // without stored positions, which keep their read order, and the rows of a
 // block whose order is unconfirmed. Each such run is a read group
 // (readGroups). Before it sorts a wallet's rows, the joint calculation puts
-// the rows of each transaction in the order of their facts, each taking a
-// place one of them was read in (txOrdered), so a transaction's stored
-// message order holds even inside a read group, and a wallet's sequence is
-// its own report's sequence for that read order. Cutting a wallet's
-// sequence only where every row before the cut has smaller facts than every
-// row after it, and never inside a read group, gives tie units (tieUnits):
-// sets of rows that do not depend on the read order, in an order their
-// facts give. Every unit of every wallet is
+// the rows of each transaction that hold a carried asset in the order of
+// their facts, each taking a place one of them was read in (txOrdered), so a
+// transaction's stored message order holds even inside a read group, and a
+// wallet's sequence is its own report's sequence for that read order. A row
+// holds a carried asset (carriedRows) when its asset class, as of the end of
+// its UTC day, holds a leg of a carry of its wallet on that day or before:
+// every other row keeps its read place, exactly as in the wallet's own
+// report, so a wallet whose transfers are all unpaired gives its own
+// report's figures, and rows of a later day never change an earlier day's.
+// Cutting a wallet's sequence only where every row before the cut has
+// smaller facts than every row after it, and never inside a read group,
+// gives tie units (tieUnits): sets of rows that do not depend on the read
+// order, in an order their facts give. Every unit of every wallet is
 // ranked by its sorted facts, so a unit's rank is a chain fact, and a row's
 // tie (lotTie) is its unit's rank and its place inside the unit. Along a
 // wallet's sequence the ties rise strictly, so each wallet keeps exactly the
@@ -182,17 +187,17 @@ func readGroups(keys []execKey) []int {
 	return out
 }
 
-// txOrdered puts the rows each wallet read for one transaction in the order
-// of their facts, each row taking a place one of them was read in, and
-// leaves rows of no transaction where they are. Rows read in orders that
-// differ only inside transactions come out the same, but for the order of
-// rows whose facts are equal.
-func txOrdered(rows []Row) {
+// txOrdered puts the rows each wallet read for one transaction that pick
+// selects in the order of their facts, each such row taking a place one of
+// them was read in, and leaves every other row where it is. Rows read in
+// orders that differ only inside transactions come out the same on the
+// selected rows, but for the order of rows whose facts are equal.
+func txOrdered(rows []Row, pick []bool) {
 	type txKey struct{ wallet, chain, hash string }
 	places := map[txKey][]int{}
 	var keys []txKey
 	for i, r := range rows {
-		if r.TxHash == "" {
+		if r.TxHash == "" || !pick[i] {
 			continue
 		}
 		k := txKey{strings.ToLower(strings.TrimSpace(r.wallet)), r.ChainID, strings.ToUpper(r.TxHash)}
@@ -381,16 +386,19 @@ type jointWallet struct {
 // above).
 func jointWallets(rows []Row) map[string]*jointWallet {
 	ws := map[string]*jointWallet{}
-	for _, r := range rows {
+	picks := map[string][]bool{}
+	carried := carriedRows(rows)
+	for i, r := range rows {
 		w := strings.ToLower(strings.TrimSpace(r.wallet))
 		if ws[w] == nil {
 			ws[w] = &jointWallet{}
 		}
 		ws[w].rows = append(ws[w].rows, r)
+		picks[w] = append(picks[w], carried[i] || r.txFacts)
 	}
 	var lots, merge []*tieUnit
-	for _, w := range ws {
-		txOrdered(w.rows)
+	for k, w := range ws {
+		txOrdered(w.rows, picks[k])
 		sortExecution(w.rows)
 		group := readGroups(execKeys(w.rows))
 		facts := make([]rowFacts, len(w.rows))
@@ -422,4 +430,56 @@ func jointWallets(rows []Row) map[string]*jointWallet {
 		}
 	}
 	return ws
+}
+
+// carriedRows marks each row whose asset class holds a leg of a carry of
+// the row's wallet: a class joins every asset the rows through the end of
+// the row's UTC day key a lot by (lotAsset, positionAsset), and the carry's
+// leg is on that day or an earlier one.
+func carriedRows(rows []Row) []bool {
+	order := make([]int, len(rows))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(a, b int) bool { return reportDay(rows[order[a]].Time) < reportDay(rows[order[b]].Time) })
+	parent := map[string]string{}
+	var find func(string) string
+	find = func(x string) string {
+		p, ok := parent[x]
+		if !ok || p == x {
+			parent[x] = x
+			return x
+		}
+		root := find(p)
+		parent[x] = root
+		return root
+	}
+	legs := map[string][]string{}
+	out := make([]bool, len(rows))
+	for start := 0; start < len(order); {
+		day, end := reportDay(rows[order[start]].Time), start
+		for ; end < len(order) && reportDay(rows[order[end]].Time) == day; end++ {
+			r := rows[order[end]]
+			if a, b := find("l "+lotAsset(r)), find("p "+positionAsset(r)); a != b {
+				parent[b] = a
+			}
+		}
+		for _, i := range order[start:end] {
+			if rows[i].carryPair() != 0 {
+				w := rowWalletKey(rows[i])
+				legs[w] = append(legs[w], "l "+lotAsset(rows[i]))
+			}
+		}
+		for _, i := range order[start:end] {
+			root := find("l " + lotAsset(rows[i]))
+			for _, a := range legs[rowWalletKey(rows[i])] {
+				if find(a) == root {
+					out[i] = true
+					break
+				}
+			}
+		}
+		start = end
+	}
+	return out
 }

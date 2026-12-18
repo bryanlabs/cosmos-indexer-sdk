@@ -796,10 +796,11 @@ func reportDay(t time.Time) int64 { return utcDay(t).Unix() }
 // any report holds the rows that decided each carry it shows.
 //
 // A later block whose order is not given and that takes a carried lot runs
-// as every other lot of such a block runs: in the order its rows were read,
-// each wallet's transaction rows by their facts (txOrdered), and with its
-// rows marked order_unconfirmed (markOrderUnconfirmed), exactly as with own
-// transfers off.
+// as every other lot of such a block runs with own transfers off: its
+// transactions in the order they were read, and its rows marked
+// order_unconfirmed (markOrderUnconfirmed). Only inside one transaction do
+// the rows of a carried asset go by their stored facts (txOrdered), which a
+// later block's read order cannot change.
 func decideCarries(rows []Row) {
 	days := map[int64]bool{}
 	dayOf := map[int]int64{}
@@ -859,8 +860,6 @@ type ownOracle struct {
 	legs map[int][]int
 	// pairs is the carries, in the order of their chain facts.
 	pairs         []int
-	offLines      map[int]string
-	offPos        map[string]string
 	componentsRun int
 	// fixed is the carries an earlier day decided: they stay paired, and
 	// only a component that holds an undecided carry is judged.
@@ -893,7 +892,6 @@ func newOwnOracle(rows []Row, class func(Row) string) *ownOracle {
 			unpairCarry(&o.off[i], "")
 		}
 	}
-	o.offLines, o.offPos, _ = oracleActual(o.off)
 	sort.SliceStable(o.pairs, func(a, b int) bool { return o.carryBefore(o.pairs[a], o.pairs[b]) })
 	return o
 }
@@ -1073,6 +1071,8 @@ func (o *ownOracle) components(set map[int]bool) []struct {
 func (o *ownOracle) judge(set map[int]bool, only int) []oracleVerdict {
 	rows := o.withCarries(set)
 	lines, pos, failed := oracleActual(rows)
+	var offLines map[int]string
+	var offPos map[string]string
 	var out []oracleVerdict
 	for _, c := range o.components(set) {
 		if only != 0 && !containsInt(c.pairs, only) {
@@ -1090,7 +1090,10 @@ func (o *ownOracle) judge(set map[int]bool, only int) []oracleVerdict {
 			v.ok = v.ok && failed[p] == ""
 		}
 		if v.ok {
-			v.ok, _ = o.replay(rows, c.nodes, lines, pos)
+			if offLines == nil {
+				offLines, offPos, _ = oracleActual(o.offRows(rows))
+			}
+			v.ok, _ = o.replay(rows, c.nodes, lines, pos, offLines, offPos)
 		}
 		out = append(out, v)
 	}
@@ -1495,13 +1498,26 @@ func (o *oracleRun) poset(n *orderNode, in []*oracleState, owned bool) []*oracle
 	return level[0].states
 }
 
+// offRows is the rows with no carry paired, each row of a transaction in
+// the place the same row takes with the carries of rows paired
+// (carriedRows), so the report's figures from the two differ only by the
+// carries.
+func (o *ownOracle) offRows(rows []Row) []Row {
+	off := append([]Row(nil), o.off...)
+	for i, picked := range carriedRows(rows) {
+		off[i].txFacts = picked
+	}
+	return off
+}
+
 // replay judges one component: the rows of its lot nodes, replayed under
 // every order chainOrders allows, against the report's figures lines and
-// pos, with the carries paired in rows. trip says a bound stopped it.
-func (o *ownOracle) replay(rows []Row, nodes map[string]bool, lines map[int]string, pos map[string]string) (ok, trip bool) {
+// pos, with the carries paired in rows, and offLines and offPos, the same
+// with none paired (offRows). trip says a bound stopped it.
+func (o *ownOracle) replay(rows []Row, nodes map[string]bool, lines map[int]string, pos map[string]string, offLines map[int]string, offPos map[string]string) (ok, trip bool) {
 	oracleStats.replays.Add(1)
 	o.componentsRun++
-	r := &oracleRun{actOn: lines, actOff: o.offLines}
+	r := &oracleRun{actOn: lines, actOff: offLines}
 	keys := map[string]bool{}
 	for i := range rows {
 		if nodes[o.node[i]] {
@@ -1536,7 +1552,7 @@ func (o *ownOracle) replay(rows []Row, nodes map[string]bool, lines map[int]stri
 		}
 		for k := range keys {
 			a, b, act := positionText(k, s.onPos.denoms[k], s.onPos.lots[k]), positionText(k, s.offPos.denoms[k], s.offPos.lots[k]), pos[k]
-			if a != act && (a != b || act != o.offPos[k]) {
+			if a != act && (a != b || act != offPos[k]) {
 				return false, false
 			}
 		}
