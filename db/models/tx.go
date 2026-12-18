@@ -17,6 +17,17 @@ type Tx struct {
 	Fees            []Fee
 }
 
+// TxBlockPosition is a transaction's index in its block's transaction list,
+// the order the chain ran it in. The indexer writes it with the block; a
+// transaction without one was indexed before it was kept, and its place among
+// its block's other transactions is unknown until it is filled.
+type TxBlockPosition struct {
+	TxID       uint `gorm:"primaryKey;autoIncrement:false"`
+	BlockIndex int  `gorm:"not null"`
+}
+
+func (TxBlockPosition) TableName() string { return "tx_block_positions" }
+
 type FailedTx struct {
 	ID      uint
 	Hash    string `gorm:"uniqueIndex"`

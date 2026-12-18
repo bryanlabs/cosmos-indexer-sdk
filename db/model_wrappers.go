@@ -34,7 +34,10 @@ type BlockEventDBWrapper struct {
 
 // Store transactions with their messages for easy database creation
 type TxDBWrapper struct {
-	Tx                         models.Tx
+	Tx models.Tx
+	// BlockIndex is the transaction's index in its block, when the block was
+	// read whole; nil when it came from a transaction search.
+	BlockIndex                 *int `json:"-"`
 	Messages                   []MessageDBWrapper
 	UniqueMessageTypes         map[string]models.MessageType
 	UniqueMessageEventTypes    map[string]models.MessageEventType

@@ -79,6 +79,7 @@ func publicationDatabase(t *testing.T) *gorm.DB {
 		`CREATE TEMP TABLE failed_blocks (id bigserial PRIMARY KEY, height bigint, blockchain_id bigint REFERENCES chains,
  attempts bigint DEFAULT 0, last_attempted_at timestamptz, last_error text)`,
 		"CREATE TEMP TABLE txes (id bigserial PRIMARY KEY, hash text UNIQUE, code bigint, block_id bigint REFERENCES blocks, memo text)",
+		"CREATE TEMP TABLE tx_block_positions (tx_id bigint PRIMARY KEY REFERENCES txes, block_index integer NOT NULL)",
 		`CREATE TEMP TABLE tx_signer_addresses (tx_id bigint REFERENCES txes, address_id bigint REFERENCES addresses,
  PRIMARY KEY (tx_id, address_id))`,
 		`CREATE TEMP TABLE fees (id bigserial PRIMARY KEY, tx_id bigint REFERENCES txes, denomination_id bigint REFERENCES denoms,
@@ -137,7 +138,7 @@ func publicationCount(t *testing.T, database *gorm.DB, table string) int64 {
 func publicationSnapshot(t *testing.T, database *gorm.DB) map[string]string {
 	t.Helper()
 	state := make(map[string]string)
-	for _, table := range []string{"chains", "addresses", "denoms", "blocks", "failed_blocks", "txes", "tx_signer_addresses", "fees", "messages", "message_types", "message_event_types", "message_event_attribute_keys", "message_events", "message_event_attributes", "taxable_events", "message_parser_errors"} {
+	for _, table := range []string{"chains", "addresses", "denoms", "blocks", "failed_blocks", "txes", "tx_block_positions", "tx_signer_addresses", "fees", "messages", "message_types", "message_event_types", "message_event_attribute_keys", "message_events", "message_event_attributes", "taxable_events", "message_parser_errors"} {
 		var rows string
 		require.NoError(t, database.Raw("SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text), '[]'::jsonb)::text FROM pg_temp."+table+" t").Scan(&rows).Error)
 		state[table] = rows

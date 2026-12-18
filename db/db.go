@@ -92,6 +92,7 @@ func migrateDenomModels(db *gorm.DB) error {
 func migrateTXModels(db *gorm.DB) error {
 	return db.AutoMigrate(
 		&models.Tx{},
+		&models.TxBlockPosition{},
 		&models.Fee{},
 		&models.Address{},
 		&models.MessageType{},
@@ -435,6 +436,11 @@ func indexBlockData(db *gorm.DB, block models.Block, txs []TxDBWrapper, indexerC
 
 		for _, tx := range txesSlice {
 			uniqueTxes[tx.Hash] = tx
+		}
+
+		if err := indexBlockPositions(dbTransaction, block.ID, txs); err != nil {
+			config.Log.Error("Error writing transaction block positions.", err)
+			return err
 		}
 
 		// Create unique message types and post-process them into the messages

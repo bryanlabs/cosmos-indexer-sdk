@@ -1,6 +1,13 @@
 package db
 
-import "github.com/DefiantLabs/cosmos-indexer/db/models"
+import (
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/DefiantLabs/cosmos-indexer/db/models"
+	"gorm.io/gorm"
+)
 
 // pendingIDCache never exposes uncommitted lookup IDs to another block. Only
 // the owner of a successfully committed top-level transaction may publish it.
@@ -48,4 +55,42 @@ func cloneBlockTransactions(txs []TxDBWrapper) []TxDBWrapper {
 		}
 	}
 	return cloned
+}
+
+// indexBlockPositions keeps each written transaction's index in its block, so
+// the tax replay orders a block's transactions as the chain ran them. A
+// position is kept only for a transaction whose stored row is in this block:
+// a hash the chain included again in a later block keeps the row, and the
+// position, of the block it is stored in. Writing a block again rewrites the
+// same positions.
+func indexBlockPositions(db *gorm.DB, blockID uint, txs []TxDBWrapper) error {
+	type position struct {
+		hash  string
+		index int
+	}
+	var positions []position
+	seen := map[string]bool{}
+	for _, tx := range txs {
+		if tx.BlockIndex == nil || tx.Tx.Hash == "" || seen[tx.Tx.Hash] {
+			continue
+		}
+		seen[tx.Tx.Hash] = true
+		positions = append(positions, position{tx.Tx.Hash, *tx.BlockIndex})
+	}
+	if len(positions) == 0 {
+		return nil
+	}
+	sort.Slice(positions, func(i, j int) bool { return positions[i].hash < positions[j].hash })
+	hashes := make([]string, len(positions))
+	indexes := make([]string, len(positions))
+	for i, p := range positions {
+		hashes[i] = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(p.hash) + `"`
+		indexes[i] = strconv.Itoa(p.index)
+	}
+	return db.Exec(`INSERT INTO tx_block_positions (tx_id, block_index)
+SELECT t.id, v.block_index
+FROM unnest(?::text[], ?::int[]) AS v(hash, block_index)
+JOIN txes t ON t.hash = v.hash AND t.block_id = ?
+ON CONFLICT (tx_id) DO UPDATE SET block_index = EXCLUDED.block_index`,
+		"{"+strings.Join(hashes, ",")+"}", "{"+strings.Join(indexes, ",")+"}", blockID).Error
 }

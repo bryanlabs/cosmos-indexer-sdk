@@ -21,6 +21,7 @@ import (
 	"github.com/spf13/viper"
 
 	indexerDB "github.com/DefiantLabs/cosmos-indexer/db"
+	"github.com/DefiantLabs/cosmos-indexer/db/models"
 	"github.com/DefiantLabs/cosmos-indexer/taxapi"
 )
 
@@ -96,6 +97,12 @@ func main() {
 	// on-chain activity, a max age, or a resync request invalidates it.
 	if err := db.AutoMigrate(&taxapi.ReportJob{}); err != nil {
 		log.Fatalf("report job table migrate: %v", err)
+	}
+	// Each transaction's index in its block, which the report replay orders
+	// a block's transactions by. A new empty table; the indexer and a fill Job
+	// write it.
+	if err := db.AutoMigrate(&models.TxBlockPosition{}); err != nil {
+		log.Fatalf("transaction position table migrate: %v", err)
 	}
 	// Release watcher runs (taxwatch CronJob) served at /chain/releases.
 	if err := db.AutoMigrate(&taxapi.ChainReleaseCheck{}); err != nil {

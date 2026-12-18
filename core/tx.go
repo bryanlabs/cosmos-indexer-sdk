@@ -269,6 +269,8 @@ func ProcessRPCBlockByHeightTXs(cfg *config.IndexConfig, db *gorm.DB, cl *client
 
 		processedTx.Tx.Fees = fees
 		processedTx.Tx.Memo = sanitizeMemo(txFull.Body.Memo)
+		position := txIdx
+		processedTx.BlockIndex = &position
 
 		currTxDbWrappers = append(currTxDbWrappers, processedTx)
 	}
