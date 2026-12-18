@@ -46,19 +46,37 @@ import (
 //   - a message with a withdraw-address move that names no reward row and
 //     other rows than rewards and moves, or in which a wallet receives such
 //     a move beside another acquisition of the same asset, or sends one
-//     beside two or more rewards of the same asset: that message's rows.
-//     Otherwise a message of only rewards and moves needs no mark: each move
-//     goes after every reward, the sending side takes exactly its reward's
-//     lots, with no other reward lot of the asset in the message it could
-//     have taken instead, and a receiving wallet acquires nothing else of
-//     the asset in the message whose place before or after the move would
-//     change which lot a later spend takes first.
+//     beside two or more rewards of the same asset that differ in value,
+//     price source, time or the person's basis, or sends such moves to two
+//     or more receivers, or beside a move that names its reward row: that
+//     message's rows, in every wallet. Otherwise a message of only rewards
+//     and moves needs no mark: each move goes after every reward, the
+//     sending side takes exactly its reward's lots, or one of reward lots
+//     that are alike in everything a figure reads, and a receiving wallet
+//     acquires nothing else of the asset in the message whose place before
+//     or after the move would change which lot a later spend takes first.
 //
 // The asset is the lot asset, so the marks are made again once the asset
 // review's decisions have set it (applyReviewedRows): two flagged denoms
 // the person maps to one token become one asset whose lots compete.
 //
 // A block where the rows name one transaction needs no stored position.
+//
+// Inside one wallet's queue, lots go by acquisition date, and lots of the
+// same date by the place of the row that acquired them in this order
+// (lotPlace): era, chain, block time, phase, a stored transaction position
+// before none, the transaction position, the hash, the fee before the
+// message rows, the message index, then the row's sub index. A lot an own
+// transfer or a withdraw-address move carries to another wallet keeps the
+// place of the row that first acquired it. Read order and wallet name never
+// decide a tie.
+//
+// A withdraw-address move between two wallets of the report carries the
+// reward lots it takes, with their basis, date and reward, to the receiving
+// wallet. In a block that holds such a move, or a withdraw-address move into
+// or out of a wallet of the report, no own transfer is paired: each leg is
+// marked OwnTransferUnpaired with reward_move_in_block and the block's lots
+// move as with own transfers off.
 
 // Phases of a block, in execution order.
 const (
@@ -241,15 +259,16 @@ const (
 	// orderMessageOpen: a row of a message with a move that names no reward
 	// row and rows other than rewards and moves, or with a wallet that
 	// receives such a move and acquires the same asset again in the message,
-	// or sends one and has two or more rewards of the asset in it of which
-	// the moves leave some behind or beside another acquisition of it. A
-	// message with a move whose named reward row does not identify the
-	// rewards it moves (rewardSpans) is open too.
+	// or sends one and has two or more rewards of the asset in it that differ
+	// in look (rewardLook), of which the moves leave some behind, sit beside
+	// another acquisition of it or reach two receivers, or sends one beside a
+	// move naming a reward row. A message with a move whose named reward row
+	// does not identify the rewards it moves (rewardSpans) is open too.
 	orderMessageOpen
 	// orderMessageRanked: a row of a message of only rewards and moves, one
 	// of which names no reward row, where no wallet receives such a move
-	// beside another acquisition of its asset or sends one beside a second
-	// reward of it that stays behind. Ranking it is exact.
+	// beside another acquisition of its asset or sends one where the choice
+	// of reward lot could change a figure. Ranking it is exact.
 	orderMessageRanked
 )
 
@@ -264,12 +283,19 @@ func orderGroupsOf(rows []Row) []int {
 	// moves send; unanchoredIn holds the wallets and assets that receive a
 	// move naming no reward row, and unanchoredOut those that send one.
 	// unidentified says a move names a reward row that does not identify the
-	// rewards it moves.
+	// rewards it moves. look is the lot a wallet's first reward of the asset
+	// books (rewardLook) and mixed says a later one books a different lot;
+	// dest holds the receivers of the wallet's moves of the asset, and
+	// anchoredOut the wallets and assets that send a move naming a reward
+	// row.
 	type message struct {
 		unanchored, other, unidentified bool
 		ins, rewards                    map[string]int
 		rewarded, movedOut              map[string]decimal.Decimal
 		unanchoredIn, unanchoredOut     map[string]bool
+		look                            map[string]string
+		mixed, anchoredOut              map[string]bool
+		dest                            map[string]map[string]bool
 	}
 	open := unconfirmedBlocks(rows)
 	spans := rewardSpans(rows)
@@ -285,6 +311,8 @@ func orderGroupsOf(rows []Row) []int {
 				ins: map[string]int{}, rewards: map[string]int{},
 				rewarded: map[string]decimal.Decimal{}, movedOut: map[string]decimal.Decimal{},
 				unanchoredIn: map[string]bool{}, unanchoredOut: map[string]bool{},
+				look: map[string]string{}, mixed: map[string]bool{}, anchoredOut: map[string]bool{},
+				dest: map[string]map[string]bool{},
 			}
 			messages[id] = m
 		}
@@ -303,22 +331,38 @@ func orderGroupsOf(rows []Row) []int {
 			if r.Category == apiReward {
 				m.rewards[k]++
 				m.rewarded[k] = m.rewarded[k].Add(r.Amount)
+				if look, ok := m.look[k]; !ok {
+					m.look[k] = rewardLook(r)
+				} else if look != rewardLook(r) {
+					m.mixed[k] = true
+				}
 			}
 			if r.isRewardMove() && !anchored {
 				m.unanchoredIn[k] = true
 			}
 		case r.isRewardMove():
 			m.movedOut[k] = m.movedOut[k].Add(r.Amount)
-			if !anchored {
+			if m.dest[k] == nil {
+				m.dest[k] = map[string]bool{}
+			}
+			m.dest[k][strings.ToLower(strings.TrimSpace(r.To))] = true
+			if anchored {
+				m.anchoredOut[k] = true
+			} else {
 				m.unanchoredOut[k] = true
 			}
 		}
 	}
 	// A wallet that sends a move naming no reward row beside two or more
 	// rewards of the asset competes for which reward lot the move takes,
-	// unless the moves send every reward of the asset and the wallet
-	// acquires nothing else of it in the message: then no lot of the
-	// message stays behind, whichever each move takes.
+	// unless no figure can depend on it: every such reward books the same
+	// lot (the same unit basis, date and flags) and no move of the asset
+	// names a reward row, or the moves send every reward of the asset to
+	// one receiver, none of them names a reward row, and the wallet acquires
+	// nothing else of it in the message, so no lot of the message stays
+	// behind and every lot reaches the same place, whichever each move
+	// takes. Moves to two receivers compete even when they send every
+	// reward: which reward reached which receiver sets the receiver's basis.
 	competes := func(m *message) bool {
 		for k := range m.unanchoredIn {
 			if m.ins[k] > 1 {
@@ -326,7 +370,12 @@ func orderGroupsOf(rows []Row) []int {
 			}
 		}
 		for k := range m.unanchoredOut {
-			if m.rewards[k] > 1 && (m.ins[k] != m.rewards[k] || !m.movedOut[k].Equal(m.rewarded[k])) {
+			switch {
+			case m.rewards[k] < 2:
+			case m.anchoredOut[k]:
+				return true
+			case !m.mixed[k]:
+			case m.ins[k] != m.rewards[k] || !m.movedOut[k].Equal(m.rewarded[k]) || len(m.dest[k]) > 1:
 				return true
 			}
 		}
@@ -351,6 +400,17 @@ func orderGroupsOf(rows []Row) []int {
 		}
 	}
 	return out
+}
+
+// rewardLook is what the lot a reward row books carries besides its
+// quantity: unit basis, acquisition date and the flags a Form 8949 line
+// shows. Two rewards with one look book interchangeable lots.
+func rewardLook(r Row) string {
+	manual := ""
+	if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil && r.Amount.IsPositive() {
+		manual = r.ManualBasisUSD.DivRound(r.Amount, 64).String() + "@" + r.ManualAcquiredDate.UTC().Format(time.RFC3339Nano)
+	}
+	return strings.Join([]string{r.PriceUSD.String(), r.Time.UTC().Format(time.RFC3339Nano), strconv.FormatBool(r.PriceMissing), strconv.FormatBool(r.PriceUserSupplied), manual}, "|")
 }
 
 // rewardSpan is the reward rows an outgoing withdraw-address move that names
@@ -527,6 +587,109 @@ func legHost(sub int) (host, nth int) {
 		return n / limitLegSpan, n % limitLegSpan
 	}
 	return streamLegBase - sub, 0
+}
+
+// lotPlace is where the row that acquired a lot ran, from that row's own
+// stored facts: its chain era and chain, its block time and phase, its
+// transaction's stored index in the block (or, where none is stored, its
+// hash), the fee before the messages, its message's stored index (or, where
+// none is loaded, its id), and its position in the message, with a
+// withdraw-address move right after the reward row it names. It never
+// depends on the order the rows were read in or on the wallet, so lots
+// acquired at one time keep one order in every wallet's queue and every
+// read.
+type lotPlace struct {
+	era      int
+	chain    string
+	at       time.Time
+	phase    int
+	unplaced int
+	tx       uint64
+	hash     string
+	rest     int
+	indexed  int
+	msg      int
+	msgID    uint
+	pos      int
+	tier     int
+	sub      int
+	after    int
+}
+
+// placeOf is the place a lot acquired by r keeps.
+func placeOf(r Row) lotPlace {
+	p := lotPlace{era: eraRank(r.ChainID), chain: r.ChainID, at: r.Time, phase: execTransactions, hash: strings.ToUpper(r.TxHash), pos: r.SubIndex, sub: r.SubIndex}
+	if !r.hasTxSeq {
+		p.unplaced = 1
+	}
+	p.tx = r.txSeq
+	switch {
+	case r.TxHash == "" && r.MessageID == 0:
+		if detailValue(r.Detail, "source") == "block_event" {
+			switch detailValue(r.Detail, "phase") {
+			case tax.BlockPhaseBegin:
+				p.phase = execBeginBlock
+			case tax.BlockPhaseEnd:
+				p.phase = execEndBlock
+			}
+		}
+		return p
+	case r.MessageID == 0 && r.Category == apiFee:
+		return p
+	case r.MessageID == 0:
+		p.rest = 2
+		return p
+	}
+	p.rest = 1
+	if r.hasMessageIndex {
+		p.msg = r.MessageIndex
+	} else {
+		p.indexed, p.msgID = 1, r.MessageID
+	}
+	if r.SubIndex < 0 {
+		host, nth := legHost(r.SubIndex)
+		p.pos, p.sub, p.after = host, host, 1+nth
+		return p
+	}
+	if a, ok := r.moveRewardSub(); ok {
+		p.pos, p.tier = a, 1
+	}
+	return p
+}
+
+// before orders two places.
+func (p lotPlace) before(o lotPlace) bool {
+	switch {
+	case p.era != o.era:
+		return p.era < o.era
+	case p.chain != o.chain:
+		return p.chain < o.chain
+	case !p.at.Equal(o.at):
+		return p.at.Before(o.at)
+	case p.phase != o.phase:
+		return p.phase < o.phase
+	case p.unplaced != o.unplaced:
+		return p.unplaced < o.unplaced
+	case p.tx != o.tx:
+		return p.tx < o.tx
+	case p.hash != o.hash:
+		return p.hash < o.hash
+	case p.rest != o.rest:
+		return p.rest < o.rest
+	case p.indexed != o.indexed:
+		return p.indexed < o.indexed
+	case p.msg != o.msg:
+		return p.msg < o.msg
+	case p.msgID != o.msgID:
+		return p.msgID < o.msgID
+	case p.pos != o.pos:
+		return p.pos < o.pos
+	case p.tier != o.tier:
+		return p.tier < o.tier
+	case p.sub != o.sub:
+		return p.sub < o.sub
+	}
+	return p.after < o.after
 }
 
 // sortExecution sorts rows into the total order.

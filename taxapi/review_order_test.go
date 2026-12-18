@@ -139,7 +139,9 @@ func TestReviewFailedTransactionFeeKeepsBlockOrder(t *testing.T) {
 
 // Finding 3: two equal withdrawals around a withdraw-address change. The
 // move names its reward row, so it follows the second withdrawal and A keeps
-// nothing it did not receive.
+// nothing it did not receive. The move walls the block off, so the transfer
+// is not paired: B receives it as with own transfers off, at unknown basis,
+// and holds the moved reward's own lot at its basis of 3.
 func TestReviewMoveFollowsTheRewardItNames(t *testing.T) {
 	a, b, at := ownWalletA, ownWalletB, ownDay1
 	reward := func(sub int, n int64) Row {
@@ -153,10 +155,10 @@ func TestReviewMoveFollowsTheRewardItNames(t *testing.T) {
 	for i := range move {
 		move[i].SubIndex, move[i].RewardTrigger, move[i].Detail = 3, tax.TriggerWithdrawAddress, anchoredMove(2)
 	}
-	rows := MarkOwnTransfers([]Row{reward(0, 1), out, in, reward(2, 1), move[0], move[1]}, ownTwoWallets())
+	rows := walledOff(t, "transfer beside the move", []Row{reward(0, 1), out, in, reward(2, 1), move[0], move[1]}, ownTwoWallets())
 	pa, pb := ownPositionOf(rows, at, a), ownPositionOf(rows, at, b)
-	if !pa.Quantity.IsZero() || !pb.Quantity.Equal(d(2)) || !pb.BasisUnknownQty.IsZero() {
-		t.Fatalf("A %s, B %s with %s unknown; want 0, 2, 0", pa.Quantity, pb.Quantity, pb.BasisUnknownQty)
+	if !pa.Quantity.IsZero() || !pb.Quantity.Equal(d(2)) || !pb.BasisUnknownQty.Equal(d(1)) || !pb.CostBasisUSD.Equal(d(3)) {
+		t.Fatalf("A %s, B %s with %s unknown and basis %s; want 0, 2, 1, 3", pa.Quantity, pb.Quantity, pb.BasisUnknownQty, pb.CostBasisUSD)
 	}
 	markOrderUnconfirmed(rows)
 	if hasOrderUnconfirmed(rows) {
@@ -278,7 +280,8 @@ func replayOrderText(rows []Row) string {
 
 // ownOffDiff compares rows, read and marked as given, with own transfers on
 // and off. With them on, no leg may be paired, every leg MarkOwnTransfers
-// declines carries the order_unconfirmed mark, and the replay order,
+// declines carries the order_unconfirmed or reward_move_in_block mark, and
+// the replay order,
 // positions and Form 8949 lines must equal those with them off. It returns
 // the rows with own transfers on, how many legs carry the mark, and what
 // differs, if anything.
@@ -288,10 +291,10 @@ func ownOffDiff(rows []Row, wallets []string) ([]Row, int, string) {
 	unpaired := 0
 	for _, r := range on {
 		if r.OwnTransfer || r.ownPair != 0 {
-			return on, unpaired, fmt.Sprintf("%s/%s paired in a block whose order is not given", r.wallet, r.TxHash)
+			return on, unpaired, fmt.Sprintf("%s/%s paired in a block whose order is not given or that holds a reward move", r.wallet, r.TxHash)
 		}
 		if r.OwnTransferUnpaired != "" {
-			if r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed {
+			if r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed && r.OwnTransferUnpaired != ownUnpairedRewardMove {
 				return on, unpaired, "unpaired reason " + r.OwnTransferUnpaired
 			}
 			unpaired++
@@ -316,6 +319,20 @@ func sameAsOwnOff(t *testing.T, label string, rows []Row, wallets []string) []Ro
 	}
 	if unpaired == 0 {
 		t.Fatalf("%s: no leg carries the unpaired mark", label)
+	}
+	return on
+}
+
+// walledOff is sameAsOwnOff for a block with a reward move of a wallet of
+// the set: every leg MarkOwnTransfers declines carries
+// reward_move_in_block.
+func walledOff(t *testing.T, label string, rows []Row, wallets []string) []Row {
+	t.Helper()
+	on := sameAsOwnOff(t, label, rows, wallets)
+	for _, r := range on {
+		if r.OwnTransferUnpaired != "" && r.OwnTransferUnpaired != ownUnpairedRewardMove {
+			t.Fatalf("%s: %s/%s unpaired as %s, want %s", label, r.wallet, r.TxHash, r.OwnTransferUnpaired, ownUnpairedRewardMove)
+		}
 	}
 	return on
 }
@@ -557,24 +574,32 @@ func TestReviewFeeBesideWaitingTransferIsPaid(t *testing.T) {
 // out to another address, the move naming no reward row. Only the first
 // reward has a price, the person's, and which reward the move took decides
 // the basis A keeps. The message is marked. With the move naming its
-// reward row, or with one reward, it is not.
+// reward row, or with one reward, it is not. Nor is it when the person
+// values both rewards alike, or neither: the two lots are then the same
+// lot, so no figure can depend on which one the move took (ninth review).
 func TestReviewUnanchoredOutgoingMoveBesideTwoRewardsMarked(t *testing.T) {
 	a, h, x := ownWalletA, ownDay1, strings.Repeat("A", 64)
-	build := func(rewards int, detail string) []Row {
+	priced := func(rewards int, detail string, values ...string) []Row {
 		var rows []Row
 		for i := 0; i < rewards; i++ {
 			rows = append(rows, ownReward(a, h, 1, 0, 7))
 		}
 		rows = append(rows, ownLeg(a, a, ownOutside, "T", h, 1, 0))
+		dec := AssetDecisions{}
 		for i := range rows {
 			rows[i].TxHash, rows[i].SubIndex, rows[i].PriceMissing, rows[i].hasMessageIndex = x, i, true, true
+			if i < len(values) && values[i] != "" {
+				dec[DecisionKeyPricePrefix+rows[i].rowKey()] = AssetDecision{ValueUSD: values[i]}
+			}
 		}
+		applyUserPrices(rows, dec)
 		move := &rows[len(rows)-1]
 		move.RewardTrigger, move.Detail = tax.TriggerWithdrawAddress, detail
 		rows = append(rows, ownSale(a, h.Add(time.Hour), 1, 5))
 		markOrderUnconfirmed(rows)
 		return rows
 	}
+	build := func(rewards int, detail string) []Row { return priced(rewards, detail, "5") }
 	rows := build(2, "")
 	for i, r := range rows {
 		if r.OrderUnconfirmed != (i < 3) {
@@ -586,6 +611,22 @@ func TestReviewUnanchoredOutgoingMoveBesideTwoRewardsMarked(t *testing.T) {
 	}
 	if hasOrderUnconfirmed(build(1, "")) {
 		t.Fatal("the move has one reward lot to take")
+	}
+	for _, values := range [][]string{{"5", "5"}, nil} {
+		rows := priced(2, "", values...)
+		if hasOrderUnconfirmed(rows) {
+			t.Fatalf("values %v: the two reward lots are alike", values)
+		}
+		want := decimal.Zero
+		if values != nil {
+			want = d(5)
+		}
+		if f := build8949(rows, false); len(f) != 1 || !f[0].CostBasis.Equal(want) {
+			t.Fatalf("values %v: lines %+v", values, f)
+		}
+	}
+	if !hasOrderUnconfirmed(priced(2, "", "5", "6")) {
+		t.Fatal("rewards of 5 and 6: which one left sets the basis kept")
 	}
 }
 
@@ -1028,17 +1069,18 @@ func ownCounterparty(r Row, wallets []string) bool {
 //	    bring in less those they spend, plus only the quantity held or
 //	    spent with unknown basis;
 //	(c) the known basis held and spent is exactly the basis the rows bring
-//	    in, less that of rewards moved out of the set, so own transfers
-//	    never make basis, also when one message pays a wallet a reward,
-//	    sends it on to another wallet whose own reward of the asset, with a
-//	    value the person supplied, an anchored move then takes;
+//	    in, so own transfers never make basis;
 //
 // and no leg carries the unpaired mark. A block with a crossing message
 // whose move names no reward row, or names one that does not identify the
 // rewards it moves, is open inside that message: in every read order its
 // own transfers are not paired, each own leg of the block carries the
 // order_unconfirmed mark, and the replay order, positions and Form 8949
-// lines equal those with own transfers off.
+// lines equal those with own transfers off. A block with a MsgExec or
+// crossing message holds a withdraw-address move of a wallet of the set and
+// is walled off the same way, its legs marked reward_move_in_block where
+// the order is given; TestRewardMovesBetweenWalletsConserveBasis checks
+// such moves carry basis between blocks of paired transfers.
 func TestOwnTransferConfirmedBlockConservesBasis(t *testing.T) {
 	const cases = 1000
 	stats := runNetBlocks(t, cases, func(seed int64, stats *netStats) string {
@@ -1050,17 +1092,22 @@ func TestOwnTransferConfirmedBlockConservesBasis(t *testing.T) {
 		stats.orders.Add(int64(len(reads)))
 		stats.execs.Add(int64(nb.execs))
 		stats.crossings.Add(int64(nb.crossings))
-		if nb.open {
-			stats.open.Add(1)
+		if nb.open || nb.execs+nb.crossings > 0 {
+			if nb.open {
+				stats.open.Add(1)
+			}
 			for i, rows := range reads {
 				markOrderUnconfirmed(rows)
 				on, _, diff := ownOffDiff(rows, nb.wallets)
 				if diff != "" {
-					return fmt.Sprintf("open block, read order %d: %s", i, diff)
+					return fmt.Sprintf("open or walled block, read order %d: %s", i, diff)
 				}
 				for _, r := range on {
 					if r.Time.Equal(ownDay1) && ownTransferCandidate(r) && ownCounterparty(r, nb.wallets) && r.OwnTransferUnpaired == "" {
-						return fmt.Sprintf("open block, read order %d: own leg %s/%s carries no unpaired mark", i, r.wallet, r.TxHash)
+						return fmt.Sprintf("open or walled block, read order %d: own leg %s/%s carries no unpaired mark", i, r.wallet, r.TxHash)
+					}
+					if !nb.open && r.OwnTransferUnpaired != "" && r.OwnTransferUnpaired != ownUnpairedRewardMove {
+						return fmt.Sprintf("walled block, read order %d: %s/%s marked %s", i, r.wallet, r.TxHash, r.OwnTransferUnpaired)
 					}
 				}
 			}
@@ -1145,10 +1192,10 @@ func knownBasis(rows []Row, wallets []string) decimal.Decimal {
 // never one an own transfer carried in from another wallet of the message,
 // so own transfers make no basis: the person's 5 and 2 stay 7 in all. In a
 // block without positions the transfer is not paired and the block comes
-// out as with own transfers off, which makes no basis either. With the block's
-// positions stored, in either order, it is, and C holds A's reward at 5.
-// Within one MsgExec the carried lot (B's, at 2) sits before A's own
-// reward in A's queue and still stays with A.
+// out as with own transfers off, which makes no basis either. With the
+// block's positions stored, in either order, the reward move walls the block
+// off all the same (ninth review), and C holds A's reward lot at 5, carried
+// from A. Within one MsgExec too.
 func TestSeventhReviewMoveTakesOwnRewardLot(t *testing.T) {
 	a, c, h := ownWalletA, "cosmos1ownc", ownDay1
 	end := h.AddDate(0, 0, 1)
@@ -1162,10 +1209,7 @@ func TestSeventhReviewMoveTakesOwnRewardLot(t *testing.T) {
 		rows, wallets := seventhRewards(false)
 		positioned(rows, order...)
 		markOrderUnconfirmed(rows)
-		rows = MarkOwnTransfers(rows, wallets)
-		if !hasOwnTransfer(rows) || hasOwnTransferUnpaired(rows) {
-			t.Fatalf("order %v: the transfer should be paired", order)
-		}
+		rows = walledOff(t, fmt.Sprintf("order %v", order), rows, wallets)
 		if got := knownBasis(rows, wallets); !got.Equal(d(7)) {
 			t.Fatalf("order %v: known basis %s, want 7", order, got)
 		}
@@ -1175,13 +1219,13 @@ func TestSeventhReviewMoveTakesOwnRewardLot(t *testing.T) {
 	}
 	rows, wallets = seventhRewards(true)
 	markOrderUnconfirmed(rows)
-	rows = MarkOwnTransfers(rows, wallets)
-	if !hasOwnTransfer(rows) || hasOrderUnconfirmed(rows) {
-		t.Fatal("the MsgExec transfer should be paired in a placed message")
+	if hasOrderUnconfirmed(rows) {
+		t.Fatal("the MsgExec message is placed")
 	}
+	rows = walledOff(t, "MsgExec", rows, wallets)
 	pa, pc := ownPositionOf(rows, end, a), ownPositionOf(rows, end, c)
-	if !pa.Quantity.Equal(d(1)) || !pa.CostBasisUSD.Equal(d(2)) || !pc.CostBasisUSD.Equal(d(5)) || !knownBasis(rows, wallets).Equal(d(7)) {
-		t.Fatalf("MsgExec: A holds %s at %s, C at %s, known basis %s; want A one at 2, C at 5, 7 in all", pa.Quantity, pa.CostBasisUSD, pc.CostBasisUSD, knownBasis(rows, wallets))
+	if !pa.Quantity.Equal(d(1)) || !pc.CostBasisUSD.Equal(d(5)) || !knownBasis(rows, wallets).Equal(d(7)) {
+		t.Fatalf("MsgExec: A holds %s, C at %s, known basis %s; want A one, C at 5, 7 in all", pa.Quantity, pc.CostBasisUSD, knownBasis(rows, wallets))
 	}
 }
 
@@ -1230,9 +1274,9 @@ func TestSeventhReviewNFTSaleKeepsItsBasis(t *testing.T) {
 
 // Finding 3: a review read in windows marks exactly the rows a review read
 // whole marks. One message pays each of two wallets an ATOM reward and moves
-// it out unanchored; neither wallet has a second reward lot, so neither
-// marks a row. When A holds a second reward of the message, the message's
-// five rows are marked in both.
+// it out unanchored; neither wallet has a second lot of the message, so
+// neither marks a row. When A also receives a transfer of ATOM in the
+// message, the message's five rows are marked in both.
 func TestSeventhReviewWindowedMarksAsWhole(t *testing.T) {
 	k, o := apiMainnet, NewOracle("", "")
 	o.at[k] = time.Now()
@@ -1248,7 +1292,7 @@ func TestSeventhReviewWindowedMarksAsWhole(t *testing.T) {
 			events := []tax.TaxableEvent{r, u}
 			if second && i == 0 {
 				extra := r
-				extra.SubIndex = 4
+				extra.SubIndex, extra.Category, extra.FromAddr = 4, apiTransfer, ownOutside
 				events = append(events, extra)
 			}
 			in.Wallets = append(in.Wallets, walletRows{Events: events})
@@ -1355,8 +1399,9 @@ func (x *eighthTx) done() []Row {
 // order is, no transfer of the block is paired: every leg carries
 // order_unconfirmed, the block comes out as with own transfers off, and the
 // two wallets hold the one coin the chain left, not one each. With the move
-// naming the reward row the transfers are paired and A ends with the coin
-// at its reward basis.
+// naming the reward row the reward move walls the block off all the same
+// (ninth review): every leg carries reward_move_in_block and the wallets
+// again hold the one coin.
 func TestEighthReviewUnanchoredMoveUnpairsTheBlock(t *testing.T) {
 	a, b := ownWalletA, ownWalletB
 	build := func(detail string) []Row {
@@ -1382,9 +1427,9 @@ func TestEighthReviewUnanchoredMoveUnpairsTheBlock(t *testing.T) {
 	if !pa.Quantity.Add(pb.Quantity).Equal(d(1)) {
 		t.Fatalf("A holds %s and B %s, want one coin in all", pa.Quantity, pb.Quantity)
 	}
-	rows = MarkOwnTransfers(build(anchoredMove(0)), ownTwoWallets())
+	rows = walledOff(t, "anchored", build(anchoredMove(0)), ownTwoWallets())
 	pa, pb = ownPositionOf(rows, end, a), ownPositionOf(rows, end, b)
-	if !hasOwnTransfer(rows) || hasOwnTransferUnpaired(rows) || !pa.Quantity.Equal(d(1)) || !pa.CostBasisUSD.Equal(d(3)) || !pb.Quantity.IsZero() {
+	if !pa.Quantity.Add(pb.Quantity).Equal(d(1)) {
 		t.Fatalf("anchored: A %+v B %+v", pa, pb)
 	}
 }
@@ -1420,11 +1465,12 @@ func eighthAnchor(moved int64) []Row {
 }
 
 // Finding 2: the anchored move takes the reward lot of its own withdrawal,
-// not A's earlier reward lot that went out and came back through paired
-// transfers: A holds 2, B holds 5, 7 in all. A move whose amount the rewards
-// it names do not make up identifies no lot: the message is marked, no
-// transfer of the block is paired and it comes out as with own transfers
-// off.
+// not A's earlier reward lot that went out and came back: B holds the
+// withdrawal's 5. The reward move walls the block off (ninth review), so the
+// transfers are not paired and the block comes out as with own transfers
+// off. A move whose amount the rewards it names do not make up identifies
+// no lot: the message is marked and the block again comes out as with own
+// transfers off.
 func TestEighthReviewAnchoredMoveTakesItsOwnWithdrawal(t *testing.T) {
 	a, b := ownWalletA, ownWalletB
 	end := ownDay1.AddDate(0, 0, 1)
@@ -1432,13 +1478,10 @@ func TestEighthReviewAnchoredMoveTakesItsOwnWithdrawal(t *testing.T) {
 	if hasOrderUnconfirmed(rows) {
 		t.Fatal("marked")
 	}
-	rows = MarkOwnTransfers(rows, ownTwoWallets())
+	rows = walledOff(t, "anchored", rows, ownTwoWallets())
 	pa, pb := ownPositionOf(rows, end, a), ownPositionOf(rows, end, b)
-	if !hasOwnTransfer(rows) || !pa.Quantity.Equal(d(1)) || !pa.CostBasisUSD.Equal(d(2)) || !pb.Quantity.Equal(d(1)) || !pb.CostBasisUSD.Equal(d(5)) {
-		t.Fatalf("A %+v B %+v, want 2 and 5", pa, pb)
-	}
-	if got := knownBasis(rows, ownTwoWallets()); !got.Equal(d(7)) {
-		t.Fatalf("known basis %s, want 7", got)
+	if !pa.Quantity.Equal(d(1)) || !pb.Quantity.Equal(d(1)) || !pb.CostBasisUSD.Equal(d(5)) || !pb.BasisUnknownQty.IsZero() {
+		t.Fatalf("A %+v B %+v, want one coin each and B holding the withdrawal at 5", pa, pb)
 	}
 	rows = eighthAnchor(2)
 	for _, r := range rows {

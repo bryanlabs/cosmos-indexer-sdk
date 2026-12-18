@@ -104,9 +104,6 @@ type Row struct {
 	// hasTxSeq says it was loaded.
 	txSeq    uint64
 	hasTxSeq bool
-	// replay is the row's place in the lot engines' replay (lotOrder). A
-	// lot keeps the place of the row that acquired it.
-	replay int
 	// rewardSpan is, on an outgoing withdraw-address move that names a
 	// reward row, the rewards of its withdrawal it takes (rewardSpans),
 	// stamped by lotOrder.
@@ -122,13 +119,18 @@ type Row struct {
 	OwnTransfer bool `json:",omitempty"`
 	// OwnTransferUnpaired marks one leg of a transfer between two wallets of
 	// the same report that was not paired, with the reason: order_unconfirmed
-	// when the transaction order of its block is not stored yet. The row
-	// stays as it is with own transfers off.
+	// when the transaction order of its block is not stored yet, and
+	// reward_move_in_block when a wallet of the report moves a reward to a
+	// withdraw address in its block. The row stays as it is with own
+	// transfers off.
 	OwnTransferUnpaired string `json:",omitempty"`
 	// wallet is the report wallet whose history the row was read for, and
-	// ownPair numbers the own transfer whose two legs share it.
-	wallet  string
-	ownPair int
+	// ownPair numbers the own transfer whose two legs share it. movePair
+	// numbers the reward move between two wallets of the rows whose two
+	// rows share it (pairRewardMoves), stamped by lotOrder.
+	wallet   string
+	ownPair  int
+	movePair int
 }
 
 // isRewardMove reports whether the row moves a reward the chain paid to the

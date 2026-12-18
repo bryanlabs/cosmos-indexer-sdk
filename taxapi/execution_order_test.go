@@ -19,10 +19,10 @@ func anchoredMove(sub int) string {
 
 // One MsgExec withdraws 1 ATOM twice for A paid to B, sends 2 ATOM from B to
 // A, and withdraws 1 ATOM again: each move follows its own withdrawal, so B
-// holds 1 ATOM and A's returned coins carry their reward basis. With moves
-// that name no reward row the order inside the message is not stored, so
-// the transfer is not paired and the block comes out as with own transfers
-// off, holding the same quantities.
+// holds 1 ATOM and A 2. A reward move of a wallet of the set shares the
+// block with the transfer, so the transfer is not paired and the block comes
+// out as with own transfers off, holding the same quantities, whether the
+// moves name their reward rows or not.
 func TestConsecutiveAuthzWithdrawalsKeepHoldings(t *testing.T) {
 	at := ownDay1
 	reward := ownReward(ownWalletA, at, 1, 3, 2)
@@ -50,9 +50,9 @@ func TestConsecutiveAuthzWithdrawalsKeepHoldings(t *testing.T) {
 		markOrderUnconfirmed(batch)
 		return batch
 	}
-	rows := MarkOwnTransfers(build(true), ownTwoWallets())
+	rows := walledOff(t, "moves naming their reward rows", build(true), ownTwoWallets())
 	a, b := ownPositionOf(rows, at, ownWalletA), ownPositionOf(rows, at, ownWalletB)
-	if !hasOwnTransfer(rows) || !a.BasisUnknownQty.IsZero() || !a.Quantity.Equal(d(2)) || !b.Quantity.Equal(d(1)) {
+	if !a.Quantity.Equal(d(2)) || !b.Quantity.Equal(d(1)) || !b.BasisUnknownQty.IsZero() {
 		t.Fatalf("A %+v B %+v", a, b)
 	}
 	rows = sameAsOwnOff(t, "moves naming no reward row", build(false), ownTwoWallets())
@@ -115,7 +115,8 @@ func TestRepairedTransactionRunsWhole(t *testing.T) {
 // An authz MsgExec withdraws a reward to wallet A from a delegator outside
 // the report, then sends it from A to B. The parser writes the move after
 // the send; the reader's anchor puts it where the chain paid it, so A holds
-// nothing and B holds the reward at its basis.
+// nothing. The reward move walls the block off: the transfer is not paired
+// and B holds the coin as with own transfers off.
 func TestAuthzWithdrawThenSendKeepsHoldings(t *testing.T) {
 	at := ownDay1
 	out := ownLeg(ownWalletA, ownWalletA, ownWalletB, "T", at, 1, 3)
@@ -124,9 +125,9 @@ func TestAuthzWithdrawThenSendKeepsHoldings(t *testing.T) {
 	in.wallet, in.Direction = ownWalletB, "in"
 	move := ownLeg(ownWalletA, ownOutside, ownWalletA, "T", at, 1, 3)
 	move.SubIndex, move.RewardTrigger, move.Detail = 2, tax.TriggerWithdrawAddress, anchoredMove(0)
-	rows := MarkOwnTransfers([]Row{out, move, in}, ownTwoWallets())
+	rows := walledOff(t, "anchored move", []Row{out, move, in}, ownTwoWallets())
 	a, b := ownPositionOf(rows, at.AddDate(0, 0, 1), ownWalletA), ownPositionOf(rows, at.AddDate(0, 0, 1), ownWalletB)
-	if !a.Quantity.IsZero() || !b.Quantity.Equal(d(1)) || !b.BasisUnknownQty.IsZero() || !b.CostBasisUSD.Equal(d(3)) {
+	if !a.Quantity.IsZero() || !b.Quantity.Equal(d(1)) {
 		t.Fatalf("A %+v B %+v", a, b)
 	}
 	// A move stored before the parser named its reward row: the order inside

@@ -532,18 +532,26 @@ func TestOwnTransferWalletOrderDoesNotMatter(t *testing.T) {
 	}
 }
 
-// A reward arriving at a withdraw address and sent on in the same block is
-// spent from the reward's lot, not from nothing, both across own wallets
-// and in a one-wallet report.
+// A reward arriving at a withdraw address and sent on is spent from the
+// reward's lot, not from nothing, both across own wallets and in a
+// one-wallet report. Sent on in the same block, the reward move walls the
+// block off and B receives the coin as with own transfers off; sent on in
+// the next block, the transfer is paired and B holds the reward's lot.
 func TestRewardMoveSpentInSameBlock(t *testing.T) {
 	at := ownDay1.AddDate(0, 0, 2)
 	move := ownLeg(ownWalletA, ownOutside, ownWalletA, "W", at, 1, 3)
 	move.RewardTrigger, move.MessageID = tax.TriggerWithdrawAddress, 6
 	out, in := ownLeg(ownWalletA, ownWalletA, ownWalletB, "T", at, 1, 3), ownLeg(ownWalletB, ownWalletA, ownWalletB, "T", at, 1, 3)
-	rows := MarkOwnTransfers(positioned([]Row{move, out, in}, "W", "T"), ownTwoWallets())
+	rows := walledOff(t, "sent on in the same block", positioned([]Row{move, out, in}, "W", "T"), ownTwoWallets())
 	end := at.AddDate(0, 0, 1)
 	a, b := ownPositionOf(rows, end, ownWalletA), ownPositionOf(rows, end, ownWalletB)
-	if !a.Quantity.IsZero() || !b.Quantity.Equal(d(1)) || !b.BasisUnknownQty.IsZero() || !b.CostBasisUSD.Equal(d(3)) {
+	if !a.Quantity.IsZero() || !b.Quantity.Equal(d(1)) {
+		t.Fatalf("same block: A %+v B %+v", a, b)
+	}
+	out.Time, in.Time = at.Add(time.Minute), at.Add(time.Minute)
+	rows = MarkOwnTransfers(positioned([]Row{move, out, in}, "W", "T"), ownTwoWallets())
+	a, b = ownPositionOf(rows, end, ownWalletA), ownPositionOf(rows, end, ownWalletB)
+	if !hasOwnTransfer(rows) || !a.Quantity.IsZero() || !b.Quantity.Equal(d(1)) || !b.BasisUnknownQty.IsZero() || !b.CostBasisUSD.Equal(d(3)) {
 		t.Fatalf("moved reward double counted: A %+v B %+v", a, b)
 	}
 

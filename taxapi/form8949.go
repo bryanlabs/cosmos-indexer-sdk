@@ -69,18 +69,20 @@ type lot struct {
 	rewardWallet string
 	rewardSub    int
 	denom        string // the on-chain denom, which a withdraw-address move matches
-	seq          int    // the replay place of the row that acquired the lot, which orders lots of one date
+	// place is where the row that acquired the lot ran (placeOf), which
+	// orders lots of one date.
+	place lotPlace
 }
 
 // sortLots puts a lot queue in FIFO order: by acquisition date, and lots of
-// one date in the order they were acquired, which they keep across own
-// transfers.
+// one date by where the row that acquired each ran (lotPlace), which they
+// keep across own transfers and reward moves, never by read order or wallet.
 func sortLots(q []lot) {
 	sort.SliceStable(q, func(i, j int) bool {
 		if !q[i].date.Equal(q[j].date) {
 			return q[i].date.Before(q[j].date)
 		}
-		return q[i].seq < q[j].seq
+		return q[i].place.before(q[j].place)
 	})
 }
 
@@ -99,7 +101,7 @@ func lotAsset(r Row) string {
 // moveLot is the lot a withdraw address receives from a reward move: the
 // reward's receipt-time value is its basis and the receipt its acquisition.
 func moveLot(r Row) lot {
-	l := lot{qty: r.Amount, cost: r.PriceUSD, date: r.Time, basisUnknown: r.PriceMissing, userPriced: r.PriceUserSupplied, denom: r.Denom, seq: r.replay}
+	l := lot{qty: r.Amount, cost: r.PriceUSD, date: r.Time, basisUnknown: r.PriceMissing, userPriced: r.PriceUserSupplied, denom: r.Denom, place: placeOf(r)}
 	if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil && r.Amount.IsPositive() {
 		l.cost, l.date, l.basisUnknown, l.manual = r.ManualBasisUSD.DivRound(r.Amount, 64), *r.ManualAcquiredDate, false, true
 	}
@@ -199,15 +201,20 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 		stamp()
 		rowChain, rowWallet = r.ChainID, r.wallet
 		carry.before(lots, r, receiverKey)
-		if r.Excluded || r.FeeOutcomeUnknown || (r.AssetIdentity != nil && r.AssetDecision == nil) {
+		if engineSkips(r) {
 			continue
 		}
 		// A reward paid to the withdraw address is no disposal: the delegator
 		// side drops exactly the reward lot of that message, with no 8949
 		// line, and the receiving side holds it at the reward's basis and
-		// receipt time (INF-213).
+		// receipt time (INF-213). Between two wallets of the rows the
+		// receiving wallet holds the very lots the delegator side dropped.
 		if r.isRewardMove() {
 			k := key(r, lotAsset(r))
+			if perWallet && r.movePair != 0 {
+				carry.apply(lots, r, k, receiverKey)
+				continue
+			}
 			lots[k] = moveRewardLots(lots[k], r)
 			continue
 		}
@@ -315,7 +322,7 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 			l := lot{
 				qty: r.Amount, cost: cost, date: acquired,
 				basisUnknown: unknown, manual: r.ManualBasisUSD != nil, denom: r.Denom,
-				userPriced: r.PriceUserSupplied && r.ManualBasisUSD == nil, seq: r.replay,
+				userPriced: r.PriceUserSupplied && r.ManualBasisUSD == nil, place: placeOf(r),
 			}
 			if r.Category == apiReward {
 				l.msgID, l.rewardWallet, l.rewardSub = r.MessageID, rowWalletKey(r), r.SubIndex

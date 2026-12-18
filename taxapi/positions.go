@@ -63,14 +63,19 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 	denoms := map[string]string{}
 	for _, r := range sorted {
 		carry.before(lots, r, receiverKey)
-		if r.Excluded || r.FeeOutcomeUnknown || (r.AssetIdentity != nil && r.AssetDecision == nil) {
+		if engineSkips(r) {
 			continue
 		}
 		// A reward move takes exactly the reward lot to the withdraw address
-		// at its basis and receipt time, as in Form 8949.
+		// at its basis and receipt time, as in Form 8949, and between two
+		// wallets of the rows the receiving wallet holds the lots taken.
 		if r.isRewardMove() {
 			k := key(r, symbol(r))
 			denoms[k] = r.Denom
+			if perWallet && r.movePair != 0 {
+				carry.apply(lots, r, k, receiverKey)
+				continue
+			}
 			lots[k] = moveRewardLots(lots[k], r)
 			continue
 		}
@@ -96,7 +101,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 			if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil && r.Amount.IsPositive() {
 				cost, acquired, unknown = r.ManualBasisUSD.DivRound(r.Amount, 64), *r.ManualAcquiredDate, false
 			}
-			l := lot{qty: r.Amount, cost: cost, date: acquired, basisUnknown: unknown, denom: r.Denom, seq: r.replay}
+			l := lot{qty: r.Amount, cost: cost, date: acquired, basisUnknown: unknown, denom: r.Denom, place: placeOf(r)}
 			if r.Category == apiReward {
 				l.msgID, l.rewardWallet, l.rewardSub = r.MessageID, rowWalletKey(r), r.SubIndex
 			}

@@ -29,6 +29,10 @@ const (
 	// ownUnpairedOrderUnconfirmed is why the legs of an own transfer were not
 	// paired: its block's transaction order is not stored yet.
 	ownUnpairedOrderUnconfirmed = "order_unconfirmed"
+	// ownUnpairedRewardMove is why the legs of an own transfer were not
+	// paired: a wallet of the set moves a reward to a withdraw address in
+	// its block.
+	ownUnpairedRewardMove = "reward_move_in_block"
 )
 
 // ownTransfersFromQuery reads own_transfers: auto or off, and off when absent.
@@ -142,8 +146,14 @@ func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
 // (orderGroupsOf, or a mark the row already carries). In such a block the
 // lots the transfer carries depend on an order nobody stored, so both legs
 // stay exactly as they are with own transfers off and carry
-// OwnTransferUnpaired, ownUnpairedOrderUnconfirmed, to say why. Rows are
-// changed in place and returned.
+// OwnTransferUnpaired, ownUnpairedOrderUnconfirmed, to say why.
+//
+// A transfer in a block where a wallet of the set moves a reward to a
+// withdraw address is not paired either, however its order is given: which
+// reward lots a move takes and which lots a transfer beside it carries
+// meet in one queue, so the block comes out exactly as with own transfers
+// off, and both legs carry ownUnpairedRewardMove. Rows are changed in place
+// and returned.
 func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 	set := map[string]bool{}
 	for _, w := range wallets {
@@ -182,10 +192,13 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 			ins[k] = append(ins[k], i)
 		}
 	}
-	open := map[execBlock]bool{}
+	open, moves := map[execBlock]bool{}, map[execBlock]bool{}
 	for i, g := range orderGroupsOf(rows) {
 		if g == orderBlockOpen || g == orderMessageOpen || rows[i].OrderUnconfirmed {
 			open[blockOf(rows[i])] = true
+		}
+		if rows[i].isRewardMove() && set[strings.ToLower(strings.TrimSpace(rows[i].wallet))] {
+			moves[blockOf(rows[i])] = true
 		}
 	}
 	pair := 0
@@ -204,6 +217,10 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 			}
 			if open[blockOf(*sent)] || open[blockOf(*got)] {
 				sent.OwnTransferUnpaired, got.OwnTransferUnpaired = ownUnpairedOrderUnconfirmed, ownUnpairedOrderUnconfirmed
+				continue
+			}
+			if moves[blockOf(*sent)] || moves[blockOf(*got)] {
+				sent.OwnTransferUnpaired, got.OwnTransferUnpaired = ownUnpairedRewardMove, ownUnpairedRewardMove
 				continue
 			}
 			pair++
@@ -231,16 +248,16 @@ func autoTaggable(r Row) bool {
 }
 
 // lotOrder is the order the lot engines replay rows in, a sorted copy: the
-// total order of execBefore, with each row's place in it stamped as replay
-// and each move's rewards as rewardSpan.
+// total order of execBefore, with each move's rewards stamped as rewardSpan.
 // With perWallet each wallet's rows are ordered on their own, exactly as in
 // its single-wallet report, and the wallets merge by the same order. Where
 // it cannot compare two wallets' rows (two transactions the index gives no
 // position, or none of an earlier chain), the wallets take turns in address
 // order, rows of unconfirmed groups by orderRank, and a receiving leg of an
-// own transfer first runs the sending wallet up to and including the sending
-// leg, so the coins arrive before a later row of the receiving wallet spends
-// them.
+// own transfer or of a reward move between two wallets of the rows
+// (pairRewardMoves) first runs the sending wallet up to and including the
+// sending leg, so the coins arrive before a later row of the receiving
+// wallet spends them.
 func lotOrder(rows []Row, perWallet bool) []Row {
 	sorted := make([]Row, len(rows))
 	copy(sorted, rows)
@@ -249,11 +266,9 @@ func lotOrder(rows []Row, perWallet bool) []Row {
 	}
 	if !perWallet {
 		sortExecution(sorted)
-		for i := range sorted {
-			sorted[i].replay = i
-		}
 		return sorted
 	}
+	pairRewardMoves(sorted)
 	seqs := map[string][]Row{}
 	for _, r := range sorted {
 		w := strings.ToLower(strings.TrimSpace(r.wallet))
@@ -270,8 +285,8 @@ func lotOrder(rows []Row, perWallet bool) []Row {
 	m := jointMerge{seqs: seqs, next: map[string]int{}, sender: map[int]string{}, sent: map[int]bool{}, busy: map[string]bool{}, out: sorted[:0]}
 	for _, w := range wallets {
 		for _, r := range seqs[w] {
-			if r.ownPair != 0 && r.Direction == apiOut {
-				m.sender[r.ownPair] = w
+			if r.carryPair() != 0 && r.Direction == apiOut {
+				m.sender[r.carryPair()] = w
 			}
 		}
 	}
@@ -286,13 +301,76 @@ func lotOrder(rows []Row, perWallet bool) []Row {
 			}
 		}
 		if pick == "" {
-			for i := range m.out {
-				m.out[i].replay = i
-			}
 			return m.out
 		}
 		m.step(pick)
 	}
+}
+
+// pairRewardMoves pairs the two rows of each withdraw-address move from one
+// wallet of the rows to another, each wallet's row read for its own side:
+// the same transaction, message, position, denomination, amount, sender
+// and receiver. The lot engines then carry the reward lots the sending side
+// takes (takeRewardLots) to the receiving wallet with their basis, dates
+// and reward identity, as an own transfer carries lots, instead of
+// booking the receiver a new lot at the move's own price. A move with no
+// message changes no lot (moveRewardLots) and is not paired.
+func pairRewardMoves(rows []Row) {
+	type moveKey struct {
+		chain, hash   string
+		msg           uint
+		sub           int
+		denom, amount string
+		from, to      string
+	}
+	outs, ins := map[moveKey][]int{}, map[moveKey][]int{}
+	var order []moveKey
+	for i, r := range rows {
+		from, to, wallet := strings.ToLower(r.From), strings.ToLower(r.To), strings.ToLower(strings.TrimSpace(r.wallet))
+		if !r.isRewardMove() || r.MessageID == 0 || from == to || engineSkips(r) || !r.Amount.IsPositive() {
+			continue
+		}
+		k := moveKey{r.ChainID, strings.ToUpper(r.TxHash), r.MessageID, r.SubIndex, r.Denom, r.Amount.String(), from, to}
+		if len(outs[k]) == 0 && len(ins[k]) == 0 {
+			order = append(order, k)
+		}
+		switch {
+		case r.Direction == apiOut && wallet == from:
+			outs[k] = append(outs[k], i)
+		case r.Direction == "in" && wallet == to:
+			ins[k] = append(ins[k], i)
+		}
+	}
+	pair := 0
+	for _, k := range order {
+		o, in := outs[k], ins[k]
+		if len(o) == 0 || len(o) != len(in) {
+			continue
+		}
+		for j := range o {
+			sent, got := &rows[o[j]], &rows[in[j]]
+			if lotAsset(*sent) != lotAsset(*got) || sent.exportSymbol() != got.exportSymbol() {
+				continue
+			}
+			pair++
+			sent.movePair, got.movePair = pair, pair
+		}
+	}
+}
+
+// carryPair numbers the carry a row is one leg of: its own transfer, or,
+// below zero, its reward move between two wallets of the rows.
+func (r Row) carryPair() int {
+	if r.ownPair != 0 {
+		return r.ownPair
+	}
+	return -r.movePair
+}
+
+// engineSkips reports whether the lot engines pass a row by: excluded, a
+// fee of unknown outcome, or an asset the review still holds.
+func engineSkips(r Row) bool {
+	return r.Excluded || r.FeeOutcomeUnknown || (r.AssetIdentity != nil && r.AssetDecision == nil)
 }
 
 // walletRowBefore compares the next rows of two wallets by the total order,
@@ -334,10 +412,11 @@ type jointMerge struct {
 // pairs none there.
 func (m *jointMerge) step(w string) {
 	r := m.seqs[w][m.next[w]]
-	if r.ownPair != 0 && r.Direction != apiOut && !m.sent[r.ownPair] {
-		if from, ok := m.sender[r.ownPair]; ok && !m.busy[from] {
+	pair := r.carryPair()
+	if pair != 0 && r.Direction != apiOut && !m.sent[pair] {
+		if from, ok := m.sender[pair]; ok && !m.busy[from] {
 			m.busy[w] = true
-			for !m.sent[r.ownPair] && m.next[from] < len(m.seqs[from]) {
+			for !m.sent[pair] && m.next[from] < len(m.seqs[from]) {
 				m.step(from)
 			}
 			m.busy[w] = false
@@ -345,8 +424,8 @@ func (m *jointMerge) step(w string) {
 	}
 	m.out = append(m.out, r)
 	m.next[w]++
-	if r.ownPair != 0 && r.Direction == apiOut {
-		m.sent[r.ownPair] = true
+	if pair != 0 && r.Direction == apiOut {
+		m.sent[pair] = true
 	}
 }
 
@@ -359,6 +438,13 @@ func (m *jointMerge) step(w string) {
 // arrives as a receipt from outside the wallet's view. A receiving leg still
 // waiting when its block ends is booked the same way, as it would be without
 // own transfers.
+//
+// A reward move between two wallets of the rows (pairRewardMoves) is carried
+// the same way: its sending leg takes the reward lots of its withdrawal
+// (takeRewardLots) and the receiving wallet holds those lots, with their
+// basis, acquisition dates and reward identity. What the sending side has no
+// reward lot for, and a receiving leg whose sending leg never ran, is booked
+// as a move to a wallet outside the rows is (moveLot).
 type ownTransferCarry struct {
 	sent    map[int]ownTransferSent
 	waiting map[int]Row
@@ -379,30 +465,42 @@ func newOwnTransferCarry() *ownTransferCarry {
 	return &ownTransferCarry{sent: map[int]ownTransferSent{}, waiting: map[int]Row{}}
 }
 
-// apply runs one own-transfer leg against lots. k is the leg's own lot key
-// and receiverKey gives the receiving leg's.
+// apply runs one leg of an own transfer or of a paired reward move against
+// lots. k is the leg's own lot key and receiverKey gives the receiving
+// leg's.
 func (c *ownTransferCarry) apply(lots map[string][]lot, r Row, k string, receiverKey func(Row) string) {
 	c.before(lots, r, receiverKey)
 	c.block.chain, c.block.at = r.ChainID, r.Time
+	pair := r.carryPair()
 	if r.Direction == apiOut {
-		kept, taken, short := takeLotsFIFO(lots[k], r.Amount)
+		var kept, taken []lot
+		var short decimal.Decimal
+		if r.isRewardMove() {
+			kept, taken = takeRewardLots(lots[k], r)
+			short = r.Amount
+			for _, l := range taken {
+				short = short.Sub(l.qty)
+			}
+		} else {
+			kept, taken, short = takeLotsFIFO(lots[k], r.Amount)
+		}
 		lots[k] = kept
 		sent := ownTransferSent{lots: taken, short: short}
-		if in, ok := c.waiting[r.ownPair]; ok {
-			delete(c.waiting, r.ownPair)
+		if in, ok := c.waiting[pair]; ok {
+			delete(c.waiting, pair)
 			rk := receiverKey(in)
 			lots[rk] = receiveOwnLots(lots[rk], sent, in)
 			return
 		}
-		c.sent[r.ownPair] = sent
+		c.sent[pair] = sent
 		return
 	}
-	if sent, ok := c.sent[r.ownPair]; ok {
-		delete(c.sent, r.ownPair)
+	if sent, ok := c.sent[pair]; ok {
+		delete(c.sent, pair)
 		lots[k] = receiveOwnLots(lots[k], sent, r)
 		return
 	}
-	c.waiting[r.ownPair] = r
+	c.waiting[pair] = r
 }
 
 // before closes the block of the receiving legs waiting when r is a row of
@@ -459,11 +557,18 @@ func takeLotsFIFO(q []lot, amount decimal.Decimal) (kept, taken []lot, short dec
 // in acquisition order (sortLots), each keeping the place it was acquired
 // at. The part the sender had no lot for arrives as a
 // receipt does without own transfers: at the transfer's time and price, with
-// unknown basis.
+// unknown basis. On a reward move it arrives as the move's own lot
+// (moveLot), as without the carry.
 func receiveOwnLots(q []lot, sent ownTransferSent, in Row) []lot {
 	q = append(q, sent.lots...)
-	if sent.short.IsPositive() {
-		q = append(q, lot{qty: sent.short, cost: in.PriceUSD, date: in.Time, basisUnknown: true, userPriced: in.PriceUserSupplied, denom: in.Denom, seq: in.replay})
+	switch {
+	case !sent.short.IsPositive():
+	case in.isRewardMove():
+		l := moveLot(in)
+		l.qty = sent.short
+		q = append(q, l)
+	default:
+		q = append(q, lot{qty: sent.short, cost: in.PriceUSD, date: in.Time, basisUnknown: true, userPriced: in.PriceUserSupplied, denom: in.Denom, place: placeOf(in)})
 	}
 	sortLots(q)
 	return q
