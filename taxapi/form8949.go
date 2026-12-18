@@ -72,6 +72,11 @@ type lot struct {
 	// tie is the tie of the row that acquired the lot (lotOrder), which
 	// orders lots of one date.
 	tie lotTie
+	// carried says an own transfer or a reward move between two wallets of
+	// the rows brought the lot to its queue. It changes no figure: it puts
+	// the queue's rows of a later block whose order is unconfirmed in their
+	// transaction's order of facts (livePicks).
+	carried bool
 }
 
 // sortLots puts a lot queue in FIFO order: by acquisition date, and lots of

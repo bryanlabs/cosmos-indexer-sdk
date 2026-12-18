@@ -91,7 +91,10 @@ func TestFourteenthPeriod(t *testing.T) {
 // fourteenthDenomRows is finding 3's history: A sends B three ATOM bought at
 // 5, B receives a voucher overridden to ATOM, and later that day, or the
 // next day with nextDay, B spends one native ATOM and one voucher in two
-// transactions with no stored position, read in the order given.
+// transactions with no stored position, read in the order given. With
+// nextDay A's reward and B's voucher have stored positions, so B's queue
+// after the transfer has one order (fifteenth review, finding 1) and only
+// the spends' block is unordered.
 func fourteenthDenomRows(voucherFirst, nextDay bool) []Row {
 	a, b, h := ownWalletA, ownWalletB, ownDay1
 	u, next := h.Add(time.Minute), h.Add(time.Hour)
@@ -106,7 +109,11 @@ func fourteenthDenomRows(voucherFirst, nextDay bool) []Row {
 	if voucherFirst {
 		spends = []Row{spentVoucher, native}
 	}
-	rows := positioned([]Row{ownReward(a, h, 3, 5, 1), voucher, ownLeg(a, a, b, "T", u, 3, 4), ownLeg(b, a, b, "T", u, 3, 4)}, "T")
+	hashes := []string{"T"}
+	if nextDay {
+		hashes = []string{"REWARD" + a, "V", "T"}
+	}
+	rows := positioned([]Row{ownReward(a, h, 3, 5, 1), voucher, ownLeg(a, a, b, "T", u, 3, 4), ownLeg(b, a, b, "T", u, 3, 4)}, hashes...)
 	return append(rows, spends...)
 }
 

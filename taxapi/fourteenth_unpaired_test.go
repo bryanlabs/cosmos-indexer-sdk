@@ -6,7 +6,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 )
 
 // unpairedView is one wallet's replay of the rows keep selects: the order it
@@ -155,32 +154,5 @@ func TestFourteenthUnpairedEqualsOff(t *testing.T) {
 	t.Logf("%d wallets compared, %d with an unpaired leg in a class that holds no carry, %d of them with a carried class beside it", compared.Load(), unpairedLegs.Load(), mixed.Load())
 	if unpairedLegs.Load() == 0 || mixed.Load() == 0 {
 		t.Fatal("no wallet has an unpaired leg beside a carried class")
-	}
-}
-
-// carriedRows picks a row by its wallet, by its asset class as of the end of
-// its own UTC day, and by carries of that day or before: a later day's row
-// that joins two assets, a later day's carry and another wallet's carry
-// pick nothing.
-func TestFourteenthCarriedRowsKeepTheirDay(t *testing.T) {
-	day1 := time.Date(2025, 3, 1, 12, 0, 0, 0, time.UTC)
-	day2 := day1.AddDate(0, 0, 1)
-	row := func(wallet string, at time.Time, symbol, denom string, pair int) Row {
-		return Row{wallet: wallet, Time: at, Symbol: symbol, Denom: denom, TxHash: "T", MessageID: 1, ownPair: pair}
-	}
-	joins := row("a", day2, "X", "ux", 0)
-	joins.AssetIdentity = &AssetIdentity{RawDenom: "uy"}
-	rows := []Row{
-		row("a", day1, "X", "ux", 1),
-		row("a", day1, "", "uy", 0),
-		joins,
-		row("a", day2, "", "uy", 0),
-		row("a", day1, "Z", "uz", 0),
-		row("a", day2, "Z", "uz", 2),
-		row("b", day1, "X", "ux", 0),
-	}
-	want := []bool{true, false, true, true, false, true, false}
-	if got := carriedRows(rows); fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("carried rows %v, want %v", got, want)
 	}
 }

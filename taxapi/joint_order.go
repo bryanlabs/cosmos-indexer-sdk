@@ -25,15 +25,18 @@ import (
 // without stored positions, which keep their read order, and the rows of a
 // block whose order is unconfirmed. Each such run is a read group
 // (readGroups). Before it sorts a wallet's rows, the joint calculation puts
-// the rows of each transaction that hold a carried asset in the order of
+// the rows of each transaction that hold a carried lot in the order of
 // their facts, each taking a place one of them was read in (txOrdered), so a
 // transaction's stored message order holds even inside a read group, and a
-// wallet's sequence is its own report's sequence for that read order. A row
-// holds a carried asset (carriedRows) when its asset class, as of the end of
-// its UTC day, holds a leg of a carry of its wallet on that day or before:
+// wallet's sequence is its own report's sequence for that read order. Only
+// a block whose order is unconfirmed has rows whose place this changes, and
+// a row there holds a carried lot (livePicks) when, as that block starts, a
+// queue of its wallet that the row's lots go to (its Form 8949 asset or its
+// position asset) holds a lot an own transfer or a reward move carried in:
 // every other row keeps its read place, exactly as in the wallet's own
-// report, so a wallet whose transfers are all unpaired gives its own
-// report's figures, and rows of a later day never change an earlier day's.
+// report, so a wallet whose transfers are all unpaired, or whose carried
+// lots are all gone, runs its rows as its own report does, and only rows
+// before a block decide its order.
 // Cutting a wallet's sequence only where every row before the cut has
 // smaller facts than every row after it, and never inside a read group,
 // gives tie units (tieUnits): sets of rows that do not depend on the read
@@ -383,18 +386,18 @@ type jointWallet struct {
 
 // jointWallets sorts rows into each wallet's sequence, by the wallet the row
 // was read for, and gives every row its lot tie and joint place (see
-// above).
-func jointWallets(rows []Row) map[string]*jointWallet {
+// above). The rows pick marks go among their transaction's rows by their
+// facts (txOrdered, livePicks).
+func jointWallets(rows []Row, pick []bool) map[string]*jointWallet {
 	ws := map[string]*jointWallet{}
 	picks := map[string][]bool{}
-	carried := carriedRows(rows)
 	for i, r := range rows {
 		w := strings.ToLower(strings.TrimSpace(r.wallet))
 		if ws[w] == nil {
 			ws[w] = &jointWallet{}
 		}
 		ws[w].rows = append(ws[w].rows, r)
-		picks[w] = append(picks[w], carried[i] || r.txFacts)
+		picks[w] = append(picks[w], pick[i])
 	}
 	var lots, merge []*tieUnit
 	for k, w := range ws {
@@ -430,56 +433,4 @@ func jointWallets(rows []Row) map[string]*jointWallet {
 		}
 	}
 	return ws
-}
-
-// carriedRows marks each row whose asset class holds a leg of a carry of
-// the row's wallet: a class joins every asset the rows through the end of
-// the row's UTC day key a lot by (lotAsset, positionAsset), and the carry's
-// leg is on that day or an earlier one.
-func carriedRows(rows []Row) []bool {
-	order := make([]int, len(rows))
-	for i := range order {
-		order[i] = i
-	}
-	sort.SliceStable(order, func(a, b int) bool { return reportDay(rows[order[a]].Time) < reportDay(rows[order[b]].Time) })
-	parent := map[string]string{}
-	var find func(string) string
-	find = func(x string) string {
-		p, ok := parent[x]
-		if !ok || p == x {
-			parent[x] = x
-			return x
-		}
-		root := find(p)
-		parent[x] = root
-		return root
-	}
-	legs := map[string][]string{}
-	out := make([]bool, len(rows))
-	for start := 0; start < len(order); {
-		day, end := reportDay(rows[order[start]].Time), start
-		for ; end < len(order) && reportDay(rows[order[end]].Time) == day; end++ {
-			r := rows[order[end]]
-			if a, b := find("l "+lotAsset(r)), find("p "+positionAsset(r)); a != b {
-				parent[b] = a
-			}
-		}
-		for _, i := range order[start:end] {
-			if rows[i].carryPair() != 0 {
-				w := rowWalletKey(rows[i])
-				legs[w] = append(legs[w], "l "+lotAsset(rows[i]))
-			}
-		}
-		for _, i := range order[start:end] {
-			root := find("l " + lotAsset(rows[i]))
-			for _, a := range legs[rowWalletKey(rows[i])] {
-				if find(a) == root {
-					out[i] = true
-					break
-				}
-			}
-		}
-		start = end
-	}
-	return out
 }

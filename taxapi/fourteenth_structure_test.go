@@ -139,6 +139,7 @@ var oracleKeyFields = map[string]func(s *oracleState){
 	"lot.rewardSub":                     func(s *oracleState) { s.on.lots["a|ATOM"][0].rewardSub = 9 },
 	"lot.denom":                         func(s *oracleState) { s.on.lots["a|ATOM"][0].denom = "ibc/X" },
 	"lot.tie":                           func(s *oracleState) { s.on.lots["a|ATOM"][0].tie = lotTie{unit: 2, seq: 100} },
+	"lot.carried":                       func(s *oracleState) { s.on.lots["a|ATOM"][0].carried = !s.on.lots["a|ATOM"][0].carried },
 	"lotTie.unit":                       func(s *oracleState) { s.on.lots["a|ATOM"][0].tie.unit = 3 },
 	"lotTie.seq":                        func(s *oracleState) { s.on.lots["a|ATOM"][0].tie.seq = 100 },
 	"ownTransferCarry.waiting.oracleID": func(s *oracleState) { r := s.on.carry.waiting[9]; r.oracleID = 5; s.on.carry.waiting[9] = r },

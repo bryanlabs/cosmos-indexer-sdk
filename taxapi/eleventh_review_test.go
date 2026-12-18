@@ -521,7 +521,7 @@ func TestEleventhReviewJointOrderIsStrictWeak(t *testing.T) {
 				marked := renamed(rows, names)
 				markOrderUnconfirmed(marked)
 				marked = MarkOwnTransfers(marked, wallets)
-				joint := jointWallets(marked)
+				joint := jointWallets(marked, lotPicks(marked))
 				type sample struct {
 					wallet string
 					place  jointPlace

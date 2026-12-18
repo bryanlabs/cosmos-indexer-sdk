@@ -67,6 +67,10 @@ const (
 // stopped, for the tests' cost report.
 var oracleStats struct {
 	replays, trips atomic.Int64
+	// outside counts the components refused because the report's own
+	// figures are not the ones every order gives: its read order is not one
+	// the model allows. The tests require it to stay 0.
+	outside atomic.Int64
 	// by is the trips by bound: states, downsets, choices, steps.
 	by [4]atomic.Int64
 }
@@ -165,10 +169,16 @@ func (n *orderNode) isChain() bool {
 //     message runs anywhere among them. A transaction with two or more rows
 //     that name no message besides its fee, or one beside messages, runs
 //     every row other than its fee in any order;
-//   - inside a message rows run by their execution position (execKeys: the
-//     stored row index, a withdraw-address move right after the reward row
-//     it names, a leg the reader made up right after its stored row), rows
-//     of equal position in any order. A move that names no reward row runs
+//   - inside a message the staking rewards the parser reads in log order
+//     (logOrdered) run by their stored row index, the rewards of one coin set
+//     (one wallet, validator and trigger, no denom twice) at one place in any
+//     order, and a withdraw-address move right after the reward row it
+//     names. Every other row of the message runs anywhere among them: the
+//     parser writes no other kind of row in the order the chain ran it
+//     (tokenized-share rewards sorted by validator, a coin set's rows sorted
+//     by denom, commission and burns by map, packets and made-up legs). A
+//     message's rows never leave the message: the messages of a transaction
+//     run in their stored order. A move that names no reward row runs
 //     right after the last reward row of its withdrawal: a reward row of the
 //     sending wallet and denom where the run of its rewards back from it
 //     sums exactly to the move, with no other of its rows inside, each move
@@ -394,6 +404,26 @@ func contractWritten(r Row) bool {
 	return detailValue(r.Detail, "contract") != ""
 }
 
+// logOrdered reports a reward row the parser writes in the order the chain
+// paid it: a staking reward of a withdrawal, delegation, undelegation,
+// redelegation, cancelled unbonding or tokenization, which the parser reads
+// from the withdraw_rewards events in log order (tax/parser.go,
+// delegatorRewardEvents and stakingRewardEvents). Every other row of a
+// message (tokenized-share rewards, sorted by validator; redemption rewards
+// and settlements; commission, burns and fees paid by map; a coin set's rows,
+// sorted by denom; receives, ICA and ICS-721 packets; made-up legs) has no
+// stored order the check relies on.
+func logOrdered(r Row) bool {
+	if r.Category != apiReward || r.Direction != "in" || r.SubIndex < 0 {
+		return false
+	}
+	switch r.RewardTrigger {
+	case "claim", "delegate", "undelegate", "redelegate", "cancel_unbonding", "tokenize":
+		return true
+	}
+	return false
+}
+
 // messageOrder is the piece of one message's rows (chainOrders).
 func messageOrder(rows []Row, idx []int) *orderNode {
 	for _, i := range idx {
@@ -413,27 +443,79 @@ func messageOrder(rows []Row, idx []int) *orderNode {
 		anchors []int
 	}
 	var moves []move
+	var loose, paid []*orderNode
+	var named []*orderNode
+	// rewards is the place in loose of each reward row with no stored order,
+	// by its wallet, denom and sub index: a move that follows it runs right
+	// after it, wherever it runs.
+	rewards := map[string]int{}
+	rewardOf := func(wallet, denom string, sub int) string {
+		return wallet + walletKeySep + denom + walletKeySep + strconv.Itoa(sub)
+	}
+	sender := func(r Row) string {
+		if r.Direction == apiOut {
+			return rowWalletKey(r)
+		}
+		return strings.ToLower(strings.TrimSpace(r.From))
+	}
 	for _, e := range events(rows, idx) {
 		r := rows[e.rows[0]]
-		if _, anchored := r.moveRewardSub(); r.isRewardMove() && !anchored {
-			sender := strings.ToLower(strings.TrimSpace(r.From))
-			if r.Direction == apiOut {
-				sender = rowWalletKey(r)
+		_, anchored := r.moveRewardSub()
+		switch {
+		case r.isRewardMove() && !anchored:
+			moves = append(moves, move{node: e, group: sender(r) + walletKeySep + r.Denom, sub: r.SubIndex, anchors: moveAnchors(rows, idx, r, sender(r))})
+		case anchored:
+			named = append(named, e)
+		case logOrdered(r):
+			paid = append(paid, e)
+		default:
+			if r.Category == apiReward && r.Direction == "in" {
+				rewards[rewardOf(rowWalletKey(r), r.Denom, r.SubIndex)] = len(loose)
 			}
-			moves = append(moves, move{node: e, group: sender + walletKeySep + r.Denom, sub: r.SubIndex, anchors: moveAnchors(rows, idx, r, sender)})
-			continue
+			loose = append(loose, e)
 		}
-		fixed = append(fixed, keyed{execPlace(r), e})
+	}
+	glued := func(free []*orderNode, wallet, denom string, sub int, m *orderNode) bool {
+		j, ok := rewards[rewardOf(wallet, denom, sub)]
+		if ok {
+			free[j] = chainNode(free[j], m)
+		}
+		return ok
+	}
+	for _, e := range named {
+		r := rows[e.rows[0]]
+		if a, _ := r.moveRewardSub(); !glued(loose, sender(r), r.Denom, a, e) {
+			fixed = append(fixed, keyed{execPlace(r), e})
+		}
+	}
+	sort.SliceStable(paid, func(a, b int) bool { return rows[paid[a].rows[0]].SubIndex < rows[paid[b].rows[0]].SubIndex })
+	start := 0
+	denoms := map[string]bool{}
+	for j, e := range paid {
+		r := rows[e.rows[0]]
+		if j > 0 {
+			p := rows[paid[j-1].rows[0]]
+			if denoms[r.Denom] || p.To != r.To || p.ValidatorAddress != r.ValidatorAddress || p.RewardTrigger != r.RewardTrigger {
+				start, denoms = r.SubIndex, map[string]bool{}
+			}
+		} else {
+			start = r.SubIndex
+		}
+		denoms[r.Denom] = true
+		fixed = append(fixed, keyed{[4]int{start, 0, start, 0}, e})
 	}
 	build := func(anchor []int) *orderNode {
 		all := append([]keyed(nil), fixed...)
-		var free []*orderNode
+		free := append([]*orderNode(nil), loose...)
 		for k, m := range moves {
 			if anchor[k] < 0 {
 				free = append(free, m.node)
 				continue
 			}
-			all = append(all, keyed{[4]int{anchor[k], 1, m.sub, 0}, m.node})
+			wallet, denom, _ := strings.Cut(m.group, walletKeySep)
+			if !glued(free, wallet, denom, anchor[k], m.node) {
+				all = append(all, keyed{[4]int{anchor[k], 1, m.sub, 0}, m.node})
+			}
 		}
 		sort.SliceStable(all, func(a, b int) bool { return placeBefore(all[a].place, all[b].place) })
 		var groups [][]*orderNode
@@ -1127,27 +1209,43 @@ func (s *oracleState) clone() *oracleState {
 // cannot tell apart from here on are one. text writes a decimal
 // (oracleRun.text).
 func (s *oracleState) key(text func(decimal.Decimal) string) string {
+	return stateText(text, s.seq, []*engine8949{s.on, s.off}, []*enginePositions{s.onPos, s.offPos}, true)
+}
+
+// carriedKey is key of the engines with the carries paired alone, without
+// what only the row just run sets (its lines and the row's chain and
+// wallet): two states of one key give every later row the same figures
+// with the carries paired.
+func (s *oracleState) carriedKey(text func(decimal.Decimal) string) string {
+	return stateText(text, 0, []*engine8949{s.on}, []*enginePositions{s.onPos}, false)
+}
+
+// stateText writes key over the engines given; row says to write what the
+// row just run set.
+func stateText(text func(decimal.Decimal) string, seq int, lines []*engine8949, positions []*enginePositions, row bool) string {
 	k := stateKey{text: text, rank: map[int]int{}}
 	var ties []int
-	s.eachTie(func(t lotTie) { ties = append(ties, t.seq) })
+	eachTie(lines, positions, func(t lotTie) { ties = append(ties, t.seq) })
 	sort.Ints(ties)
 	for _, t := range ties {
 		if _, ok := k.rank[t]; !ok {
 			k.rank[t] = len(k.rank)
 		}
 	}
-	k.int(s.seq)
-	for _, e := range []*engine8949{s.on, s.off} {
+	k.int(seq)
+	for _, e := range lines {
 		k.bool(e.perWallet)
 		k.queues(e.lots)
 		k.queues(e.nftLots)
 		k.carry(e.carry)
-		k.str(lineText(e.out))
-		k.int(e.stamped)
-		k.str(e.rowChain)
-		k.str(e.rowWallet)
+		if row {
+			k.str(lineText(e.out))
+			k.int(e.stamped)
+			k.str(e.rowChain)
+			k.str(e.rowWallet)
+		}
 	}
-	for _, e := range []*enginePositions{s.onPos, s.offPos} {
+	for _, e := range positions {
 		k.bool(e.perWallet)
 		k.queues(e.lots)
 		names := make([]string, 0, len(e.denoms))
@@ -1167,6 +1265,11 @@ func (s *oracleState) key(text func(decimal.Decimal) string) string {
 
 // eachTie calls f with the tie of every lot and waiting leg of s.
 func (s *oracleState) eachTie(f func(lotTie)) {
+	eachTie([]*engine8949{s.on, s.off}, []*enginePositions{s.onPos, s.offPos}, f)
+}
+
+// eachTie calls f with the tie of every lot and waiting leg of the engines.
+func eachTie(lines []*engine8949, positions []*enginePositions, f func(lotTie)) {
 	queues := func(m map[string][]lot) {
 		for _, q := range m {
 			for _, l := range q {
@@ -1184,12 +1287,12 @@ func (s *oracleState) eachTie(f func(lotTie)) {
 			f(r.tie)
 		}
 	}
-	for _, e := range []*engine8949{s.on, s.off} {
+	for _, e := range lines {
 		queues(e.lots)
 		queues(e.nftLots)
 		carry(e.carry)
 	}
-	for _, e := range []*enginePositions{s.onPos, s.offPos} {
+	for _, e := range positions {
 		queues(e.lots)
 		carry(e.carry)
 	}
@@ -1237,6 +1340,7 @@ func (k *stateKey) lot(l lot) {
 	k.int(l.rewardSub)
 	k.str(l.denom)
 	k.tie(l.tie)
+	k.bool(l.carried)
 	k.sep(';')
 }
 
@@ -1309,11 +1413,35 @@ func (k *stateKey) carry(c *ownTransferCarry) {
 
 // oracleRun is one replay of a component's rows under the order model.
 type oracleRun struct {
-	on, off       []Row
-	actOn, actOff map[int]string
-	steps, limit  int
-	failed, trip  bool
-	texts         map[decimal.Decimal]string
+	on, off      []Row
+	steps, limit int
+	failed, trip bool
+	texts        map[decimal.Decimal]string
+	// seen is each row's figures, by oracleID, over every order run so far.
+	seen map[int]*oracleSeen
+}
+
+// oracleSeen is what one row's or queue's figures were over the orders run:
+// those of the first order, whether another order gave others (varies), and
+// whether every order gave the same with the carries paired as with none
+// (same).
+type oracleSeen struct {
+	text         string
+	varies, same bool
+}
+
+// see records one order's figures on and off and reports whether they still
+// leave the row or queue judged alike: the same figures in every order, or
+// in every order the same with the carries paired as with none.
+func see(seen map[int]*oracleSeen, id int, on, off string) bool {
+	v := seen[id]
+	if v == nil {
+		v = &oracleSeen{text: on, same: true}
+		seen[id] = v
+	}
+	v.varies = v.varies || v.text != on
+	v.same = v.same && on == off
+	return !v.varies || v.same
 }
 
 // stop ends the replay at bound kind.
@@ -1335,8 +1463,7 @@ func (o *oracleRun) step(s *oracleState, i int) bool {
 	s.onPos.step(on)
 	s.off.step(off)
 	s.offPos.step(off)
-	a, b := takeLines(s.on), takeLines(s.off)
-	if act := o.actOn[on.oracleID]; a != act && (a != b || act != o.actOff[on.oracleID]) {
+	if !see(o.seen, on.oracleID, takeLines(s.on), takeLines(s.off)) {
 		o.failed = true
 		return false
 	}
@@ -1500,24 +1627,33 @@ func (o *oracleRun) poset(n *orderNode, in []*oracleState, owned bool) []*oracle
 
 // offRows is the rows with no carry paired, each row of a transaction in
 // the place the same row takes with the carries of rows paired
-// (carriedRows), so the report's figures from the two differ only by the
+// (livePicks), so the report's figures from the two differ only by the
 // carries.
 func (o *ownOracle) offRows(rows []Row) []Row {
 	off := append([]Row(nil), o.off...)
-	for i, picked := range carriedRows(rows) {
+	for i, picked := range lotPicks(rows) {
 		off[i].txFacts = picked
 	}
 	return off
 }
 
 // replay judges one component: the rows of its lot nodes, replayed under
-// every order chainOrders allows, against the report's figures lines and
-// pos, with the carries paired in rows, and offLines and offPos, the same
-// with none paired (offRows). trip says a bound stopped it.
+// every order chainOrders allows, with the carries paired in rows and with
+// none (o.off). The verdict is a function of those outcomes alone: every row
+// gives the same Form 8949 figures in every order, or in every order the
+// same with the carries paired as with none, and so does every queue's
+// position; and every order ends in one state of the engines with the
+// carries paired (carriedKey), so no later row's figures depend on which
+// order ran. The report's own figures, lines and pos with the carries and
+// offLines and offPos with none (offRows), must then be those figures, or
+// the same with the carries as with none where every order gives them so:
+// a report whose read order is not one the model allows (the ranked order
+// of a block whose order is not given) and whose figures that breaks is
+// refused and counted (oracleStats.outside). trip says a bound stopped it.
 func (o *ownOracle) replay(rows []Row, nodes map[string]bool, lines map[int]string, pos map[string]string, offLines map[int]string, offPos map[string]string) (ok, trip bool) {
 	oracleStats.replays.Add(1)
 	o.componentsRun++
-	r := &oracleRun{actOn: lines, actOff: offLines}
+	r := &oracleRun{seen: map[int]*oracleSeen{}}
 	keys := map[string]bool{}
 	for i := range rows {
 		if nodes[o.node[i]] {
@@ -1542,6 +1678,20 @@ func (o *ownOracle) replay(rows []Row, nodes map[string]bool, lines map[int]stri
 		}
 		return false, r.trip
 	}
+	end := ""
+	for n, s := range states {
+		if k := s.carriedKey(r.text); n == 0 {
+			end = k
+		} else if k != end {
+			return false, false
+		}
+	}
+	names := make([]string, 0, len(keys))
+	for k := range keys {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	held := map[int]*oracleSeen{}
 	for _, s := range states {
 		s.on.close()
 		s.off.close()
@@ -1550,11 +1700,25 @@ func (o *ownOracle) replay(rows []Row, nodes map[string]bool, lines map[int]stri
 		if len(s.on.carry.failed) > 0 || len(s.onPos.carry.failed) > 0 {
 			return false, false
 		}
-		for k := range keys {
-			a, b, act := positionText(k, s.onPos.denoms[k], s.onPos.lots[k]), positionText(k, s.offPos.denoms[k], s.offPos.lots[k]), pos[k]
-			if a != act && (a != b || act != offPos[k]) {
+		for n, k := range names {
+			if !see(held, n, positionText(k, s.onPos.denoms[k], s.onPos.lots[k]), positionText(k, s.offPos.denoms[k], s.offPos.lots[k])) {
 				return false, false
 			}
+		}
+	}
+	reported := func(v *oracleSeen, on, off string) bool {
+		return !v.varies && on == v.text || v.same && on == off
+	}
+	for id, v := range r.seen {
+		if !reported(v, lines[id], offLines[id]) {
+			oracleStats.outside.Add(1)
+			return false, false
+		}
+	}
+	for n, k := range names {
+		if v := held[n]; v != nil && !reported(v, pos[k], offPos[k]) {
+			oracleStats.outside.Add(1)
+			return false, false
 		}
 	}
 	return true, false

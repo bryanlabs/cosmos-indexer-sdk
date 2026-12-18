@@ -18,9 +18,11 @@ import (
 
 var ninthTx = strings.Repeat("9", 64)
 
+// ninthReward is wallet w's reward of a claim in message 7, which the parser
+// writes in the order the chain paid it (logOrdered).
 func ninthReward(w string, sub int) Row {
 	r := ownReward(w, ownDay1, 1, 0, 7)
-	r.TxHash, r.SubIndex = ninthTx, sub
+	r.TxHash, r.SubIndex, r.RewardTrigger = ninthTx, sub, "claim"
 	return r
 }
 

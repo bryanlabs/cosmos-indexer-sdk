@@ -308,7 +308,7 @@ func walletText(rows []Row, w string, joint bool) string {
 // against each wallet's own report with them off (rowsOfWallet, then the
 // one-wallet engines) on the same rows in the order they were read: with
 // nothing carried the joint calculation replays every row in its read place
-// (carriedRows). With them on, no leg may be paired and no reward move
+// (livePicks). With them on, no leg may be paired and no reward move
 // carried, every leg MarkOwnTransfers declines carries the order_unconfirmed,
 // reward_move_in_block or move_not_carried mark, and each wallet's replay
 // order, positions and Form 8949 lines must equal its report on its own. It

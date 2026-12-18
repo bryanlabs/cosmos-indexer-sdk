@@ -143,19 +143,23 @@ func TestThirteenthReviewLaterUnorderedRowsUnpairAnEarlierCarry(t *testing.T) {
 // Finding 4: A and B get rewards at 5 and 2 in one block of transactions
 // with no stored position, A sends its coin to B, and B sells one three
 // days later. A position the day after the transfer is the same whether or
-// not the later sale is read.
+// not the later sale is read. Which of B's two coins of that block is first
+// in B's queue rests on an order the chain does not give, so a later sale
+// of one would take either basis: the carry is not kept on its day
+// (fifteenth review, finding 1), with or without the sale.
 func TestThirteenthReviewPositionIgnoresLaterSale(t *testing.T) {
 	a, b, h := ownWalletA, ownWalletB, ownDay1
 	u := h.Add(time.Minute)
 	rows := []Row{ownReward(a, h, 1, 5, 1), ownReward(b, h, 1, 2, 2), ownLeg(a, a, b, "T", u, 1, 4), ownLeg(b, a, b, "T", u, 1, 4), ownSale(b, h.AddDate(0, 0, 3), 1, 9)}
 	var want Position
 	for _, n := range []int{4, 5} {
-		got := ownPositionOf(MarkOwnTransfers(append([]Row(nil), rows[:n]...), ownTwoWallets()), h.AddDate(0, 0, 1), b)
+		marked := MarkOwnTransfers(append([]Row(nil), rows[:n]...), ownTwoWallets())
+		if hasOwnTransfer(marked) || marked[2].OwnTransferUnpaired != ownUnpairedOrderUnconfirmed {
+			t.Fatalf("with %d rows: the carry should be unpaired as order_unconfirmed, got paired=%v mark=%q", n, hasOwnTransfer(marked), marked[2].OwnTransferUnpaired)
+		}
+		got := ownPositionOf(marked, h.AddDate(0, 0, 1), b)
 		if n == 4 {
 			want = got
-			if !got.CostBasisUSD.Equal(d(7)) {
-				t.Fatalf("B's position %+v, want basis 7", got)
-			}
 		}
 		if fmt.Sprint(got) != fmt.Sprint(want) {
 			t.Fatalf("with %d rows B's position %+v, with 4 %+v", n, got, want)
@@ -298,9 +302,10 @@ func brutePrice(denom string) (decimal.Decimal, bool) {
 // bruteRun runs fresh lot engines over rows in the order given and writes
 // the report's outputs with none of the carry check's helpers: each row's
 // Form 8949 lines as the engine stamps them, printed whole, each queue of
-// keys as its wallet's position JSON under brutePrice, and how many carries
-// the engines could not carry whole.
-func bruteRun(rows []Row, keys map[string]bool, ties bool) (lines map[int]string, pos map[string]string, marks int) {
+// keys as its wallet's position JSON under brutePrice, how many carries
+// the engines could not carry whole, and the engines' state after the last
+// row (bruteState).
+func bruteRun(rows []Row, keys map[string]bool, ties bool) (lines map[int]string, pos map[string]string, marks int, state string) {
 	e, p := newEngine8949(true), newEnginePositions(true)
 	lines = map[int]string{}
 	for seq, r := range rows {
@@ -315,6 +320,7 @@ func bruteRun(rows []Row, keys map[string]bool, ties bool) (lines map[int]string
 		}
 		p.step(r)
 	}
+	state = bruteState(e, p)
 	e.close()
 	p.close()
 	pos = map[string]string{}
@@ -327,7 +333,70 @@ func bruteRun(rows []Row, keys map[string]bool, ties bool) (lines map[int]string
 			}
 		}
 	}
-	return lines, pos, len(e.carry.failed) + len(p.carry.failed)
+	return lines, pos, len(e.carry.failed) + len(p.carry.failed), state
+}
+
+// bruteState writes every lot, waiting leg and mark the two engines hold,
+// field by field, each lot's tie by its rank among the ties they hold.
+func bruteState(e *engine8949, p *enginePositions) string {
+	var seqs []int
+	addLots := func(q []lot) {
+		for _, l := range q {
+			seqs = append(seqs, l.tie.seq)
+		}
+	}
+	for _, c := range []*ownTransferCarry{e.carry, p.carry} {
+		for _, s := range c.sent {
+			addLots(s.lots)
+		}
+		for _, w := range c.waiting {
+			seqs = append(seqs, w.tie.seq)
+		}
+	}
+	for _, m := range []map[string][]lot{e.lots, e.nftLots, p.lots} {
+		for _, q := range m {
+			addLots(q)
+		}
+	}
+	sort.Ints(seqs)
+	rank := map[int]int{}
+	for _, s := range seqs {
+		if _, ok := rank[s]; !ok {
+			rank[s] = len(rank)
+		}
+	}
+	lotText := func(q []lot) string {
+		var b strings.Builder
+		for _, l := range q {
+			fmt.Fprintf(&b, "[%s %s %d %t %t %t %d %q %d %q %d %d %t]", l.qty, l.cost, l.date.UnixNano(), l.manual, l.basisUnknown, l.userPriced, l.msgID, l.rewardWallet, l.rewardSub, l.denom, l.tie.unit, rank[l.tie.seq], l.carried)
+		}
+		return b.String()
+	}
+	var out []string
+	for name, m := range map[string]map[string][]lot{"lots": e.lots, "nft": e.nftLots, "positions": p.lots} {
+		for k, q := range m {
+			if len(q) > 0 {
+				out = append(out, name+" "+k+" "+lotText(q))
+			}
+		}
+	}
+	for k, d := range p.denoms {
+		out = append(out, "denom "+k+" "+d)
+	}
+	for name, c := range map[string]*ownTransferCarry{"8949": e.carry, "positions": p.carry} {
+		for pair, reason := range c.failed {
+			out = append(out, fmt.Sprintf("%s failed %d %s", name, pair, reason))
+		}
+		for pair, s := range c.sent {
+			out = append(out, fmt.Sprintf("%s sent %d %s %s %s", name, pair, lotText(s.lots), s.short, s.from))
+		}
+		for pair, w := range c.waiting {
+			out = append(out, fmt.Sprintf("%s waiting %d %d %d %d", name, pair, w.oracleID, w.tie.unit, rank[w.tie.seq]))
+		}
+		out = append(out, fmt.Sprintf("%s block %s %d", name, c.block.chain, c.block.at.UnixNano()))
+	}
+	sort.Strings(out)
+	return strings.Join(out, "\n")
 }
 
 // bruteLimit is how many orders bruteReplay lists, past the 20,160 of the
@@ -336,8 +405,13 @@ const bruteLimit = 25000
 
 // bruteReplay is ownOracle.replay by listing every order chainOrders allows
 // and replaying each one from scratch, judged on the report's whole outputs
-// from the ordinary engines (bruteRun), not on the check's own texts. ok is
-// false past limit orders.
+// from the ordinary engines (bruteRun), not on the check's own texts: safe
+// when every row and queue gives the same figures in every order, or in
+// every order the same with the carries paired as with none, every order
+// ends in one state (bruteState), and the report's own figures are those
+// figures, or the same with the carries as with none where every order
+// gives them so.
+// ok is false past limit orders.
 func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, limit int) (safe, ok bool, orders int) {
 	var on, off []Row
 	keys := map[string]bool{}
@@ -347,8 +421,8 @@ func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, limit int) (sa
 			keys[strings.ToLower(rows[i].wallet)+walletKeySep+positionAsset(rows[i])] = true
 		}
 	}
-	lines, pos, _ := bruteRun(lotOrder(rows, true), keys, false)
-	offLines, offPos, _ := bruteRun(lotOrder(o.offRows(rows), true), keys, false)
+	lines, pos, _, _ := bruteRun(lotOrder(rows, true), keys, false)
+	offLines, offPos, _, _ := bruteRun(lotOrder(o.offRows(rows), true), keys, false)
 	live := func(i int) bool { return !lotInert(on[i]) || !lotInert(off[i]) }
 	var blocks [][][]int
 	total := 1
@@ -363,6 +437,16 @@ func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, limit int) (sa
 		total *= len(listed)
 		blocks = append(blocks, listed)
 	}
+	type seen struct {
+		first, report, reportOff string
+		varies, differs          bool
+	}
+	rowsSeen, posSeen := map[int]*seen{}, map[string]*seen{}
+	note := func(v *seen, a, b string) {
+		v.varies = v.varies || a != v.first
+		v.differs = v.differs || a != b
+	}
+	states := map[string]bool{}
 	pick := make([]int, len(blocks))
 	for {
 		var x, y []Row
@@ -371,20 +455,24 @@ func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, limit int) (sa
 				x, y = append(x, on[i]), append(y, off[i])
 			}
 		}
-		a, ap, marks := bruteRun(x, keys, true)
-		b, bp, _ := bruteRun(y, keys, true)
+		a, ap, marks, state := bruteRun(x, keys, true)
+		b, bp, _, _ := bruteRun(y, keys, true)
 		if marks > 0 {
 			return false, true, total
 		}
+		states[state] = true
 		for _, r := range x {
-			if id := r.oracleID; a[id] != lines[id] && (a[id] != b[id] || lines[id] != offLines[id]) {
-				return false, true, total
+			id := r.oracleID
+			if rowsSeen[id] == nil {
+				rowsSeen[id] = &seen{first: a[id], report: lines[id], reportOff: offLines[id]}
 			}
+			note(rowsSeen[id], a[id], b[id])
 		}
 		for k := range keys {
-			if ap[k] != pos[k] && (ap[k] != bp[k] || pos[k] != offPos[k]) {
-				return false, true, total
+			if posSeen[k] == nil {
+				posSeen[k] = &seen{first: ap[k], report: pos[k], reportOff: offPos[k]}
 			}
+			note(posSeen[k], ap[k], bp[k])
 		}
 		k := len(pick) - 1
 		for ; k >= 0; k-- {
@@ -394,9 +482,29 @@ func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, limit int) (sa
 			pick[k] = 0
 		}
 		if k < 0 {
-			return true, true, total
+			break
 		}
 	}
+	if len(states) > 1 {
+		return false, true, total
+	}
+	judged := func(v *seen) bool {
+		if v.varies && v.differs {
+			return false
+		}
+		return !v.varies && v.report == v.first || !v.differs && v.report == v.reportOff
+	}
+	for _, v := range rowsSeen {
+		if !judged(v) {
+			return false, true, total
+		}
+	}
+	for _, v := range posSeen {
+		if !judged(v) {
+			return false, true, total
+		}
+	}
+	return true, true, total
 }
 
 // The replay's merging of states is exact: on every component of every

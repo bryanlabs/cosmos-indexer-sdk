@@ -465,7 +465,110 @@ func lotOrder(rows []Row, perWallet bool) []Row {
 		}
 		return sorted
 	}
-	joint := jointWallets(sorted)
+	order, _ := livePicks(sorted)
+	return order
+}
+
+// lotPicks is the rows livePicks puts among their transaction's rows by
+// their facts, in the order of rows.
+func lotPicks(rows []Row) []bool {
+	sorted := make([]Row, len(rows))
+	copy(sorted, rows)
+	for i, s := range rewardSpans(sorted) {
+		sorted[i].rewardSpan = s
+	}
+	_, picks := livePicks(sorted)
+	return picks
+}
+
+// livePicks is lotOrder with perWallet, and the rows it put among their
+// transaction's rows by their facts (jointWallets): each row txFacts marks,
+// and each row of a block whose order is unconfirmed (unconfirmedBlocks)
+// that, as the block starts, has a carried lot in a queue its lots go to.
+// Which lots a queue holds as a block starts depends only on the rows of
+// earlier blocks, so each pass over the rows settles at least one more
+// block, and the passes stop when the picks give themselves again.
+func livePicks(rows []Row) ([]Row, []bool) {
+	picks := make([]bool, len(rows))
+	carries := false
+	for i, r := range rows {
+		picks[i] = r.txFacts
+		carries = carries || r.carryPair() != 0
+	}
+	order := jointOrder(rows, picks)
+	open := unconfirmedBlocks(rows)
+	if !carries || len(open) == 0 {
+		return order, picks
+	}
+	byBlock := map[execBlock][]Row{}
+	for _, r := range rows {
+		if b := blockOf(r); open[b] {
+			byBlock[b] = append(byBlock[b], r)
+		}
+	}
+	e, p := newEngine8949(true), newEnginePositions(true)
+	for pass := 0; pass <= len(open); pass++ {
+		live := liveQueues(order, byBlock)
+		next, same := make([]bool, len(rows)), true
+		for i, r := range rows {
+			b := blockOf(r)
+			next[i] = r.txFacts || open[b] && (live[liveQueue{b, "l" + e.key(r, lotAsset(r))}] || live[liveQueue{b, "p" + p.key(r)}])
+			same = same && next[i] == picks[i]
+		}
+		if same {
+			break
+		}
+		picks = next
+		order = jointOrder(rows, picks)
+	}
+	return order, picks
+}
+
+// liveQueue is a queue, by engine and key, as a block starts.
+type liveQueue struct {
+	block execBlock
+	queue string
+}
+
+// liveQueues runs the lot engines over order and gives each queue of a row
+// of byBlock that holds a carried lot as the row's block starts.
+func liveQueues(order []Row, byBlock map[execBlock][]Row) map[liveQueue]bool {
+	e, p := newEngine8949(true), newEnginePositions(true)
+	carried := func(q []lot) bool {
+		for _, l := range q {
+			if l.carried {
+				return true
+			}
+		}
+		return false
+	}
+	live := map[liveQueue]bool{}
+	started := map[execBlock]bool{}
+	for _, r := range order {
+		if b := blockOf(r); len(byBlock[b]) > 0 && !started[b] {
+			started[b] = true
+			e.carry.before(e.lots, r, e.receiverKey)
+			p.carry.before(p.lots, r, p.receiverKey)
+			for _, x := range byBlock[b] {
+				if k := e.key(x, lotAsset(x)); carried(e.lots[k]) {
+					live[liveQueue{b, "l" + k}] = true
+				}
+				if k := p.key(x); carried(p.lots[k]) {
+					live[liveQueue{b, "p" + k}] = true
+				}
+			}
+		}
+		e.step(r)
+		p.step(r)
+	}
+	return live
+}
+
+// jointOrder merges the wallets' sequences of a copy of rows, pick as in
+// jointWallets (see lotOrder).
+func jointOrder(rows []Row, pick []bool) []Row {
+	sorted := append([]Row(nil), rows...)
+	joint := jointWallets(sorted, pick)
 	seqs := map[string][]Row{}
 	wallets := make([]string, 0, len(joint))
 	for w, jw := range joint {
@@ -794,7 +897,10 @@ func takeLotsFIFO(q []lot, amount decimal.Decimal) (kept, taken []lot, short dec
 // unknown basis. On a reward move it arrives as the move's own lot
 // (moveLot), as without the carry.
 func receiveOwnLots(q []lot, sent ownTransferSent, in Row) []lot {
-	q = append(q, sent.lots...)
+	for _, l := range sent.lots {
+		l.carried = true
+		q = append(q, l)
+	}
 	switch {
 	case !sent.short.IsPositive():
 	case in.isRewardMove():
