@@ -52,12 +52,12 @@ const (
 	// and the replay keeps the move's order unconfirmed.
 	waAlreadyAnchor     = "already_anchor"
 	waAlreadyUnanchored = "already_unanchored"
-	waNoBody          = "no_body"        // authz without stored bytes: the parser cannot rerun it
-	waRecoveredBody   = "recovered_body" // counted with its class: planned from archive bytes
-	waParseError      = "parse_error"
-	waFailedTx        = "failed_tx"
-	waPrivate         = "private_profile"
-	waGap             = "sub_index_gap"
+	waNoBody            = "no_body"        // authz without stored bytes: the parser cannot rerun it
+	waRecoveredBody     = "recovered_body" // counted with its class: planned from archive bytes
+	waParseError        = "parse_error"
+	waFailedTx          = "failed_tx"
+	waPrivate           = "private_profile"
+	waGap               = "sub_index_gap"
 )
 
 // waPlanRow is one row the loader inserts, with the stored state it was

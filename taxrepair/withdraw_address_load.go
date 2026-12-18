@@ -98,7 +98,9 @@ type waVerdict struct {
 	MovedIDs  string
 }
 
-func (v waVerdict) failures() int { return v.Shape + v.Numbering + v.State + v.Booked + v.Paid + v.Anchor }
+func (v waVerdict) failures() int {
+	return v.Shape + v.Numbering + v.State + v.Booked + v.Paid + v.Anchor
+}
 
 var waCopyUnescape = strings.NewReplacer(`\\`, `\`, `\t`, "\t", `\n`, "\n", `\r`, "\r")
 
