@@ -44,6 +44,11 @@ type ReportReadiness struct {
 	// which lot a spend took can differ, so the rows are shown for review.
 	// It does not hold export or close.
 	OrderUnconfirmed int `json:"order_unconfirmed"`
+	// OwnTransferUnpaired counts own-transfer legs left unpaired because
+	// their block's transaction order is not stored yet (MarkOwnTransfers);
+	// each stays as it is with own transfers off. It does not hold export or
+	// close.
+	OwnTransferUnpaired int `json:"own_transfer_unpaired,omitempty"`
 }
 
 // semanticReviewReason is the review a row still waits on: its
@@ -102,10 +107,13 @@ func PendingSemanticReviews(rows []Row) int {
 func readinessForRows(rows []Row) ReportReadiness {
 	assets, semantics := PendingAssetReviews(rows), PendingSemanticReviews(rows)
 	reasons := map[string]bool{}
-	unknownFees, unconfirmed := 0, 0
+	unknownFees, unconfirmed, unpaired := 0, 0, 0
 	for _, row := range rows {
 		if row.OrderUnconfirmed {
 			unconfirmed++
+		}
+		if row.OwnTransferUnpaired != "" {
+			unpaired++
 		}
 		if reason := semanticReviewReason(row); reason != "" {
 			reasons[reason] = true
@@ -123,7 +131,7 @@ func readinessForRows(rows []Row) ReportReadiness {
 		ReviewRequired: required,
 		ExportReady:    assets == 0 && semantics == 0, ParserDecodeComplete: true,
 		PendingAssetReviews: assets, PendingSemanticReviews: semantics,
-		FeeOutcomeUnknown: unknownFees, OrderUnconfirmed: unconfirmed,
+		FeeOutcomeUnknown: unknownFees, OrderUnconfirmed: unconfirmed, OwnTransferUnpaired: unpaired,
 		Scope: "requested chain, wallets and period; review and retained parser/decode evidence only, not archive coverage, prices or basis",
 	}
 }

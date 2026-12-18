@@ -116,6 +116,11 @@ type Row struct {
 	// internal_transfer and its lots move to the receiving wallet at their
 	// own basis and acquisition date.
 	OwnTransfer bool `json:",omitempty"`
+	// OwnTransferUnpaired marks one leg of a transfer between two wallets of
+	// the same report that was not paired, with the reason: order_unconfirmed
+	// when the transaction order of its block is not stored yet. The row
+	// stays as it is with own transfers off.
+	OwnTransferUnpaired string `json:",omitempty"`
 	// wallet is the report wallet whose history the row was read for, and
 	// ownPair numbers the own transfer whose two legs share it.
 	wallet  string
@@ -142,12 +147,15 @@ func (r Row) moveRewardSub() (int, bool) {
 }
 
 // takeRewardLots removes a withdraw-address move from the lots its reward
-// booked: the lots of the same message and denom, never by time. It reports
+// booked: the lots of the same message and denom booked for the move's own
+// wallet, never by time. A reward lot an own transfer carried in from
+// another wallet of the message is not the one the move takes. It reports
 // the lots taken, which the receiving side would hold.
 func takeRewardLots(q []lot, r Row) (kept, taken []lot) {
 	remaining := r.Amount
+	wallet := rowWalletKey(r)
 	for i := range q {
-		if !remaining.IsPositive() || r.MessageID == 0 || q[i].msgID != r.MessageID || q[i].denom != r.Denom {
+		if !remaining.IsPositive() || r.MessageID == 0 || q[i].msgID != r.MessageID || q[i].denom != r.Denom || q[i].rewardWallet != wallet {
 			continue
 		}
 		take := decimal.Min(remaining, q[i].qty)
@@ -165,6 +173,9 @@ func takeRewardLots(q []lot, r Row) (kept, taken []lot) {
 	}
 	return kept, taken
 }
+
+// rowWalletKey is the wallet a row was read for, as lot keys compare it.
+func rowWalletKey(r Row) string { return strings.ToLower(strings.TrimSpace(r.wallet)) }
 
 // markFeeOutcomeUnknown counts the fee row as nothing and keeps its declared
 // amount beside the flag.
@@ -339,13 +350,13 @@ func WriteCSV(out io.Writer, format string, rows []Row) error {
 // Internal preview transport retains pending and user-excluded receipts. It is
 // not a tax-software download; the tax export entrypoint always gates reviews.
 func WritePreviewCSV(out io.Writer, format string, rows []Row) error {
-	return writePreviewCSV(out, format, rows, hasOwnTransfer(rows), hasOrderUnconfirmed(rows))
+	return writePreviewCSV(out, format, rows, hasOwnTransfer(rows), hasOrderUnconfirmed(rows), hasOwnTransferUnpaired(rows))
 }
 
-// writePreviewCSV is WritePreviewCSV with the Own Transfer and Order
-// Unconfirmed columns set by the caller, so every wallet of a report carries
-// the same header.
-func writePreviewCSV(out io.Writer, format string, rows []Row, withOwn, withOrder bool) error {
+// writePreviewCSV is WritePreviewCSV with the Own Transfer, Order
+// Unconfirmed and Own Transfer Unpaired columns set by the caller, so every
+// wallet of a report carries the same header.
+func writePreviewCSV(out io.Writer, format string, rows []Row, withOwn, withOrder, withUnpaired bool) error {
 	if format != apiCryptotaxcalculator && format != apiSumm {
 		return fmt.Errorf("preview format must be cryptotaxcalculator or summ")
 	}
@@ -378,6 +389,11 @@ func writePreviewCSV(out io.Writer, format string, rows []Row, withOwn, withOrde
 	if withOrder {
 		records[0] = append(records[0], "Order Unconfirmed")
 	}
+	// Likewise the unpaired column, only when an own transfer was left
+	// unpaired; it holds the reason (OwnTransferUnpaired).
+	if withUnpaired {
+		records[0] = append(records[0], "Own Transfer Unpaired")
+	}
 	for i, row := range rows {
 		records[i+1] = append(records[i+1], assetIdentityJSON(row.reviewIdentity()), stakingMetadataJSON(row), row.Category, previewTaxableText(row), row.Detail, boolStr(row.PriceImplied), row.UserTag, row.RewardTrigger, boolStr(row.FeeOutcomeUnknown), row.DeclaredFee, row.Denom, row.rowKey(), priceSource(row), row.UserPriceKey)
 		if withChain {
@@ -388,6 +404,9 @@ func writePreviewCSV(out io.Writer, format string, rows []Row, withOwn, withOrde
 		}
 		if withOrder {
 			records[i+1] = append(records[i+1], boolStr(row.OrderUnconfirmed))
+		}
+		if withUnpaired {
+			records[i+1] = append(records[i+1], row.OwnTransferUnpaired)
 		}
 	}
 	return csv.NewWriter(out).WriteAll(records)

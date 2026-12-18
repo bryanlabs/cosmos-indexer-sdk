@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand"
 	"runtime"
@@ -67,7 +68,7 @@ func TestReviewBackfilledTransactionKeepsBlockOrder(t *testing.T) {
 		`INSERT INTO messages VALUES (20, 1, 0), (10, 2, 0), (30, 2, 1)`,
 		`INSERT INTO tx_block_positions VALUES (1, 0), (2, 1)`,
 	}, []tax.TaxableEvent{{Timestamp: at, TxHash: "T", MessageID: 20}, {Timestamp: at, TxHash: "U", MessageID: 30}}, nil, rows)
-	if first := lotOrder(rows, false, lotAsset)[0].TxHash; first != "T" {
+	if first := lotOrder(rows, false)[0].TxHash; first != "T" {
 		t.Fatalf("first transaction %s, want T", first)
 	}
 	if f := Build8949(rows); len(f) != 1 || f[0].BasisUnknown {
@@ -236,12 +237,87 @@ func TestReviewUnanchoredMovesReceiptsFirstAndMarked(t *testing.T) {
 	}
 }
 
-// The orderings the fifth review of OPS-827 reproduced.
+// The orderings the fifth review of OPS-827 reproduced. Since the seventh
+// review an own transfer is paired only in a block whose transaction order
+// is stored; the same rows without positions come out exactly as with own
+// transfers switched off (sameAsOwnOff).
 
-// fifthRoundTrip is A sending one coin to B and B sending one back in one
-// block, in two transactions without stored positions, read in the given
-// order, marked and paired. A holds held of it beforehand.
-func fifthRoundTrip(wallets []string, held int64, reverse bool) []Row {
+// engineText is every position the wallets hold the day after ownDay1 and
+// every Form 8949 line of rows, one line each and sorted, to compare runs
+// by.
+func engineText(rows []Row, wallets []string) string {
+	end := ownDay1.AddDate(0, 0, 1)
+	var lines []string
+	for _, w := range wallets {
+		for _, p := range buildPositions(rows, end, func(string) (decimal.Decimal, bool) { return d(10), true }, true, w) {
+			lines = append(lines, strings.Join([]string{"position", w, p.Asset, p.Quantity.String(), p.CostBasisUSD.String(), p.BasisUnknownQty.String(), strconv.Itoa(p.Lots), p.OldestLot}, " "))
+		}
+	}
+	for _, f := range build8949(rows, true) {
+		lines = append(lines, strings.Join([]string{"line", f.Address, f.Description, f.DateAcquired, f.DateSold, f.CostBasis.String(), f.Proceeds.String(), strconv.FormatBool(f.BasisUnknown), strconv.FormatBool(f.LongTerm)}, " "))
+	}
+	sort.Strings(lines)
+	return strings.Join(lines, "\n")
+}
+
+// replayOrderText is the order the per-wallet engines replay rows in.
+func replayOrderText(rows []Row) string {
+	var keys []string
+	for _, r := range lotOrder(rows, true) {
+		keys = append(keys, strings.Join([]string{r.wallet, r.TxHash, r.Direction, r.Category, r.Symbol, r.Amount.String(), strconv.Itoa(r.SubIndex)}, " "))
+	}
+	return strings.Join(keys, "\n")
+}
+
+// ownOffDiff compares rows, read and marked as given, with own transfers on
+// and off. With them on, no leg may be paired, every leg MarkOwnTransfers
+// declines carries the order_unconfirmed mark, and the replay order,
+// positions and Form 8949 lines must equal those with them off. It returns
+// the rows with own transfers on, how many legs carry the mark, and what
+// differs, if anything.
+func ownOffDiff(rows []Row, wallets []string) ([]Row, int, string) {
+	off := append([]Row(nil), rows...)
+	on := MarkOwnTransfers(append([]Row(nil), rows...), wallets)
+	unpaired := 0
+	for _, r := range on {
+		if r.OwnTransfer || r.ownPair != 0 {
+			return on, unpaired, fmt.Sprintf("%s/%s paired in a block without positions", r.wallet, r.TxHash)
+		}
+		if r.OwnTransferUnpaired != "" {
+			if r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed {
+				return on, unpaired, "unpaired reason " + r.OwnTransferUnpaired
+			}
+			unpaired++
+		}
+	}
+	if a, b := replayOrderText(on), replayOrderText(off); a != b {
+		return on, unpaired, fmt.Sprintf("replay order with own transfers on:\n%s\noff:\n%s", a, b)
+	}
+	if a, b := engineText(on, wallets), engineText(off, wallets); a != b {
+		return on, unpaired, fmt.Sprintf("with own transfers on:\n%s\noff:\n%s", a, b)
+	}
+	return on, unpaired, ""
+}
+
+// sameAsOwnOff is ownOffDiff for a test whose rows hold at least one own
+// transfer.
+func sameAsOwnOff(t *testing.T, label string, rows []Row, wallets []string) []Row {
+	t.Helper()
+	on, unpaired, diff := ownOffDiff(rows, wallets)
+	if diff != "" {
+		t.Fatalf("%s: %s", label, diff)
+	}
+	if unpaired == 0 {
+		t.Fatalf("%s: no leg carries the unpaired mark", label)
+	}
+	return on
+}
+
+// fifthRoundTrip is A sending one coin to B in transaction X and B sending
+// one back in Y, in one block, read in the given order and marked. A holds
+// held of it beforehand. With stored the block's positions are stored, X
+// first.
+func fifthRoundTrip(held int64, reverse, stored bool) []Row {
 	a, b, at := ownWalletA, ownWalletB, ownDay1
 	var rows []Row
 	if held > 0 {
@@ -257,23 +333,33 @@ func fifthRoundTrip(wallets []string, held int64, reverse bool) []Row {
 			rows[i], rows[j] = rows[j], rows[i]
 		}
 	}
+	if stored {
+		positioned(rows, "X", "Y")
+	}
 	markOrderUnconfirmed(rows)
-	return MarkOwnTransfers(rows, wallets)
+	return rows
 }
 
-// Finding 1: A sends one coin to B and B sends one back in one block whose
-// transaction order is not stored. The coin that goes round never leaves
-// A, so the round trip ends where it began: A holds its coin at its basis
-// and B nothing, in either read order, and every row of the block is
-// marked.
-func TestReviewRoundTripWithoutPositionsKeepsHoldings(t *testing.T) {
+// Finding 1: A sends one coin to B and B sends one back in one block. With
+// the block's order stored the round trip ends where it began: A holds its
+// coin at its basis and B nothing, in either read order. Without it the
+// legs are not paired, the block comes out as with own transfers off, and
+// every row of the block is marked.
+func TestReviewRoundTripKeepsHoldings(t *testing.T) {
 	a, b, at := ownWalletA, ownWalletB, ownDay1
 	end := at.AddDate(0, 0, 1)
 	for _, reverse := range []bool{false, true} {
-		rows := fifthRoundTrip(ownTwoWallets(), 1, reverse)
+		for _, held := range []int64{0, 1} {
+			for _, r := range sameAsOwnOff(t, fmt.Sprintf("reverse %v held %d", reverse, held), fifthRoundTrip(held, reverse, false), ownTwoWallets()) {
+				if r.Time.Equal(at) && (!r.OrderUnconfirmed || r.OwnTransferUnpaired == "") {
+					t.Fatalf("reverse %v: %s/%s not marked", reverse, r.wallet, r.TxHash)
+				}
+			}
+		}
+		rows := MarkOwnTransfers(fifthRoundTrip(1, reverse, true), ownTwoWallets())
 		for _, r := range rows {
-			if r.Time.Equal(at) && !r.OrderUnconfirmed {
-				t.Fatalf("reverse %v: %s/%s not marked", reverse, r.wallet, r.TxHash)
+			if r.Time.Equal(at) && (r.OrderUnconfirmed || !r.OwnTransfer) {
+				t.Fatalf("reverse %v: %s/%s should be a paired leg of a placed block", reverse, r.wallet, r.TxHash)
 			}
 		}
 		pa, pb := ownPositionOf(rows, end, a), ownPositionOf(rows, end, b)
@@ -288,7 +374,8 @@ func TestReviewRoundTripWithoutPositionsKeepsHoldings(t *testing.T) {
 }
 
 // Finding 1 around three wallets: A sends to B, B to C and C back to A in
-// one block without positions. The coin goes round to where it started.
+// one block. With the block's order stored the coin goes round to where it
+// started; without it the block comes out as with own transfers off.
 func TestReviewOwnTransferCycleOfThree(t *testing.T) {
 	a, b, c, at := ownWalletA, ownWalletB, "cosmos1ownc", ownDay1
 	wallets := []string{a, b, c}
@@ -301,40 +388,16 @@ func TestReviewOwnTransferCycleOfThree(t *testing.T) {
 		}
 	}
 	markOrderUnconfirmed(rows)
-	rows = MarkOwnTransfers(rows, wallets)
+	sameAsOwnOff(t, "without positions", rows, wallets)
+	rows = MarkOwnTransfers(positioned(rows, "H0", "H1", "H2"), wallets)
 	end := at.AddDate(0, 0, 1)
 	for _, w := range wallets {
-		want := decimal.Zero
+		want, basis := decimal.Zero, decimal.Zero
 		if w == a {
-			want = d(1)
+			want, basis = d(1), d(3)
 		}
-		if p := ownPositionOf(rows, end, w); !p.Quantity.Equal(want) || !p.BasisUnknownQty.IsZero() {
-			t.Fatalf("%s holds %s (%s unknown), want %s", w, p.Quantity, p.BasisUnknownQty, want)
-		}
-	}
-}
-
-// Finding 1 when neither wallet had a lot: each wallet sends what it
-// receives, so no wallet's net flow in the block is short and the block
-// makes up nothing, in either read order. The coin the chain needed sat
-// outside our view before the block, in one of the wallets, and which one
-// is not stored; a later spend of it finds no lot, as without the block.
-// (The fifth round made one coin up here; the sixth round's rule that a
-// block funds exactly its net flows replaces that.)
-func TestReviewRoundTripWithoutLotsMakesUpNothing(t *testing.T) {
-	a, b, at := ownWalletA, ownWalletB, ownDay1
-	end := at.AddDate(0, 0, 1)
-	for _, reverse := range []bool{false, true} {
-		rows := fifthRoundTrip(ownTwoWallets(), 0, reverse)
-		if pa, pb := ownPositionOf(rows, end, a), ownPositionOf(rows, end, b); !pa.Quantity.IsZero() || !pb.Quantity.IsZero() {
-			t.Fatalf("reverse %v: A=%s B=%s, want nothing held", reverse, pa.Quantity, pb.Quantity)
-		}
-		if f := build8949(rows, true); len(f) != 0 {
-			t.Fatalf("reverse %v: lines %+v, want none", reverse, f)
-		}
-		sold := build8949(append(rows, ownSale(a, end, 1, 5)), true)
-		if len(sold) != 1 || !sold[0].BasisUnknown || sold[0].DateAcquired != apiVariousDates {
-			t.Fatalf("reverse %v: A's next-day sale %+v, want one line with no lot", reverse, sold)
+		if p := ownPositionOf(rows, end, w); !p.Quantity.Equal(want) || !p.BasisUnknownQty.IsZero() || !p.CostBasisUSD.Equal(basis) {
+			t.Fatalf("%s holds %s (basis %s, %s unknown), want %s at %s", w, p.Quantity, p.CostBasisUSD, p.BasisUnknownQty, want, basis)
 		}
 	}
 }
@@ -394,10 +457,10 @@ func readOrders(rows []Row, n int, seed int64) [][]Row {
 	return out
 }
 
-// sixthBlock is the transfers named in order, each from one wallet to
-// another, every one its own transaction in one block without positions,
-// both legs read.
-func sixthBlock(at time.Time, hops map[string][3]string) []Row {
+// sixthBlock is the transfers named, each from one wallet to another, every
+// one its own transaction in one block, both legs read. With stored the
+// block's positions are stored in the order of the names.
+func sixthBlock(at time.Time, stored bool, hops map[string][3]string) []Row {
 	names := make([]string, 0, len(hops))
 	for n := range hops {
 		names = append(names, n)
@@ -410,6 +473,9 @@ func sixthBlock(at time.Time, hops map[string][3]string) []Row {
 		for _, w := range []string{h[0], h[1]} {
 			r := ownLeg(w, h[0], h[1], n, at, amount, 3)
 			r.MessageID = uint(40 + i)
+			if stored {
+				r.txSeq, r.hasTxSeq = uint64(i), true
+			}
 			rows = append(rows, r)
 		}
 	}
@@ -417,15 +483,19 @@ func sixthBlock(at time.Time, hops map[string][3]string) []Row {
 }
 
 // Finding 1: A and B start with one coin each. A sends B one, B sends A
-// two, and A sends B two, in one block without positions. Around the cycle
-// two coins never leave, so A sends B its one coin and holds nothing, and
-// B holds two, both of known basis, in every read order. Read backwards
-// the replay used to hold three.
+// two, and A sends B two, in one block. With the block's order stored A
+// ends with nothing and B with two coins at basis 7, in every read order.
+// Without it the block comes out as with own transfers off in every read
+// order.
 func TestReviewPartialCycleHoldsNetFlows(t *testing.T) {
 	a, b, h := ownWalletA, ownWalletB, ownDay1
 	start := []Row{ownReward(a, h.Add(-time.Hour), 1, 3, 1), ownReward(b, h.Add(-2*time.Hour), 1, 4, 2)}
-	block := sixthBlock(h, map[string][3]string{"X": {a, b, "1"}, "Y": {b, a, "2"}, "Z": {a, b, "2"}})
-	for n, rows := range readOrders(append(start, block...), 40, 1) {
+	hops := map[string][3]string{"X": {a, b, "1"}, "Y": {b, a, "2"}, "Z": {a, b, "2"}}
+	for n, rows := range readOrders(append(append([]Row(nil), start...), sixthBlock(h, false, hops)...), 40, 1) {
+		markOrderUnconfirmed(rows)
+		sameAsOwnOff(t, fmt.Sprintf("order %d", n), rows, ownTwoWallets())
+	}
+	for n, rows := range readOrders(append(append([]Row(nil), start...), sixthBlock(h, true, hops)...), 40, 1) {
 		markOrderUnconfirmed(rows)
 		rows = MarkOwnTransfers(rows, ownTwoWallets())
 		pa, pb := ownPositionOf(rows, h, a), ownPositionOf(rows, h, b)
@@ -436,26 +506,36 @@ func TestReviewPartialCycleHoldsNetFlows(t *testing.T) {
 }
 
 // Finding 2: C starts with three coins at 3 and sends A one and B two, and
-// B sends C one back, paying a fee of 0.01 on it, in one block without
-// positions. B's fee comes from the coins B receives in the block, so in
-// every read order A and C hold one coin each and B 0.99, and the fee line
-// has its basis of 0.03.
+// B sends C one back, paying a fee of 0.01 on it, in one block. With the
+// block's order stored, in every read order A and C hold one coin each and
+// B 0.99, and the fee line has its basis of 0.03. Without it the block comes
+// out as with own transfers off.
 func TestReviewFeeBesideWaitingTransferIsPaid(t *testing.T) {
 	a, b, c, h := ownWalletA, ownWalletB, "cosmos1ownc", ownDay1
-	rows := append([]Row{ownReward(c, h.Add(-time.Hour), 3, 3, 1)}, sixthBlock(h, map[string][3]string{"P": {c, a, "1"}, "Q": {c, b, "2"}, "R": {b, c, "1"}})...)
-	rows = append(rows, ownFee(b, "R", h))
-	for n, rows := range readOrders(rows, 40, 2) {
-		markOrderUnconfirmed(rows)
-		rows = MarkOwnTransfers(rows, []string{a, b, c})
-		for w, want := range map[string]string{a: "1", b: "0.99", c: "1"} {
-			p := ownPositionOf(rows, h, w)
-			if !p.Quantity.Equal(decimal.RequireFromString(want)) || !p.BasisUnknownQty.IsZero() || !p.CostBasisUSD.Equal(p.Quantity.Mul(d(3)).Round(2)) {
-				t.Fatalf("order %d: %s holds %s (basis %s, %s unknown), want %s at 3", n, w, p.Quantity, p.CostBasisUSD, p.BasisUnknownQty, want)
+	wallets := []string{a, b, c}
+	hops := map[string][3]string{"P": {c, a, "1"}, "Q": {c, b, "2"}, "R": {b, c, "1"}}
+	for _, stored := range []bool{false, true} {
+		rows := append([]Row{ownReward(c, h.Add(-time.Hour), 3, 3, 1)}, sixthBlock(h, stored, hops)...)
+		fee := ownFee(b, "R", h)
+		fee.txSeq, fee.hasTxSeq = 2, stored
+		rows = append(rows, fee)
+		for n, rows := range readOrders(rows, 40, 2) {
+			markOrderUnconfirmed(rows)
+			if !stored {
+				sameAsOwnOff(t, fmt.Sprintf("order %d", n), rows, wallets)
+				continue
 			}
-		}
-		f := build8949(rows, true)
-		if len(f) != 1 || f[0].Address != b || f[0].BasisUnknown || !f[0].CostBasis.Equal(decimal.RequireFromString("0.03")) {
-			t.Fatalf("order %d: fee lines %+v, want B's fee at basis 0.03", n, f)
+			rows = MarkOwnTransfers(rows, wallets)
+			for w, want := range map[string]string{a: "1", b: "0.99", c: "1"} {
+				p := ownPositionOf(rows, h, w)
+				if !p.Quantity.Equal(decimal.RequireFromString(want)) || !p.BasisUnknownQty.IsZero() || !p.CostBasisUSD.Equal(p.Quantity.Mul(d(3)).Round(2)) {
+					t.Fatalf("order %d: %s holds %s (basis %s, %s unknown), want %s at 3", n, w, p.Quantity, p.CostBasisUSD, p.BasisUnknownQty, want)
+				}
+			}
+			f := build8949(rows, true)
+			if len(f) != 1 || f[0].Address != b || f[0].BasisUnknown || !f[0].CostBasis.Equal(decimal.RequireFromString("0.03")) {
+				t.Fatalf("order %d: fee lines %+v, want B's fee at basis 0.03", n, f)
+			}
 		}
 	}
 }
@@ -528,34 +608,32 @@ func TestReviewAssetOverrideMarksCompetingAcquisitions(t *testing.T) {
 	}
 }
 
-// netBlock is a random block for TestOwnTransferBlockFundsNetFlows: rows
-// of earlier blocks that give the wallets their lots, then one block of two
-// or more transactions without positions mixing own transfers both ways,
-// fees, a reward and a sale. net is each wallet's net flow of each asset
-// (wallet, then asset) and seen each asset's coins the rows bring in less
-// those they spend, across the wallets; basis is the known basis of every
-// lot the rows bring in.
+// netBlock is a random block for the own-transfer block properties: rows of
+// earlier blocks that give the wallets their lots, then one block of two or
+// more transactions mixing own transfers both ways, fees, rewards, sales and
+// MsgExec messages in which one wallet's reward, an own transfer from it,
+// another wallet's reward with a value the person supplied and an anchored
+// move of that reward to a wallet of the set or out of it share one
+// message. seen is each asset's coins the rows bring in less those they
+// spend, across the wallets; basis is the known basis of every lot the rows
+// bring in, less that of rewards moved out of the set. With stored the
+// block's transactions get stored positions in a random order.
 type netBlock struct {
 	wallets []string
 	start   []Row
 	block   []Row
-	net     map[string]map[string]decimal.Decimal
 	seen    map[string]decimal.Decimal
 	basis   decimal.Decimal
+	execs   int
 }
 
-func randomNetBlock(rng *rand.Rand) netBlock {
+func randomNetBlock(rng *rand.Rand, stored bool) netBlock {
 	all := []string{ownWalletA, ownWalletB, "cosmos1ownc", "cosmos1ownd"}
 	type asset struct{ symbol, denom string }
 	assets := []asset{{apiSymbolATOM, apiUatom}, {"OSMO", "uosmo"}}[:1+rng.Intn(2)]
-	nb := netBlock{wallets: all[:2+rng.Intn(3)], net: map[string]map[string]decimal.Decimal{}, seen: map[string]decimal.Decimal{}}
-	flow := func(w, a string, q decimal.Decimal) {
-		if nb.net[w] == nil {
-			nb.net[w] = map[string]decimal.Decimal{}
-		}
-		nb.net[w][a] = nb.net[w][a].Add(q)
-	}
+	nb := netBlock{wallets: all[:2+rng.Intn(3)], seen: map[string]decimal.Decimal{}}
 	at := ownDay1
+	decisions := AssetDecisions{}
 	set := func(r *Row, as asset, amount decimal.Decimal, price int64) {
 		r.Symbol, r.Denom, r.Amount, r.PriceUSD, r.ValueUSD = as.symbol, as.denom, amount, d(price), amount.Mul(d(price))
 	}
@@ -564,10 +642,16 @@ func randomNetBlock(rng *rand.Rand) netBlock {
 		r := ownReward(w, when, 1, 1, msg)
 		set(&r, as, amount, price)
 		r.TxHash = hash
-		flow(w, as.symbol, amount)
 		nb.seen[as.symbol] = nb.seen[as.symbol].Add(amount)
 		nb.basis = nb.basis.Add(r.ValueUSD)
 		return r
+	}
+	other := func(w string) string {
+		o := nb.wallets[rng.Intn(len(nb.wallets))]
+		for o == w {
+			o = nb.wallets[rng.Intn(len(nb.wallets))]
+		}
+		return o
 	}
 	n := 0
 	for _, w := range nb.wallets {
@@ -581,9 +665,9 @@ func randomNetBlock(rng *rand.Rand) netBlock {
 	ops := 2 + rng.Intn(5)
 	kinds := make([]int, ops)
 	for i := range kinds {
-		kinds[i] = rng.Intn(10)
+		kinds[i] = rng.Intn(12)
 	}
-	if kinds[0] > 4 {
+	if kinds[0] > 4 && kinds[0] < 10 {
 		kinds[0] = 0
 	}
 	sent := map[string]string{}
@@ -594,10 +678,7 @@ func randomNetBlock(rng *rand.Rand) netBlock {
 		id := strconv.Itoa(i)
 		switch {
 		case kind <= 4:
-			to := nb.wallets[rng.Intn(len(nb.wallets))]
-			for to == w {
-				to = nb.wallets[rng.Intn(len(nb.wallets))]
-			}
+			to := other(w)
 			amount, price := d(1+rng.Int63n(3)), 1+rng.Int63n(5)
 			for _, leg := range []string{w, to} {
 				r := ownLeg(leg, w, to, "T"+id, at, 1, 1)
@@ -605,8 +686,6 @@ func randomNetBlock(rng *rand.Rand) netBlock {
 				r.MessageID = uint(100 + i)
 				nb.block = append(nb.block, r)
 			}
-			flow(w, as.symbol, amount.Neg())
-			flow(to, as.symbol, amount)
 			sent[w], hashes["T"+id] = "T"+id, true
 		case kind <= 6:
 			hash := "F" + id
@@ -617,57 +696,108 @@ func randomNetBlock(rng *rand.Rand) netBlock {
 			r := ownFee(w, hash, at)
 			set(&r, assets[0], amount, 3)
 			nb.block = append(nb.block, r)
-			flow(w, assets[0].symbol, amount.Neg())
 			nb.seen[assets[0].symbol] = nb.seen[assets[0].symbol].Sub(amount)
 			hashes[hash] = true
 		case kind == 7:
 			nb.block = append(nb.block, receive(w, as, at, "R"+id, uint(200+i)))
 			hashes["R"+id] = true
-		default:
+		case kind <= 9:
 			amount := d(1 + rng.Int63n(3))
 			r := ownSale(w, at, 1, 5)
 			set(&r, as, amount, 5)
 			r.TxHash, r.MessageID = "S"+id, uint(300+i)
 			nb.block = append(nb.block, r)
-			flow(w, as.symbol, amount.Neg())
 			nb.seen[as.symbol] = nb.seen[as.symbol].Sub(amount)
 			hashes["S"+id] = true
+		default:
+			hash, msg, o := "E"+id, uint(500+i), other(w)
+			row := func(r Row, sub int) Row {
+				r.TxHash, r.MessageID, r.SubIndex, r.hasMessageIndex = hash, msg, sub, true
+				return r
+			}
+			userPriced := func(r Row, value decimal.Decimal) Row {
+				r.PriceMissing, r.PriceUSD, r.ValueUSD = true, decimal.Zero, decimal.Zero
+				decisions[DecisionKeyPricePrefix+r.rowKey()] = AssetDecision{ValueUSD: value.String()}
+				return r
+			}
+			nb.block = append(nb.block, row(receive(o, as, at, hash, msg), 0))
+			amount, price := d(1+rng.Int63n(3)), 1+rng.Int63n(5)
+			for _, leg := range []string{o, w} {
+				r := ownLeg(leg, o, w, hash, at, 1, 1)
+				set(&r, as, amount, price)
+				nb.block = append(nb.block, row(r, 1))
+			}
+			reward := row(receive(w, as, at, hash, msg), 2)
+			value := reward.Amount.Mul(d(1 + rng.Int63n(6)))
+			nb.basis = nb.basis.Sub(reward.ValueUSD).Add(value)
+			nb.block = append(nb.block, userPriced(reward, value))
+			to := ownOutside
+			if rng.Intn(2) == 0 {
+				to = other(w)
+			}
+			legs := []string{w}
+			if to != ownOutside {
+				legs = append(legs, to)
+			} else {
+				nb.seen[as.symbol] = nb.seen[as.symbol].Sub(reward.Amount)
+				nb.basis = nb.basis.Sub(value)
+			}
+			for _, leg := range legs {
+				r := ownLeg(leg, w, to, hash, at, 1, 1)
+				set(&r, as, reward.Amount, 1)
+				r.RewardTrigger, r.Detail = tax.TriggerWithdrawAddress, anchoredMove(2)
+				nb.block = append(nb.block, userPriced(row(r, 3), value))
+			}
+			hashes[hash] = true
+			nb.execs++
 		}
 	}
 	if len(hashes) < 2 {
 		r := ownSale(nb.wallets[0], at, 1, 5)
 		r.TxHash, r.MessageID = "SX", 399
 		nb.block = append(nb.block, r)
-		flow(nb.wallets[0], apiSymbolATOM, d(-1))
 		nb.seen[apiSymbolATOM] = nb.seen[apiSymbolATOM].Sub(d(1))
+	}
+	applyUserPrices(nb.block, decisions)
+	if stored {
+		var order []string
+		seen := map[string]bool{}
+		for _, r := range nb.block {
+			if !seen[r.TxHash] {
+				seen[r.TxHash] = true
+				order = append(order, r.TxHash)
+			}
+		}
+		rng.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+		positioned(nb.block, order...)
 	}
 	return nb
 }
 
-// netReplay is what the engines make of one read order: a text of every
-// position, Form 8949 line and mark, to compare read orders by, and the
-// numbers the properties check.
+// netReplay is what the engines make of one read order of a netBlock with
+// own transfers on: the engines' text (engineText), the coins each asset's
+// wallets hold together, the quantity spent or held with unknown basis, the
+// known basis held and spent, and the marks.
 type netReplay struct {
-	text    string
-	held    map[string]map[string]decimal.Decimal
-	unknown map[string]decimal.Decimal
-	basis   decimal.Decimal
-	marked  bool
+	text     string
+	held     map[string]decimal.Decimal
+	unknown  map[string]decimal.Decimal
+	basis    decimal.Decimal
+	marked   bool
+	paired   int
+	unpaired int
 }
 
 func replayNetBlock(nb netBlock, rows []Row) netReplay {
 	markOrderUnconfirmed(rows)
 	rows = MarkOwnTransfers(rows, nb.wallets)
 	end := ownDay1.AddDate(0, 0, 1)
-	out := netReplay{held: map[string]map[string]decimal.Decimal{}, unknown: map[string]decimal.Decimal{}, marked: true}
-	var lines []string
+	out := netReplay{text: engineText(rows, nb.wallets), held: map[string]decimal.Decimal{}, unknown: map[string]decimal.Decimal{}, marked: true}
 	for _, w := range nb.wallets {
-		out.held[w] = map[string]decimal.Decimal{}
 		for _, p := range buildPositions(rows, end, func(string) (decimal.Decimal, bool) { return d(10), true }, true, w) {
-			out.held[w][p.Asset] = p.Quantity
+			out.held[p.Asset] = out.held[p.Asset].Add(p.Quantity)
 			out.unknown[p.Asset] = out.unknown[p.Asset].Add(p.BasisUnknownQty)
 			out.basis = out.basis.Add(p.CostBasisUSD)
-			lines = append(lines, strings.Join([]string{"position", w, p.Asset, p.Quantity.String(), p.CostBasisUSD.String(), p.BasisUnknownQty.String(), strconv.Itoa(p.Lots), p.OldestLot}, " "))
 		}
 	}
 	for _, f := range build8949(rows, true) {
@@ -676,16 +806,18 @@ func replayNetBlock(nb netBlock, rows []Row) netReplay {
 			out.unknown[fields[1]] = out.unknown[fields[1]].Add(decimal.RequireFromString(fields[0]))
 		}
 		out.basis = out.basis.Add(f.CostBasis)
-		lines = append(lines, strings.Join([]string{"line", f.Address, f.Description, f.DateAcquired, f.CostBasis.String(), f.Proceeds.String(), strconv.FormatBool(f.BasisUnknown)}, " "))
 	}
 	for _, r := range rows {
 		if r.Time.Equal(ownDay1) {
 			out.marked = out.marked && r.OrderUnconfirmed
 		}
-		lines = append(lines, strings.Join([]string{"mark", r.wallet, r.TxHash, r.Direction, r.Category, r.Symbol, r.Amount.String(), strconv.FormatBool(r.OrderUnconfirmed)}, " "))
+		if r.OwnTransfer {
+			out.paired++
+		}
+		if r.OwnTransferUnpaired != "" {
+			out.unpaired++
+		}
 	}
-	sort.Strings(lines)
-	out.text = strings.Join(lines, "\n")
 	return out
 }
 
@@ -711,24 +843,26 @@ func eachPermutation(rows []Row, fn func([]Row)) {
 	}
 }
 
-// In a block whose transaction order is not stored, the lots the wallets
-// end with may not depend on the order the rows were read in, and the
-// block may make up no coin its net flows fund. Each random block is
-// replayed in every order of its rows when it has four or fewer, else in
-// its order, reversed and six seeded shuffles, with the earlier blocks'
-// rows read first or among the block's. For each:
-//
-//	(a) the coins each asset's wallets hold together are the coins the
-//	    rows bring in less those they spend, plus only what was made up;
-//	(b) positions, Form 8949 lines and marks are the same in every order;
-//	(c) the made-up quantity, held or spent with unknown basis, is exactly
-//	    the part of the wallets' net flows that goes below zero, wallet by
-//	    wallet, and each wallet holds its net flow or nothing;
-//
-// and no basis is made or lost, and every row of the block is marked.
-func TestOwnTransferBlockFundsNetFlows(t *testing.T) {
-	const cases = 3000
-	var permuted, orders atomic.Int64
+// netReadOrders is every order of the block's rows when it has four or
+// fewer, else its order, reversed and six seeded shuffles, with the earlier
+// blocks' rows read first or among the block's.
+func netReadOrders(nb netBlock, seed int64) (full bool, reads [][]Row) {
+	if full = len(nb.block) <= 4; full {
+		eachPermutation(nb.block, func(p []Row) { reads = append(reads, append(append([]Row(nil), nb.start...), p...)) })
+		return full, reads
+	}
+	return full, readOrders(append(append([]Row(nil), nb.start...), nb.block...), 6, seed)
+}
+
+// netStats counts what a property run covered.
+type netStats struct {
+	permuted, orders, legs, execs atomic.Int64
+}
+
+// runNetBlocks checks cases random blocks in parallel, seeded 1 to cases.
+func runNetBlocks(t *testing.T, cases int64, check func(seed int64, stats *netStats) string) *netStats {
+	t.Helper()
+	stats := &netStats{}
 	seeds := make(chan int64)
 	var wg sync.WaitGroup
 	for w := 0; w < runtime.GOMAXPROCS(0); w++ {
@@ -736,12 +870,7 @@ func TestOwnTransferBlockFundsNetFlows(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for seed := range seeds {
-				full, n, err := checkNetBlock(seed)
-				if full {
-					permuted.Add(1)
-				}
-				orders.Add(int64(n))
-				if err != "" {
+				if err := check(seed, stats); err != "" {
 					t.Errorf("seed %d: %s", seed, err)
 				}
 			}
@@ -752,47 +881,327 @@ func TestOwnTransferBlockFundsNetFlows(t *testing.T) {
 	}
 	close(seeds)
 	wg.Wait()
-	t.Logf("%d blocks, %d in every read order, %d read orders", cases, permuted.Load(), orders.Load())
+	return stats
 }
 
-// checkNetBlock replays the random block of seed in its read orders and
-// says what of TestOwnTransferBlockFundsNetFlows fails, if anything.
-func checkNetBlock(seed int64) (full bool, orders int, err string) {
-	nb := randomNetBlock(rand.New(rand.NewSource(seed)))
-	var reads [][]Row
-	if full = len(nb.block) <= 4; full {
-		eachPermutation(nb.block, func(p []Row) { reads = append(reads, append(append([]Row(nil), nb.start...), p...)) })
-	} else {
-		reads = readOrders(append(append([]Row(nil), nb.start...), nb.block...), 6, seed)
-	}
-	first := replayNetBlock(nb, reads[0])
-	for i, rows := range reads[1:] {
-		if got := replayNetBlock(nb, rows); got.text != first.text {
-			return full, i + 2, fmt.Sprintf("read order %d differs:\n%s\nfirst:\n%s", i+1, got.text, first.text)
+// In a block whose transaction order is not stored, own transfers are not
+// paired: in every read order of each random block every row of the block
+// is marked, every own-transfer leg carries the order_unconfirmed mark, and
+// the replay order, positions and Form 8949 lines equal those with own
+// transfers off.
+func TestOwnTransferUnconfirmedBlockMatchesOff(t *testing.T) {
+	const cases = 1000
+	stats := runNetBlocks(t, cases, func(seed int64, stats *netStats) string {
+		nb := randomNetBlock(rand.New(rand.NewSource(seed)), false)
+		full, reads := netReadOrders(nb, seed)
+		if full {
+			stats.permuted.Add(1)
 		}
-	}
-	if !first.marked {
-		return full, len(reads), "a row of the block is not marked"
-	}
-	if !first.basis.Equal(nb.basis) {
-		return full, len(reads), fmt.Sprintf("basis held and spent %s, brought in %s", first.basis, nb.basis)
-	}
-	for _, as := range []string{apiSymbolATOM, "OSMO"} {
-		short, total := decimal.Zero, decimal.Zero
-		for _, w := range nb.wallets {
-			want := decimal.Max(decimal.Zero, nb.net[w][as])
-			short = short.Add(decimal.Max(decimal.Zero, nb.net[w][as].Neg()))
-			if !first.held[w][as].Equal(want) {
-				return full, len(reads), fmt.Sprintf("%s holds %s %s, net flow %s", w, first.held[w][as], as, nb.net[w][as])
+		stats.orders.Add(int64(len(reads)))
+		stats.execs.Add(int64(nb.execs))
+		for i, rows := range reads {
+			markOrderUnconfirmed(rows)
+			on, unpaired, diff := ownOffDiff(rows, nb.wallets)
+			if diff != "" {
+				return fmt.Sprintf("read order %d: %s", i, diff)
 			}
-			total = total.Add(first.held[w][as])
+			stats.legs.Add(int64(unpaired))
+			for _, r := range on {
+				if r.Time.Equal(ownDay1) && !r.OrderUnconfirmed {
+					return fmt.Sprintf("read order %d: %s/%s not marked", i, r.wallet, r.TxHash)
+				}
+				if r.Time.Equal(ownDay1) && ownTransferCandidate(r) && ownCounterparty(r, nb.wallets) && r.OwnTransferUnpaired == "" {
+					return fmt.Sprintf("read order %d: own leg %s/%s carries no unpaired mark", i, r.wallet, r.TxHash)
+				}
+			}
 		}
-		if !first.unknown[as].Equal(short) {
-			return full, len(reads), fmt.Sprintf("%s %s made up, net flows short %s", first.unknown[as], as, short)
-		}
-		if !total.Equal(nb.seen[as].Add(short)) {
-			return full, len(reads), fmt.Sprintf("wallets hold %s %s, rows bring in %s net and %s was made up", total, as, nb.seen[as], short)
+		return ""
+	})
+	t.Logf("%d blocks, %d in every read order, %d read orders, %d unpaired legs, %d MsgExec messages", cases, stats.permuted.Load(), stats.orders.Load(), stats.legs.Load(), stats.execs.Load())
+}
+
+// ownCounterparty reports whether the other side of a transfer row is a
+// wallet of the set.
+func ownCounterparty(r Row, wallets []string) bool {
+	other := r.From
+	if r.Direction == apiOut {
+		other = r.To
+	}
+	for _, w := range wallets {
+		if strings.EqualFold(w, other) && !strings.EqualFold(w, r.wallet) {
+			return true
 		}
 	}
-	return full, len(reads), ""
+	return false
+}
+
+// In a block whose transaction order is stored, own transfers are paired
+// and move lots without making or losing any. In every read order of each
+// random block:
+//
+//	(a) positions and Form 8949 lines are the same;
+//	(b) the coins each asset's wallets hold together are the coins the rows
+//	    bring in less those they spend, plus only the quantity held or
+//	    spent with unknown basis;
+//	(c) the known basis held and spent is exactly the basis the rows bring
+//	    in, less that of rewards moved out of the set, so own transfers
+//	    never make basis, also when one message pays a wallet a reward,
+//	    sends it on to another wallet whose own reward of the asset, with a
+//	    value the person supplied, an anchored move then takes;
+//
+// and no leg carries the unpaired mark.
+func TestOwnTransferConfirmedBlockConservesBasis(t *testing.T) {
+	const cases = 1000
+	stats := runNetBlocks(t, cases, func(seed int64, stats *netStats) string {
+		nb := randomNetBlock(rand.New(rand.NewSource(seed)), true)
+		full, reads := netReadOrders(nb, seed)
+		if full {
+			stats.permuted.Add(1)
+		}
+		stats.orders.Add(int64(len(reads)))
+		stats.execs.Add(int64(nb.execs))
+		first := replayNetBlock(nb, reads[0])
+		stats.legs.Add(int64(first.paired))
+		for i, rows := range reads[1:] {
+			if got := replayNetBlock(nb, rows); got.text != first.text {
+				return fmt.Sprintf("read order %d differs:\n%s\nfirst:\n%s", i+1, got.text, first.text)
+			}
+		}
+		if first.unpaired != 0 {
+			return fmt.Sprintf("%d legs unpaired in a placed block", first.unpaired)
+		}
+		if !first.basis.Equal(nb.basis) {
+			return fmt.Sprintf("basis held and spent %s, brought in %s", first.basis, nb.basis)
+		}
+		for _, as := range []string{apiSymbolATOM, "OSMO"} {
+			if want := nb.seen[as].Add(first.unknown[as]); !first.held[as].Equal(want) {
+				return fmt.Sprintf("wallets hold %s %s, rows bring in %s net and %s has unknown basis", first.held[as], as, nb.seen[as], first.unknown[as])
+			}
+		}
+		return ""
+	})
+	t.Logf("%d blocks, %d in every read order, %d read orders, %d paired legs, %d MsgExec messages", cases, stats.permuted.Load(), stats.orders.Load(), stats.legs.Load(), stats.execs.Load())
+}
+
+// The findings of the seventh review of OPS-827.
+
+// seventhRewards is the seventh review's finding 1: A and B each receive one
+// unpriced X in message 7 of one transaction, which the person values at 5
+// and 2, and an anchored move sends A's to C; B sends one X to A in
+// transaction X of the same block. With exec the transfer is instead a
+// message of the same MsgExec, between B's reward and A's.
+func seventhRewards(exec bool) ([]Row, []string) {
+	a, b, c, h := ownWalletA, ownWalletB, "cosmos1ownc", ownDay1
+	hash := strings.Repeat("A", 64)
+	ra, rb := ownReward(a, h, 1, 0, 7), ownReward(b, h, 1, 0, 7)
+	ra.TxHash, rb.TxHash = hash, hash
+	move, moved := ownLeg(a, a, c, hash, h, 1, 0), ownLeg(c, a, c, hash, h, 1, 0)
+	sent, got := ownLeg(b, b, a, "X", h, 1, 0), ownLeg(a, b, a, "X", h, 1, 0)
+	sent.MessageID, got.MessageID = 8, 8
+	ra.SubIndex, rb.SubIndex, move.SubIndex, moved.SubIndex = 0, 1, 2, 2
+	if exec {
+		rb.SubIndex, ra.SubIndex, move.SubIndex, moved.SubIndex = 0, 2, 3, 3
+		sent.TxHash, got.TxHash, sent.MessageID, got.MessageID, sent.SubIndex, got.SubIndex = hash, hash, 7, 7, 1, 1
+	}
+	for _, r := range []*Row{&move, &moved} {
+		r.RewardTrigger, r.Detail = tax.TriggerWithdrawAddress, anchoredMove(ra.SubIndex)
+	}
+	rows := []Row{ra, move, got, rb, sent, moved}
+	values := map[int]string{ra.SubIndex: "5", rb.SubIndex: "2", move.SubIndex: "5"}
+	decisions := AssetDecisions{}
+	for i := range rows {
+		r := &rows[i]
+		r.PriceMissing, r.hasMessageIndex, r.Symbol, r.Denom = true, true, "X", "ux"
+		if v, ok := values[r.SubIndex]; ok && r.TxHash == hash && r.MessageID == 7 {
+			decisions[DecisionKeyPricePrefix+r.rowKey()] = AssetDecision{ValueUSD: v}
+		}
+	}
+	applyUserPrices(rows, decisions)
+	return rows, []string{a, b, c}
+}
+
+// knownBasis is the known basis the wallets hold the day after ownDay1 and
+// have spent on Form 8949 lines.
+func knownBasis(rows []Row, wallets []string) decimal.Decimal {
+	total := decimal.Zero
+	for _, w := range wallets {
+		for _, p := range buildPositions(rows, ownDay1.AddDate(0, 0, 1), func(string) (decimal.Decimal, bool) { return d(10), true }, true, w) {
+			total = total.Add(p.CostBasisUSD)
+		}
+	}
+	for _, f := range build8949(rows, true) {
+		total = total.Add(f.CostBasis)
+	}
+	return total
+}
+
+// Finding 1: an anchored move takes only the reward lot of its own wallet,
+// never one an own transfer carried in from another wallet of the message,
+// so own transfers make no basis: the person's 5 and 2 stay 7 in all. In a
+// block without positions the transfer is not paired and the block comes
+// out as with own transfers off, which makes no basis either. With the block's
+// positions stored, in either order, it is, and C holds A's reward at 5.
+// Within one MsgExec the carried lot (B's, at 2) sits before A's own
+// reward in A's queue and still stays with A.
+func TestSeventhReviewMoveTakesOwnRewardLot(t *testing.T) {
+	a, c, h := ownWalletA, "cosmos1ownc", ownDay1
+	end := h.AddDate(0, 0, 1)
+	rows, wallets := seventhRewards(false)
+	markOrderUnconfirmed(rows)
+	off := sameAsOwnOff(t, "without positions", rows, wallets)
+	if got := knownBasis(off, wallets); !got.Equal(d(7)) {
+		t.Fatalf("without positions known basis %s, want 7", got)
+	}
+	for _, order := range [][]string{{strings.Repeat("A", 64), "X"}, {"X", strings.Repeat("A", 64)}} {
+		rows, wallets := seventhRewards(false)
+		positioned(rows, order...)
+		markOrderUnconfirmed(rows)
+		rows = MarkOwnTransfers(rows, wallets)
+		if !hasOwnTransfer(rows) || hasOwnTransferUnpaired(rows) {
+			t.Fatalf("order %v: the transfer should be paired", order)
+		}
+		if got := knownBasis(rows, wallets); !got.Equal(d(7)) {
+			t.Fatalf("order %v: known basis %s, want 7", order, got)
+		}
+		if p := ownPositionOf(rows, end, c); !p.CostBasisUSD.Equal(d(5)) {
+			t.Fatalf("order %v: C holds basis %s, want A's reward at 5", order, p.CostBasisUSD)
+		}
+	}
+	rows, wallets = seventhRewards(true)
+	markOrderUnconfirmed(rows)
+	rows = MarkOwnTransfers(rows, wallets)
+	if !hasOwnTransfer(rows) || hasOrderUnconfirmed(rows) {
+		t.Fatal("the MsgExec transfer should be paired in a placed message")
+	}
+	pa, pc := ownPositionOf(rows, end, a), ownPositionOf(rows, end, c)
+	if !pa.Quantity.Equal(d(1)) || !pa.CostBasisUSD.Equal(d(2)) || !pc.CostBasisUSD.Equal(d(5)) || !knownBasis(rows, wallets).Equal(d(7)) {
+		t.Fatalf("MsgExec: A holds %s at %s, C at %s, known basis %s; want A one at 2, C at 5, 7 in all", pa.Quantity, pa.CostBasisUSD, pc.CostBasisUSD, knownBasis(rows, wallets))
+	}
+}
+
+// A carried reward lot keeps its message and wallet, so evidence can still
+// trace it to its reward, and an anchored move takes only its own wallet's
+// lot of the message.
+func TestTakeRewardLotsMatchesTheMovesWallet(t *testing.T) {
+	carried := lot{qty: d(1), cost: d(2), denom: "ux", msgID: 7, rewardWallet: ownWalletB}
+	own := lot{qty: d(1), cost: d(5), denom: "ux", msgID: 7, rewardWallet: ownWalletA}
+	move := ownLeg(ownWalletA, ownWalletA, "cosmos1ownc", "M", ownDay1, 1, 0)
+	move.Denom, move.RewardTrigger = "ux", tax.TriggerWithdrawAddress
+	kept, taken := takeRewardLots([]lot{carried, own}, move)
+	if len(taken) != 1 || !taken[0].cost.Equal(d(5)) || len(kept) != 1 || kept[0].rewardWallet != ownWalletB || kept[0].msgID != 7 {
+		t.Fatalf("taken %+v kept %+v, want A's own lot taken and B's kept with its message", taken, kept)
+	}
+}
+
+// Finding 2: in a block with an own transfer, A buys an NFT for 20 USDC and
+// sells it for 30 in ATOM. The sale takes the purchase's basis, with or
+// without the block's positions stored: basis 20, gain 10.
+func TestSeventhReviewNFTSaleKeepsItsBasis(t *testing.T) {
+	a, b, h := ownWalletA, ownWalletB, ownDay1
+	for _, stored := range []bool{false, true} {
+		buy, sell := ownReward(a, h, 20, 1, 1), ownSale(a, h, 5, 6)
+		buy.Category, sell.Category, buy.Asset, sell.Asset = apiNFTSale, apiNFTSale, "coll/42", "coll/42"
+		buy.Symbol, buy.Denom = "USDC", "uusdc"
+		sent, got := ownLeg(b, b, a, "X", h, 1, 0), ownLeg(a, b, a, "X", h, 1, 0)
+		sent.MessageID, got.MessageID = 8, 8
+		rows := []Row{ownReward(b, h.Add(-time.Hour), 1, 6, 3), buy, sell, sent, got}
+		if stored {
+			positioned(rows, buy.TxHash, sell.TxHash, "X")
+		}
+		markOrderUnconfirmed(rows)
+		rows = MarkOwnTransfers(rows, ownTwoWallets())
+		var nft []Form8949Row
+		for _, f := range build8949(rows, true) {
+			if strings.Contains(f.Description, "coll/42") {
+				nft = append(nft, f)
+			}
+		}
+		if len(nft) != 1 || !nft[0].CostBasis.Equal(d(20)) || nft[0].BasisUnknown || !nft[0].GainLoss.Equal(d(10)) {
+			t.Fatalf("stored %v: NFT lines %+v, want one at basis 20 with gain 10", stored, nft)
+		}
+	}
+}
+
+// Finding 3: a review read in windows marks exactly the rows a review read
+// whole marks. One message pays each of two wallets an ATOM reward and moves
+// it out unanchored; neither wallet has a second reward lot, so neither
+// marks a row. When A holds a second reward of the message, the message's
+// five rows are marked in both.
+func TestSeventhReviewWindowedMarksAsWhole(t *testing.T) {
+	k, o := apiMainnet, NewOracle("", "")
+	o.at[k] = time.Now()
+	o.denoms[k] = map[string]DenomMeta{apiUatom: {Symbol: apiSymbolATOM, Decimals: 6}}
+	o.prices[k+"|"+apiUatom+"|2025-01-01"] = priceCacheEntry{usd: 4, found: true, settled: true}
+	s, ws := &Server{oracle: o}, ownTwoWallets()
+	for _, second := range []bool{false, true} {
+		in := reportInput{}
+		for i, w := range ws {
+			r := tax.TaxableEvent{Timestamp: ownDay1, TxHash: "T", MessageID: 7, SubIndex: i, Category: apiReward, Amount: "1000000", Denom: apiUatom, ToAddr: w}
+			u := r
+			u.Category, u.RewardTrigger, u.FromAddr, u.ToAddr, u.SubIndex = apiTransfer, tax.TriggerWithdrawAddress, w, ownOutside, i+2
+			events := []tax.TaxableEvent{r, u}
+			if second && i == 0 {
+				extra := r
+				extra.SubIndex = 4
+				events = append(events, extra)
+			}
+			in.Wallets = append(in.Wallets, walletRows{Events: events})
+		}
+		whole, err := s.reviewedInputRows(k, ws, in, nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		win, err := s.reviewedWindows(s, k, ws, []reportWindow{{}}, nil, func(reportWindow) (reportInput, error) { return in, nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := 0
+		if second {
+			want = 5
+		}
+		if got := readinessForRows(whole).OrderUnconfirmed; got != want || win.OrderUnconfirmed != got {
+			t.Fatalf("second reward %v: whole marks %d, windowed %d, want %d", second, got, win.OrderUnconfirmed, want)
+		}
+	}
+}
+
+// The unpaired mark reaches the site: each leg's Row JSON names the reason,
+// the preview gains an Own Transfer Unpaired column after Order
+// Unconfirmed, and the readiness counts the legs. A block with stored
+// positions has neither.
+func TestOwnTransferUnpairedMarkExposed(t *testing.T) {
+	for _, stored := range []bool{false, true} {
+		rows := fifthRoundTrip(1, false, stored)
+		rows = MarkOwnTransfers(rows, ownTwoWallets())
+		var out strings.Builder
+		if err := WritePreviewCSV(&out, apiSumm, rows); err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+		readiness := readinessForRows(rows)
+		js, _ := json.Marshal(readiness)
+		if stored {
+			if strings.Contains(lines[0], "Own Transfer Unpaired") || readiness.OwnTransferUnpaired != 0 || strings.Contains(string(js), "own_transfer_unpaired") {
+				t.Fatalf("a placed block has no unpaired legs:\n%s\n%s", lines[0], js)
+			}
+			continue
+		}
+		if !strings.HasSuffix(lines[0], ",Order Unconfirmed,Own Transfer Unpaired") {
+			t.Fatalf("header %s", lines[0])
+		}
+		legs := 0
+		for i, r := range rows {
+			if r.TxHash != "X" && r.TxHash != "Y" {
+				continue
+			}
+			legs++
+			row, _ := json.Marshal(r)
+			if !strings.Contains(string(row), `"OwnTransferUnpaired":"order_unconfirmed"`) || !strings.HasSuffix(lines[i+1], ",true,order_unconfirmed") {
+				t.Fatalf("leg %d: %s\n%s", i, row, lines[i+1])
+			}
+		}
+		if legs != 4 || readiness.OwnTransferUnpaired != 4 || !strings.Contains(string(js), `"own_transfer_unpaired":4`) {
+			t.Fatalf("legs %d, readiness %s", legs, js)
+		}
+	}
 }

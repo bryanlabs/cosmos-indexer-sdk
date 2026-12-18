@@ -26,6 +26,9 @@ const (
 	ownTransfersOff  = "off"
 	// walletKeySep joins a wallet and an asset into one lot key.
 	walletKeySep = "\x00"
+	// ownUnpairedOrderUnconfirmed is why the legs of an own transfer were not
+	// paired: its block's transaction order is not stored yet.
+	ownUnpairedOrderUnconfirmed = "order_unconfirmed"
 )
 
 // ownTransfersFromQuery reads own_transfers: auto or off, and off when absent.
@@ -130,7 +133,15 @@ func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
 // rows the asset review flagged or the person gave a basis, excluded rows
 // and rows with an unknown fee outcome are left as they are. A row the person
 // tagged with anything but internal_transfer keeps its tag, and its transfer
-// is not paired. Rows are changed in place and returned.
+// is not paired.
+//
+// A transfer pairs only where the order of its block is given: the block's
+// rows name one transaction, or every transaction of it has a stored
+// position. In a block whose order is unconfirmed (unconfirmedBlocks) the
+// lots another wallet's rows of the block leave for the transfer depend on an
+// order nobody stored, so both legs stay exactly as they are with own
+// transfers off and carry OwnTransferUnpaired, ownUnpairedOrderUnconfirmed,
+// to say why. Rows are changed in place and returned.
 func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 	set := map[string]bool{}
 	for _, w := range wallets {
@@ -169,6 +180,7 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 			ins[k] = append(ins[k], i)
 		}
 	}
+	open := unconfirmedBlocks(rows)
 	pair := 0
 	for _, k := range order {
 		o, in := outs[k], ins[k]
@@ -181,6 +193,10 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 				continue
 			}
 			if !autoTaggable(*sent) || !autoTaggable(*got) {
+				continue
+			}
+			if open[blockOf(*sent)] || open[blockOf(*got)] {
+				sent.OwnTransferUnpaired, got.OwnTransferUnpaired = ownUnpairedOrderUnconfirmed, ownUnpairedOrderUnconfirmed
 				continue
 			}
 			pair++
@@ -216,10 +232,8 @@ func autoTaggable(r Row) bool {
 // order, rows of unconfirmed groups by orderRank, and a receiving leg of an
 // own transfer first runs the sending wallet up to and including the sending
 // leg, so the coins arrive before a later row of the receiving wallet spends
-// them. A block with an own transfer whose transaction order is unconfirmed
-// then takes the order ownBlockOrder gives it, by assetOf, the engine's lot
-// asset.
-func lotOrder(rows []Row, perWallet bool, assetOf func(Row) string) []Row {
+// them.
+func lotOrder(rows []Row, perWallet bool) []Row {
 	sorted := make([]Row, len(rows))
 	copy(sorted, rows)
 	if !perWallet {
@@ -261,7 +275,6 @@ func lotOrder(rows []Row, perWallet bool, assetOf func(Row) string) []Row {
 			}
 		}
 		if pick == "" {
-			orderOpenOwnBlocks(m.out, assetOf)
 			for i := range m.out {
 				m.out[i].replay = i
 			}
@@ -306,8 +319,8 @@ type jointMerge struct {
 // run first runs the sending wallet up to that leg. When the sending wallet
 // is itself waiting on w (two own transfers crossing in one block), the leg
 // goes as it is and ownTransferCarry holds it until its lots arrive. Only a
-// block whose order is unconfirmed lets transfers cross, and
-// orderOpenOwnBlocks orders such a block again.
+// block whose order is unconfirmed lets transfers cross, and MarkOwnTransfers
+// pairs none there.
 func (m *jointMerge) step(w string) {
 	r := m.seqs[w][m.next[w]]
 	if r.ownPair != 0 && r.Direction != apiOut && !m.sent[r.ownPair] {
@@ -326,319 +339,15 @@ func (m *jointMerge) step(w string) {
 	}
 }
 
-// orderOpenOwnBlocks gives the rows of each block that holds an own transfer
-// and whose transaction order is unconfirmed among all the rows (the block
-// rule of orderGroupsOf: the rows name two or more transactions of it, one
-// without a stored position) the order ownBlockOrder gives them, in the
-// places the merge gave the block's transaction rows. Every other row keeps
-// its place.
-func orderOpenOwnBlocks(rows []Row, assetOf func(Row) string) {
-	type blockID struct {
-		chain string
-		at    int64
-	}
-	type block struct {
-		hashes   map[string]bool
-		unplaced bool
-		slots    []int
-	}
-	blocks := map[blockID]*block{}
-	var ids []blockID
-	for _, r := range rows {
-		if id := (blockID{r.ChainID, r.Time.UnixNano()}); r.ownPair != 0 && blocks[id] == nil {
-			blocks[id] = &block{hashes: map[string]bool{}}
-			ids = append(ids, id)
-		}
-	}
-	if len(ids) == 0 {
-		return
-	}
-	for i, r := range rows {
-		b := blocks[blockID{r.ChainID, r.Time.UnixNano()}]
-		if b == nil || r.TxHash == "" {
-			continue
-		}
-		b.hashes[r.TxHash] = true
-		b.unplaced = b.unplaced || !r.hasTxSeq
-		b.slots = append(b.slots, i)
-	}
-	for _, id := range ids {
-		b := blocks[id]
-		if len(b.hashes) < 2 || !b.unplaced {
-			continue
-		}
-		in := make([]Row, len(b.slots))
-		for j, s := range b.slots {
-			in[j] = rows[s]
-		}
-		in = ownBlockOrder(in, assetOf)
-		for j, s := range b.slots {
-			rows[s] = in[j]
-		}
-	}
-}
-
-// ownEdge is an own transfer of one asset inside a block: from sends amount
-// to to, by the sending leg out and the receiving leg in.
-type ownEdge struct {
-	from, to string
-	amount   decimal.Decimal
-	out, in  int
-}
-
-// ownBlockOrder orders the rows of one block whose transaction order is
-// unconfirmed, with own transfers in it, so that the lots every wallet ends
-// with depend on the rows alone, never on the order they were read in, and
-// no wallet makes up a coin its own net flow in the block funds.
-//
-// The chain ran the block in an order in which no balance went below zero,
-// but which one is not stored. What every order shares is each wallet's net
-// flow of each asset: what it held, plus what it received, minus what it
-// sent, spent and paid in fees. So the block is replayed in an order in
-// which each wallet, asset by asset, first receives everything and then
-// spends, and every sending leg runs before its receiving leg:
-//
-//  1. coins that go round a cycle of own transfers (A to B and B back to A,
-//     or round three wallets) never leave: around each cycle, found in a
-//     fixed order, every transfer carries that much less (the copies'
-//     Amount on both legs), until no cycle is left;
-//  2. what is left of the transfers orders the wallets of each asset, every
-//     sender before its receivers, wallets by address where nothing orders
-//     them;
-//  3. each wallet's rows go receipts first, then withdraw-address moves,
-//     then spends (orderRank), and by transaction, message, row and content
-//     inside each.
-//
-// A sending leg then has every coin its wallet gets in the block, so what it
-// cannot take was never there in our view and arrives at the receiver as a
-// receipt from outside it; a spend that finds too few lots is short for the
-// same reason. Each wallet ends the block holding its net flow, or nothing
-// where that is negative, and exactly the negative part of it is made up,
-// once. Which lots a transfer that partly went round carries is a choice,
-// the same one in every read order, and the block's rows are all marked
-// OrderUnconfirmed for review.
-func ownBlockOrder(rows []Row, assetOf func(Row) string) []Row {
-	sort.SliceStable(rows, func(i, j int) bool { return ownRowBefore(rows[i], rows[j]) })
-	wallet := func(r Row) string { return strings.ToLower(strings.TrimSpace(r.wallet)) }
-	inAt := map[int]int{}
-	for i, r := range rows {
-		if r.ownPair != 0 && r.Direction != apiOut {
-			inAt[r.ownPair] = i
-		}
-	}
-	edges := map[string][]ownEdge{}
-	for i, r := range rows {
-		if r.ownPair == 0 || r.Direction != apiOut {
-			continue
-		}
-		in, ok := inAt[r.ownPair]
-		if !ok {
-			continue
-		}
-		a := assetOf(r)
-		edges[a] = append(edges[a], ownEdge{from: wallet(r), to: wallet(rows[in]), amount: r.Amount, out: i, in: in})
-	}
-	for _, es := range edges {
-		cancelOwnCycles(es)
-		for _, e := range es {
-			rows[e.out].Amount, rows[e.in].Amount = e.amount, e.amount
-		}
-	}
-	byAsset := map[string]map[string][]Row{}
-	for _, r := range rows {
-		a, w := assetOf(r), wallet(r)
-		if byAsset[a] == nil {
-			byAsset[a] = map[string][]Row{}
-		}
-		byAsset[a][w] = append(byAsset[a][w], r)
-	}
-	assets := make([]string, 0, len(byAsset))
-	for a := range byAsset {
-		assets = append(assets, a)
-	}
-	sort.Strings(assets)
-	out := make([]Row, 0, len(rows))
-	for _, a := range assets {
-		for _, w := range ownWalletOrder(byAsset[a], edges[a]) {
-			out = append(out, byAsset[a][w]...)
-		}
-	}
-	return out
-}
-
-// ownWalletOrder orders the wallets of one asset's rows so that every
-// sender of a transfer with an amount left comes before its receiver, the
-// first wallet by address of those free to go each time.
-func ownWalletOrder(rows map[string][]Row, edges []ownEdge) []string {
-	wallets := make([]string, 0, len(rows))
-	for w := range rows {
-		wallets = append(wallets, w)
-	}
-	sort.Strings(wallets)
-	waits := map[string]int{}
-	for _, e := range edges {
-		if e.amount.IsPositive() {
-			waits[e.to]++
-		}
-	}
-	done := map[string]bool{}
-	order := make([]string, 0, len(wallets))
-	for len(order) < len(wallets) {
-		next := ""
-		for _, w := range wallets {
-			if !done[w] && waits[w] == 0 {
-				next = w
-				break
-			}
-		}
-		if next == "" {
-			for _, w := range wallets {
-				if !done[w] {
-					next = w
-					break
-				}
-			}
-		}
-		done[next] = true
-		order = append(order, next)
-		for _, e := range edges {
-			if e.from == next && e.amount.IsPositive() {
-				waits[e.to]--
-			}
-		}
-	}
-	return order
-}
-
-// cancelOwnCycles takes from each cycle of transfers, the first that
-// ownCycle finds each time, the least amount any transfer of it carries,
-// until no cycle is left. Each pass empties a transfer, so it ends, and
-// every wallet on a cycle sends what it receives around it, so no wallet's
-// net flow changes.
-func cancelOwnCycles(edges []ownEdge) {
-	for {
-		cycle := ownCycle(edges)
-		if cycle == nil {
-			return
-		}
-		least := edges[cycle[0]].amount
-		for _, i := range cycle[1:] {
-			least = decimal.Min(least, edges[i].amount)
-		}
-		for _, i := range cycle {
-			edges[i].amount = edges[i].amount.Sub(least)
-		}
-	}
-}
-
-// ownCycle finds a cycle of transfers with an amount left by a depth-first
-// search from the wallets in address order, along each wallet's transfers in
-// their order, and returns its transfers.
-func ownCycle(edges []ownEdge) []int {
-	from := map[string][]int{}
-	var wallets []string
-	for i, e := range edges {
-		if !e.amount.IsPositive() {
-			continue
-		}
-		if len(from[e.from]) == 0 {
-			wallets = append(wallets, e.from)
-		}
-		from[e.from] = append(from[e.from], i)
-	}
-	sort.Strings(wallets)
-	const onPath, finished = 1, 2
-	state := map[string]int{}
-	var path []int
-	var visit func(w string) []int
-	visit = func(w string) []int {
-		state[w] = onPath
-		for _, i := range from[w] {
-			to := edges[i].to
-			switch state[to] {
-			case onPath:
-				for j := range path {
-					if edges[path[j]].from == to {
-						return append(append([]int(nil), path[j:]...), i)
-					}
-				}
-				return []int{i}
-			case 0:
-				path = append(path, i)
-				if c := visit(to); c != nil {
-					return c
-				}
-				path = path[:len(path)-1]
-			}
-		}
-		state[w] = finished
-		return nil
-	}
-	for _, w := range wallets {
-		if state[w] == 0 {
-			if c := visit(w); c != nil {
-				return c
-			}
-		}
-	}
-	return nil
-}
-
-// ownRowBefore orders the rows of a block whose order is unconfirmed by
-// what they are, never by where they were read: orderRank, then the
-// transaction, its fee before its messages, the message, the row, and the
-// rest of the row's content.
-func ownRowBefore(a, b Row) bool {
-	part := func(r Row) int {
-		switch {
-		case r.MessageID == 0 && r.Category == apiFee:
-			return 0
-		case r.MessageID == 0:
-			return 2
-		}
-		return 1
-	}
-	indexed := func(r Row) int {
-		if r.hasMessageIndex {
-			return 0
-		}
-		return 1
-	}
-	if ra, rb := orderRank(a), orderRank(b); ra != rb {
-		return ra < rb
-	}
-	for _, c := range [][2]string{{a.ChainID, b.ChainID}, {a.TxHash, b.TxHash}} {
-		if c[0] != c[1] {
-			return c[0] < c[1]
-		}
-	}
-	for _, c := range [][2]int{{part(a), part(b)}, {indexed(a), indexed(b)}, {a.MessageIndex, b.MessageIndex}, {int(a.MessageID), int(b.MessageID)}, {a.SubIndex, b.SubIndex}} {
-		if c[0] != c[1] {
-			return c[0] < c[1]
-		}
-	}
-	for _, c := range [][2]string{{a.Direction, b.Direction}, {a.Category, b.Category}, {a.Denom, b.Denom}, {a.Symbol, b.Symbol}, {strings.ToLower(a.wallet), strings.ToLower(b.wallet)}, {a.From, b.From}, {a.To, b.To}} {
-		if c[0] != c[1] {
-			return c[0] < c[1]
-		}
-	}
-	for _, c := range [][2]decimal.Decimal{{a.Amount, b.Amount}, {a.PriceUSD, b.PriceUSD}, {a.ValueUSD, b.ValueUSD}} {
-		if n := c[0].Cmp(c[1]); n != 0 {
-			return n < 0
-		}
-	}
-	return false
-}
-
 // ownTransferCarry moves lots across own transfers inside one engine run.
 // The two legs of a transfer share a time, so either can come first: the
 // sending leg takes the lots and holds them for the receiving leg, or the
-// receiving leg waits for the sending leg. In a block whose order is
-// unconfirmed every sending leg with coins to carry runs before its
-// receiving leg (ownBlockOrder), so what a sending leg cannot take is
-// short for good and arrives as a receipt from outside the wallet's view. A
-// receiving leg still waiting when its block ends is booked the same way,
-// as it would be without own transfers.
+// receiving leg waits for the sending leg. Own transfers pair only in
+// blocks whose order is given (MarkOwnTransfers), where lotOrder runs every
+// sending leg before its receiving leg, so what a sending leg cannot take
+// arrives as a receipt from outside the wallet's view. A receiving leg still
+// waiting when its block ends is booked the same way, as it would be without
+// own transfers.
 type ownTransferCarry struct {
 	sent    map[int]ownTransferSent
 	waiting map[int]Row
@@ -747,6 +456,17 @@ func receiveOwnLots(q []lot, sent ownTransferSent, in Row) []lot {
 	}
 	sortLots(q)
 	return q
+}
+
+// hasOwnTransferUnpaired reports whether any row is a leg of an own transfer
+// left unpaired.
+func hasOwnTransferUnpaired(rows []Row) bool {
+	for _, r := range rows {
+		if r.OwnTransferUnpaired != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // hasOwnTransfer reports whether any row is a leg of an own transfer.

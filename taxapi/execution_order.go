@@ -251,17 +251,9 @@ const (
 
 // orderGroupsOf gives each row its group (see the order above).
 func orderGroupsOf(rows []Row) []int {
-	type blockID struct {
-		chain string
-		at    int64
-	}
 	type msgID struct {
 		chain string
 		id    uint
-	}
-	type block struct {
-		hashes   map[string]bool
-		unplaced bool
 	}
 	// ins counts a message's acquisitions by wallet and asset and rewards its
 	// rewards; unanchoredIn holds the wallets and assets that receive a move
@@ -271,19 +263,9 @@ func orderGroupsOf(rows []Row) []int {
 		ins, rewards                map[string]int
 		unanchoredIn, unanchoredOut map[string]bool
 	}
-	blocks := map[blockID]*block{}
+	open := unconfirmedBlocks(rows)
 	messages := map[msgID]*message{}
 	for _, r := range rows {
-		if r.TxHash != "" {
-			id := blockID{r.ChainID, r.Time.UnixNano()}
-			b := blocks[id]
-			if b == nil {
-				b = &block{hashes: map[string]bool{}}
-				blocks[id] = b
-			}
-			b.hashes[r.TxHash] = true
-			b.unplaced = b.unplaced || !r.hasTxSeq
-		}
 		if r.MessageID == 0 {
 			continue
 		}
@@ -329,11 +311,9 @@ func orderGroupsOf(rows []Row) []int {
 	}
 	out := make([]int, len(rows))
 	for i, r := range rows {
-		if r.TxHash != "" {
-			if b := blocks[blockID{r.ChainID, r.Time.UnixNano()}]; len(b.hashes) > 1 && b.unplaced {
-				out[i] = orderBlockOpen
-				continue
-			}
+		if open[blockOf(r)] {
+			out[i] = orderBlockOpen
+			continue
 		}
 		if r.MessageID == 0 {
 			continue
@@ -346,6 +326,52 @@ func orderGroupsOf(rows []Row) []int {
 		}
 	}
 	return out
+}
+
+// execBlock is a block of one chain, by its time.
+type execBlock struct {
+	chain string
+	at    int64
+}
+
+// blockOf is the block of a row with a transaction, and the zero block for
+// a row without one.
+func blockOf(r Row) execBlock {
+	if r.TxHash == "" {
+		return execBlock{}
+	}
+	return execBlock{r.ChainID, r.Time.UnixNano()}
+}
+
+// unconfirmedBlocks is the blocks whose transaction order the stored facts
+// do not give: the rows name two or more of a block's transactions and one
+// of them has no stored position.
+func unconfirmedBlocks(rows []Row) map[execBlock]bool {
+	type block struct {
+		hashes   map[string]bool
+		unplaced bool
+	}
+	blocks := map[execBlock]*block{}
+	for _, r := range rows {
+		if r.TxHash == "" {
+			continue
+		}
+		id := blockOf(r)
+		b := blocks[id]
+		if b == nil {
+			b = &block{hashes: map[string]bool{}}
+			blocks[id] = b
+		}
+		b.hashes[r.TxHash] = true
+		b.unplaced = b.unplaced || !r.hasTxSeq
+	}
+	open := map[execBlock]bool{}
+	for id, b := range blocks {
+		if len(b.hashes) > 1 && b.unplaced {
+			open[id] = true
+		}
+	}
+	return open
 }
 
 // orderRank orders the rows of a group whose order is unconfirmed: receipts,

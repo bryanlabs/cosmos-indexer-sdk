@@ -59,9 +59,13 @@ type lot struct {
 	cost         decimal.Decimal // USD per unit
 	date         time.Time
 	manual       bool
-	basisUnknown bool   // true when this lot's cost is a receipt-time price guess, not a known acquisition cost (see INF-205)
-	userPriced   bool   // true when this lot's cost is a receipt-time price the user entered
-	msgID        uint   // the message a reward lot was booked in, 0 for any other lot
+	basisUnknown bool // true when this lot's cost is a receipt-time price guess, not a known acquisition cost (see INF-205)
+	userPriced   bool // true when this lot's cost is a receipt-time price the user entered
+	msgID        uint // the message a reward lot was booked in, 0 for any other lot
+	// rewardWallet is the wallet a reward lot was booked for. It stays with
+	// the lot when an own transfer carries it on, so an anchored move takes
+	// only its own wallet's reward lots.
+	rewardWallet string
 	denom        string // the on-chain denom, which a withdraw-address move matches
 	seq          int    // the replay place of the row that acquired the lot, which orders lots of one date
 }
@@ -164,7 +168,7 @@ func Build8949(rows []Row) []Form8949Row {
 // the receiving one (owntransfers.go). One wallet's rows give the lines
 // Build8949 gives them.
 func build8949(rows []Row, perWallet bool) []Form8949Row {
-	sorted := lotOrder(rows, perWallet, lotAsset)
+	sorted := lotOrder(rows, perWallet)
 
 	lots := map[string][]lot{}    // asset -> FIFO lots (fungible)
 	nftLots := map[string][]lot{} // "<collection>/<token>" -> FIFO lots (qty always 1, cost in total USD)
@@ -312,7 +316,7 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 				userPriced: r.PriceUserSupplied && r.ManualBasisUSD == nil, seq: r.replay,
 			}
 			if r.Category == apiReward {
-				l.msgID = r.MessageID
+				l.msgID, l.rewardWallet = r.MessageID, rowWalletKey(r)
 			}
 			lots[k] = append(lots[k], l)
 			sortLots(lots[k])

@@ -184,7 +184,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeTaxError(w, err)
 		return
 	}
-	ownColumn, orderColumn := hasOwnTransfer(rows), hasOrderUnconfirmed(rows)
+	ownColumn, orderColumn, unpairedColumn := hasOwnTransfer(rows), hasOrderUnconfirmed(rows), hasOwnTransferUnpaired(rows)
 	if joint {
 		rows = rowsOfWallet(rows, addr)
 	}
@@ -203,7 +203,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	// with the category, taxable flag, detail and user tag appended, for the
 	// site's public JSON API rather than a tax-software import.
 	if preview {
-		_ = writePreviewCSV(w, format, rows, ownColumn, orderColumn)
+		_ = writePreviewCSV(w, format, rows, ownColumn, orderColumn, unpairedColumn)
 		return
 	}
 	_ = WriteCSV(w, format, rows)

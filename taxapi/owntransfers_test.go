@@ -59,6 +59,19 @@ func ownFee(wallet, hash string, at time.Time) Row {
 
 func ownTwoWallets() []string { return []string{ownWalletA, ownWalletB} }
 
+// positioned gives the rows of the named transactions stored positions in
+// their block, in the order named, and returns the rows.
+func positioned(rows []Row, hashes ...string) []Row {
+	for i := range rows {
+		for seq, h := range hashes {
+			if rows[i].TxHash == h {
+				rows[i].txSeq, rows[i].hasTxSeq = uint64(seq), true
+			}
+		}
+	}
+	return rows
+}
+
 func linesOf(form []Form8949Row, addr string) []Form8949Row {
 	var out []Form8949Row
 	for _, l := range form {
@@ -440,10 +453,10 @@ func TestOwnTransferPreviewColumn(t *testing.T) {
 func TestOwnTransferPreviewColumnSharedAcrossWallets(t *testing.T) {
 	rows := []Row{ownReward(ownOutside, ownDay1, 10, 5, 1)}
 	var plain, shared strings.Builder
-	if err := writePreviewCSV(&plain, apiSumm, rows, false, false); err != nil {
+	if err := writePreviewCSV(&plain, apiSumm, rows, false, false, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := writePreviewCSV(&shared, apiSumm, rows, true, false); err != nil {
+	if err := writePreviewCSV(&shared, apiSumm, rows, true, false, false); err != nil {
 		t.Fatal(err)
 	}
 	if strings.Contains(plain.String(), "Own Transfer") {
@@ -497,14 +510,18 @@ func ownPositionOf(rows []Row, at time.Time, wallet string) Position {
 
 // The result does not depend on the order the wallets were read in: coins
 // sent to B arrive before B's later sale in the same block, whichever wallet
-// comes first.
+// comes first. The block's positions are stored; without them the transfer
+// is not paired.
 func TestOwnTransferWalletOrderDoesNotMatter(t *testing.T) {
 	at := ownDay1.AddDate(0, 0, 2)
 	buy := ownReward(ownWalletA, ownDay1, 1, 2, 1)
 	out, in := ownLeg(ownWalletA, ownWalletA, ownWalletB, "T", at, 1, 3), ownLeg(ownWalletB, ownWalletA, ownWalletB, "T", at, 1, 3)
 	sale := ownSale(ownWalletB, at, 1, 3)
+	if rows := MarkOwnTransfers([]Row{buy, out, in, sale}, ownTwoWallets()); rows[1].OwnTransfer || rows[1].OwnTransferUnpaired != ownUnpairedOrderUnconfirmed || rows[2].OwnTransferUnpaired != ownUnpairedOrderUnconfirmed {
+		t.Fatalf("a transfer in a block without positions should stay unpaired: %+v", rows)
+	}
 	for _, rows := range [][]Row{{buy, out, in, sale}, {in, sale, buy, out}} {
-		rows = MarkOwnTransfers(rows, ownTwoWallets())
+		rows = MarkOwnTransfers(positioned(append([]Row(nil), rows...), "T", "SALE"+ownWalletB), ownTwoWallets())
 		lines := form8949ForWallet(rows, ownWalletB, true)
 		if len(lines) != 1 || !lines[0].CostBasis.Equal(d(2)) || !lines[0].GainLoss.Equal(d(1)) || lines[0].BasisUnknown {
 			t.Fatalf("%s first: B's sale should use A's lot: %+v", rows[0].wallet, lines)
@@ -523,7 +540,7 @@ func TestRewardMoveSpentInSameBlock(t *testing.T) {
 	move := ownLeg(ownWalletA, ownOutside, ownWalletA, "W", at, 1, 3)
 	move.RewardTrigger, move.MessageID = tax.TriggerWithdrawAddress, 6
 	out, in := ownLeg(ownWalletA, ownWalletA, ownWalletB, "T", at, 1, 3), ownLeg(ownWalletB, ownWalletA, ownWalletB, "T", at, 1, 3)
-	rows := MarkOwnTransfers([]Row{move, out, in}, ownTwoWallets())
+	rows := MarkOwnTransfers(positioned([]Row{move, out, in}, "W", "T"), ownTwoWallets())
 	end := at.AddDate(0, 0, 1)
 	a, b := ownPositionOf(rows, end, ownWalletA), ownPositionOf(rows, end, ownWalletB)
 	if !a.Quantity.IsZero() || !b.Quantity.Equal(d(1)) || !b.BasisUnknownQty.IsZero() || !b.CostBasisUSD.Equal(d(3)) {

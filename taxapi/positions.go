@@ -58,7 +58,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 			sorted = append(sorted, r)
 		}
 	}
-	sorted = lotOrder(sorted, perWallet, symbol)
+	sorted = lotOrder(sorted, perWallet)
 	lots := map[string][]lot{}
 	denoms := map[string]string{}
 	for _, r := range sorted {
@@ -98,7 +98,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 			}
 			l := lot{qty: r.Amount, cost: cost, date: acquired, basisUnknown: unknown, denom: r.Denom, seq: r.replay}
 			if r.Category == apiReward {
-				l.msgID = r.MessageID
+				l.msgID, l.rewardWallet = r.MessageID, rowWalletKey(r)
 			}
 			// A backdated acquisition joins the queue at its acquisition
 			// date, as in Form 8949, so FIFO takes the same lot in both.
