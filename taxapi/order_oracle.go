@@ -2,6 +2,7 @@ package taxapi
 
 import (
 	"fmt"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -46,8 +47,9 @@ import (
 // enumerates orders without listing them. Where that takes more than
 // oracleMaxStates states at one point, oracleMaxDownsets sets of pieces in
 // one block, oracleMaxChoices placings of one message's moves, or more than
-// oracleMaxSteps row steps beyond one pass, the carries are not judged safe:
-// a bound never samples.
+// oracleMaxSteps row steps beyond one pass (with oracleCutters, since the
+// last block after which every order reached one state), the carries are
+// not judged safe: a bound never samples.
 //
 // MarkOwnTransfers (decideCarries) first judges every carry at once, and
 // keeps each component that passes. In one that fails it tries the carries
@@ -73,6 +75,8 @@ var oracleStats struct {
 	outside atomic.Int64
 	// by is the trips by bound: states, downsets, choices, steps.
 	by [4]atomic.Int64
+	// resumed counts the replays that started from the memo (oracleMemo).
+	resumed atomic.Int64
 }
 
 const (
@@ -901,6 +905,7 @@ func decideCarries(rows []Row) {
 		order = append(order, d)
 	}
 	sort.Slice(order, func(a, b int) bool { return order[a] < order[b] })
+	memo := map[string][]*oracleMemo{}
 	for _, day := range order {
 		end := time.Unix(day, 0).UTC().AddDate(0, 0, 1)
 		var idx []int
@@ -916,6 +921,12 @@ func decideCarries(rows []Row) {
 		o := newOwnOracle(sub, assetClasses(sub))
 		if len(o.pairs) == 0 {
 			continue
+		}
+		if oracleCutters {
+			for n, i := range idx {
+				o.base[n].oracleID, o.off[n].oracleID = i, i
+			}
+			o.memo = memo
 		}
 		o.fixed = map[int]bool{}
 		for _, p := range o.pairs {
@@ -946,6 +957,10 @@ type ownOracle struct {
 	// fixed is the carries an earlier day decided: they stay paired, and
 	// only a component that holds an undecided carry is judged.
 	fixed map[int]bool
+	// memo is where earlier replays of each set of lot nodes ended, over
+	// every day decideCarries judges (oracleMemo), by nodeSetKey; nil runs
+	// every replay from its first block.
+	memo map[string][]*oracleMemo
 }
 
 func newOwnOracle(rows []Row, class func(Row) string) *ownOracle {
@@ -1637,6 +1652,157 @@ func (o *ownOracle) offRows(rows []Row) []Row {
 	return off
 }
 
+// oracleCutters says replays start from the memo (oracleMemo) and cut at
+// every block after which all orders have reached one state: what follows
+// runs from that state alone, so the replay remembers it (a later day's
+// replay starts there) and counts the steps bound from it, the rows before
+// it out of the bound. Off, every replay runs from its first block and
+// counts every step, as the check did before; the verdicts are the same
+// either way wherever no bound stopped the replay without them, which a
+// test holds.
+var oracleCutters = true
+
+// oracleMemos is how many replay ends the memo keeps for one set of lot
+// nodes.
+const oracleMemos = 4
+
+// oracleMemo is where one replay ended before it closed its engines: the
+// blocks it ran, each by its text (nodeText), its rows by oracleID, with the
+// carries paired (on) and with none (off), and the states, the figures seen
+// and the steps after them. A replay's states, figures and steps after a run
+// of blocks are a function of those blocks, their rows and the states it
+// started from, so a later replay of the same lot nodes whose first blocks
+// are these, with the same rows, would reach exactly these at the end of
+// them, and starts there instead. decideCarries judges each day on every row
+// up to its end, so each day's replay of a component runs the blocks of the
+// days before it again: the memo runs only the new ones.
+type oracleMemo struct {
+	blocks  []string
+	on, off map[int]Row
+	states  []*oracleState
+	seen    map[int]*oracleSeen
+	steps   int
+}
+
+// nodeSetKey names a set of lot nodes.
+func nodeSetKey(nodes map[string]bool) string {
+	names := make([]string, 0, len(nodes))
+	for n := range nodes {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return strings.Join(names, "\x00")
+}
+
+// nodeText is the whole of piece n, its rows by oracleID, so two pieces of
+// one text run the same rows under the same orders.
+func nodeText(n *orderNode, rows []Row) string {
+	var b []byte
+	var write func(n *orderNode)
+	write = func(n *orderNode) {
+		switch {
+		case n.tooMany:
+			b = append(b, 'T')
+		case len(n.alts) > 0:
+			b = append(b, 'a', '{')
+			for _, a := range n.alts {
+				write(a)
+			}
+			b = append(b, '}')
+		case len(n.kids) > 0:
+			b = append(b, 'k', '{')
+			for j, k := range n.kids {
+				write(k)
+				b = append(b, '<')
+				for _, p := range n.after[j] {
+					b = strconv.AppendInt(b, int64(p), 10)
+					b = append(b, ',')
+				}
+				b = append(b, '>')
+			}
+			b = append(b, '}')
+		default:
+			b = append(b, 'r', '{')
+			for _, i := range n.rows {
+				b = strconv.AppendInt(b, int64(rows[i].oracleID), 10)
+				b = append(b, ',')
+			}
+			b = append(b, '}')
+		}
+	}
+	write(n)
+	return string(b)
+}
+
+// nodeRows calls f with each row of piece n.
+func nodeRows(n *orderNode, f func(int)) {
+	for _, i := range n.rows {
+		f(i)
+	}
+	for _, k := range n.kids {
+		nodeRows(k, f)
+	}
+	for _, a := range n.alts {
+		nodeRows(a, f)
+	}
+}
+
+// resume is the memo of key that the most of blocks, of texts, start with,
+// with the same rows (r.on and r.off), or nil.
+func (o *ownOracle) resume(key string, texts []string, blocks []*orderNode, r *oracleRun) *oracleMemo {
+	var best *oracleMemo
+	for _, m := range o.memo[key] {
+		if len(m.blocks) > len(texts) || best != nil && len(m.blocks) <= len(best.blocks) {
+			continue
+		}
+		same := true
+		for j := range m.blocks {
+			same = same && m.blocks[j] == texts[j]
+		}
+		for j := 0; same && j < len(m.blocks); j++ {
+			nodeRows(blocks[j], func(i int) {
+				id := r.on[i].oracleID
+				same = same && reflect.DeepEqual(m.on[id], r.on[i]) && reflect.DeepEqual(m.off[id], r.off[i])
+			})
+		}
+		if same {
+			best = m
+		}
+	}
+	return best
+}
+
+// snapshot is the memo entry of replay r after blocks, of texts, with
+// states and steps as they were then: it shares nothing with r. A row runs
+// only in its own block, so its figures seen (r.seen) are final once its
+// block has run, and those of the rows of blocks are as they were then.
+func snapshot(texts []string, blocks []*orderNode, r *oracleRun, states []*oracleState, steps int) *oracleMemo {
+	m := &oracleMemo{blocks: texts, on: map[int]Row{}, off: map[int]Row{}, seen: map[int]*oracleSeen{}, steps: steps}
+	for _, b := range blocks {
+		nodeRows(b, func(i int) {
+			id := r.on[i].oracleID
+			m.on[id], m.off[id] = r.on[i], r.off[i]
+			if v := r.seen[id]; v != nil {
+				c := *v
+				m.seen[id] = &c
+			}
+		})
+	}
+	for _, s := range states {
+		m.states = append(m.states, s.clone())
+	}
+	return m
+}
+
+// remember adds m to the memo of key.
+func (o *ownOracle) remember(key string, m *oracleMemo) {
+	ms := append(o.memo[key], m)
+	if len(ms) > oracleMemos {
+		ms = ms[len(ms)-oracleMemos:]
+	}
+	o.memo[key] = ms
+}
+
 // replay judges one component: the rows of its lot nodes, replayed under
 // every order chainOrders allows, with the carries paired in rows and with
 // none (o.off). The verdict is a function of those outcomes alone: every row
@@ -1664,13 +1830,51 @@ func (o *ownOracle) replay(rows []Row, nodes map[string]bool, lines map[int]stri
 	r.limit = len(r.on) + oracleMaxSteps
 	live := func(i int) bool { return !lotInert(r.on[i]) || !lotInert(r.off[i]) }
 	states := []*oracleState{{on: newEngine8949(true), off: newEngine8949(true), onPos: newEnginePositions(true), offPos: newEnginePositions(true)}}
+	var blocks []*orderNode
 	for _, b := range chainOrders(r.on) {
-		if b = pruneNode(b, live); b == nil {
-			continue
+		if b = pruneNode(b, live); b != nil {
+			blocks = append(blocks, b)
 		}
-		if states = r.run(b, states, true); r.failed {
+	}
+	key, from := "", 0
+	var texts []string
+	if oracleCutters && o.memo != nil {
+		key = nodeSetKey(nodes)
+		texts = make([]string, len(blocks))
+		for j, b := range blocks {
+			texts[j] = nodeText(b, r.on)
+		}
+		if m := o.resume(key, texts, blocks, r); m != nil {
+			states = make([]*oracleState, len(m.states))
+			for j, s := range m.states {
+				states[j] = s.clone()
+			}
+			for id, v := range m.seen {
+				c := *v
+				r.seen[id] = &c
+			}
+			r.steps, from = m.steps, len(m.blocks)
+			oracleStats.resumed.Add(1)
+		}
+	}
+	converged, convergedSteps := 0, 0
+	var one *oracleState
+	for j := from; j < len(blocks); j++ {
+		if states = r.run(blocks[j], states, true); r.failed {
 			break
 		}
+		if oracleCutters && len(states) == 1 {
+			r.steps = 0
+			if key != "" && j+1 < len(blocks) {
+				converged, convergedSteps, one = j+1, r.steps, states[0].clone()
+			}
+		}
+	}
+	if one != nil {
+		o.remember(key, snapshot(texts[:converged], blocks[:converged], r, []*oracleState{one}, convergedSteps))
+	}
+	if key != "" && !r.failed && from < len(blocks) {
+		o.remember(key, snapshot(texts, blocks, r, states, r.steps))
 	}
 	if r.failed {
 		if r.trip {
