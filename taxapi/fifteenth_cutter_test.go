@@ -3,6 +3,7 @@ package taxapi
 import (
 	"bytes"
 	"fmt"
+	"reflect"
 	"sort"
 	"strings"
 	"testing"
@@ -156,7 +157,7 @@ func TestFifteenthCuttersChangeNoVerdict(t *testing.T) {
 // each order the model allows gives (bruteReplay), on every component whose
 // orders can be listed. The carries are those the early refusals leave.
 func TestFifteenthCuttersMatchEveryOrder(t *testing.T) {
-	compared, unsafe, skipped, resumedCompared := 0, 0, 0, 0
+	compared, unsafe, skipped, resumedCompared, endsCompared := 0, 0, 0, 0, 0
 	for seed := int64(0); seed < thirteenthSeeds(150); seed++ {
 		hists := fifteenthHists(seed)
 		names := make([]string, 0, len(hists))
@@ -215,9 +216,32 @@ func TestFifteenthCuttersMatchEveryOrder(t *testing.T) {
 				lines, pos, _ := oracleActual(with)
 				offLines, offPos, _ := oracleActual(o.offRows(with))
 				for _, c := range o.components(all) {
+					key := nodeSetKey(c.nodes)
+					fresh := map[string][]*oracleMemo{}
+					o.memo = fresh
+					freshOK, freshTrip := o.replay(with, c.nodes, lines, pos, offLines, offPos)
+					o.memo = memo
+					var last *oracleMemo
+					if ms := memo[key]; len(ms) > 0 {
+						last = ms[len(ms)-1]
+					}
 					r0 := oracleStats.resumed.Load()
 					dp, trip := o.replay(with, c.nodes, lines, pos, offLines, offPos)
 					resumed := oracleStats.resumed.Load() > r0
+					if dp != freshOK || trip != freshTrip {
+						t.Fatalf("seed %d %s day %d: carries %v: resumed replay says %v (trip %v), from the first block %v (trip %v)", seed, name, day, c.pairs, dp, trip, freshOK, freshTrip)
+					}
+					if ms, fs := memo[key], fresh[key]; len(ms) > 0 && ms[len(ms)-1] != last {
+						if resumed && len(fs) > 0 {
+							if diff := fifteenthSameMemo(ms[len(ms)-1], fs[len(fs)-1]); diff != "" {
+								t.Fatalf("seed %d %s day %d: carries %v: the resumed replay ended elsewhere than the one from the first block: %s", seed, name, day, c.pairs, diff)
+							}
+							endsCompared++
+						}
+						if diff := fifteenthResumeNeedsSame(o, with, c.nodes, key, ms[len(ms)-1]); diff != "" {
+							t.Fatalf("seed %d %s day %d: carries %v: %s", seed, name, day, c.pairs, diff)
+						}
+					}
 					brute, listed, orders := bruteReplay(o, with, c.nodes, bruteLimit)
 					if trip || !listed {
 						skipped++
@@ -237,8 +261,81 @@ func TestFifteenthCuttersMatchEveryOrder(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("%d components compared (%d resumed from the memo, %d unsafe), %d past the listing bound or a replay bound", compared, resumedCompared, unsafe, skipped)
-	if compared < 200 || resumedCompared < 20 || unsafe == 0 || unsafe == compared {
-		t.Fatalf("too few cases: %d compared, %d resumed, %d unsafe", compared, resumedCompared, unsafe)
+	t.Logf("%d components compared (%d resumed from the memo, %d unsafe), %d past the listing bound or a replay bound; %d resumed replays ended where the replay from the first block did", compared, resumedCompared, unsafe, skipped, endsCompared)
+	if compared < 200 || resumedCompared < 20 || endsCompared < 40 || unsafe == 0 || unsafe == compared {
+		t.Fatalf("too few cases: %d compared, %d resumed, %d ends compared, %d unsafe", compared, resumedCompared, endsCompared, unsafe)
 	}
+}
+
+// fifteenthSameMemo says how two memo entries differ: their blocks, rows,
+// steps, figures seen or states; "" when they are the same.
+func fifteenthSameMemo(a, b *oracleMemo) string {
+	text := (&oracleRun{}).text
+	keys := func(m *oracleMemo) []string {
+		var out []string
+		for _, s := range m.states {
+			out = append(out, s.key(text))
+		}
+		sort.Strings(out)
+		return out
+	}
+	switch {
+	case !reflect.DeepEqual(a.blocks, b.blocks):
+		return fmt.Sprintf("blocks %d against %d", len(a.blocks), len(b.blocks))
+	case !reflect.DeepEqual(a.on, b.on) || !reflect.DeepEqual(a.off, b.off):
+		return "rows"
+	case a.steps != b.steps:
+		return fmt.Sprintf("steps %d against %d", a.steps, b.steps)
+	case !reflect.DeepEqual(a.seen, b.seen):
+		return fmt.Sprintf("figures of %d rows against %d", len(a.seen), len(b.seen))
+	case !reflect.DeepEqual(keys(a), keys(b)):
+		return fmt.Sprintf("%d states against %d", len(a.states), len(b.states))
+	}
+	return ""
+}
+
+// fifteenthResumeNeedsSame checks that the memo of key resumes the replay
+// of nodes at entry m or later, and at none once a block of m reads
+// otherwise or one of its rows differs; it says what failed, or "".
+func fifteenthResumeNeedsSame(o *ownOracle, rows []Row, nodes map[string]bool, key string, m *oracleMemo) string {
+	r := &oracleRun{seen: map[int]*oracleSeen{}}
+	for i := range rows {
+		if nodes[o.node[i]] {
+			r.on, r.off = append(r.on, rows[i]), append(r.off, o.off[i])
+		}
+	}
+	live := func(i int) bool { return !lotInert(r.on[i]) || !lotInert(r.off[i]) }
+	var blocks []*orderNode
+	for _, b := range chainOrders(r.on) {
+		if b = pruneNode(b, live); b != nil {
+			blocks = append(blocks, b)
+		}
+	}
+	texts := make([]string, len(blocks))
+	for j, b := range blocks {
+		texts[j] = nodeText(b, r.on)
+	}
+	if got := o.resume(key, texts, blocks, r); got == nil || len(got.blocks) < len(m.blocks) {
+		return "the memo does not resume the replay it just ended"
+	}
+	if len(m.blocks) == 0 {
+		return ""
+	}
+	other := append([]string(nil), texts...)
+	other[0] += "x"
+	if got := o.resume(key, other, blocks, r); got != nil {
+		return fmt.Sprintf("the memo resumed after %d blocks once the first block read otherwise", len(got.blocks))
+	}
+	first := -1
+	nodeRows(blocks[0], func(i int) {
+		if first < 0 {
+			first = i
+		}
+	})
+	changed := &oracleRun{seen: r.seen, on: append([]Row(nil), r.on...), off: r.off}
+	changed.on[first].TxHash += "x"
+	if got := o.resume(key, texts, blocks, changed); got != nil {
+		return fmt.Sprintf("the memo resumed after %d blocks once a row of the first block differed", len(got.blocks))
+	}
+	return ""
 }
