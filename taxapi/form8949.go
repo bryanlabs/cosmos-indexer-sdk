@@ -72,6 +72,11 @@ type lot struct {
 	// tie is the tie of the row that acquired the lot (lotOrder), which
 	// orders lots of one date.
 	tie lotTie
+	// org is the facts of the row that acquired the lot and taint says the
+	// replay's choice decided what is left of it, both kept only while
+	// MarkOwnTransfers checks its carries (carryCheck).
+	org   *lotOrigin
+	taint bool
 }
 
 // sortLots puts a lot queue in FIFO order: by acquisition date, and lots of
@@ -176,6 +181,11 @@ func Build8949(rows []Row) []Form8949Row {
 // the receiving one (owntransfers.go). One wallet's rows give the lines
 // Build8949 gives them.
 func build8949(rows []Row, perWallet bool) []Form8949Row {
+	return build8949Checked(rows, perWallet, nil)
+}
+
+// build8949Checked is build8949, run under check when it is not nil.
+func build8949Checked(rows []Row, perWallet bool, check *carryCheck) []Form8949Row {
 	sorted := lotOrder(rows, perWallet)
 
 	lots := map[string][]lot{}    // asset -> FIFO lots (fungible)
@@ -187,7 +197,9 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 		return asset
 	}
 	carry := newOwnTransferCarry()
+	carry.check = check
 	receiverKey := func(in Row) string { return key(in, lotAsset(in)) }
+	check.begin(sorted, receiverKey)
 	var out []Form8949Row
 	// Each disposal line carries the chain of the row that sold; stamped
 	// counts the lines done.
@@ -219,7 +231,11 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 				carry.apply(lots, r, k, receiverKey)
 				continue
 			}
+			if r.Direction == apiOut && r.MessageID != 0 {
+				check.take(r, k, lots[k], rewardLotsOf(lots[k], r, perWallet), false, r.Amount, 0)
+			}
 			lots[k] = moveRewardLots(lots[k], r, perWallet)
+			check.stamp(lots[k], r, k)
 			continue
 		}
 		// An own transfer is no disposal either: the sending wallet's lots
@@ -332,9 +348,11 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 				l.msgID, l.rewardWallet, l.rewardSub = r.MessageID, rowWalletKey(r), r.SubIndex
 			}
 			lots[k] = append(lots[k], l)
+			check.stamp(lots[k], r, k)
 			sortLots(lots[k])
 
 		case r.Direction == apiOut:
+			check.takeFront(r, k, lots[k], r.Amount, 0)
 			if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil {
 				remaining := r.Amount
 				for remaining.IsPositive() && len(lots[k]) > 0 {
@@ -429,6 +447,7 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 			}
 		}
 	}
+	carry.close(lots, receiverKey)
 	stamp()
 	return out
 }

@@ -45,21 +45,27 @@ import (
 //     without a stored position: all its transaction rows;
 //   - a message with a withdraw-address move that names no reward row and
 //     other rows than rewards and moves, or in which a wallet receives such
-//     a move beside another acquisition of the same asset, or sends one
-//     beside two or more rewards of the same asset that differ in value,
-//     price source, time or the person's basis, or sends such moves to two
-//     or more receivers, or beside a move that names its reward row: that
-//     message's rows, in every wallet. Otherwise a message of only rewards
-//     and moves needs no mark: each move goes after every reward, the
-//     sending side takes exactly its reward's lots, or one of reward lots
-//     that are alike in everything a figure reads, and a receiving wallet
-//     acquires nothing else of the asset in the message whose place before
-//     or after the move would change which lot a later spend takes first;
+//     a move beside another acquisition of the same asset: that message's
+//     rows, in every wallet. Otherwise a message of only rewards and moves
+//     needs no mark: each move goes after every reward, and a receiving
+//     wallet acquires nothing else of the asset in the message whose place
+//     before or after the move would change which lot a later spend takes
+//     first.
+//
+// Those are the marks of every report of one wallet, and of every report
+// with own transfers off, as they have always been. The joint calculation
+// of a wallet set, which may carry a move's lots to another wallet, also
+// treats as unordered (orderGroups with strict), and marks:
+//
+//   - a message in which a wallet sends a move that names no reward row
+//     beside two or more rewards of the asset, unless the moves send every
+//     reward of the asset to one receiver and the wallet acquires nothing
+//     else of it there, or beside a move that names its reward row. Rewards
+//     that book alike lots are no exception: which of them stays behind
+//     sets where the other lands among another wallet's lots;
 //   - a message with a withdraw-address move whose named reward row does not
-//     identify the rewards it moves (rewardSpans): that message's rows are
-//     marked, and where every move of it names its reward row they keep the
-//     places the stored facts give, as a single-wallet report always
-//     replayed them.
+//     identify the rewards it moves (rewardSpans): where every move of it
+//     names its reward row its rows keep the places the stored facts give.
 //
 // The asset is the lot asset, so the marks are made again once the asset
 // review's decisions have set it (applyReviewedRows): two flagged denoms
@@ -80,14 +86,16 @@ import (
 // A withdraw-address move between two wallets of the report carries the
 // reward lots it takes, with their basis, date and reward, to the receiving
 // wallet. In a block that holds such a move, or a withdraw-address move into
-// or out of a wallet of the report, no own transfer is paired: each leg is
-// marked OwnTransferUnpaired with reward_move_in_block. Where that walls off
-// an own transfer, the block's moves between two wallets are not carried
-// either and carry the same mark, so the block's lots move exactly as with
-// own transfers off. A move in a block whose order is not given, in an
-// unconfirmed message, or with no message, is not carried and is marked
+// or out of a wallet of the report, no own transfer of the same asset class
+// is paired: each leg is marked OwnTransferUnpaired with
+// reward_move_in_block. Where that walls off an own transfer, the block's
+// moves of that class between two wallets are not carried either and carry
+// the same mark. A move with no message, or in a block, transaction or
+// message whose order is not given, is not carried and is marked
 // order_unconfirmed, and any other move between two wallets of the report
-// that is not carried is marked move_not_carried.
+// that is not carried, its reward lot included where the sending wallet
+// holds none, is marked move_not_carried. A carry that is paired is checked
+// once more against every order the stored facts allow (carry_check.go).
 
 // Phases of a block, in execution order.
 const (
@@ -194,7 +202,7 @@ func execKeys(rows []Row) []execKey {
 			byIndex[t] = false
 		}
 	}
-	groups := orderGroupsOf(rows)
+	groups := orderGroups(rows, false)
 	keys := make([]execKey, len(rows))
 	for i, r := range rows {
 		k := execKey{era: eraRank(r.ChainID), time: r.Time, phase: execTransactions, read: i}
@@ -267,7 +275,7 @@ func rowPhase(r Row) int {
 	return execTransactions
 }
 
-// How orderGroupsOf places a row.
+// How orderGroups places a row.
 const (
 	// orderPlaced: the stored facts give the row's place.
 	orderPlaced = iota
@@ -297,8 +305,41 @@ const (
 	orderMessageMarked
 )
 
-// orderGroupsOf gives each row its group (see the order above).
-func orderGroupsOf(rows []Row) []int {
+// orderGroups gives each row its group (see the order above). Without
+// strict it gives the groups every single-wallet report has always used, so
+// a report with own transfers off replays and marks its rows exactly as it
+// did; with strict it gives the groups the joint calculation of a wallet set
+// pairs by, which also open the messages a carry could not take a lot from
+// in one way only (messageGroups).
+func orderGroups(rows []Row, strict bool) []int {
+	out := messageGroups(rows, strict)
+	open := unconfirmedBlocks(rows)
+	for i, r := range rows {
+		if open[blockOf(r)] {
+			out[i] = orderBlockOpen
+		}
+	}
+	return out
+}
+
+// messageGroups is each row's group by its message alone, as if its block's
+// order were given.
+//
+// Without strict, a message with a move that names no reward row is open
+// when it holds other rows than rewards and moves, or a wallet receives such
+// a move beside another acquisition of its asset, and ranked otherwise.
+//
+// With strict, it is also open when a wallet sends such a move beside two or
+// more rewards of the asset unless the moves send every reward of the asset
+// to one receiver, none of them names a reward row and the wallet acquires
+// nothing else of it in the message, so that every lot of the message
+// reaches the same place whichever lot each move takes. Two rewards that
+// book alike lots are no exception: which of them stays behind sets where
+// the other lands among another wallet's lots of the same instant. A message
+// with a move whose named reward row does not identify the rewards it moves
+// (rewardSpans) is open when a move of it names no reward row, and marked
+// otherwise.
+func messageGroups(rows []Row, strict bool) []int {
 	type msgID struct {
 		chain string
 		id    uint
@@ -308,22 +349,21 @@ func orderGroupsOf(rows []Row) []int {
 	// moves send; unanchoredIn holds the wallets and assets that receive a
 	// move naming no reward row, and unanchoredOut those that send one.
 	// unidentified says a move names a reward row that does not identify the
-	// rewards it moves. look is the lot a wallet's first reward of the asset
-	// books (rewardLook) and mixed says a later one books a different lot;
-	// dest holds the receivers of the wallet's moves of the asset, and
-	// anchoredOut the wallets and assets that send a move naming a reward
-	// row.
+	// rewards it moves; dest holds the receivers of the wallet's moves of the
+	// asset, and anchoredOut the wallets and assets that send a move naming a
+	// reward row.
 	type message struct {
 		unanchored, other, unidentified bool
 		ins, rewards                    map[string]int
 		rewarded, movedOut              map[string]decimal.Decimal
 		unanchoredIn, unanchoredOut     map[string]bool
-		look                            map[string]string
-		mixed, anchoredOut              map[string]bool
+		anchoredOut                     map[string]bool
 		dest                            map[string]map[string]bool
 	}
-	open := unconfirmedBlocks(rows)
-	spans := rewardSpans(rows)
+	var spans []rewardSpan
+	if strict {
+		spans = rewardSpans(rows)
+	}
 	messages := map[msgID]*message{}
 	for i, r := range rows {
 		if r.MessageID == 0 {
@@ -336,8 +376,7 @@ func orderGroupsOf(rows []Row) []int {
 				ins: map[string]int{}, rewards: map[string]int{},
 				rewarded: map[string]decimal.Decimal{}, movedOut: map[string]decimal.Decimal{},
 				unanchoredIn: map[string]bool{}, unanchoredOut: map[string]bool{},
-				look: map[string]string{}, mixed: map[string]bool{}, anchoredOut: map[string]bool{},
-				dest: map[string]map[string]bool{},
+				anchoredOut: map[string]bool{}, dest: map[string]map[string]bool{},
 			}
 			messages[id] = m
 		}
@@ -345,7 +384,7 @@ func orderGroupsOf(rows []Row) []int {
 		switch {
 		case r.isRewardMove():
 			m.unanchored = m.unanchored || !anchored
-			m.unidentified = m.unidentified || (spans[i].anchored && !spans[i].known)
+			m.unidentified = m.unidentified || (strict && spans[i].anchored && !spans[i].known)
 		case r.Category != apiReward:
 			m.other = true
 		}
@@ -356,11 +395,6 @@ func orderGroupsOf(rows []Row) []int {
 			if r.Category == apiReward {
 				m.rewards[k]++
 				m.rewarded[k] = m.rewarded[k].Add(r.Amount)
-				if look, ok := m.look[k]; !ok {
-					m.look[k] = rewardLook(r)
-				} else if look != rewardLook(r) {
-					m.mixed[k] = true
-				}
 			}
 			if r.isRewardMove() && !anchored {
 				m.unanchoredIn[k] = true
@@ -378,28 +412,20 @@ func orderGroupsOf(rows []Row) []int {
 			}
 		}
 	}
-	// A wallet that sends a move naming no reward row beside two or more
-	// rewards of the asset competes for which reward lot the move takes,
-	// unless no figure can depend on it: every such reward books the same
-	// lot (the same unit basis, date and flags) and no move of the asset
-	// names a reward row, or the moves send every reward of the asset to
-	// one receiver, none of them names a reward row, and the wallet acquires
-	// nothing else of it in the message, so no lot of the message stays
-	// behind and every lot reaches the same place, whichever each move
-	// takes. Moves to two receivers compete even when they send every
-	// reward: which reward reached which receiver sets the receiver's basis.
 	competes := func(m *message) bool {
 		for k := range m.unanchoredIn {
 			if m.ins[k] > 1 {
 				return true
 			}
 		}
+		if !strict {
+			return false
+		}
 		for k := range m.unanchoredOut {
 			switch {
 			case m.rewards[k] < 2:
 			case m.anchoredOut[k]:
 				return true
-			case !m.mixed[k]:
 			case m.ins[k] != m.rewards[k] || !m.movedOut[k].Equal(m.rewarded[k]) || len(m.dest[k]) > 1:
 				return true
 			}
@@ -408,10 +434,6 @@ func orderGroupsOf(rows []Row) []int {
 	}
 	out := make([]int, len(rows))
 	for i, r := range rows {
-		if open[blockOf(r)] {
-			out[i] = orderBlockOpen
-			continue
-		}
 		if r.MessageID == 0 {
 			continue
 		}
@@ -425,17 +447,6 @@ func orderGroupsOf(rows []Row) []int {
 		}
 	}
 	return out
-}
-
-// rewardLook is what the lot a reward row books carries besides its
-// quantity: unit basis, acquisition date and the flags a Form 8949 line
-// shows. Two rewards with one look book interchangeable lots.
-func rewardLook(r Row) string {
-	manual := ""
-	if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil && r.Amount.IsPositive() {
-		manual = r.ManualBasisUSD.DivRound(r.Amount, 64).String() + "@" + r.ManualAcquiredDate.UTC().Format(time.RFC3339Nano)
-	}
-	return strings.Join([]string{r.PriceUSD.String(), r.Time.UTC().Format(time.RFC3339Nano), strconv.FormatBool(r.PriceMissing), strconv.FormatBool(r.PriceUserSupplied), manual}, "|")
 }
 
 // rewardSpan is the reward rows an outgoing withdraw-address move that names
@@ -584,16 +595,19 @@ func orderRank(r Row) int {
 }
 
 // markOrderUnconfirmed marks the rows whose place the stored facts do not
-// give (orderGroupsOf), among rows ordered together. It only adds marks.
+// give, among rows ordered together, by the groups every single-wallet
+// report has always used (orderGroups without strict): a block whose order
+// is unconfirmed and an open message. It only adds marks.
 func markOrderUnconfirmed(rows []Row) {
-	for i, g := range orderGroupsOf(rows) {
-		if orderMarked(g) {
+	for i, g := range orderGroups(rows, false) {
+		if g == orderBlockOpen || g == orderMessageOpen {
 			rows[i].OrderUnconfirmed = true
 		}
 	}
 }
 
-// orderMarked reports whether rows of group g are marked OrderUnconfirmed.
+// orderMarked reports whether rows of a group orderGroups gives with strict
+// leave an own transfer or a reward move of their block unpaired.
 func orderMarked(g int) bool {
 	return g == orderBlockOpen || g == orderMessageOpen || g == orderMessageMarked
 }

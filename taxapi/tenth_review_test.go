@@ -189,11 +189,11 @@ func TestTenthReviewMarkingAgainIsMarkingOnce(t *testing.T) {
 // Lot ties come out the same whichever wallet's address sorts first. A and
 // B each receive a reward in a block with two transactions and no stored
 // positions, A's in transaction P and B's in Q, and A sends one to B in the
-// next block, a paired own transfer. Both of B's lots date from the first
-// block; the replay interleaves the wallets' rows of that block by their own
-// transactions, not by address, so A's reward from P runs first and B's
-// sale takes it at 2, in every read order, whether A's address sorts before
-// B's or after it.
+// next block, an own transfer. Carried, A's lot and B's own would share a
+// date with no order the chain gives between them, so the transfer is not
+// paired, its legs carry order_unconfirmed, every wallet comes out as on
+// its own, and B's sale takes its own reward at 5, gain 4, in every read
+// order, whether A's address sorts before B's or after it (twelfth review).
 func TestTenthReviewTiesDoNotFollowTheWalletName(t *testing.T) {
 	b := ownWalletB
 	for _, a := range []string{ownWalletA, "cosmos1ownc"} {
@@ -205,10 +205,13 @@ func TestTenthReviewTiesDoNotFollowTheWalletName(t *testing.T) {
 		rows := []Row{ra, rb, ownLeg(a, a, b, "Y", at, 1, 4), ownLeg(b, a, b, "Y", at, 1, 4), ownSale(b, at.Add(time.Hour), 1, 9)}
 		for i, read := range readOrders(rows, 8, 1) {
 			markOrderUnconfirmed(read)
-			read = MarkOwnTransfers(read, []string{a, b})
-			f := form8949ForWallet(read, b, true)
-			if !hasOwnTransfer(read) || len(f) != 1 || !f[0].CostBasis.Equal(d(2)) || !f[0].GainLoss.Equal(d(7)) {
-				t.Fatalf("A %s, read order %d: B's lines %+v, want the sale at basis 2 with gain 7", a[len(a)-4:], i, f)
+			on, unpaired, diff := ownOffDiff(read, []string{a, b})
+			if diff != "" || unpaired != 2 {
+				t.Fatalf("A %s, read order %d: %d legs marked, %s", a[len(a)-4:], i, unpaired, diff)
+			}
+			f := form8949ForWallet(on, b, true)
+			if len(f) != 1 || !f[0].CostBasis.Equal(d(5)) || !f[0].GainLoss.Equal(d(4)) {
+				t.Fatalf("A %s, read order %d: B's lines %+v, want the sale at basis 5 with gain 4", a[len(a)-4:], i, f)
 			}
 		}
 	}
@@ -242,7 +245,8 @@ func TestTenthReviewShortReceiptKeepsItsReplayPlace(t *testing.T) {
 // not say which rewards the move takes. Every move of the message names its
 // reward row, so its rows keep their stored places, the move right after
 // the reward it names, as at 762a031: the move takes the reward at 5, the
-// sale finds no lot, and A keeps the reward at 2. The message is marked.
+// sale finds no lot, and A keeps the reward at 2. A report with own
+// transfers on marks the message.
 func TestTenthReviewMarkedMessageKeepsItsStoredPlaces(t *testing.T) {
 	a := ownWalletA
 	r0 := ownReward(a, ownDay1, 1, 5, 7)
@@ -256,7 +260,7 @@ func TestTenthReviewMarkedMessageKeepsItsStoredPlaces(t *testing.T) {
 	price := func(string) (decimal.Decimal, bool) { return d(10), true }
 	for i, read := range readOrders([]Row{r0, sale, r2, move}, 8, 4) {
 		markOrderUnconfirmed(read)
-		if !hasOrderUnconfirmed(read) {
+		if !hasOrderUnconfirmed(jointMarked(read)) {
 			t.Fatalf("read order %d: the message is not marked", i)
 		}
 		f := form8949ForWallet(read, a, false)

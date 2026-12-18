@@ -63,26 +63,40 @@ func TestConsecutiveAuthzWithdrawalsKeepHoldings(t *testing.T) {
 }
 
 // A sends A's first coin of a transaction to B and gets it back: of two
-// lots acquired at one time, the sale still spends the earlier one.
+// lots acquired at one time, the sale still spends the earlier one. Without
+// the message indexes the transaction's two messages have no order the
+// stored facts give, so the transfers are not paired and their legs carry
+// order_unconfirmed (twelfth review).
 func TestRoundTripKeepsEqualTimeFIFO(t *testing.T) {
 	at := ownDay1
-	external := ownLeg(ownWalletA, ownOutside, ownWalletA, "T", at, 1, 3)
-	external.MessageID = 1
-	reward := ownReward(ownWalletA, at, 1, 3, 2)
-	reward.TxHash = "T"
-	leg := func(from, to, hash string, hour int) []Row {
-		t := at.Add(time.Duration(hour) * time.Hour)
-		return []Row{ownLeg(from, from, to, hash, t, 1, 3), ownLeg(to, from, to, hash, t, 1, 3)}
-	}
-	rows := append([]Row{external, reward}, leg(ownWalletA, ownWalletB, "X", 1)...)
-	rows = append(rows, leg(ownWalletB, ownWalletA, "Y", 2)...)
-	rows = MarkOwnTransfers(append(rows, ownSale(ownWalletA, at.Add(3*time.Hour), 1, 3)), ownTwoWallets())
-	lines := build8949(rows, true)
-	if len(lines) != 1 || !lines[0].BasisUnknown {
-		t.Fatalf("the sale should spend the external receipt: %+v", lines)
-	}
-	if p := ownPositionOf(rows, at.Add(4*time.Hour), ownWalletA); !p.BasisUnknownQty.IsZero() || !p.Quantity.Equal(d(1)) {
-		t.Fatalf("A should keep the reward: %+v", p)
+	for _, indexed := range []bool{true, false} {
+		external := ownLeg(ownWalletA, ownOutside, ownWalletA, "T", at, 1, 3)
+		external.MessageID, external.MessageIndex, external.hasMessageIndex = 1, 0, indexed
+		reward := ownReward(ownWalletA, at, 1, 3, 2)
+		reward.TxHash, reward.MessageIndex, reward.hasMessageIndex = "T", 1, indexed
+		leg := func(from, to, hash string, hour int) []Row {
+			t := at.Add(time.Duration(hour) * time.Hour)
+			return []Row{ownLeg(from, from, to, hash, t, 1, 3), ownLeg(to, from, to, hash, t, 1, 3)}
+		}
+		rows := append([]Row{external, reward}, leg(ownWalletA, ownWalletB, "X", 1)...)
+		rows = append(rows, leg(ownWalletB, ownWalletA, "Y", 2)...)
+		rows = append(rows, ownSale(ownWalletA, at.Add(3*time.Hour), 1, 3))
+		if !indexed {
+			for _, r := range sameAsOwnOff(t, "no message indexes", rows, ownTwoWallets()) {
+				if r.Category == apiTransfer && r.TxHash != "T" && r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed {
+					t.Fatalf("no message indexes: %s/%s marked %q", r.wallet, r.TxHash, r.OwnTransferUnpaired)
+				}
+			}
+			continue
+		}
+		rows = MarkOwnTransfers(rows, ownTwoWallets())
+		lines := build8949(rows, true)
+		if len(lines) != 1 || !lines[0].BasisUnknown {
+			t.Fatalf("the sale should spend the external receipt: %+v", lines)
+		}
+		if p := ownPositionOf(rows, at.Add(4*time.Hour), ownWalletA); !p.BasisUnknownQty.IsZero() || !p.Quantity.Equal(d(1)) {
+			t.Fatalf("A should keep the reward: %+v", p)
+		}
 	}
 }
 

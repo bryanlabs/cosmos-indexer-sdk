@@ -47,6 +47,12 @@ func BuildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 // lots apart, carries own transfers between them as Form 8949 does, and
 // reports the open lots of wallet alone.
 func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (decimal.Decimal, bool), perWallet bool, wallet string) []Position {
+	return buildPositionsChecked(rows, asOf, priceAt, perWallet, wallet, nil)
+}
+
+// buildPositionsChecked is buildPositions, run under check when it is not
+// nil.
+func buildPositionsChecked(rows []Row, asOf time.Time, priceAt func(denom string) (decimal.Decimal, bool), perWallet bool, wallet string, check *carryCheck) []Position {
 	key := func(r Row, asset string) string {
 		if perWallet {
 			return strings.ToLower(r.wallet) + walletKeySep + asset
@@ -55,6 +61,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 	}
 	symbol := positionAsset
 	carry := newOwnTransferCarry()
+	carry.check = check
 	receiverKey := func(in Row) string { return key(in, symbol(in)) }
 	sorted := make([]Row, 0, len(rows))
 	for _, r := range rows {
@@ -63,6 +70,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 		}
 	}
 	sorted = lotOrder(sorted, perWallet)
+	check.begin(sorted, receiverKey)
 	lots := map[string][]lot{}
 	denoms := map[string]string{}
 	for _, r := range sorted {
@@ -80,7 +88,11 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 				carry.apply(lots, r, k, receiverKey)
 				continue
 			}
+			if r.Direction == apiOut && r.MessageID != 0 {
+				check.take(r, k, lots[k], rewardLotsOf(lots[k], r, perWallet), false, r.Amount, 0)
+			}
 			lots[k] = moveRewardLots(lots[k], r, perWallet)
+			check.stamp(lots[k], r, k)
 			continue
 		}
 		if perWallet && r.ownPair != 0 {
@@ -112,8 +124,10 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 			// A backdated acquisition joins the queue at its acquisition
 			// date, as in Form 8949, so FIFO takes the same lot in both.
 			lots[k] = append(lots[k], l)
+			check.stamp(lots[k], r, k)
 			sortLots(lots[k])
 		case r.Direction == apiOut:
+			check.takeFront(r, k, lots[k], r.Amount, 0)
 			remaining := r.Amount
 			for remaining.IsPositive() && len(lots[k]) > 0 {
 				q := lots[k]
@@ -127,7 +141,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 			}
 		}
 	}
-	carry.finish(lots, receiverKey)
+	carry.close(lots, receiverKey)
 	prefix := ""
 	if perWallet {
 		prefix = strings.ToLower(strings.TrimSpace(wallet)) + walletKeySep

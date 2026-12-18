@@ -122,15 +122,18 @@ type Row struct {
 	OwnTransfer bool `json:",omitempty"`
 	// OwnTransferUnpaired marks one leg of a transfer, or one row of a
 	// withdraw-address move, between two wallets of the same report that was
-	// not paired, with the reason: order_unconfirmed when the order of its
-	// block is not given (the transaction order is not stored yet, or a row
-	// of the block is order unconfirmed, or a wallet's transaction there has
-	// two or more rows besides its fee that name no message, or a move names
-	// none), reward_move_in_block when an own transfer of its block was left
-	// unpaired because a wallet of the report moves a reward to a withdraw
-	// address there, and move_not_carried for a move between two wallets of
-	// the report that the lot engines pass by or whose other side was not
-	// read. The row stays as it is with own transfers off.
+	// not paired, with the reason: order_unconfirmed when a leg names no
+	// message or the stored facts do not show that the carry comes out the
+	// same under every order the chain allows (the transaction order is not
+	// stored yet, a row of the block is order unconfirmed, a wallet's
+	// transaction there has two or more rows besides its fee that name no
+	// message, or the lots carried depend on an order nobody stored),
+	// reward_move_in_block when an own transfer of its block was left
+	// unpaired because a wallet of the report moves a reward of the same
+	// asset class to a withdraw address there, and move_not_carried for a
+	// move between two wallets of the report that the lot engines pass by,
+	// whose other side was not read, or whose reward the sending wallet
+	// holds no lot for. The row stays as it is with own transfers off.
 	OwnTransferUnpaired string `json:",omitempty"`
 	// wallet is the report wallet whose history the row was read for, and
 	// ownPair numbers the own transfer whose two legs share it. movePair
@@ -174,17 +177,9 @@ func (r Row) moveRewardSub() (int, bool) {
 // lots taken, which the receiving side would hold.
 func takeRewardLots(q []lot, r Row, joint bool) (kept, taken []lot) {
 	remaining := r.Amount
-	wallet := rowWalletKey(r)
-	span := r.rewardSpan
-	for i := range q {
-		if !remaining.IsPositive() || r.MessageID == 0 || q[i].msgID != r.MessageID || q[i].denom != r.Denom {
-			continue
-		}
-		if joint && q[i].rewardWallet != wallet {
-			continue
-		}
-		if r.movePair != 0 && span.known && (q[i].rewardSub < span.from || q[i].rewardSub > span.to) {
-			continue
+	for _, i := range rewardLotsOf(q, r, joint) {
+		if !remaining.IsPositive() {
+			break
 		}
 		take := decimal.Min(remaining, q[i].qty)
 		t := q[i]
@@ -200,6 +195,27 @@ func takeRewardLots(q []lot, r Row, joint bool) (kept, taken []lot) {
 		}
 	}
 	return kept, taken
+}
+
+// rewardLotsOf is the places in q of the lots a withdraw-address move may
+// take (takeRewardLots), in the order it takes them.
+func rewardLotsOf(q []lot, r Row, joint bool) []int {
+	if r.MessageID == 0 {
+		return nil
+	}
+	wallet := rowWalletKey(r)
+	span := r.rewardSpan
+	var out []int
+	for i := range q {
+		if q[i].msgID != r.MessageID || q[i].denom != r.Denom || (joint && q[i].rewardWallet != wallet) {
+			continue
+		}
+		if r.movePair != 0 && span.known && (q[i].rewardSub < span.from || q[i].rewardSub > span.to) {
+			continue
+		}
+		out = append(out, i)
+	}
+	return out
 }
 
 // rowWalletKey is the wallet a row was read for, as lot keys compare it.

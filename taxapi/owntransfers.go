@@ -35,7 +35,8 @@ const (
 	ownUnpairedRewardMove = "reward_move_in_block"
 	// ownUnpairedMoveNotCarried is why a withdraw-address move between two
 	// wallets of the set was not carried although its block's order is
-	// given: the engines pass its rows by, or its other side was not read.
+	// given: the engines pass its rows by, its other side was not read, or
+	// the sending wallet holds no lot of the reward it moves.
 	ownUnpairedMoveNotCarried = "move_not_carried"
 )
 
@@ -143,36 +144,45 @@ func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
 // tagged with anything but internal_transfer keeps its tag, and its transfer
 // is not paired.
 //
-// A transfer pairs only where the order of its block is given at every
-// level: the block's rows name one transaction, or every transaction of it
-// has a stored position, and no row of the block is order unconfirmed for
-// any other reason, such as a message with a move that names no reward row
-// (orderGroupsOf, or a mark the row already carries). In such a block the
-// lots the transfer carries depend on an order nobody stored, so both legs
-// stay exactly as they are with own transfers off and carry
-// OwnTransferUnpaired, ownUnpairedOrderUnconfirmed, to say why.
+// A carry is kept only where the check can show its result is the same
+// under every order of execution the stored facts allow; every other one
+// is left unpaired and marked, which comes out exactly as with own
+// transfers off.
+//
+// A transfer is not paired, and both legs carry OwnTransferUnpaired,
+// ownUnpairedOrderUnconfirmed, when a leg names no message (rows of an
+// earlier Hub chain), sits in a block whose order is not given at every
+// level, or sits in a stretch of rows whose order the facts do not give
+// (scopesOf). A block's order is not given when its rows name two or more
+// transactions one of which has no stored position, when a row of it is
+// order unconfirmed in the joint calculation (orderGroups with strict,
+// which marks those rows here and only here, so a single wallet's report is
+// unchanged), or when a wallet's rows of one transaction include two or
+// more that name no message besides the fee (unplacedRowBlocks).
 //
 // A transfer in a block where a wallet of the set moves a reward to a
-// withdraw address is not paired either, however its order is given: which
-// reward lots a move takes and which lots a transfer beside it carries
-// meet in one queue, so the block comes out exactly as with own transfers
-// off, and both legs carry ownUnpairedRewardMove.
+// withdraw address in the same asset class (assetClasses) is not paired
+// either, however its order is given: which reward lots a move takes and
+// which lots a transfer beside it carries meet in one queue, so both legs
+// carry ownUnpairedRewardMove. A move of another asset class never shares
+// a queue with the transfer and does not stop it.
 //
-// A block in which a wallet's rows of one transaction include two or more
-// that name no message, besides the fee (unplacedRowBlocks), is such a block
-// too: the stored facts do not say whether a reward among them was paid
-// before a transfer beside it.
-//
-// Last it pairs the withdraw-address moves from one wallet of the set to
+// Then it pairs the withdraw-address moves from one wallet of the set to
 // another (pairRewardMoves), whose reward lots the lot engines then carry to
-// the receiving wallet. A move in a block whose order is not given, or that
-// names no message, carries nothing and its rows are marked
-// ownUnpairedOrderUnconfirmed; a move in a block where an own transfer was
-// left unpaired for a reward move carries nothing either and its rows are
-// marked ownUnpairedRewardMove, so such a block comes out exactly as with
-// own transfers off. Every other row of a move between two wallets of the
-// set that is not carried, one the lot engines pass by or whose other side
-// was not read, is marked ownUnpairedMoveNotCarried.
+// the receiving wallet. A move with no message, or in a block or stretch
+// whose order is not given, carries nothing and its rows are marked
+// ownUnpairedOrderUnconfirmed; a move of a class and block where an own
+// transfer was left unpaired for a reward move carries nothing either and
+// its rows are marked ownUnpairedRewardMove. Every other row of a move
+// between two wallets of the set that is not carried, one the lot engines
+// pass by or whose other side was not read, is marked
+// ownUnpairedMoveNotCarried.
+//
+// Last the carry check (uncarryUnproven) replays the set and unpairs every
+// carry whose lots depend on a choice the facts do not give, and every
+// move whose reward the sending wallet holds no lot for (the reward was
+// tagged, excluded or held, or booked under another asset), until none is
+// left.
 //
 // Marking again gives what marking once gives: every pairing and mark an
 // earlier call made is cleared first and the tag a paired leg had before is
@@ -223,16 +233,22 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 			ins[k] = append(ins[k], i)
 		}
 	}
-	open, moves := unplacedRowBlocks(rows), map[execBlock]bool{}
-	for i, g := range orderGroupsOf(rows) {
-		if orderMarked(g) || rows[i].OrderUnconfirmed {
+	scopes, class := scopesOf(rows), assetClasses(rows)
+	open, moves := unplacedRowBlocks(rows), map[classBlock]bool{}
+	for i, g := range orderGroups(rows, true) {
+		if orderMarked(g) {
+			rows[i].OrderUnconfirmed = true
+		}
+		if rows[i].OrderUnconfirmed {
 			open[blockOf(rows[i])] = true
 		}
 		if rows[i].isRewardMove() && set[strings.ToLower(strings.TrimSpace(rows[i].wallet))] {
-			moves[blockOf(rows[i])] = true
+			moves[classBlock{blockOf(rows[i]), class(rows[i])}] = true
 		}
 	}
-	walled := map[execBlock]bool{}
+	unclear := func(r Row) bool { return r.MessageID == 0 || open[blockOf(r)] || len(scopes.of(r)) > 0 }
+	walled := map[classBlock]bool{}
+	hit := func(m map[classBlock]bool, r Row) bool { return m[classBlock{blockOf(r), class(r)}] }
 	pair := 0
 	for _, k := range order {
 		o, in := outs[k], ins[k]
@@ -247,13 +263,13 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 			if !autoTaggable(*sent) || !autoTaggable(*got) {
 				continue
 			}
-			if open[blockOf(*sent)] || open[blockOf(*got)] {
+			if unclear(*sent) || unclear(*got) {
 				sent.OwnTransferUnpaired, got.OwnTransferUnpaired = ownUnpairedOrderUnconfirmed, ownUnpairedOrderUnconfirmed
 				continue
 			}
-			if moves[blockOf(*sent)] || moves[blockOf(*got)] {
+			if moves[classBlock{blockOf(*sent), class(*sent)}] || moves[classBlock{blockOf(*got), class(*got)}] {
 				sent.OwnTransferUnpaired, got.OwnTransferUnpaired = ownUnpairedRewardMove, ownUnpairedRewardMove
-				walled[blockOf(*sent)], walled[blockOf(*got)] = true, true
+				walled[classBlock{blockOf(*sent), class(*sent)}], walled[classBlock{blockOf(*got), class(*got)}] = true, true
 				continue
 			}
 			pair++
@@ -264,9 +280,9 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 	}
 	pairRewardMoves(rows, set, func(sent, got *Row) bool {
 		switch {
-		case open[blockOf(*sent)] || open[blockOf(*got)]:
+		case unclear(*sent) || unclear(*got):
 			sent.OwnTransferUnpaired, got.OwnTransferUnpaired = ownUnpairedOrderUnconfirmed, ownUnpairedOrderUnconfirmed
-		case walled[blockOf(*sent)] || walled[blockOf(*got)]:
+		case hit(walled, *sent) || hit(walled, *got):
 			sent.OwnTransferUnpaired, got.OwnTransferUnpaired = ownUnpairedRewardMove, ownUnpairedRewardMove
 		default:
 			return true
@@ -280,15 +296,82 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 			continue
 		}
 		switch {
-		case r.MessageID == 0 || open[blockOf(*r)]:
+		case unclear(*r):
 			r.OwnTransferUnpaired = ownUnpairedOrderUnconfirmed
-		case walled[blockOf(*r)]:
+		case hit(walled, *r):
 			r.OwnTransferUnpaired = ownUnpairedRewardMove
 		default:
 			r.OwnTransferUnpaired = ownUnpairedMoveNotCarried
 		}
 	}
+	uncarryUnproven(rows, scopes)
 	return rows
+}
+
+// uncarryUnproven unpairs every carry whose result the check (carryCheck)
+// cannot show is the same under every order the stored facts allow, until
+// none is left.
+func uncarryUnproven(rows []Row, scopes orderScopes) {
+	end := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+	noPrice := func(string) (decimal.Decimal, bool) { return decimal.Zero, false }
+	for {
+		carried := false
+		for _, r := range rows {
+			carried = carried || r.carryPair() != 0
+		}
+		if !carried {
+			return
+		}
+		check := newCarryCheck(scopes)
+		build8949Checked(rows, true, check)
+		buildPositionsChecked(rows, end, noPrice, true, "", check)
+		if len(check.culprits) == 0 {
+			return
+		}
+		for i := range rows {
+			r := &rows[i]
+			reason, ok := check.culprits[r.carryPair()]
+			if r.carryPair() == 0 || !ok {
+				continue
+			}
+			if r.OwnTransfer {
+				r.UserTag = r.ownTag
+			}
+			r.OwnTransfer, r.ownPair, r.movePair, r.ownTag, r.OwnTransferUnpaired = false, 0, 0, "", reason
+		}
+	}
+}
+
+// classBlock is a block and an asset class.
+type classBlock struct {
+	block execBlock
+	class string
+}
+
+// assetClasses gives each row its asset class: assets the lot engines key
+// a row's lots by (lotAsset for Form 8949, positionAsset for positions) are
+// of one class where any row joins them, so lots of two classes never
+// share a queue in either engine.
+func assetClasses(rows []Row) func(Row) string {
+	parent := map[string]string{}
+	var find func(string) string
+	find = func(x string) string {
+		p, ok := parent[x]
+		if !ok || p == x {
+			parent[x] = x
+			return x
+		}
+		root := find(p)
+		parent[x] = root
+		return root
+	}
+	for _, r := range rows {
+		a, b := find("l "+lotAsset(r)), find("p "+positionAsset(r))
+		if a != b {
+			parent[b] = a
+		}
+	}
+	return func(r Row) string { return find("l " + lotAsset(r)) }
 }
 
 // unplacedRowBlocks is the blocks in which a wallet's rows of one
@@ -502,6 +585,7 @@ func (m *jointMerge) step(w string) {
 // reward lot for, and a receiving leg whose sending leg never ran, is booked
 // as a move to a wallet outside the rows is (moveLot).
 type ownTransferCarry struct {
+	check   *carryCheck
 	sent    map[int]ownTransferSent
 	waiting map[int]Row
 	// block is the chain and time of the receiving legs waiting, which all
@@ -515,6 +599,8 @@ type ownTransferCarry struct {
 type ownTransferSent struct {
 	lots  []lot
 	short decimal.Decimal
+	// from is the sending leg's lot key.
+	from string
 }
 
 func newOwnTransferCarry() *ownTransferCarry {
@@ -532,20 +618,22 @@ func (c *ownTransferCarry) apply(lots map[string][]lot, r Row, k string, receive
 		var kept, taken []lot
 		var short decimal.Decimal
 		if r.isRewardMove() {
+			c.check.take(r, k, lots[k], rewardLotsOf(lots[k], r, true), false, r.Amount, pair)
 			kept, taken = takeRewardLots(lots[k], r, true)
 			short = r.Amount
 			for _, l := range taken {
 				short = short.Sub(l.qty)
 			}
 		} else {
+			c.check.takeFront(r, k, lots[k], r.Amount, pair)
 			kept, taken, short = takeLotsFIFO(lots[k], r.Amount)
 		}
 		lots[k] = kept
-		sent := ownTransferSent{lots: taken, short: short}
+		sent := ownTransferSent{lots: taken, short: short, from: k}
 		if in, ok := c.waiting[pair]; ok {
 			delete(c.waiting, pair)
 			rk := receiverKey(in)
-			lots[rk] = receiveOwnLots(lots[rk], sent, in)
+			lots[rk] = c.receive(lots[rk], sent, in, rk)
 			return
 		}
 		c.sent[pair] = sent
@@ -553,10 +641,35 @@ func (c *ownTransferCarry) apply(lots map[string][]lot, r Row, k string, receive
 	}
 	if sent, ok := c.sent[pair]; ok {
 		delete(c.sent, pair)
-		lots[k] = receiveOwnLots(lots[k], sent, r)
+		lots[k] = c.receive(lots[k], sent, r, k)
 		return
 	}
 	c.waiting[pair] = r
+}
+
+// receive books the receiving leg in of a carry into its queue q, kept
+// under key k.
+func (c *ownTransferCarry) receive(q []lot, sent ownTransferSent, in Row, k string) []lot {
+	c.check.received(in, k, sent.from, in.carryPair())
+	q = receiveOwnLots(q, sent, in)
+	c.check.stamp(q, in, k)
+	return q
+}
+
+// close ends an engine run: it books the receiving legs still waiting, and
+// under a check reports each carry one of whose legs never ran.
+func (c *ownTransferCarry) close(lots map[string][]lot, receiverKey func(Row) string) {
+	c.finish(lots, receiverKey)
+	if c.check == nil {
+		return
+	}
+	for p := range c.sent {
+		reason := ownUnpairedOrderUnconfirmed
+		if p < 0 {
+			reason = ownUnpairedMoveNotCarried
+		}
+		c.check.blame(p, reason)
+	}
 }
 
 // before closes the block of the receiving legs waiting when r is a row of
@@ -583,7 +696,8 @@ func (c *ownTransferCarry) finish(lots map[string][]lot, receiverKey func(Row) s
 	for _, p := range pairs {
 		in := c.waiting[p]
 		rk := receiverKey(in)
-		lots[rk] = receiveOwnLots(lots[rk], ownTransferSent{short: in.Amount}, in)
+		c.check.unmatched(in)
+		lots[rk] = c.receive(lots[rk], ownTransferSent{short: in.Amount}, in, rk)
 	}
 	c.waiting = map[int]Row{}
 }

@@ -102,7 +102,7 @@ func TestEleventhReviewUncarriedMovesBetweenWalletsAreMarked(t *testing.T) {
 // eleventhTie is finding 3's rows: A receives ATOM worth 2 in transaction
 // p, and, unless z is empty, another asset in z; B receives ATOM worth 5 in
 // Q, all in one block with no stored positions; a minute later A sends one
-// ATOM to B in T, a paired own transfer, and B sells one. fees names the
+// ATOM to B in T, an own transfer, and B sells one. fees names the
 // transactions in which c pays a fee in the first block.
 func eleventhTie(a, c, p, z string, fees ...string) []Row {
 	b, h := ownWalletB, ownDay1
@@ -121,26 +121,39 @@ func eleventhTie(a, c, p, z string, fees ...string) []Row {
 	return append(rows, ownLeg(a, a, b, "T", u, 1, 4), ownLeg(b, a, b, "T", u, 1, 4), ownSale(b, u.Add(time.Hour), 1, 9))
 }
 
-// eleventhSale is B's one Form 8949 line after rows are marked for wallets.
+// eleventhSale is B's one Form 8949 line after rows are marked for wallets:
+// the transfer in T is not paired, both its legs carry order_unconfirmed,
+// and every wallet comes out as on its own.
 func eleventhSale(t *testing.T, label string, rows []Row, wallets []string) Form8949Row {
 	t.Helper()
 	markOrderUnconfirmed(rows)
-	rows = MarkOwnTransfers(rows, wallets)
-	f := form8949ForWallet(rows, ownWalletB, true)
-	if !hasOwnTransfer(rows) || len(f) != 1 {
-		t.Fatalf("%s: paired %v, B's lines %+v, want the transfer paired and one sale", label, hasOwnTransfer(rows), f)
+	on, _, diff := ownOffDiff(rows, wallets)
+	if diff != "" {
+		t.Fatalf("%s: %s", label, diff)
+	}
+	for _, r := range on {
+		if r.TxHash == "T" && r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed {
+			t.Fatalf("%s: %s leg marked %q, want %q", label, r.Direction, r.OwnTransferUnpaired, ownUnpairedOrderUnconfirmed)
+		}
+	}
+	f := form8949ForWallet(on, ownWalletB, true)
+	if len(f) != 1 {
+		t.Fatalf("%s: B's lines %+v, want one sale", label, f)
 	}
 	return f[0]
 }
 
-// Finding 3: B's two lots share a date and the chain gives no order between
-// A's transaction and B's Q, so they go by their transactions: with A's in
-// P, B's sale takes A's lot at 2, gain 7, and with A's in R, its own at 5,
-// gain 4, in every read order, with or without A's transaction of another
-// asset in the block, whatever that transaction's hash.
+// Finding 3: B's two lots would share a date and the chain gives no order
+// between A's transaction and B's Q, so which lot B's sale takes rests on an
+// order nobody stored. The transfer is not paired and its legs carry
+// order_unconfirmed (twelfth review: a carry only where every order the
+// chain allows gives the same result), so B's sale takes its own reward at
+// 5, gain 4, with A's reward in P or in R, in every read order, with or
+// without A's transaction of another asset in the block, whatever that
+// transaction's hash.
 func TestEleventhReviewAnotherAssetLeavesTheTieAlone(t *testing.T) {
 	wallets := ownTwoWallets()
-	for p, want := range map[string][2]int64{"P": {2, 7}, "R": {5, 4}} {
+	for p, want := range map[string][2]int64{"P": {5, 4}, "R": {5, 4}} {
 		for _, z := range []string{"Z", "", "A"} {
 			for i, rows := range readOrders(eleventhTie(ownWalletA, "", p, z), 12, 3) {
 				if f := eleventhSale(t, fmt.Sprintf("A's %s, Z %q, read order %d", p, z, i), rows, wallets); !f.CostBasis.Equal(d(want[0])) || !f.GainLoss.Equal(d(want[1])) {
@@ -152,9 +165,9 @@ func TestEleventhReviewAnotherAssetLeavesTheTieAlone(t *testing.T) {
 }
 
 // Finding 2: as finding 3, with A's ATOM in transaction R and C paying two
-// fees in the first block, in O and Y. B's lots go by their transactions, Q
-// before R, so B's sale takes its own lot at 5, gain 4, whatever A and C are
-// called and in every read order.
+// fees in the first block, in O and Y. The transfer is not paired, so B's
+// sale takes its own lot at 5, gain 4, whatever A and C are called and in
+// every read order.
 func TestEleventhReviewRenamingAWalletKeepsTheBasis(t *testing.T) {
 	names := []string{ownWalletA, "cosmos1ownc", "cosmos1ownd", "cosmos1own0"}
 	for _, a := range names {

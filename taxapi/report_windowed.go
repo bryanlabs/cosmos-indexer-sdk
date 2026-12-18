@@ -242,7 +242,6 @@ func (s *Server) reviewedWindows(reader *Server, chain string, addresses []strin
 		if rows, err = match.apply(rows, decisions); err != nil {
 			return windowedReview{}, assetReviewInputError{err}
 		}
-		markOrderUnconfirmed(rows)
 		markDecisionKeysUsed(rows, review.Used)
 		offset := 0
 		for i := range addresses {

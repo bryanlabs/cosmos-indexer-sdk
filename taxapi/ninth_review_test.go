@@ -106,16 +106,19 @@ func TestNinthReviewRewardMoveCarriesTheRewardLot(t *testing.T) {
 // to B, and B sells one. With the transfer in the same transaction the
 // block holds reward moves and is walled off, equal to own transfers off
 // (without anchors its legs carry order_unconfirmed, the mark checked
-// first); with it in the next block it is paired and C's reward lot reaches
-// B keeping its place in message 7. In every read order and whichever wallet
-// is called A, B's sale takes A's reward at 2 where the move to B is carried:
-// lots of one date go by the chain facts of the row that acquired them, and
-// A's sub 0 comes before C's sub 1. Without anchors the message is marked in
-// every wallet, B's rows too, since which of A's rewards reached B sets B's
-// basis; its order is not given, so the move to B is not carried, both its
-// rows carry order_unconfirmed, and with the transfer in the next block B
-// books the move at its own value, 2, replayed after the message's rewards,
-// so the sale takes C's reward at 5.
+// first); with it in the next block and the moves anchored it is paired and
+// C's reward lot reaches B keeping its place in message 7. In every read
+// order and whichever wallet is called A, B's sale takes A's reward at 2
+// where the move to B is carried: lots of one date go by the chain facts of
+// the row that acquired them, and A's sub 0 comes before C's sub 1. Without
+// anchors the report marks the message in every wallet, B's rows too, since
+// which of A's rewards reached B sets B's basis (each wallet's own report
+// marks rows as 762a031 did); its order is not given, so the move to B is
+// not carried and both its rows carry order_unconfirmed. Then, with the
+// transfer in the next block, whether B's lot from the move comes before
+// C's in B's queue rests on which reward moved, so the transfer is not
+// paired either (twelfth review): every wallet comes out as on its own and
+// B's sale takes the move, booked at its own value, 2.
 func TestNinthReviewRewardMovesBesideAPairedTransfer(t *testing.T) {
 	b := ownWalletB
 	for _, names := range [][2]string{{ownWalletA, "cosmos1ownc"}, {"cosmos1ownc", ownWalletA}} {
@@ -140,26 +143,32 @@ func TestNinthReviewRewardMovesBesideAPairedTransfer(t *testing.T) {
 				var first string
 				for i, read := range readOrders(rows, 8, 1) {
 					markOrderUnconfirmed(read)
-					for _, r := range read {
+					for _, r := range MarkOwnTransfers(append([]Row(nil), read...), []string{a, b, c}) {
 						if want := !anchored && r.TxHash == ninthTx && r.MessageID == 7; r.OrderUnconfirmed != want {
 							t.Fatalf("%s: %s %s sub %d marked %v", label, r.wallet, r.Direction, r.SubIndex, r.OrderUnconfirmed)
 						}
 					}
 					var on []Row
-					if next {
+					switch {
+					case next && anchored:
 						on = MarkOwnTransfers(read, []string{a, b, c})
 						if !hasOwnTransfer(on) {
 							t.Fatalf("%s: the next block's transfer should be paired", label)
 						}
 						for _, r := range on {
-							if want := map[bool]string{true: "", false: ownUnpairedOrderUnconfirmed}[anchored || !r.isRewardMove() || r.To != b]; r.OwnTransferUnpaired != want {
-								t.Fatalf("%s: %s %s message %d marked %q, want %q", label, r.wallet, r.Direction, r.MessageID, r.OwnTransferUnpaired, want)
+							if r.OwnTransferUnpaired != "" {
+								t.Fatalf("%s: %s %s message %d marked %q", label, r.wallet, r.Direction, r.MessageID, r.OwnTransferUnpaired)
 							}
 						}
-					} else if anchored {
+					case anchored:
 						on = walledOff(t, label, read, []string{a, b, c})
-					} else {
+					default:
 						on = sameAsOwnOff(t, label, read, []string{a, b, c})
+						for _, r := range on {
+							if (r.TxHash == "NEXT" || r.isRewardMove() && r.To == b) && r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed {
+								t.Fatalf("%s: %s %s message %d marked %q, want %q", label, r.wallet, r.Direction, r.MessageID, r.OwnTransferUnpaired, ownUnpairedOrderUnconfirmed)
+							}
+						}
 					}
 					var sale []Form8949Row
 					for _, f := range build8949(on, true) {
@@ -168,9 +177,6 @@ func TestNinthReviewRewardMovesBesideAPairedTransfer(t *testing.T) {
 						}
 					}
 					basis := int64(2)
-					if next && !anchored {
-						basis = 5
-					}
 					if len(sale) != 1 || sale[0].BasisUnknown || !sale[0].CostBasis.Equal(d(basis)) || !sale[0].GainLoss.Equal(d(9-basis)) {
 						t.Fatalf("%s, read order %d: B's sale %+v, want basis %d and gain %d", label, i, sale, basis, 9-basis)
 					}
@@ -445,7 +451,7 @@ func addSubsets(sums, values []decimal.Decimal, k int) []decimal.Decimal {
 //	    choice of the reward lots of their messages moves out take.
 func TestRewardMovesBetweenWalletsConserveBasis(t *testing.T) {
 	const cases = 2000
-	var conserved, walledRuns, setMoves, outside, unnamed, orders, cycles, openRuns, offRuns atomic.Int64
+	var conserved, walledRuns, setMoves, outside, unnamed, orders, cycles, openRuns, offRuns, kept, given atomic.Int64
 	runNetBlocks(t, cases, func(seed int64, _ *netStats) string {
 		mc := randomMoveChain(rand.New(rand.NewSource(seed)))
 		setMoves.Add(int64(mc.setMoves))
@@ -468,7 +474,7 @@ func TestRewardMovesBetweenWalletsConserveBasis(t *testing.T) {
 			for _, r := range marked {
 				unconfirmed[blockOf(r)] = unconfirmed[blockOf(r)] || r.OrderUnconfirmed
 			}
-			nothing := true
+			nothing, doubt := true, orderNotGiven(marked)
 			for _, r := range marked {
 				nothing = nothing && !r.OwnTransfer && r.movePair == 0
 				if r.isRewardMove() && set[r.From] && set[r.To] {
@@ -479,17 +485,27 @@ func TestRewardMovesBetweenWalletsConserveBasis(t *testing.T) {
 						return fmt.Sprintf("%s move in %s, whose own transfer is walled off: carried %v, mark %q", r.wallet, r.TxHash, r.movePair != 0, r.OwnTransferUnpaired)
 					case (r.movePair == 0) != (r.OwnTransferUnpaired != ""):
 						return fmt.Sprintf("%s move in %s: carried %v, mark %q", r.wallet, r.TxHash, r.movePair != 0, r.OwnTransferUnpaired)
-					case !mc.open[r.TxHash] && !mc.walls[r.TxHash] && r.movePair == 0 && (r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed || !unconfirmed[blockOf(r)]):
-						return fmt.Sprintf("%s move in %s not carried, mark %q, block order unconfirmed %v", r.wallet, r.TxHash, r.OwnTransferUnpaired, unconfirmed[blockOf(r)])
+					case !mc.open[r.TxHash] && !mc.walls[r.TxHash] && r.movePair == 0 && (r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed || !unconfirmed[blockOf(r)] && !doubt):
+						return fmt.Sprintf("%s move in %s not carried, mark %q, block order unconfirmed %v, any order not given %v", r.wallet, r.TxHash, r.OwnTransferUnpaired, unconfirmed[blockOf(r)], doubt)
 					}
 					uncarried = uncarried || r.movePair == 0
 				}
 				if !ownTransferCandidate(r) {
 					continue
 				}
+				if mc.paired[r.TxHash] {
+					given.Add(1)
+					if r.OwnTransfer {
+						kept.Add(1)
+					} else {
+						uncarried = true
+					}
+				}
 				switch {
-				case mc.paired[r.TxHash] && (!r.OwnTransfer || r.OwnTransferUnpaired != ""):
-					return fmt.Sprintf("%s/%s not paired, mark %q", r.wallet, r.TxHash, r.OwnTransferUnpaired)
+				case mc.paired[r.TxHash] && r.OwnTransfer && r.OwnTransferUnpaired != "":
+					return fmt.Sprintf("%s/%s paired, mark %q", r.wallet, r.TxHash, r.OwnTransferUnpaired)
+				case mc.paired[r.TxHash] && !r.OwnTransfer && (r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed || !doubt):
+					return fmt.Sprintf("%s/%s not paired, mark %q, any order not given %v", r.wallet, r.TxHash, r.OwnTransferUnpaired, doubt)
 				case mc.walled[r.TxHash] && (r.OwnTransfer || r.OwnTransferUnpaired != ownUnpairedRewardMove && r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed):
 					return fmt.Sprintf("%s/%s in a block with a reward move: paired %v, mark %q", r.wallet, r.TxHash, r.OwnTransfer, r.OwnTransferUnpaired)
 				case mc.open[r.TxHash] && set[r.From] && set[r.To] && (r.OwnTransfer || r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed):
@@ -537,9 +553,9 @@ func TestRewardMovesBetweenWalletsConserveBasis(t *testing.T) {
 		}
 		return ""
 	})
-	t.Logf("%d chains, %d read orders, %d checked for basis, %d with an own transfer beside a reward move, %d with a block whose order is not given, %d reads with nothing paired or carried checked against own transfers off, %d moves between wallets, %d cycles, %d out of the set, %d naming no reward row", cases, orders.Load(), conserved.Load(), walledRuns.Load(), openRuns.Load(), offRuns.Load(), setMoves.Load(), cycles.Load(), outside.Load(), unnamed.Load())
-	if conserved.Load() < cases/10 || offRuns.Load() < cases/10 || openRuns.Load() < cases/10 {
-		t.Fatalf("too few chains of a kind: %d checked for basis, %d reads off, %d open", conserved.Load(), offRuns.Load(), openRuns.Load())
+	t.Logf("%d chains, %d read orders, %d checked for basis, %d with an own transfer beside a reward move, %d with a block whose order is not given, %d reads with nothing paired or carried checked against own transfers off, %d moves between wallets, %d cycles, %d out of the set, %d naming no reward row, %d of %d legs of transfers in confirmed blocks paired", cases, orders.Load(), conserved.Load(), walledRuns.Load(), openRuns.Load(), offRuns.Load(), setMoves.Load(), cycles.Load(), outside.Load(), unnamed.Load(), kept.Load(), given.Load())
+	if conserved.Load() < cases/10 || offRuns.Load() < cases/10 || openRuns.Load() < cases/10 || kept.Load()*2 < given.Load() {
+		t.Fatalf("too few chains of a kind: %d checked for basis, %d reads off, %d open, %d of %d legs paired", conserved.Load(), offRuns.Load(), openRuns.Load(), kept.Load(), given.Load())
 	}
 }
 

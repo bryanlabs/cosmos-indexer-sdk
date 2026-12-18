@@ -2,6 +2,7 @@ package taxapi
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"fmt"
 	"math/rand"
@@ -22,7 +23,10 @@ import (
 // only what 762a031 has, so the same file runs there: with COMPAT762_WRITE
 // set to a path it writes the digest of every random history instead of
 // checking, and testdata/compat762a031.txt was written that way by
-// 762a031's own code (git archive 762a031, this file copied in). With
+// 762a031's own code (git archive 762a031, this file copied in). Each
+// wallet's text holds its rows in replay order with their order marks, its
+// lines, its positions, its preview CSV and its readiness count of rows
+// whose order is unconfirmed. With
 // COMPAT762_SEED set it logs that history's text, on either commit, to see
 // where the two differ.
 
@@ -67,7 +71,8 @@ func (g *compat762Gen) inSet(w string) bool {
 }
 
 // row is one row of wallet w, with the person's own price, a missing
-// price or an exclusion now and then.
+// price, an exclusion or an asset the review flagged, decided or not, now
+// and then.
 func (g *compat762Gen) row(w, category, dir, from, to, hash string, at time.Time, amount, price int64, msg uint, sub int) Row {
 	r := Row{
 		Time: at, Category: category, Direction: dir, Symbol: apiSymbolATOM, Denom: apiUatom,
@@ -83,6 +88,11 @@ func (g *compat762Gen) row(w, category, dir, from, to, hash string, at time.Time
 		}
 	case 5:
 		r.Excluded = true
+	case 6:
+		r.AssetIdentity = &AssetIdentity{RawDenom: "ibc/" + strings.Repeat("C", 64)}
+	case 7:
+		r.AssetIdentity = &AssetIdentity{RawDenom: "ibc/" + strings.Repeat("D", 64), ExportLabel: "LOOK"}
+		r.AssetDecision = &AssetDecision{ValueUSD: strconv.FormatInt(amount*price, 10)}
 	}
 	return r
 }
@@ -111,8 +121,9 @@ func (g *compat762Gen) legs(category, from, to, hash string, at time.Time, amoun
 func (g *compat762Gen) pick() string { return g.wallets[g.rng.Intn(len(g.wallets))] }
 
 // message appends one message of transaction hash: a withdrawal of one to
-// three rewards, alike or not, some moved on to another address naming
-// their reward row or not, a transfer, a sale or a buy.
+// three rewards, alike or not, or of none, some moved on to another address
+// naming their reward row or not, a transfer, a sale or a buy, of ATOM or
+// now and then of OSMO.
 func (g *compat762Gen) message(hash string, at time.Time, index int, loaded bool) []Row {
 	g.msg++
 	msg, w := g.msg, g.pick()
@@ -120,6 +131,10 @@ func (g *compat762Gen) message(hash string, at time.Time, index int, loaded bool
 	switch g.rng.Intn(5) {
 	case 0, 1:
 		price, n := 1+g.rng.Int63n(5), 1+g.rng.Intn(3)
+		if g.rng.Intn(8) == 0 {
+			out = append(out, g.legs(apiTransfer, w, g.other(w), hash, at, 1, price, msg, 0, tax.TriggerWithdrawAddress, "")...)
+			break
+		}
 		for k := 0; k < n; k++ {
 			if g.rng.Intn(2) == 0 {
 				price = 1 + g.rng.Int63n(5)
@@ -149,8 +164,12 @@ func (g *compat762Gen) message(hash string, at time.Time, index int, loaded bool
 	default:
 		out = []Row{g.row(w, apiSwap, "in", "", w, hash, at, 1+g.rng.Int63n(2), 1+g.rng.Int63n(9), msg, 0)}
 	}
+	osmo := g.rng.Intn(4) == 0
 	for i := range out {
 		out[i].MessageIndex, out[i].hasMessageIndex = index, loaded
+		if osmo {
+			out[i].Symbol, out[i].Denom = "OSMO", "uosmo"
+		}
 	}
 	return out
 }
@@ -159,7 +178,10 @@ func (g *compat762Gen) message(hash string, at time.Time, index int, loaded bool
 // of one to three transactions, their order in the block stored or not,
 // each with one to three messages, their message index loaded or not, and
 // a network fee now and then, its outcome unknown now and then, then a sale
-// by each wallet the next day, all read in a random order.
+// by each wallet the next day, all read in a random order. Now and then a
+// transaction is a legacy one of cosmoshub-3 whose rows name no message, or
+// a message's rows have no transaction hash, and the person tags rows and
+// transactions.
 func compat762History(seed int64) ([]Row, []string) {
 	g := &compat762Gen{rng: rand.New(rand.NewSource(seed))}
 	g.wallets = compat762Wallets[:1+g.rng.Intn(3)]
@@ -182,10 +204,20 @@ func compat762History(seed int64) ([]Row, []string) {
 				tx = append(tx, fee)
 			}
 			for m, n := 0, 1+g.rng.Intn(3); m < n; m++ {
-				tx = append(tx, g.message(hash, at, m, loaded)...)
+				rows := g.message(hash, at, m, loaded)
+				if g.rng.Intn(10) == 0 {
+					for i := range rows {
+						rows[i].TxHash = ""
+					}
+				}
+				tx = append(tx, rows...)
 			}
+			legacy := g.rng.Intn(6) == 0
 			for i := range tx {
 				tx[i].txSeq, tx[i].hasTxSeq = uint64(k), stored
+				if legacy {
+					tx[i].ChainID, tx[i].MessageID = hub3ChainID, 0
+				}
 			}
 			g.rows = append(g.rows, tx...)
 		}
@@ -194,13 +226,27 @@ func compat762History(seed int64) ([]Row, []string) {
 		g.msg++
 		g.rows = append(g.rows, g.row(w, apiSwap, apiOut, w, "", "LATE"+w, compat762Day.AddDate(0, 0, 1), 1+g.rng.Int63n(3), 9, g.msg, 0))
 	}
+	tags := UserTags{}
+	for _, r := range g.rows {
+		if r.TxHash == "" || g.rng.Intn(12) != 0 {
+			continue
+		}
+		tag := []string{TagSpam, TagProtocolDeposit, TagInternalTransfer}[g.rng.Intn(3)]
+		if k := r.rowKey(); k != "" && g.rng.Intn(2) == 0 {
+			tags[k] = tag
+		} else {
+			tags[strings.ToUpper(r.TxHash)] = tag
+		}
+	}
+	g.rows = ApplyTags(g.rows, tags)
 	g.rng.Shuffle(len(g.rows), func(i, j int) { g.rows[i], g.rows[j] = g.rows[j], g.rows[i] })
 	return g.rows, g.wallets
 }
 
-// compat762Text is, for each wallet, its rows in replay order, its Form 8949
-// lines and its positions, each wallet read on its own as in its own
-// report.
+// compat762Text is, for each wallet, its rows in replay order with their
+// order marks, its Form 8949 lines, its positions, its preview CSV and its
+// readiness count of rows whose order is unconfirmed, each wallet read on
+// its own as in its own report.
 func compat762Text(rows []Row, wallets []string) string {
 	var b strings.Builder
 	price := func(string) (decimal.Decimal, bool) { return compat762Dec(10), true }
@@ -211,7 +257,7 @@ func compat762Text(rows []Row, wallets []string) string {
 		markOrderUnconfirmed(own)
 		fmt.Fprintf(&b, "wallet %s\n", w)
 		for _, r := range lotOrder(append([]Row(nil), own...), false) {
-			fmt.Fprintf(&b, "row %s %s %s %d %d %s %s %s\n", r.TxHash, r.Category, r.Direction, r.MessageID, r.SubIndex, r.Amount, r.From, r.To)
+			fmt.Fprintf(&b, "row %s %s %s %d %d %s %s %s %s %v\n", r.TxHash, r.Category, r.Direction, r.MessageID, r.SubIndex, r.Amount, r.From, r.To, r.UserTag, r.OrderUnconfirmed)
 		}
 		for _, l := range form8949ForWallet(append([]Row(nil), own...), w, false) {
 			fmt.Fprintf(&b, "line %s %s %s %s %s %s %s %v %v %v\n", l.Address, l.Description, l.DateAcquired, l.DateSold, l.Proceeds, l.CostBasis, l.GainLoss, l.LongTerm, l.BasisUnknown, l.ProceedsUnknown)
@@ -219,6 +265,12 @@ func compat762Text(rows []Row, wallets []string) string {
 		for _, p := range BuildPositions(append([]Row(nil), own...), compat762Day.AddDate(0, 0, 2), price) {
 			fmt.Fprintf(&b, "position %s %s %s %s %s %v %d %s\n", p.Denom, p.Quantity, p.CostBasisUSD, p.BasisUnknownQty, p.UnrealizedGainUSD, p.PriceMissing, p.Lots, p.OldestLot)
 		}
+		var preview bytes.Buffer
+		if err := WritePreviewCSV(&preview, apiSumm, append([]Row(nil), own...)); err != nil {
+			fmt.Fprintf(&b, "preview error %v\n", err)
+		}
+		fmt.Fprintf(&b, "preview %x\n%s", sha256.Sum256(preview.Bytes()), preview.String())
+		fmt.Fprintf(&b, "readiness order unconfirmed %d\n", readinessForRows(own).OrderUnconfirmed)
 	}
 	return b.String()
 }

@@ -305,7 +305,9 @@ func walletText(rows []Row, w string, joint bool) string {
 
 // ownOffDiff compares rows, read and marked as given, with own transfers on
 // against each wallet's own report with them off (rowsOfWallet, then the
-// one-wallet engines). With them on, no leg may be paired and no reward move
+// one-wallet engines) on the same rows with each transaction's rows in the
+// order of their facts (txOrdered), the read order the joint calculation
+// replays. With them on, no leg may be paired and no reward move
 // carried, every leg MarkOwnTransfers declines carries the order_unconfirmed,
 // reward_move_in_block or move_not_carried mark, and each wallet's replay
 // order, positions and Form 8949 lines must equal its report on its own. It
@@ -313,6 +315,7 @@ func walletText(rows []Row, w string, joint bool) string {
 // what differs, if anything.
 func ownOffDiff(rows []Row, wallets []string) ([]Row, int, string) {
 	off := append([]Row(nil), rows...)
+	txOrdered(off)
 	on := MarkOwnTransfers(append([]Row(nil), rows...), wallets)
 	unpaired := 0
 	for _, r := range on {
@@ -346,6 +349,21 @@ func sameAsOwnOff(t *testing.T, label string, rows []Row, wallets []string) []Ro
 		t.Fatalf("%s: no leg carries the unpaired mark", label)
 	}
 	return on
+}
+
+// orderNotGiven reports whether some stretch of the rows has an order of
+// execution the stored facts do not give: a marked row, or a block,
+// transaction, message or run of rows of no transaction the carry check
+// treats as unordered (scopesOf). A carry the check unpairs over such a
+// stretch carries order_unconfirmed even when its own block's order is
+// given.
+func orderNotGiven(rows []Row) bool {
+	s := scopesOf(rows)
+	loose := false
+	for _, n := range s.loose {
+		loose = loose || n > 1
+	}
+	return hasOrderUnconfirmed(rows) || len(s.blocks) > 0 || len(s.txs) > 0 || len(s.msgs) > 0 || loose
 }
 
 // walledOff is sameAsOwnOff for a block with a reward move of a wallet of
@@ -595,13 +613,26 @@ func TestReviewFeeBesideWaitingTransferIsPaid(t *testing.T) {
 	}
 }
 
+// jointMarked is rows marked as a report of A and B with own transfers on
+// marks them: the joint calculation adds the marks of its own order groups
+// (orderGroups with strict) to those of each wallet's own report, which
+// stay as at 762a031.
+func jointMarked(rows []Row) []Row {
+	return MarkOwnTransfers(append([]Row(nil), rows...), ownTwoWallets())
+}
+
 // Finding 3: one message pays two equal rewards to A and moves one of them
 // out to another address, the move naming no reward row. Only the first
 // reward has a price, the person's, and which reward the move took decides
-// the basis A keeps. The message is marked. With the move naming its
-// reward row, or with one reward, it is not. Nor is it when the person
-// values both rewards alike, or neither: the two lots are then the same
-// lot, so no figure can depend on which one the move took (ninth review).
+// the basis A keeps. A report with own transfers on marks the message; A's
+// own report marks nothing, as at 762a031 (twelfth review). With the move
+// naming its reward row, or with one reward, neither marks it. When the
+// person values both rewards alike, or neither, the two lots are the same
+// lot, so no figure of A's can depend on which one the move took (ninth
+// review) and A's own report marks nothing; a report with own transfers on
+// still marks the message, since which of them stays behind sets where the
+// other lands among another wallet's lots of the same date (twelfth
+// review).
 func TestReviewUnanchoredOutgoingMoveBesideTwoRewardsMarked(t *testing.T) {
 	a, h, x := ownWalletA, ownDay1, strings.Repeat("A", 64)
 	priced := func(rewards int, detail string, values ...string) []Row {
@@ -626,21 +657,24 @@ func TestReviewUnanchoredOutgoingMoveBesideTwoRewardsMarked(t *testing.T) {
 	}
 	build := func(rewards int, detail string) []Row { return priced(rewards, detail, "5") }
 	rows := build(2, "")
-	for i, r := range rows {
+	if hasOrderUnconfirmed(rows) {
+		t.Fatal("A's own report marks rows 762a031 did not")
+	}
+	for i, r := range jointMarked(rows) {
 		if r.OrderUnconfirmed != (i < 3) {
 			t.Fatalf("row %d (%s %s) marked %v", i, r.Category, r.Direction, r.OrderUnconfirmed)
 		}
 	}
-	if hasOrderUnconfirmed(build(2, anchoredMove(1))) {
+	if hasOrderUnconfirmed(jointMarked(build(2, anchoredMove(1)))) {
 		t.Fatal("the move names its reward row")
 	}
-	if hasOrderUnconfirmed(build(1, "")) {
+	if hasOrderUnconfirmed(jointMarked(build(1, ""))) {
 		t.Fatal("the move has one reward lot to take")
 	}
 	for _, values := range [][]string{{"5", "5"}, nil} {
 		rows := priced(2, "", values...)
-		if hasOrderUnconfirmed(rows) {
-			t.Fatalf("values %v: the two reward lots are alike", values)
+		if hasOrderUnconfirmed(rows) || !hasOrderUnconfirmed(jointMarked(rows)) {
+			t.Fatalf("values %v: own report marked %v, with own transfers on %v", values, hasOrderUnconfirmed(rows), hasOrderUnconfirmed(jointMarked(rows)))
 		}
 		want := decimal.Zero
 		if values != nil {
@@ -650,7 +684,7 @@ func TestReviewUnanchoredOutgoingMoveBesideTwoRewardsMarked(t *testing.T) {
 			t.Fatalf("values %v: lines %+v", values, f)
 		}
 	}
-	if !hasOrderUnconfirmed(priced(2, "", "5", "6")) {
+	if !hasOrderUnconfirmed(jointMarked(priced(2, "", "5", "6"))) {
 		t.Fatal("rewards of 5 and 6: which one left sets the basis kept")
 	}
 }
@@ -658,8 +692,10 @@ func TestReviewUnanchoredOutgoingMoveBesideTwoRewardsMarked(t *testing.T) {
 // Finding 4: an unanchored incoming move and a reward of two flagged IBC
 // denoms in one message, which the person's decisions map to one token X at
 // 4 and 2 a unit. Before the decisions the two are different assets, after
-// them they compete for the place in A's queue, so the reviewed rows are
-// marked. With the move naming its reward row they are not.
+// them they compete for the place in A's queue, so a report with own
+// transfers on marks the reviewed rows; A's own report marks them as
+// 762a031 did, which is not at all (twelfth review). With the move naming
+// its reward row neither marks them.
 func TestReviewAssetOverrideMarksCompetingAcquisitions(t *testing.T) {
 	a, h := ownWalletA, ownDay1
 	for _, detail := range []string{"", anchoredMove(0)} {
@@ -681,6 +717,10 @@ func TestReviewAssetOverrideMarksCompetingAcquisitions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if hasOrderUnconfirmed(out) {
+			t.Fatalf("detail %q: A's own report marks rows 762a031 did not", detail)
+		}
+		out = jointMarked(out)
 		if got := out[0].OrderUnconfirmed && out[1].OrderUnconfirmed; got != (detail == "") || out[2].OrderUnconfirmed {
 			t.Fatalf("detail %q: marks %v %v %v", detail, out[0].OrderUnconfirmed, out[1].OrderUnconfirmed, out[2].OrderUnconfirmed)
 		}
@@ -700,8 +740,9 @@ func TestReviewAssetOverrideMarksCompetingAcquisitions(t *testing.T) {
 // the rewards it moves, or names none; with either of the last two the
 // block is open. seen is each asset's coins the rows bring in less those
 // they spend, across the wallets; basis is the known basis of every lot the
-// rows bring in, less that of rewards moved out of the set. With stored the
-// block's transactions get stored positions in a random order.
+// rows bring in, less that of rewards moved out of the set. walled is the
+// assets of the MsgExec and crossing messages. With stored the block's
+// transactions get stored positions in a random order.
 type netBlock struct {
 	wallets   []string
 	start     []Row
@@ -711,13 +752,14 @@ type netBlock struct {
 	execs     int
 	crossings int
 	open      bool
+	walled    map[string]bool
 }
 
 func randomNetBlock(rng *rand.Rand, stored bool) netBlock {
 	all := []string{ownWalletA, ownWalletB, "cosmos1ownc", "cosmos1ownd"}
 	type asset struct{ symbol, denom string }
 	assets := []asset{{apiSymbolATOM, apiUatom}, {"OSMO", "uosmo"}}[:1+rng.Intn(2)]
-	nb := netBlock{wallets: all[:2+rng.Intn(3)], seen: map[string]decimal.Decimal{}}
+	nb := netBlock{wallets: all[:2+rng.Intn(3)], seen: map[string]decimal.Decimal{}, walled: map[string]bool{}}
 	at := ownDay1
 	decisions := AssetDecisions{}
 	set := func(r *Row, as asset, amount decimal.Decimal, price int64) {
@@ -835,6 +877,7 @@ func randomNetBlock(rng *rand.Rand, stored bool) netBlock {
 				nb.block = append(nb.block, userPriced(row(r, 3), value))
 			}
 			hashes[hash] = true
+			nb.walled[as.symbol] = true
 			nb.execs++
 		default:
 			hash, msg, o := "C"+id, uint(700+i), other(w)
@@ -899,6 +942,7 @@ func randomNetBlock(rng *rand.Rand, stored bool) netBlock {
 				nb.block = append(nb.block, userPriced(row(r, sub), moved.value))
 			}
 			hashes[hash] = true
+			nb.walled[as.symbol] = true
 			nb.crossings++
 		}
 	}
@@ -1006,7 +1050,7 @@ func netReadOrders(nb netBlock, seed int64) (full bool, reads [][]Row) {
 
 // netStats counts what a property run covered.
 type netStats struct {
-	permuted, orders, legs, execs, crossings, open atomic.Int64
+	permuted, orders, legs, execs, crossings, open, mixed atomic.Int64
 }
 
 // runNetBlocks checks cases random blocks in parallel, seeded 1 to cases.
@@ -1103,9 +1147,13 @@ func ownCounterparty(r Row, wallets []string) bool {
 // order_unconfirmed mark, and the replay order, positions and Form 8949
 // lines equal those with own transfers off. A block with a MsgExec or
 // crossing message holds a withdraw-address move of a wallet of the set and
-// is walled off the same way, its legs marked reward_move_in_block where
-// the order is given; TestRewardMovesBetweenWalletsConserveBasis checks
-// such moves carry basis between blocks of paired transfers.
+// is walled off for the move's asset: own legs of that asset are not paired
+// and carry reward_move_in_block where the order is given, and where every
+// own leg of the block is of such an asset the block equals own transfers
+// off. Own legs of another asset are paired or carry a mark, and the
+// block's figures are the same in every read order (twelfth review);
+// TestRewardMovesBetweenWalletsConserveBasis checks such moves carry basis
+// between blocks of paired transfers.
 func TestOwnTransferConfirmedBlockConservesBasis(t *testing.T) {
 	const cases = 1000
 	stats := runNetBlocks(t, cases, func(seed int64, stats *netStats) string {
@@ -1117,6 +1165,36 @@ func TestOwnTransferConfirmedBlockConservesBasis(t *testing.T) {
 		stats.orders.Add(int64(len(reads)))
 		stats.execs.Add(int64(nb.execs))
 		stats.crossings.Add(int64(nb.crossings))
+		mixed := false
+		for _, r := range nb.block {
+			mixed = mixed || ownTransferCandidate(r) && ownCounterparty(r, nb.wallets) && !nb.walled[r.Symbol]
+		}
+		if !nb.open && nb.execs+nb.crossings > 0 && mixed {
+			stats.mixed.Add(1)
+			var first string
+			for i, rows := range reads {
+				markOrderUnconfirmed(rows)
+				on := MarkOwnTransfers(rows, nb.wallets)
+				for _, r := range on {
+					if !ownTransferCandidate(r) || !ownCounterparty(r, nb.wallets) {
+						continue
+					}
+					switch {
+					case nb.walled[r.Symbol] && (r.OwnTransfer || r.OwnTransferUnpaired != ownUnpairedRewardMove):
+						return fmt.Sprintf("walled asset, read order %d: %s/%s paired %v, marked %q", i, r.wallet, r.TxHash, r.OwnTransfer, r.OwnTransferUnpaired)
+					case r.OwnTransfer == (r.OwnTransferUnpaired != ""):
+						return fmt.Sprintf("read order %d: %s/%s paired %v, marked %q", i, r.wallet, r.TxHash, r.OwnTransfer, r.OwnTransferUnpaired)
+					}
+				}
+				text := engineText(on, nb.wallets)
+				if i == 0 {
+					first = text
+				} else if text != first {
+					return fmt.Sprintf("read order %d differs:\n%s\nfirst:\n%s", i, text, first)
+				}
+			}
+			return ""
+		}
 		if nb.open || nb.execs+nb.crossings > 0 {
 			if nb.open {
 				stats.open.Add(1)
@@ -1158,7 +1236,10 @@ func TestOwnTransferConfirmedBlockConservesBasis(t *testing.T) {
 		}
 		return ""
 	})
-	t.Logf("%d blocks, %d in every read order, %d read orders, %d paired legs, %d MsgExec messages, %d crossing messages, %d open blocks", cases, stats.permuted.Load(), stats.orders.Load(), stats.legs.Load(), stats.execs.Load(), stats.crossings.Load(), stats.open.Load())
+	t.Logf("%d blocks, %d in every read order, %d read orders, %d paired legs, %d MsgExec messages, %d crossing messages, %d open blocks, %d walled for one asset with own transfers of another", cases, stats.permuted.Load(), stats.orders.Load(), stats.legs.Load(), stats.execs.Load(), stats.crossings.Load(), stats.open.Load(), stats.mixed.Load())
+	if stats.mixed.Load() == 0 {
+		t.Fatal("no block walled for one asset with own transfers of another")
+	}
 }
 
 // The findings of the seventh review of OPS-827.
@@ -1498,8 +1579,8 @@ func eighthAnchor(moved int64) []Row {
 // withdrawal's 5. The reward move walls the block off (ninth review), so the
 // transfers are not paired and the block comes out as with own transfers
 // off. A move whose amount the rewards it names do not make up identifies
-// no lot: the message is marked and the block again comes out as with own
-// transfers off.
+// no lot: with own transfers on the message is marked and the block again
+// comes out as with own transfers off.
 func TestEighthReviewAnchoredMoveTakesItsOwnWithdrawal(t *testing.T) {
 	a, b := ownWalletA, ownWalletB
 	end := ownDay1.AddDate(0, 0, 1)
@@ -1513,7 +1594,7 @@ func TestEighthReviewAnchoredMoveTakesItsOwnWithdrawal(t *testing.T) {
 		t.Fatalf("A %+v B %+v, want one coin each and B holding the withdrawal at 5", pa, pb)
 	}
 	rows = eighthAnchor(2)
-	for _, r := range rows {
+	for _, r := range jointMarked(rows) {
 		if !r.OrderUnconfirmed {
 			t.Fatalf("row %s %s sub %d unmarked", r.wallet, r.Direction, r.SubIndex)
 		}

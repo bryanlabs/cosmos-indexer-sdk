@@ -24,14 +24,19 @@ import (
 // whose place the stored facts leave equal, the transactions of a block
 // without stored positions, which keep their read order, and the rows of a
 // block whose order is unconfirmed. Each such run is a read group
-// (readGroups). Cutting a wallet's sequence only where every row before the
-// cut has smaller facts than every row after it, and never inside a read
-// group, gives tie units (tieUnits): sets of rows that do not depend on the
-// read order, in an order their facts give. Every unit of every wallet is
+// (readGroups). Before it sorts a wallet's rows, the joint calculation puts
+// the rows of each transaction in the order of their facts, each taking a
+// place one of them was read in (txOrdered), so a transaction's stored
+// message order holds even inside a read group, and a wallet's sequence is
+// its own report's sequence for that read order. Cutting a wallet's
+// sequence only where every row before the cut has smaller facts than every
+// row after it, and never inside a read group, gives tie units (tieUnits):
+// sets of rows that do not depend on the read order, in an order their
+// facts give. Every unit of every wallet is
 // ranked by its sorted facts, so a unit's rank is a chain fact, and a row's
 // tie (lotTie) is its unit's rank and its place inside the unit. Along a
 // wallet's sequence the ties rise strictly, so each wallet keeps exactly the
-// order of its own report.
+// order of its own report on those rows.
 //
 // Lots use tie units of their own, made only of the rows that acquire a lot,
 // one set per asset class (lotClasses), so rows of another asset never join
@@ -175,6 +180,46 @@ func readGroups(keys []execKey) []int {
 		}
 	}
 	return out
+}
+
+// txOrdered puts the rows each wallet read for one transaction in the order
+// of their facts, each row taking a place one of them was read in, and
+// leaves rows of no transaction where they are. Rows read in orders that
+// differ only inside transactions come out the same, but for the order of
+// rows whose facts are equal.
+func txOrdered(rows []Row) {
+	type txKey struct{ wallet, chain, hash string }
+	places := map[txKey][]int{}
+	var keys []txKey
+	for i, r := range rows {
+		if r.TxHash == "" {
+			continue
+		}
+		k := txKey{strings.ToLower(strings.TrimSpace(r.wallet)), r.ChainID, strings.ToUpper(r.TxHash)}
+		if places[k] == nil {
+			keys = append(keys, k)
+		}
+		places[k] = append(places[k], i)
+	}
+	for _, k := range keys {
+		at := places[k]
+		if len(at) < 2 {
+			continue
+		}
+		tx := make([]Row, len(at))
+		facts := make([]rowFacts, len(at))
+		for n, i := range at {
+			tx[n], facts[n] = rows[i], factsOf(rows[i])
+		}
+		order := make([]int, len(at))
+		for n := range order {
+			order[n] = n
+		}
+		sort.SliceStable(order, func(a, b int) bool { return facts[order[a]].compare(facts[order[b]]) < 0 })
+		for n, i := range at {
+			rows[i] = tx[order[n]]
+		}
+	}
 }
 
 // tieUnits splits members, indexes of a wallet's sorted rows in their order,
@@ -345,6 +390,7 @@ func jointWallets(rows []Row) map[string]*jointWallet {
 	}
 	var lots, merge []*tieUnit
 	for _, w := range ws {
+		txOrdered(w.rows)
 		sortExecution(w.rows)
 		group := readGroups(execKeys(w.rows))
 		facts := make([]rowFacts, len(w.rows))
