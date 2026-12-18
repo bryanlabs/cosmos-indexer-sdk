@@ -51,6 +51,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 		return r.Denom
 	}
 	carry := newOwnTransferCarry()
+	receiverKey := func(in Row) string { return key(in, symbol(in)) }
 	sorted := make([]Row, 0, len(rows))
 	for _, r := range rows {
 		if !r.Time.After(asOf) {
@@ -61,6 +62,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 	lots := map[string][]lot{}
 	denoms := map[string]string{}
 	for _, r := range sorted {
+		carry.before(lots, r, receiverKey)
 		if r.Excluded || r.FeeOutcomeUnknown || (r.AssetIdentity != nil && r.AssetDecision == nil) {
 			continue
 		}
@@ -75,7 +77,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 		if perWallet && r.ownPair != 0 {
 			k := key(r, symbol(r))
 			denoms[k] = r.Denom
-			carry.apply(lots, r, k, func(in Row) string { return key(in, symbol(in)) })
+			carry.apply(lots, r, k, receiverKey)
 			continue
 		}
 		if !r.isTaxable() || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam {
@@ -116,7 +118,7 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 			}
 		}
 	}
-	carry.finish(lots, func(in Row) string { return key(in, symbol(in)) })
+	carry.finish(lots, receiverKey)
 	prefix := ""
 	if perWallet {
 		prefix = strings.ToLower(strings.TrimSpace(wallet)) + walletKeySep

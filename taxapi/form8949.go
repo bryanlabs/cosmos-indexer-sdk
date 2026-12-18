@@ -175,6 +175,7 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 		return asset
 	}
 	carry := newOwnTransferCarry()
+	receiverKey := func(in Row) string { return key(in, lotAsset(in)) }
 	var out []Form8949Row
 	// Each disposal line carries the chain of the row that sold; stamped
 	// counts the lines done.
@@ -191,6 +192,7 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 	for _, r := range sorted {
 		stamp()
 		rowChain, rowWallet = r.ChainID, r.wallet
+		carry.before(lots, r, receiverKey)
 		if r.Excluded || r.FeeOutcomeUnknown || (r.AssetIdentity != nil && r.AssetDecision == nil) {
 			continue
 		}
@@ -206,7 +208,7 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 		// An own transfer is no disposal either: the sending wallet's lots
 		// move to the receiving wallet with their dates and basis.
 		if perWallet && r.ownPair != 0 {
-			carry.apply(lots, r, key(r, lotAsset(r)), func(in Row) string { return key(in, lotAsset(in)) })
+			carry.apply(lots, r, key(r, lotAsset(r)), receiverKey)
 			continue
 		}
 		// A Stargaze migration mint is record-only, but the NFT keeps the

@@ -325,13 +325,41 @@ func (m *jointMerge) step(w string) {
 // The two legs of a transfer share a time, so either can come first: the
 // sending leg takes the lots and holds them for the receiving leg, or the
 // receiving leg waits for the sending leg.
+//
+// Transfers that cross in one block can wait on each other: A sends to B
+// and B sends back, and B's sending leg runs while B's own receiving leg
+// still waits for A's. A sending leg that finds too few lots while a
+// receiving leg of its own wallet and asset waits does not make up the
+// rest: it owes it, and the coins that wallet receives across its own
+// transfers pay what it owes, oldest debt first, before anything is made
+// up. Only what is still owed when the block ends (or no receiving leg of
+// that wallet waits any more) arrives as a receipt from outside the
+// wallet's view. So a round trip ends where it began, and the units every
+// wallet holds are the units the chain left, whichever leg the replay ran
+// first.
 type ownTransferCarry struct {
 	sent    map[int]ownTransferSent
 	waiting map[int]Row
+	owed    []ownTransferDebt
+	// block is the chain and time of the rows waiting or owed, which all
+	// come from one block.
+	block struct {
+		chain string
+		at    time.Time
+	}
 }
 
 type ownTransferSent struct {
 	lots  []lot
+	short decimal.Decimal
+}
+
+// ownTransferDebt is a sending leg that is still short: key is its own lot
+// key, taken the lots it has taken so far and short what it still owes.
+type ownTransferDebt struct {
+	pair  int
+	key   string
+	taken []lot
 	short decimal.Decimal
 }
 
@@ -342,41 +370,133 @@ func newOwnTransferCarry() *ownTransferCarry {
 // apply runs one own-transfer leg against lots. k is the leg's own lot key
 // and receiverKey gives the receiving leg's.
 func (c *ownTransferCarry) apply(lots map[string][]lot, r Row, k string, receiverKey func(Row) string) {
+	c.before(lots, r, receiverKey)
+	c.block.chain, c.block.at = r.ChainID, r.Time
 	if r.Direction == apiOut {
 		kept, taken, short := takeLotsFIFO(lots[k], r.Amount)
 		lots[k] = kept
-		sent := ownTransferSent{lots: taken, short: short}
-		if in, ok := c.waiting[r.ownPair]; ok {
-			delete(c.waiting, r.ownPair)
-			rk := receiverKey(in)
-			lots[rk] = receiveOwnLots(lots[rk], sent, in)
+		if short.IsPositive() && c.awaits(k, receiverKey) {
+			c.owed = append(c.owed, ownTransferDebt{pair: r.ownPair, key: k, taken: taken, short: short})
 			return
 		}
-		c.sent[r.ownPair] = sent
+		c.settle(lots, r.ownPair, ownTransferSent{lots: taken, short: short}, receiverKey)
 		return
 	}
 	if sent, ok := c.sent[r.ownPair]; ok {
 		delete(c.sent, r.ownPair)
 		lots[k] = receiveOwnLots(lots[k], sent, r)
+		c.repay(lots, k, receiverKey)
 		return
 	}
 	c.waiting[r.ownPair] = r
 }
 
-// finish books a receiving leg whose sending leg never ran as a receipt from
-// outside the wallet's view, as it would be without own transfers.
+// before closes the block of the legs waiting or owed when r is a row of a
+// later block. The engines call it ahead of every row, so what a block
+// still owes is settled before any row of the next block runs.
+func (c *ownTransferCarry) before(lots map[string][]lot, r Row, receiverKey func(Row) string) {
+	if len(c.owed) == 0 && len(c.waiting) == 0 {
+		return
+	}
+	if r.ChainID != c.block.chain || !r.Time.Equal(c.block.at) {
+		c.finish(lots, receiverKey)
+	}
+}
+
+// awaits reports whether a receiving leg into lot key k waits for its
+// sending leg.
+func (c *ownTransferCarry) awaits(k string, receiverKey func(Row) string) bool {
+	for _, in := range c.waiting {
+		if receiverKey(in) == k {
+			return true
+		}
+	}
+	return false
+}
+
+// settle hands a sending leg's lots to its receiving leg, or holds them for
+// it, and lets the receiving wallet pay what it owes from them.
+func (c *ownTransferCarry) settle(lots map[string][]lot, pair int, sent ownTransferSent, receiverKey func(Row) string) {
+	in, ok := c.waiting[pair]
+	if !ok {
+		c.sent[pair] = sent
+		return
+	}
+	delete(c.waiting, pair)
+	rk := receiverKey(in)
+	lots[rk] = receiveOwnLots(lots[rk], sent, in)
+	c.repay(lots, rk, receiverKey)
+}
+
+// repay pays the debts of lot key k, oldest first, from the lots k holds. A
+// debt still short stays while a receiving leg into k waits; otherwise it
+// is settled with what it could not take.
+func (c *ownTransferCarry) repay(lots map[string][]lot, k string, receiverKey func(Row) string) {
+	for {
+		i := -1
+		for j, d := range c.owed {
+			if d.key == k {
+				i = j
+				break
+			}
+		}
+		if i < 0 {
+			return
+		}
+		d := c.owed[i]
+		kept, taken, short := takeLotsFIFO(lots[k], d.short)
+		lots[k] = kept
+		d.taken, d.short = append(d.taken, taken...), short
+		if short.IsPositive() && c.awaits(k, receiverKey) {
+			c.owed[i] = d
+			return
+		}
+		c.owed = append(c.owed[:i], c.owed[i+1:]...)
+		c.settle(lots, d.pair, ownTransferSent{lots: d.taken, short: d.short}, receiverKey)
+	}
+}
+
+// finish closes the block. A receiving leg whose sending leg never ran is
+// booked as a receipt from outside the wallet's view, as it would be
+// without own transfers, and pays its wallet's debts. Then every debt left
+// is settled, oldest first, with what its wallet holds by then, and only
+// the rest is made up.
 func (c *ownTransferCarry) finish(lots map[string][]lot, receiverKey func(Row) string) {
+	c.bookUnsent(lots, receiverKey)
+	for len(c.owed) > 0 {
+		d := c.owed[0]
+		c.owed = c.owed[1:]
+		kept, taken, short := takeLotsFIFO(lots[d.key], d.short)
+		lots[d.key] = kept
+		c.settle(lots, d.pair, ownTransferSent{lots: append(d.taken, taken...), short: short}, receiverKey)
+	}
+	c.bookUnsent(lots, receiverKey)
+}
+
+// bookUnsent books each waiting receiving leg whose sending leg has not run,
+// in pair order, as a receipt from outside the wallet's view.
+func (c *ownTransferCarry) bookUnsent(lots map[string][]lot, receiverKey func(Row) string) {
+	owedPair := map[int]bool{}
+	for _, d := range c.owed {
+		owedPair[d.pair] = true
+	}
 	pairs := make([]int, 0, len(c.waiting))
 	for p := range c.waiting {
-		pairs = append(pairs, p)
+		if !owedPair[p] {
+			pairs = append(pairs, p)
+		}
 	}
 	sort.Ints(pairs)
 	for _, p := range pairs {
-		in := c.waiting[p]
+		in, ok := c.waiting[p]
+		if !ok {
+			continue
+		}
+		delete(c.waiting, p)
 		rk := receiverKey(in)
 		lots[rk] = receiveOwnLots(lots[rk], ownTransferSent{short: in.Amount}, in)
+		c.repay(lots, rk, receiverKey)
 	}
-	c.waiting = map[int]Row{}
 }
 
 // takeLotsFIFO takes amount from the front of q, splitting the last lot it

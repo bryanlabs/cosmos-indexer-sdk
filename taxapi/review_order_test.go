@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -224,6 +225,115 @@ func TestReviewUnanchoredMovesReceiptsFirstAndMarked(t *testing.T) {
 	for _, r := range rows {
 		if !r.OrderUnconfirmed {
 			t.Fatalf("%s/%d not marked", r.Category, r.SubIndex)
+		}
+	}
+}
+
+// The orderings the fifth review of OPS-827 reproduced.
+
+// fifthRoundTrip is A sending one coin to B and B sending one back in one
+// block, in two transactions without stored positions, read in the given
+// order, marked and paired. A holds held of it beforehand.
+func fifthRoundTrip(wallets []string, held int64, reverse bool) []Row {
+	a, b, at := ownWalletA, ownWalletB, ownDay1
+	var rows []Row
+	if held > 0 {
+		rows = append(rows, ownReward(a, at.Add(-time.Hour), held, 3, 1))
+	}
+	for _, w := range []string{a, b} {
+		x, y := ownLeg(w, a, b, "X", at, 1, 3), ownLeg(w, b, a, "Y", at, 1, 3)
+		y.MessageID = 8
+		rows = append(rows, x, y)
+	}
+	if reverse {
+		for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
+			rows[i], rows[j] = rows[j], rows[i]
+		}
+	}
+	markOrderUnconfirmed(rows)
+	return MarkOwnTransfers(rows, wallets)
+}
+
+// Finding 1: with receipts ranked first, each wallet's receiving leg waits
+// on the other's sending leg, and B's sending leg ran before its own coin
+// arrived. It owes the coin instead of making one up, so the round trip
+// ends where it began: A holds its coin at its basis and B nothing, in
+// either read order, and every row of the block is marked.
+func TestReviewRoundTripWithoutPositionsKeepsHoldings(t *testing.T) {
+	a, b, at := ownWalletA, ownWalletB, ownDay1
+	end := at.AddDate(0, 0, 1)
+	for _, reverse := range []bool{false, true} {
+		rows := fifthRoundTrip(ownTwoWallets(), 1, reverse)
+		for _, r := range rows {
+			if r.Time.Equal(at) && !r.OrderUnconfirmed {
+				t.Fatalf("reverse %v: %s/%s not marked", reverse, r.wallet, r.TxHash)
+			}
+		}
+		pa, pb := ownPositionOf(rows, end, a), ownPositionOf(rows, end, b)
+		if !pa.Quantity.Equal(d(1)) || !pa.BasisUnknownQty.IsZero() || !pa.CostBasisUSD.Equal(d(3)) || !pb.Quantity.IsZero() {
+			t.Fatalf("reverse %v: A=%s (basis %s, %s unknown) B=%s; want A=1 at basis 3, B=0", reverse, pa.Quantity, pa.CostBasisUSD, pa.BasisUnknownQty, pb.Quantity)
+		}
+		sold := build8949(append(rows, ownSale(a, end, 1, 5)), true)
+		if len(sold) != 1 || sold[0].BasisUnknown || !sold[0].CostBasis.Equal(d(3)) || sold[0].Address != a {
+			t.Fatalf("reverse %v: A's later sale %+v, want its own lot at basis 3", reverse, sold)
+		}
+	}
+}
+
+// Finding 1 around three wallets: A sends to B, B to C and C back to A in
+// one block without positions. Every receiving leg waits on another
+// wallet, and the one coin goes round to A.
+func TestReviewOwnTransferCycleOfThree(t *testing.T) {
+	a, b, c, at := ownWalletA, ownWalletB, "cosmos1ownc", ownDay1
+	wallets := []string{a, b, c}
+	rows := []Row{ownReward(a, at.Add(-time.Hour), 1, 3, 1)}
+	for i, hop := range [][2]string{{a, b}, {b, c}, {c, a}} {
+		for _, w := range hop {
+			r := ownLeg(w, hop[0], hop[1], "H"+strconv.Itoa(i), at, 1, 3)
+			r.MessageID = uint(20 + i)
+			rows = append(rows, r)
+		}
+	}
+	markOrderUnconfirmed(rows)
+	rows = MarkOwnTransfers(rows, wallets)
+	end := at.AddDate(0, 0, 1)
+	for _, w := range wallets {
+		want := decimal.Zero
+		if w == a {
+			want = d(1)
+		}
+		if p := ownPositionOf(rows, end, w); !p.Quantity.Equal(want) || !p.BasisUnknownQty.IsZero() {
+			t.Fatalf("%s holds %s (%s unknown), want %s", w, p.Quantity, p.BasisUnknownQty, want)
+		}
+	}
+}
+
+// Finding 1 when neither wallet had a lot: the chain needed one coin
+// somewhere, and the replay makes up exactly one, of unknown basis, before
+// the next block; the result does not depend on the read order.
+func TestReviewRoundTripWithoutLotsMakesUpOneCoin(t *testing.T) {
+	a, b, at := ownWalletA, ownWalletB, ownDay1
+	end := at.AddDate(0, 0, 1)
+	var first [2]Position
+	for n, reverse := range []bool{false, true} {
+		rows := fifthRoundTrip(ownTwoWallets(), 0, reverse)
+		got := [2]Position{ownPositionOf(rows, end, a), ownPositionOf(rows, end, b)}
+		total, unknown := got[0].Quantity.Add(got[1].Quantity), got[0].BasisUnknownQty.Add(got[1].BasisUnknownQty)
+		if !total.Equal(d(1)) || !unknown.Equal(d(1)) {
+			t.Fatalf("reverse %v: A=%s B=%s, %s unknown; want one coin in all, of unknown basis", reverse, got[0].Quantity, got[1].Quantity, unknown)
+		}
+		if n == 0 {
+			first = got
+		} else if !got[0].Quantity.Equal(first[0].Quantity) || !got[1].Quantity.Equal(first[1].Quantity) {
+			t.Fatalf("read order moved the coin: %s/%s then %s/%s", first[0].Quantity, first[1].Quantity, got[0].Quantity, got[1].Quantity)
+		}
+		holder := a
+		if got[1].Quantity.IsPositive() {
+			holder = b
+		}
+		sold := build8949(append(rows, ownSale(holder, end, 1, 5)), true)
+		if len(sold) != 1 || !sold[0].BasisUnknown || sold[0].DateAcquired != ownDay1US {
+			t.Fatalf("reverse %v: the holder's next-day sale %+v, want the coin made up in the block", reverse, sold)
 		}
 	}
 }
