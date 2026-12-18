@@ -496,6 +496,38 @@ func TestReviewUnanchoredOutgoingMoveBesideTwoRewardsMarked(t *testing.T) {
 	}
 }
 
+// Finding 4: an unanchored incoming move and a reward of two flagged IBC
+// denoms in one message, which the person's decisions map to one token X at
+// 4 and 2 a unit. Before the decisions the two are different assets, after
+// them they compete for the place in A's queue, so the reviewed rows are
+// marked. With the move naming its reward row they are not.
+func TestReviewAssetOverrideMarksCompetingAcquisitions(t *testing.T) {
+	a, h := ownWalletA, ownDay1
+	for _, detail := range []string{"", anchoredMove(0)} {
+		rows := []Row{ownReward(a, h, 1, 0, 7), ownLeg(a, ownOutside, a, "T", h, 1, 0), ownSale(a, h.Add(time.Hour), 1, 5)}
+		dec := AssetDecisions{}
+		for i, v := range []string{"2", "4"} {
+			x := &rows[i]
+			x.TxHash, x.SubIndex, x.PriceMissing = "T", i+1, true
+			x.Denom, x.Symbol = "ibc/"+strings.Repeat(v, 64), "X"
+			attachSpamEvidence(x, tax.TaxableEvent{Denom: x.Denom, MessageID: 7, SubIndex: i + 1}, apiMainnet, a, "claim https://example.org")
+			dec[DecisionKeyDenomPrefix+x.Denom] = AssetDecision{Mode: AssetDecisionOverride, Token: "X", UnitValueUSD: v}
+		}
+		rows[1].RewardTrigger, rows[1].Detail, rows[2].Symbol = tax.TriggerWithdrawAddress, detail, "X"
+		markOrderUnconfirmed(rows)
+		if hasOrderUnconfirmed(rows) {
+			t.Fatalf("detail %q: marked before the decisions", detail)
+		}
+		out, err := applyReviewedRows(rows, dec, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := out[0].OrderUnconfirmed && out[1].OrderUnconfirmed; got != (detail == "") || out[2].OrderUnconfirmed {
+			t.Fatalf("detail %q: marks %v %v %v", detail, out[0].OrderUnconfirmed, out[1].OrderUnconfirmed, out[2].OrderUnconfirmed)
+		}
+	}
+}
+
 // netBlock is a random block for TestOwnTransferBlockFundsNetFlows: rows
 // of earlier blocks that give the wallets their lots, then one block of two
 // or more transactions without positions mixing own transfers both ways,

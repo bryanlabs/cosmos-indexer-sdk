@@ -53,6 +53,10 @@ import (
 //     the asset in the message whose place before or after the move would
 //     change which lot a later spend takes first.
 //
+// The asset is the lot asset, so the marks are made again once the asset
+// review's decisions have set it (applyReviewedRows): two flagged denoms
+// the person maps to one token become one asset whose lots compete.
+//
 // A block where the rows name one transaction needs no stored position.
 
 // Phases of a block, in execution order.

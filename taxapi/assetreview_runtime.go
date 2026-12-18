@@ -313,6 +313,9 @@ func applyReviewedRows(rows []Row, decisions AssetDecisions, allowPending bool) 
 	if err != nil {
 		return nil, assetReviewInputError{err}
 	}
+	// The rows are the ones ordered together, already marked; the decisions
+	// can map two flagged denoms to one asset, whose lots then compete.
+	markOrderUnconfirmed(out)
 	if readiness := readinessForRows(out); readiness.PendingSemanticReviews > 0 && !allowPending {
 		return nil, reportReadinessRequired{readiness}
 	}
