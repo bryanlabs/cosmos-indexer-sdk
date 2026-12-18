@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/DefiantLabs/cosmos-indexer/tax"
+	"github.com/shopspring/decimal"
 )
 
 // The lot engines and the journal replay rows in one total order, the order
@@ -240,12 +241,15 @@ const (
 	// orderMessageOpen: a row of a message with a move that names no reward
 	// row and rows other than rewards and moves, or with a wallet that
 	// receives such a move and acquires the same asset again in the message,
-	// or sends one and has two or more rewards of the asset in it.
+	// or sends one and has two or more rewards of the asset in it of which
+	// the moves leave some behind or beside another acquisition of it. A
+	// message with a move whose named reward row does not identify the
+	// rewards it moves (rewardSpans) is open too.
 	orderMessageOpen
 	// orderMessageRanked: a row of a message of only rewards and moves, one
 	// of which names no reward row, where no wallet receives such a move
 	// beside another acquisition of its asset or sends one beside a second
-	// reward of it. Ranking it is exact.
+	// reward of it that stays behind. Ranking it is exact.
 	orderMessageRanked
 )
 
@@ -256,29 +260,39 @@ func orderGroupsOf(rows []Row) []int {
 		id    uint
 	}
 	// ins counts a message's acquisitions by wallet and asset and rewards its
-	// rewards; unanchoredIn holds the wallets and assets that receive a move
-	// naming no reward row, and unanchoredOut those that send one.
+	// rewards, with rewarded and movedOut their amounts and the amounts its
+	// moves send; unanchoredIn holds the wallets and assets that receive a
+	// move naming no reward row, and unanchoredOut those that send one.
+	// unidentified says a move names a reward row that does not identify the
+	// rewards it moves.
 	type message struct {
-		unanchored, other           bool
-		ins, rewards                map[string]int
-		unanchoredIn, unanchoredOut map[string]bool
+		unanchored, other, unidentified bool
+		ins, rewards                    map[string]int
+		rewarded, movedOut              map[string]decimal.Decimal
+		unanchoredIn, unanchoredOut     map[string]bool
 	}
 	open := unconfirmedBlocks(rows)
+	spans := rewardSpans(rows)
 	messages := map[msgID]*message{}
-	for _, r := range rows {
+	for i, r := range rows {
 		if r.MessageID == 0 {
 			continue
 		}
 		id := msgID{r.ChainID, r.MessageID}
 		m := messages[id]
 		if m == nil {
-			m = &message{ins: map[string]int{}, rewards: map[string]int{}, unanchoredIn: map[string]bool{}, unanchoredOut: map[string]bool{}}
+			m = &message{
+				ins: map[string]int{}, rewards: map[string]int{},
+				rewarded: map[string]decimal.Decimal{}, movedOut: map[string]decimal.Decimal{},
+				unanchoredIn: map[string]bool{}, unanchoredOut: map[string]bool{},
+			}
 			messages[id] = m
 		}
 		_, anchored := r.moveRewardSub()
 		switch {
 		case r.isRewardMove():
 			m.unanchored = m.unanchored || !anchored
+			m.unidentified = m.unidentified || (spans[i].anchored && !spans[i].known)
 		case r.Category != apiReward:
 			m.other = true
 		}
@@ -288,14 +302,23 @@ func orderGroupsOf(rows []Row) []int {
 			m.ins[k]++
 			if r.Category == apiReward {
 				m.rewards[k]++
+				m.rewarded[k] = m.rewarded[k].Add(r.Amount)
 			}
 			if r.isRewardMove() && !anchored {
 				m.unanchoredIn[k] = true
 			}
-		case r.isRewardMove() && !anchored:
-			m.unanchoredOut[k] = true
+		case r.isRewardMove():
+			m.movedOut[k] = m.movedOut[k].Add(r.Amount)
+			if !anchored {
+				m.unanchoredOut[k] = true
+			}
 		}
 	}
+	// A wallet that sends a move naming no reward row beside two or more
+	// rewards of the asset competes for which reward lot the move takes,
+	// unless the moves send every reward of the asset and the wallet
+	// acquires nothing else of it in the message: then no lot of the
+	// message stays behind, whichever each move takes.
 	competes := func(m *message) bool {
 		for k := range m.unanchoredIn {
 			if m.ins[k] > 1 {
@@ -303,7 +326,7 @@ func orderGroupsOf(rows []Row) []int {
 			}
 		}
 		for k := range m.unanchoredOut {
-			if m.rewards[k] > 1 {
+			if m.rewards[k] > 1 && (m.ins[k] != m.rewards[k] || !m.movedOut[k].Equal(m.rewarded[k])) {
 				return true
 			}
 		}
@@ -319,10 +342,96 @@ func orderGroupsOf(rows []Row) []int {
 			continue
 		}
 		switch m := messages[msgID{r.ChainID, r.MessageID}]; {
+		case m.unidentified:
+			out[i] = orderMessageOpen
 		case m.unanchored && (m.other || competes(m)):
 			out[i] = orderMessageOpen
 		case m.unanchored:
 			out[i] = orderMessageRanked
+		}
+	}
+	return out
+}
+
+// rewardSpan is the reward rows an outgoing withdraw-address move that names
+// a reward row takes: its wallet's rewards of its denom in its message with
+// a sub index from from to to. anchored says the move names a reward row,
+// and known that the rows identify its rewards.
+type rewardSpan struct {
+	from, to        int
+	anchored, known bool
+}
+
+// rewardSpans gives each outgoing withdraw-address move that names a reward
+// row (moveRewardSub) the rewards of its own withdrawal, and every other row
+// the zero span. The named row is the last reward row of the withdrawal,
+// and the chain pays a withdrawal's rewards of one denom in one move, so
+// they are the latest rewards of the move's wallet and denom in its message
+// at or before the named row whose amounts sum to the move's, with only
+// reward rows of the message between them. Where no such run sums to the
+// move's amount exactly, or another row of the message read for the move's
+// wallet sits inside it, the
+// rows do not say which rewards the move takes, and the span is anchored
+// but not known.
+func rewardSpans(rows []Row) []rewardSpan {
+	type rewardKey struct {
+		chain         string
+		msg           uint
+		wallet, denom string
+	}
+	type reward struct {
+		sub    int
+		amount decimal.Decimal
+	}
+	type msgKey struct {
+		chain  string
+		msg    uint
+		wallet string
+	}
+	rewards := map[rewardKey][]reward{}
+	others := map[msgKey][]int{}
+	for _, r := range rows {
+		switch {
+		case r.MessageID == 0:
+		case r.Category == apiReward && r.Direction == "in":
+			k := rewardKey{r.ChainID, r.MessageID, rowWalletKey(r), r.Denom}
+			rewards[k] = append(rewards[k], reward{r.SubIndex, r.Amount})
+		case r.Category != apiReward:
+			k := msgKey{r.ChainID, r.MessageID, rowWalletKey(r)}
+			others[k] = append(others[k], r.SubIndex)
+		}
+	}
+	for _, q := range rewards {
+		sort.SliceStable(q, func(i, j int) bool { return q[i].sub < q[j].sub })
+	}
+	out := make([]rewardSpan, len(rows))
+	for i, r := range rows {
+		if r.Direction != apiOut || r.MessageID == 0 {
+			continue
+		}
+		anchor, ok := r.moveRewardSub()
+		if !ok {
+			continue
+		}
+		out[i] = rewardSpan{to: anchor, anchored: true}
+		q := rewards[rewardKey{r.ChainID, r.MessageID, rowWalletKey(r), r.Denom}]
+		sum := decimal.Zero
+		for j := len(q) - 1; j >= 0; j-- {
+			if q[j].sub > anchor {
+				continue
+			}
+			sum = sum.Add(q[j].amount)
+			if sum.GreaterThanOrEqual(r.Amount) {
+				if sum.Equal(r.Amount) && r.Amount.IsPositive() {
+					out[i].from, out[i].known = q[j].sub, true
+				}
+				break
+			}
+		}
+		for _, sub := range others[msgKey{r.ChainID, r.MessageID, rowWalletKey(r)}] {
+			if out[i].known && sub >= out[i].from && sub <= anchor {
+				out[i].from, out[i].known = 0, false
+			}
 		}
 	}
 	return out

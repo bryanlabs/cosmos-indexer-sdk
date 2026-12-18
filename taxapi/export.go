@@ -107,6 +107,10 @@ type Row struct {
 	// replay is the row's place in the lot engines' replay (lotOrder). A
 	// lot keeps the place of the row that acquired it.
 	replay int
+	// rewardSpan is, on an outgoing withdraw-address move that names a
+	// reward row, the rewards of its withdrawal it takes (rewardSpans),
+	// stamped by lotOrder.
+	rewardSpan rewardSpan
 	// OrderUnconfirmed marks a row whose place in the replay the stored
 	// facts do not give (execution_order.go): it is replayed in the order it
 	// was read, receipts first, and is shown for review.
@@ -149,13 +153,19 @@ func (r Row) moveRewardSub() (int, bool) {
 // takeRewardLots removes a withdraw-address move from the lots its reward
 // booked: the lots of the same message and denom booked for the move's own
 // wallet, never by time. A reward lot an own transfer carried in from
-// another wallet of the message is not the one the move takes. It reports
-// the lots taken, which the receiving side would hold.
+// another wallet of the message is not the one the move takes. A move whose
+// rows identify the rewards of its withdrawal (rewardSpan) takes only their
+// lots, not an earlier reward lot of the wallet that left and came back. It
+// reports the lots taken, which the receiving side would hold.
 func takeRewardLots(q []lot, r Row) (kept, taken []lot) {
 	remaining := r.Amount
 	wallet := rowWalletKey(r)
+	span := r.rewardSpan
 	for i := range q {
 		if !remaining.IsPositive() || r.MessageID == 0 || q[i].msgID != r.MessageID || q[i].denom != r.Denom || q[i].rewardWallet != wallet {
+			continue
+		}
+		if span.known && (q[i].rewardSub < span.from || q[i].rewardSub > span.to) {
 			continue
 		}
 		take := decimal.Min(remaining, q[i].qty)

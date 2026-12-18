@@ -62,10 +62,12 @@ type lot struct {
 	basisUnknown bool // true when this lot's cost is a receipt-time price guess, not a known acquisition cost (see INF-205)
 	userPriced   bool // true when this lot's cost is a receipt-time price the user entered
 	msgID        uint // the message a reward lot was booked in, 0 for any other lot
-	// rewardWallet is the wallet a reward lot was booked for. It stays with
-	// the lot when an own transfer carries it on, so an anchored move takes
-	// only its own wallet's reward lots.
+	// rewardWallet is the wallet a reward lot was booked for and rewardSub
+	// the sub index of its reward row. They stay with the lot when an own
+	// transfer carries it on, so an anchored move takes only its own
+	// wallet's reward lots of its own withdrawal.
 	rewardWallet string
+	rewardSub    int
 	denom        string // the on-chain denom, which a withdraw-address move matches
 	seq          int    // the replay place of the row that acquired the lot, which orders lots of one date
 }
@@ -316,7 +318,7 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 				userPriced: r.PriceUserSupplied && r.ManualBasisUSD == nil, seq: r.replay,
 			}
 			if r.Category == apiReward {
-				l.msgID, l.rewardWallet = r.MessageID, rowWalletKey(r)
+				l.msgID, l.rewardWallet, l.rewardSub = r.MessageID, rowWalletKey(r), r.SubIndex
 			}
 			lots[k] = append(lots[k], l)
 			sortLots(lots[k])

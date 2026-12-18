@@ -19,7 +19,10 @@ func anchoredMove(sub int) string {
 
 // One MsgExec withdraws 1 ATOM twice for A paid to B, sends 2 ATOM from B to
 // A, and withdraws 1 ATOM again: each move follows its own withdrawal, so B
-// holds 1 ATOM and A's returned coins carry their reward basis.
+// holds 1 ATOM and A's returned coins carry their reward basis. With moves
+// that name no reward row the order inside the message is not stored, so
+// the transfer is not paired and the block comes out as with own transfers
+// off, holding the same quantities.
 func TestConsecutiveAuthzWithdrawalsKeepHoldings(t *testing.T) {
 	at := ownDay1
 	reward := ownReward(ownWalletA, at, 1, 3, 2)
@@ -27,23 +30,35 @@ func TestConsecutiveAuthzWithdrawalsKeepHoldings(t *testing.T) {
 	send := func(from, to string) []Row {
 		return []Row{ownLeg(from, from, to, "T", at, 1, 3), ownLeg(to, from, to, "T", at, 1, 3)}
 	}
-	batch := send(ownWalletB, ownWalletA)
-	for i := range batch {
-		batch[i].Amount, batch[i].ValueUSD, batch[i].MessageID, batch[i].SubIndex = d(2), d(6), 2, 2
-	}
-	for i, sub := range []int{0, 1, 3} {
-		r := reward
-		r.SubIndex = sub
-		batch = append(batch, r)
-		for _, m := range send(ownWalletA, ownWalletB) {
-			m.MessageID, m.SubIndex, m.RewardTrigger = 2, 4+i, tax.TriggerWithdrawAddress
-			batch = append(batch, m)
+	build := func(anchored bool) []Row {
+		batch := send(ownWalletB, ownWalletA)
+		for i := range batch {
+			batch[i].Amount, batch[i].ValueUSD, batch[i].MessageID, batch[i].SubIndex = d(2), d(6), 2, 2
 		}
+		for i, sub := range []int{0, 1, 3} {
+			r := reward
+			r.SubIndex = sub
+			batch = append(batch, r)
+			for _, m := range send(ownWalletA, ownWalletB) {
+				m.MessageID, m.SubIndex, m.RewardTrigger = 2, 4+i, tax.TriggerWithdrawAddress
+				if anchored {
+					m.Detail = anchoredMove(sub)
+				}
+				batch = append(batch, m)
+			}
+		}
+		markOrderUnconfirmed(batch)
+		return batch
 	}
-	rows := MarkOwnTransfers(batch, ownTwoWallets())
+	rows := MarkOwnTransfers(build(true), ownTwoWallets())
 	a, b := ownPositionOf(rows, at, ownWalletA), ownPositionOf(rows, at, ownWalletB)
-	if !a.BasisUnknownQty.IsZero() || !a.Quantity.Equal(d(2)) || !b.Quantity.Equal(d(1)) {
+	if !hasOwnTransfer(rows) || !a.BasisUnknownQty.IsZero() || !a.Quantity.Equal(d(2)) || !b.Quantity.Equal(d(1)) {
 		t.Fatalf("A %+v B %+v", a, b)
+	}
+	rows = sameAsOwnOff(t, "moves naming no reward row", build(false), ownTwoWallets())
+	a, b = ownPositionOf(rows, at, ownWalletA), ownPositionOf(rows, at, ownWalletB)
+	if !a.Quantity.Equal(d(2)) || !b.Quantity.Equal(d(1)) {
+		t.Fatalf("unanchored: A %+v B %+v", a, b)
 	}
 }
 
@@ -114,8 +129,10 @@ func TestAuthzWithdrawThenSendKeepsHoldings(t *testing.T) {
 	if !a.Quantity.IsZero() || !b.Quantity.Equal(d(1)) || !b.BasisUnknownQty.IsZero() || !b.CostBasisUSD.Equal(d(3)) {
 		t.Fatalf("A %+v B %+v", a, b)
 	}
-	// A move stored before the parser named its reward row: the message's
-	// receipts go first, so the totals hold and B's sale finds its lot.
+	// A move stored before the parser named its reward row: the order inside
+	// the message is not stored, so the transfer is not paired and the block
+	// comes out as with own transfers off. The message's receipts go first,
+	// so the totals hold and B's sale finds a lot.
 	reward := ownReward(ownWalletB, at, 1, 3, 7)
 	reward.TxHash = "T"
 	away := move
@@ -123,10 +140,17 @@ func TestAuthzWithdrawThenSendKeepsHoldings(t *testing.T) {
 	arrive := away
 	arrive.wallet, arrive.Direction = ownWalletA, "in"
 	sale := ownSale(ownWalletB, at.AddDate(0, 0, 1), 1, 5)
-	rows = MarkOwnTransfers([]Row{reward, away, out, arrive, in, sale}, ownTwoWallets())
-	lines := Build8949(rows)
-	if len(lines) != 1 || lines[0].BasisUnknown || !lines[0].CostBasis.Equal(d(3)) {
-		t.Fatalf("B's sale should spend the reward that came back: %+v", lines)
+	rows = []Row{reward, away, out, arrive, in, sale}
+	markOrderUnconfirmed(rows)
+	rows = sameAsOwnOff(t, "move naming no reward row", rows, ownTwoWallets())
+	end := at.AddDate(0, 0, 2)
+	if lines := Build8949(rows); len(lines) == 0 || !lines[len(lines)-1].Proceeds.Equal(d(5)) {
+		t.Fatalf("B's sale: %+v", lines)
+	}
+	for _, w := range ownTwoWallets() {
+		if p := ownPositionOf(rows, end, w); !p.Quantity.IsZero() {
+			t.Fatalf("%s holds %+v", w, p)
+		}
 	}
 }
 

@@ -135,13 +135,15 @@ func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
 // tagged with anything but internal_transfer keeps its tag, and its transfer
 // is not paired.
 //
-// A transfer pairs only where the order of its block is given: the block's
-// rows name one transaction, or every transaction of it has a stored
-// position. In a block whose order is unconfirmed (unconfirmedBlocks) the
-// lots another wallet's rows of the block leave for the transfer depend on an
-// order nobody stored, so both legs stay exactly as they are with own
-// transfers off and carry OwnTransferUnpaired, ownUnpairedOrderUnconfirmed,
-// to say why. Rows are changed in place and returned.
+// A transfer pairs only where the order of its block is given at every
+// level: the block's rows name one transaction, or every transaction of it
+// has a stored position, and no row of the block is order unconfirmed for
+// any other reason, such as a message with a move that names no reward row
+// (orderGroupsOf, or a mark the row already carries). In such a block the
+// lots the transfer carries depend on an order nobody stored, so both legs
+// stay exactly as they are with own transfers off and carry
+// OwnTransferUnpaired, ownUnpairedOrderUnconfirmed, to say why. Rows are
+// changed in place and returned.
 func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 	set := map[string]bool{}
 	for _, w := range wallets {
@@ -180,7 +182,12 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 			ins[k] = append(ins[k], i)
 		}
 	}
-	open := unconfirmedBlocks(rows)
+	open := map[execBlock]bool{}
+	for i, g := range orderGroupsOf(rows) {
+		if g == orderBlockOpen || g == orderMessageOpen || rows[i].OrderUnconfirmed {
+			open[blockOf(rows[i])] = true
+		}
+	}
 	pair := 0
 	for _, k := range order {
 		o, in := outs[k], ins[k]
@@ -224,7 +231,8 @@ func autoTaggable(r Row) bool {
 }
 
 // lotOrder is the order the lot engines replay rows in, a sorted copy: the
-// total order of execBefore, with each row's place in it stamped as replay.
+// total order of execBefore, with each row's place in it stamped as replay
+// and each move's rewards as rewardSpan.
 // With perWallet each wallet's rows are ordered on their own, exactly as in
 // its single-wallet report, and the wallets merge by the same order. Where
 // it cannot compare two wallets' rows (two transactions the index gives no
@@ -236,6 +244,9 @@ func autoTaggable(r Row) bool {
 func lotOrder(rows []Row, perWallet bool) []Row {
 	sorted := make([]Row, len(rows))
 	copy(sorted, rows)
+	for i, s := range rewardSpans(sorted) {
+		sorted[i].rewardSpan = s
+	}
 	if !perWallet {
 		sortExecution(sorted)
 		for i := range sorted {

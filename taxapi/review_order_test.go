@@ -288,7 +288,7 @@ func ownOffDiff(rows []Row, wallets []string) ([]Row, int, string) {
 	unpaired := 0
 	for _, r := range on {
 		if r.OwnTransfer || r.ownPair != 0 {
-			return on, unpaired, fmt.Sprintf("%s/%s paired in a block without positions", r.wallet, r.TxHash)
+			return on, unpaired, fmt.Sprintf("%s/%s paired in a block whose order is not given", r.wallet, r.TxHash)
 		}
 		if r.OwnTransferUnpaired != "" {
 			if r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed {
@@ -386,17 +386,23 @@ func TestReviewRoundTripKeepsHoldings(t *testing.T) {
 func TestReviewOwnTransferCycleOfThree(t *testing.T) {
 	a, b, c, at := ownWalletA, ownWalletB, "cosmos1ownc", ownDay1
 	wallets := []string{a, b, c}
-	rows := []Row{ownReward(a, at.Add(-time.Hour), 1, 3, 1)}
-	for i, hop := range [][2]string{{a, b}, {b, c}, {c, a}} {
-		for _, w := range hop {
-			r := ownLeg(w, hop[0], hop[1], "H"+strconv.Itoa(i), at, 1, 3)
-			r.MessageID = uint(20 + i)
-			rows = append(rows, r)
+	build := func() []Row {
+		rows := []Row{ownReward(a, at.Add(-time.Hour), 1, 3, 1)}
+		for i, hop := range [][2]string{{a, b}, {b, c}, {c, a}} {
+			for _, w := range hop {
+				r := ownLeg(w, hop[0], hop[1], "H"+strconv.Itoa(i), at, 1, 3)
+				r.MessageID = uint(20 + i)
+				rows = append(rows, r)
+			}
 		}
+		return rows
 	}
+	rows := build()
 	markOrderUnconfirmed(rows)
 	sameAsOwnOff(t, "without positions", rows, wallets)
-	rows = MarkOwnTransfers(positioned(rows, "H0", "H1", "H2"), wallets)
+	rows = positioned(build(), "H0", "H1", "H2")
+	markOrderUnconfirmed(rows)
+	rows = MarkOwnTransfers(rows, wallets)
 	end := at.AddDate(0, 0, 1)
 	for _, w := range wallets {
 		want, basis := decimal.Zero, decimal.Zero
@@ -621,17 +627,24 @@ func TestReviewAssetOverrideMarksCompetingAcquisitions(t *testing.T) {
 // MsgExec messages in which one wallet's reward, an own transfer from it,
 // another wallet's reward with a value the person supplied and an anchored
 // move of that reward to a wallet of the set or out of it share one
-// message. seen is each asset's coins the rows bring in less those they
-// spend, across the wallets; basis is the known basis of every lot the rows
-// bring in, less that of rewards moved out of the set. With stored the
+// message, and crossing messages in which a wallet's reward, one to three
+// own transfers either way between it and another wallet, sometimes a
+// second reward of the wallet, and a move of one of the rewards share one
+// message. The move names its reward row, names one that does not identify
+// the rewards it moves, or names none; with either of the last two the
+// block is open. seen is each asset's coins the rows bring in less those
+// they spend, across the wallets; basis is the known basis of every lot the
+// rows bring in, less that of rewards moved out of the set. With stored the
 // block's transactions get stored positions in a random order.
 type netBlock struct {
-	wallets []string
-	start   []Row
-	block   []Row
-	seen    map[string]decimal.Decimal
-	basis   decimal.Decimal
-	execs   int
+	wallets   []string
+	start     []Row
+	block     []Row
+	seen      map[string]decimal.Decimal
+	basis     decimal.Decimal
+	execs     int
+	crossings int
+	open      bool
 }
 
 func randomNetBlock(rng *rand.Rand, stored bool) netBlock {
@@ -672,10 +685,15 @@ func randomNetBlock(rng *rand.Rand, stored bool) netBlock {
 	ops := 2 + rng.Intn(5)
 	kinds := make([]int, ops)
 	for i := range kinds {
-		kinds[i] = rng.Intn(12)
+		kinds[i] = rng.Intn(14)
 	}
 	if kinds[0] > 4 && kinds[0] < 10 {
 		kinds[0] = 0
+	}
+	userPriced := func(r Row, value decimal.Decimal) Row {
+		r.PriceMissing, r.PriceUSD, r.ValueUSD = true, decimal.Zero, decimal.Zero
+		decisions[DecisionKeyPricePrefix+r.rowKey()] = AssetDecision{ValueUSD: value.String()}
+		return r
 	}
 	sent := map[string]string{}
 	hashes := map[string]bool{}
@@ -716,15 +734,10 @@ func randomNetBlock(rng *rand.Rand, stored bool) netBlock {
 			nb.block = append(nb.block, r)
 			nb.seen[as.symbol] = nb.seen[as.symbol].Sub(amount)
 			hashes["S"+id] = true
-		default:
+		case kind <= 11:
 			hash, msg, o := "E"+id, uint(500+i), other(w)
 			row := func(r Row, sub int) Row {
 				r.TxHash, r.MessageID, r.SubIndex, r.hasMessageIndex = hash, msg, sub, true
-				return r
-			}
-			userPriced := func(r Row, value decimal.Decimal) Row {
-				r.PriceMissing, r.PriceUSD, r.ValueUSD = true, decimal.Zero, decimal.Zero
-				decisions[DecisionKeyPricePrefix+r.rowKey()] = AssetDecision{ValueUSD: value.String()}
 				return r
 			}
 			nb.block = append(nb.block, row(receive(o, as, at, hash, msg), 0))
@@ -757,6 +770,70 @@ func randomNetBlock(rng *rand.Rand, stored bool) netBlock {
 			}
 			hashes[hash] = true
 			nb.execs++
+		default:
+			hash, msg, o := "C"+id, uint(700+i), other(w)
+			sub := 0
+			row := func(r Row, at int) Row {
+				r.TxHash, r.MessageID, r.SubIndex, r.hasMessageIndex = hash, msg, at, true
+				return r
+			}
+			type paid struct {
+				sub           int
+				amount, value decimal.Decimal
+			}
+			var rewards []paid
+			reward := func() {
+				r := receive(w, as, at, hash, msg)
+				value := r.Amount.Mul(d(1 + rng.Int63n(6)))
+				nb.basis = nb.basis.Sub(r.ValueUSD).Add(value)
+				rewards = append(rewards, paid{sub, r.Amount, value})
+				nb.block = append(nb.block, userPriced(row(r, sub), value))
+				sub++
+			}
+			reward()
+			for c := 1 + rng.Intn(3); c > 0; c-- {
+				from, to := w, o
+				if rng.Intn(2) == 0 {
+					from, to = o, w
+				}
+				amount, price := d(1+rng.Int63n(3)), 1+rng.Int63n(5)
+				for _, leg := range []string{from, to} {
+					r := ownLeg(leg, from, to, hash, at, 1, 1)
+					set(&r, as, amount, price)
+					nb.block = append(nb.block, row(r, sub))
+				}
+				sub++
+			}
+			if rng.Intn(2) == 0 {
+				reward()
+			}
+			moved := rewards[rng.Intn(len(rewards))]
+			amount, detail := moved.amount, anchoredMove(moved.sub)
+			switch rng.Intn(4) {
+			case 0:
+				detail, nb.open = "", true
+			case 1:
+				amount, nb.open = amount.Add(d(1)), true
+			}
+			to := ownOutside
+			if rng.Intn(2) == 0 {
+				to = other(w)
+			}
+			legs := []string{w}
+			if to != ownOutside {
+				legs = append(legs, to)
+			} else {
+				nb.seen[as.symbol] = nb.seen[as.symbol].Sub(amount)
+				nb.basis = nb.basis.Sub(moved.value)
+			}
+			for _, leg := range legs {
+				r := ownLeg(leg, w, to, hash, at, 1, 1)
+				set(&r, as, amount, 1)
+				r.RewardTrigger, r.Detail = tax.TriggerWithdrawAddress, detail
+				nb.block = append(nb.block, userPriced(row(r, sub), moved.value))
+			}
+			hashes[hash] = true
+			nb.crossings++
 		}
 	}
 	if len(hashes) < 2 {
@@ -863,7 +940,7 @@ func netReadOrders(nb netBlock, seed int64) (full bool, reads [][]Row) {
 
 // netStats counts what a property run covered.
 type netStats struct {
-	permuted, orders, legs, execs atomic.Int64
+	permuted, orders, legs, execs, crossings, open atomic.Int64
 }
 
 // runNetBlocks checks cases random blocks in parallel, seeded 1 to cases.
@@ -956,7 +1033,12 @@ func ownCounterparty(r Row, wallets []string) bool {
 //	    sends it on to another wallet whose own reward of the asset, with a
 //	    value the person supplied, an anchored move then takes;
 //
-// and no leg carries the unpaired mark.
+// and no leg carries the unpaired mark. A block with a crossing message
+// whose move names no reward row, or names one that does not identify the
+// rewards it moves, is open inside that message: in every read order its
+// own transfers are not paired, each own leg of the block carries the
+// order_unconfirmed mark, and the replay order, positions and Form 8949
+// lines equal those with own transfers off.
 func TestOwnTransferConfirmedBlockConservesBasis(t *testing.T) {
 	const cases = 1000
 	stats := runNetBlocks(t, cases, func(seed int64, stats *netStats) string {
@@ -967,6 +1049,23 @@ func TestOwnTransferConfirmedBlockConservesBasis(t *testing.T) {
 		}
 		stats.orders.Add(int64(len(reads)))
 		stats.execs.Add(int64(nb.execs))
+		stats.crossings.Add(int64(nb.crossings))
+		if nb.open {
+			stats.open.Add(1)
+			for i, rows := range reads {
+				markOrderUnconfirmed(rows)
+				on, _, diff := ownOffDiff(rows, nb.wallets)
+				if diff != "" {
+					return fmt.Sprintf("open block, read order %d: %s", i, diff)
+				}
+				for _, r := range on {
+					if r.Time.Equal(ownDay1) && ownTransferCandidate(r) && ownCounterparty(r, nb.wallets) && r.OwnTransferUnpaired == "" {
+						return fmt.Sprintf("open block, read order %d: own leg %s/%s carries no unpaired mark", i, r.wallet, r.TxHash)
+					}
+				}
+			}
+			return ""
+		}
 		first := replayNetBlock(nb, reads[0])
 		stats.legs.Add(int64(first.paired))
 		for i, rows := range reads[1:] {
@@ -987,7 +1086,7 @@ func TestOwnTransferConfirmedBlockConservesBasis(t *testing.T) {
 		}
 		return ""
 	})
-	t.Logf("%d blocks, %d in every read order, %d read orders, %d paired legs, %d MsgExec messages", cases, stats.permuted.Load(), stats.orders.Load(), stats.legs.Load(), stats.execs.Load())
+	t.Logf("%d blocks, %d in every read order, %d read orders, %d paired legs, %d MsgExec messages, %d crossing messages, %d open blocks", cases, stats.permuted.Load(), stats.orders.Load(), stats.legs.Load(), stats.execs.Load(), stats.crossings.Load(), stats.open.Load())
 }
 
 // The findings of the seventh review of OPS-827.
@@ -1210,5 +1309,192 @@ func TestOwnTransferUnpairedMarkExposed(t *testing.T) {
 		if legs != 4 || readiness.OwnTransferUnpaired != 4 || !strings.Contains(string(js), `"own_transfer_unpaired":4`) {
 			t.Fatalf("legs %d, readiness %s", legs, js)
 		}
+	}
+}
+
+// The findings of the eighth review of OPS-827.
+
+// eighthTx builds the rows of one transaction of the eighth review, all of
+// message 7, with the block's position stored.
+type eighthTx struct{ rows []Row }
+
+const eighthHash = "EIGHTH"
+
+func (x *eighthTx) reward(w string, sub int) {
+	r := ownReward(w, ownDay1, 1, 3, 7)
+	r.TxHash, r.RewardTrigger, r.SubIndex = eighthHash, "claim", sub
+	x.rows = append(x.rows, r)
+}
+
+// send adds the legs read for wallets of the set of a transfer from one
+// wallet to another, or of a withdraw-address move naming detail's reward
+// row.
+func (x *eighthTx) send(from, to string, sub int, move bool, detail string) {
+	for _, w := range []string{from, to} {
+		if w == ownOutside {
+			continue
+		}
+		r := ownLeg(w, from, to, eighthHash, ownDay1, 1, 3)
+		r.SubIndex = sub
+		if move {
+			r.RewardTrigger, r.Detail = tax.TriggerWithdrawAddress, detail
+		}
+		x.rows = append(x.rows, r)
+	}
+}
+
+func (x *eighthTx) done() []Row {
+	rows := positioned(x.rows, eighthHash)
+	markOrderUnconfirmed(rows)
+	return rows
+}
+
+// Finding 1: one transaction pays A's reward to B with a move that names no
+// reward row, then B sends that coin to A, A to B and B to A. Whether the
+// move ran before the transfers is not stored, so although the block's
+// order is, no transfer of the block is paired: every leg carries
+// order_unconfirmed, the block comes out as with own transfers off, and the
+// two wallets hold the one coin the chain left, not one each. With the move
+// naming the reward row the transfers are paired and A ends with the coin
+// at its reward basis.
+func TestEighthReviewUnanchoredMoveUnpairsTheBlock(t *testing.T) {
+	a, b := ownWalletA, ownWalletB
+	build := func(detail string) []Row {
+		var x eighthTx
+		x.reward(a, 0)
+		x.send(b, a, 1, false, "")
+		x.send(a, b, 2, false, "")
+		x.send(b, a, 3, false, "")
+		x.send(a, b, 4, true, detail)
+		return x.done()
+	}
+	end := ownDay1.AddDate(0, 0, 1)
+	rows := sameAsOwnOff(t, "move naming no reward row", build(""), ownTwoWallets())
+	if hasOwnTransfer(rows) {
+		t.Fatal("a leg is paired")
+	}
+	for _, r := range rows {
+		if ownTransferCandidate(r) && r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed {
+			t.Fatalf("leg %s %s sub %d unmarked", r.wallet, r.Direction, r.SubIndex)
+		}
+	}
+	pa, pb := ownPositionOf(rows, end, a), ownPositionOf(rows, end, b)
+	if !pa.Quantity.Add(pb.Quantity).Equal(d(1)) {
+		t.Fatalf("A holds %s and B %s, want one coin in all", pa.Quantity, pb.Quantity)
+	}
+	rows = MarkOwnTransfers(build(anchoredMove(0)), ownTwoWallets())
+	pa, pb = ownPositionOf(rows, end, a), ownPositionOf(rows, end, b)
+	if !hasOwnTransfer(rows) || hasOwnTransferUnpaired(rows) || !pa.Quantity.Equal(d(1)) || !pa.CostBasisUSD.Equal(d(3)) || !pb.Quantity.IsZero() {
+		t.Fatalf("anchored: A %+v B %+v", pa, pb)
+	}
+}
+
+// eighthAnchor is the eighth review's finding 2: A receives a reward the
+// person values at 2, sends it to B and gets it back, then receives a
+// second reward valued at 5 whose move, naming that row, pays B moved.
+func eighthAnchor(moved int64) []Row {
+	a, b := ownWalletA, ownWalletB
+	var x eighthTx
+	x.reward(a, 0)
+	x.send(a, b, 1, false, "")
+	x.send(b, a, 2, false, "")
+	x.reward(a, 3)
+	x.send(a, b, 4, true, anchoredMove(3))
+	dec := AssetDecisions{}
+	for i := range x.rows {
+		r := &x.rows[i]
+		r.Symbol, r.Denom, r.hasMessageIndex, r.PriceMissing, r.PriceUSD, r.ValueUSD = "X", "ux", true, true, d(0), d(0)
+		v := "5"
+		switch {
+		case r.SubIndex == 0:
+			v = "2"
+		case r.SubIndex < 3:
+			continue
+		case r.SubIndex == 4:
+			r.Amount = d(moved)
+		}
+		dec[DecisionKeyPricePrefix+r.rowKey()] = AssetDecision{ValueUSD: v}
+	}
+	applyUserPrices(x.rows, dec)
+	return x.done()
+}
+
+// Finding 2: the anchored move takes the reward lot of its own withdrawal,
+// not A's earlier reward lot that went out and came back through paired
+// transfers: A holds 2, B holds 5, 7 in all. A move whose amount the rewards
+// it names do not make up identifies no lot: the message is marked, no
+// transfer of the block is paired and it comes out as with own transfers
+// off.
+func TestEighthReviewAnchoredMoveTakesItsOwnWithdrawal(t *testing.T) {
+	a, b := ownWalletA, ownWalletB
+	end := ownDay1.AddDate(0, 0, 1)
+	rows := eighthAnchor(1)
+	if hasOrderUnconfirmed(rows) {
+		t.Fatal("marked")
+	}
+	rows = MarkOwnTransfers(rows, ownTwoWallets())
+	pa, pb := ownPositionOf(rows, end, a), ownPositionOf(rows, end, b)
+	if !hasOwnTransfer(rows) || !pa.Quantity.Equal(d(1)) || !pa.CostBasisUSD.Equal(d(2)) || !pb.Quantity.Equal(d(1)) || !pb.CostBasisUSD.Equal(d(5)) {
+		t.Fatalf("A %+v B %+v, want 2 and 5", pa, pb)
+	}
+	if got := knownBasis(rows, ownTwoWallets()); !got.Equal(d(7)) {
+		t.Fatalf("known basis %s, want 7", got)
+	}
+	rows = eighthAnchor(2)
+	for _, r := range rows {
+		if !r.OrderUnconfirmed {
+			t.Fatalf("row %s %s sub %d unmarked", r.wallet, r.Direction, r.SubIndex)
+		}
+	}
+	sameAsOwnOff(t, "unidentified withdrawal", rows, ownTwoWallets())
+}
+
+// eighthSingleWallet is the preview of the eighth review's finding 3 as
+// 762a031 wrote it: one wallet receives two identical rewards and both move
+// to its withdraw address, with no row marked and no mark column.
+const eighthSingleWallet = "Timestamp (UTC),Type,Base Currency,Base Amount,Quote Currency (Optional),Quote Amount (Optional),Fee Currency (Optional),Fee Amount (Optional),From (Optional),To (Optional),Blockchain (Optional),ID (Optional),Description (Optional),Reference Price Per Unit (Optional),Reference Price Currency (Optional),Asset Identity Metadata,Staking Metadata,Category,Taxable,Detail,Price Implied,User Tag,Source,Fee Outcome Unknown,Declared Fee,Denom,Row Key,Price Source,User Price Key\n" +
+	"2025-01-01 00:00:00,staking,ATOM,1,,,,,,cosmos1owna,cosmos,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,reward,3,USD,,,reward,true,,false,,claim,false,,uatom,,reference,\n" +
+	"2025-01-01 00:00:00,staking,ATOM,1,,,,,,cosmos1owna,cosmos,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,reward,3,USD,,,reward,true,,false,,claim,false,,uatom,,reference,\n" +
+	"2025-01-01 00:00:00,transfer-out,ATOM,1,,,,,cosmos1owna,cosmos1outside,cosmos,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,transfer | source=withdraw_address,3,USD,,,transfer,true,,false,,withdraw_address,false,,uatom,,reference,\n" +
+	"2025-01-01 00:00:00,transfer-out,ATOM,1,,,,,cosmos1owna,cosmos1outside,cosmos,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA,transfer | source=withdraw_address,3,USD,,,transfer,true,,false,,withdraw_address,false,,uatom,,reference,\n"
+
+// Finding 3: one wallet receives two identical rewards in one message and
+// moves both, naming no reward row, to its withdraw address outside the
+// report. No lot of the message stays behind, so nothing competes for which
+// one a move takes: no row is marked, readiness counts none, and the
+// preview is byte for byte what 762a031 wrote. A move that leaves a reward
+// behind (TestReviewUnanchoredOutgoingMoveBesideTwoRewardsMarked) is still
+// marked.
+func TestEighthReviewFullyMovedRewardsNotMarked(t *testing.T) {
+	a := ownWalletA
+	var x eighthTx
+	x.reward(a, 0)
+	x.reward(a, 1)
+	x.send(a, ownOutside, 2, true, "")
+	x.send(a, ownOutside, 3, true, "")
+	for i := range x.rows {
+		x.rows[i].TxHash = strings.Repeat("A", 64)
+	}
+	before, err := json.Marshal(x.rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := x.rows
+	for i := range rows {
+		rows[i].hasTxSeq = true
+	}
+	markOrderUnconfirmed(rows)
+	if n := readinessForRows(rows).OrderUnconfirmed; n != 0 {
+		t.Fatalf("readiness counts %d", n)
+	}
+	var buf strings.Builder
+	if err := WritePreviewCSV(&buf, apiSumm, rows); err != nil {
+		t.Fatal(err)
+	}
+	if buf.String() != eighthSingleWallet {
+		t.Fatalf("preview:\n%s\nwant:\n%s", buf.String(), eighthSingleWallet)
+	}
+	if after, _ := json.Marshal(rows); string(after) != string(before) {
+		t.Fatalf("rows changed:\n%s\n%s", after, before)
 	}
 }
