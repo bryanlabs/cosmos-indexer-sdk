@@ -2,6 +2,7 @@ package tax
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -131,6 +132,69 @@ func authzWasmSupplement(log *indexerTxTypes.LogMessage, depth int) []TaxableEve
 		}
 	}
 	return out
+}
+
+// Classes of a MsgExec whose swap legs its stored log cannot rebuild.
+var (
+	ErrAuthzSwapUnsplit         = errors.New("authz swap log has no inner message index; needs original transaction body")
+	ErrAuthzSwapOutsideContract = errors.New("authz swap outside a contract message; needs original transaction body")
+)
+
+// AuthzSwapLegsForLog is the DEX swap legs the indexer writes for the
+// contract messages inside a MsgExec, from its stored log alone, in inner
+// message order: swapEvents with no signer, as wasmEvents calls it there. A
+// log that holds a swap it cannot place in one inner contract message is an
+// error, never a guess.
+func AuthzSwapLegsForLog(log *indexerTxTypes.LogMessage) ([]TaxableEvent, error) {
+	return authzSwapLegs(log, 0)
+}
+
+func authzSwapLegs(log *indexerTxTypes.LogMessage, depth int) ([]TaxableEvent, error) {
+	if log == nil {
+		return nil, nil
+	}
+	if !authzIndexed(log) || depth >= maxAuthzDepth {
+		if len(swapEvents(log, "")) != 0 {
+			return nil, ErrAuthzSwapUnsplit
+		}
+		return nil, nil
+	}
+	seen := map[int]bool{}
+	var idx []int
+	for _, ev := range log.Events {
+		for _, r := range authzRecords(ev.Attributes) {
+			i, err := strconv.Atoi(r.index)
+			if err == nil && !seen[i] {
+				seen[i] = true
+				idx = append(idx, i)
+			}
+		}
+	}
+	sort.Ints(idx)
+	var out []TaxableEvent
+	for _, i := range idx {
+		sub := authzSubLog(log, i)
+		switch {
+		case authzIndexed(sub):
+			legs, err := authzSwapLegs(sub, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, legs...)
+		case contractMessageLog(sub):
+			out = append(out, swapEvents(sub, "")...)
+		case len(swapEvents(sub, "")) != 0:
+			return nil, ErrAuthzSwapOutsideContract
+		}
+	}
+	return out, nil
+}
+
+// DEXSwapLeg reports a row swapEvents writes: a swap leg with no trigger,
+// detail or asset. Vault, pool, limit order, Gravity DEX and fallback swap
+// rows all carry a trigger or detail.
+func DEXSwapLeg(e TaxableEvent) bool {
+	return e.Category == string(CategorySwap) && e.RewardTrigger == "" && e.Detail == "" && e.Asset == ""
 }
 
 // contractMessageLog reports the events of a contract execute, instantiate
