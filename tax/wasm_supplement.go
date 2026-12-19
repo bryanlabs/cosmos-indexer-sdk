@@ -2,9 +2,7 @@ package tax
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -133,101 +131,6 @@ func authzWasmSupplement(log *indexerTxTypes.LogMessage, depth int) []TaxableEve
 		}
 	}
 	return out
-}
-
-// Classes of a MsgExec whose swap legs its stored log cannot rebuild.
-var (
-	ErrAuthzSwapUnsplit         = errors.New("authz swap log has no inner message index; needs original transaction body")
-	ErrAuthzSwapOutsideContract = errors.New("authz swap outside a contract message; needs original transaction body")
-)
-
-// AuthzSwapLegsForLog is the DEX swap legs the indexer writes for the
-// contract messages inside a MsgExec, from its stored log alone, in inner
-// message order: swapEvents with no signer, as wasmEvents calls it there. A
-// log that holds a swap it cannot place in one inner contract message is an
-// error, never a guess, a swap event without an inner message index beside
-// tagged ones included.
-func AuthzSwapLegsForLog(log *indexerTxTypes.LogMessage) ([]TaxableEvent, error) {
-	groups, err := authzSwapLegs(log, 0)
-	return slices.Concat(groups...), err
-}
-
-// AuthzSwapLegGroups is AuthzSwapLegsForLog split by inner contract
-// message: one group for each that holds a swap, in inner message order.
-func AuthzSwapLegGroups(log *indexerTxTypes.LogMessage) ([][]TaxableEvent, error) {
-	return authzSwapLegs(log, 0)
-}
-
-func authzSwapLegs(log *indexerTxTypes.LogMessage, depth int) ([][]TaxableEvent, error) {
-	if log == nil {
-		return nil, nil
-	}
-	if !authzIndexed(log) || depth >= maxAuthzDepth {
-		if len(swapEvents(log, "")) != 0 {
-			return nil, ErrAuthzSwapUnsplit
-		}
-		return nil, nil
-	}
-	seen := map[int]bool{}
-	var idx []int
-	for _, ev := range log.Events {
-		records := authzRecords(ev.Attributes)
-		if ev.Type == eventWasm {
-			assigned := 0
-			for _, r := range records {
-				assigned += swapActions(r.attrs)
-			}
-			if assigned != swapActions(ev.Attributes) {
-				return nil, ErrAuthzSwapUnsplit
-			}
-		}
-		for _, r := range records {
-			i, err := strconv.Atoi(r.index)
-			if err != nil {
-				if swapActions(r.attrs) != 0 {
-					return nil, ErrAuthzSwapUnsplit
-				}
-				continue
-			}
-			if !seen[i] {
-				seen[i] = true
-				idx = append(idx, i)
-			}
-		}
-	}
-	sort.Ints(idx)
-	var out [][]TaxableEvent
-	for _, i := range idx {
-		sub := authzSubLog(log, i)
-		switch {
-		case authzIndexed(sub):
-			groups, err := authzSwapLegs(sub, depth+1)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, groups...)
-		case contractMessageLog(sub):
-			if legs := swapEvents(sub, ""); len(legs) != 0 {
-				out = append(out, legs)
-			}
-		case len(swapEvents(sub, "")) != 0:
-			return nil, ErrAuthzSwapOutsideContract
-		}
-	}
-	return out, nil
-}
-
-// swapActions counts the swap actions among a wasm event's attributes. A
-// swap the inner message records of an authz log do not all carry cannot be
-// placed in one inner message, so its legs cannot be rebuilt.
-func swapActions(attrs []indexerTxTypes.Attribute) int {
-	n := 0
-	for _, a := range attrs {
-		if a.Key == attributeAction && a.Value == string(CategorySwap) {
-			n++
-		}
-	}
-	return n
 }
 
 // DEXSwapLeg reports a row swapEvents writes: a swap leg with no trigger,

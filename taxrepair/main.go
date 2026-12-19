@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"flag"
 	"fmt"
 	"hash"
@@ -28,6 +27,7 @@ import (
 	"github.com/DefiantLabs/cosmos-indexer/tax"
 	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	"github.com/cosmos/cosmos-sdk/x/authz"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -599,24 +599,34 @@ func planMessage(codec codectypes.AnyUnpacker, r row, log *txlog.LogMessage, old
 	if len(r.MessageBytes) == 0 && slices.Contains(refundLifecycleTypeURLs, r.Type) {
 		return nil, false, skipNoStoredBody
 	}
-	var expected []tax.TaxableEvent
+	var msg sdk.Msg
 	var err error
-	fromBody := false
-	if len(r.MessageBytes) == 0 {
-		expected, err = fromStoredLog(r.Type, log, old)
-	} else {
-		var msg sdk.Msg
-		if err = codec.UnpackAny(&codectypes.Any{TypeUrl: r.Type, Value: r.MessageBytes}, &msg); err == nil {
-			expected, err = parse(msg, log)
-			fromBody = err == nil
+	if len(r.MessageBytes) != 0 {
+		err = codec.UnpackAny(&codectypes.Any{TypeUrl: r.Type, Value: r.MessageBytes}, &msg)
+	}
+	if r.Type == typeURLAuthzExec {
+		exec, _ := msg.(*authz.MsgExec)
+		if refusal := authzSwapRefusal(exec, log, old); refusal != nil {
+			return nil, false, refusal.Error()
 		}
 	}
+	var expected []tax.TaxableEvent
+	fromBody := false
+	switch {
+	case len(r.MessageBytes) == 0:
+		expected, err = fromStoredLog(r.Type, log, old)
+	case err == nil:
+		expected, err = parse(msg, log)
+		fromBody = err == nil
+	}
 	if err != nil {
-		var refusal storedRowsRefusal
-		if trivialLog(log) && !errors.As(err, &refusal) {
+		if trivialLog(log) {
 			return nil, false, ""
 		}
 		return nil, false, err.Error()
+	}
+	if r.Type == typeURLAuthzExec && swapLegs(old) > 0 && swapLegs(expected) == 0 {
+		return nil, false, errAuthzSwapLegsDropped.Error()
 	}
 	return expected, fromBody, ""
 }

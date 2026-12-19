@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
-	"errors"
+	"slices"
 	"testing"
 
+	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
 	txlog "github.com/DefiantLabs/cosmos-indexer/cosmos/modules/tx"
 	sdk "github.com/cosmos/cosmos-sdk/types"
+	"github.com/cosmos/cosmos-sdk/x/authz"
 
 	"github.com/DefiantLabs/cosmos-indexer/tax"
 )
@@ -16,7 +18,7 @@ type authzSwapFixture struct {
 	log                          *txlog.LogMessage
 }
 
-// A bodyless MsgExec holding a two-hop router swap: the wallet pays the
+// A MsgExec holding a two-hop router swap: the wallet pays the
 // router one IBC token, the router trades it for ATOM and the ATOM for
 // another IBC token paid to the wallet.
 func newAuthzSwapFixture() authzSwapFixture {
@@ -76,158 +78,6 @@ func (f authzSwapFixture) requireOneTrade(t *testing.T, got []tax.TaxableEvent) 
 	}
 }
 
-// Replaying it rebuilds the legs from the log, so the wallet disposes the
-// coin it sent, never the ATOM it never held, and a second replay is a no-op.
-func TestAuthzRouterSwapReplayKeepsWalletDisposal(t *testing.T) {
-	f := newAuthzSwapFixture()
-	got, err := authzFromStoredLog(f.log, f.perHopRows())
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.requireOneTrade(t, got)
-	again, err := authzFromStoredLog(f.log, got)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.requireOneTrade(t, again)
-
-	// Rows written before contract messages inside a MsgExec were
-	// classified at all get the legs too.
-	got, err = authzFromStoredLog(f.log, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.requireOneTrade(t, got)
-}
-
-// The legs take the place of the first stored leg; the rows around them
-// keep their order.
-func TestAuthzRouterSwapReplayKeepsOtherRowsInPlace(t *testing.T) {
-	f := newAuthzSwapFixture()
-	before := tax.TaxableEvent{Category: string(tax.CategoryTransfer), FromAddr: f.wallet, ToAddr: f.router, Amount: "1", Denom: "uatom", RewardTrigger: "withdraw_address"}
-	after := tax.TaxableEvent{Category: string(tax.CategorySwap), FromAddr: f.wallet, Amount: "5", Denom: "uatom", RewardTrigger: "vault_deposit", Detail: `{"contract":"x"}`}
-	old := append([]tax.TaxableEvent{before}, f.perHopRows()[:4]...)
-	old = append(old, after)
-	got, err := authzFromStoredLog(f.log, old)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 4 {
-		t.Fatalf("got %d rows, want 4", len(got))
-	}
-	if rowKey(got[0]) != rowKey(before) || rowKey(got[3]) != rowKey(after) {
-		t.Fatalf("rows around the legs moved: %s, %s", rowKey(got[0]), rowKey(got[3]))
-	}
-	f.requireOneTrade(t, got[1:3])
-}
-
-func withoutEvents(log *txlog.LogMessage, drop func(txlog.LogMessageEvent) bool) *txlog.LogMessage {
-	out := &txlog.LogMessage{}
-	for _, e := range log.Events {
-		if !drop(e) {
-			out.Events = append(out.Events, e)
-		}
-	}
-	return out
-}
-
-// A MsgExec whose log cannot give its legs back is refused, named by class.
-func TestAuthzSwapReplayRefusesUnrebuildableLogs(t *testing.T) {
-	f := newAuthzSwapFixture()
-	untagged := &txlog.LogMessage{}
-	for _, e := range f.log.Events {
-		var attrs []txlog.Attribute
-		for _, a := range e.Attributes {
-			if a.Key != "authz_msg_index" {
-				attrs = append(attrs, a)
-			}
-		}
-		untagged.Events = append(untagged.Events, txlog.LogMessageEvent{Type: e.Type, Attributes: attrs})
-	}
-	lastSwapUntagged := &txlog.LogMessage{Events: append([]txlog.LogMessageEvent(nil), f.log.Events...)}
-	last := 0
-	for i, e := range lastSwapUntagged.Events {
-		if e.Type == "wasm" {
-			last = i
-		}
-	}
-	var attrs []txlog.Attribute
-	for _, a := range lastSwapUntagged.Events[last].Attributes {
-		if a.Key != "authz_msg_index" {
-			attrs = append(attrs, a)
-		}
-	}
-	lastSwapUntagged.Events[last] = txlog.LogMessageEvent{Type: "wasm", Attributes: attrs}
-	cases := []struct {
-		name string
-		log  *txlog.LogMessage
-		want error
-	}{
-		{"no inner message index", untagged, tax.ErrAuthzSwapUnsplit},
-		{"one swap with no inner message index", lastSwapUntagged, tax.ErrAuthzSwapUnsplit},
-		{"no contract message", withoutEvents(f.log, func(e txlog.LogMessageEvent) bool { return e.Type == "execute" }), tax.ErrAuthzSwapOutsideContract},
-		{"stored legs with no swap in the log", withoutEvents(f.log, func(e txlog.LogMessageEvent) bool { return e.Type == "wasm" }), errAuthzSwapRowsNotInLog},
-	}
-	for _, c := range cases {
-		_, err := authzFromStoredLog(c.log, f.perHopRows())
-		if !errors.Is(err, c.want) {
-			t.Errorf("%s: got %v, want %v", c.name, err, c.want)
-		}
-	}
-}
-
-// Rows an indexer with the supplement wrote are left as they are, legs
-// included.
-func TestAuthzSwapReplayLeavesSupplementedRows(t *testing.T) {
-	f := newAuthzSwapFixture()
-	old := append(f.perHopRows()[:4], tax.TaxableEvent{Category: string(tax.CategoryProtocolDeposit), FromAddr: f.wallet, ToAddr: f.router, Amount: "1", Denom: "uatom", RewardTrigger: tax.TriggerStreamSubscribe, Detail: `{"contract":"` + f.router + `","stream_id":"4"}`})
-	got, err := authzFromStoredLog(f.log, old)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != len(old) {
-		t.Fatalf("got %d rows, want the %d stored", len(got), len(old))
-	}
-	for i := range old {
-		if rowKey(got[i]) != rowKey(old[i]) {
-			t.Fatalf("row %d changed: %s", i, rowKey(got[i]))
-		}
-	}
-}
-
-// A bodyless MsgExec whose stored log kept only the generic message event
-// still holds two stored swap legs. Its refusal stands: the planner's empty
-// replacement for a trivial log would delete them.
-func TestAuthzSwapRefusalOutranksTrivialLog(t *testing.T) {
-	f := newAuthzSwapFixture()
-	log := &txlog.LogMessage{Events: f.log.Events[:1]}
-	if !trivialLog(log) {
-		t.Fatal("fixture log is not trivial")
-	}
-	r := row{Type: "/cosmos.authz.v1beta1.MsgExec"}
-	expected, _, refused := planMessage(nil, r, log, f.perHopRows()[:4])
-	if refused == "" {
-		t.Fatalf("planned %d rows over 2 stored legs, want a refusal", len(expected))
-	}
-	if refused != errAuthzSwapRowsNotInLog.Error() {
-		t.Fatalf("refused for %q, want %q", refused, errAuthzSwapRowsNotInLog)
-	}
-}
-
-func TestSkippedByReasonCountsEachReason(t *testing.T) {
-	c := map[string]int{}
-	for _, sk := range []skip{{1, "a", errAuthzSwapRowsNotInLog.Error()}, {2, "a", skipNoStoredBody}, {3, "b", errAuthzSwapRowsNotInLog.Error()}} {
-		c[sk.Reason]++
-	}
-	want := `{"no stored body":1,"` + errAuthzSwapRowsNotInLog.Error() + `":2}`
-	if got := jsonCounts(c); got != want {
-		t.Fatalf("got %s, want %s", got, want)
-	}
-	if got := jsonCounts(nil); got != "{}" {
-		t.Fatalf("no skips printed %s, want {}", got)
-	}
-}
-
 // withLaterMessages adds two inner messages after the router swap: a bank
 // credit of 500 ATOM to the wallet, then a direct pool swap of that ATOM.
 func (f authzSwapFixture) withLaterMessages() (*txlog.LogMessage, tax.TaxableEvent) {
@@ -249,67 +99,131 @@ func (f authzSwapFixture) withLaterMessages() (*txlog.LogMessage, tax.TaxableEve
 	return log, credit
 }
 
-// Each inner message's legs take the place of its own stored legs, so the
-// credit that funds a later swap stays ahead of it.
-func TestAuthzSwapReplayKeepsEachMessagesLegsInPlace(t *testing.T) {
-	f := newAuthzSwapFixture()
-	log, credit := f.withLaterMessages()
+// laterLegs is the wallet's legs for withLaterMessages as the indexer
+// writes them: the router trade, then the direct swap of the credited ATOM.
+func (f authzSwapFixture) laterLegs() []tax.TaxableEvent {
 	sw := string(tax.CategorySwap)
-	later := []tax.TaxableEvent{
+	return []tax.TaxableEvent{
+		{Category: sw, FromAddr: f.wallet, Amount: "900", Denom: "ibc/AAA"},
+		{Category: sw, ToAddr: f.wallet, Amount: "70", Denom: "ibc/BBB"},
 		{Category: sw, FromAddr: f.wallet, Amount: "500", Denom: "uatom"},
 		{Category: sw, ToAddr: f.wallet, Amount: "70", Denom: "ibc/BBB"},
-	}
-	old := append(append(f.perHopRows()[:4], credit), later...)
-	got, err := authzFromStoredLog(log, old)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(got) != 5 {
-		t.Fatalf("got %d rows, want 5", len(got))
-	}
-	f.requireOneTrade(t, got[:2])
-	for i, want := range append([]tax.TaxableEvent{credit}, later...) {
-		if rowKey(got[2+i]) != rowKey(want) {
-			t.Fatalf("row %d: got %s, want %s", 2+i, rowKey(got[2+i]), rowKey(want))
-		}
-	}
-	again, err := authzFromStoredLog(log, got)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !same(got, again) {
-		t.Fatal("a second replay changed the rows")
 	}
 }
 
-// Where the stored rows do not show which run of legs is whose, the message
-// is refused rather than given legs in a guessed place.
-func TestAuthzSwapReplayRefusesUnplacedLegs(t *testing.T) {
+// execBody is a MsgExec whose grantee runs the wallet's router swap, with
+// any further inner messages.
+func (f authzSwapFixture) execBody(t *testing.T, more ...sdk.Msg) []byte {
+	t.Helper()
+	grantee := sdk.AccAddress(bytes.Repeat([]byte{4}, 20))
+	inner := append([]sdk.Msg{&wasmtypes.MsgExecuteContract{Sender: f.wallet, Contract: f.router, Msg: []byte(`{"swap":{}}`), Funds: sdk.NewCoins(sdk.NewInt64Coin("ibc/AAA", 900))}}, more...)
+	exec := authz.NewMsgExec(grantee, inner)
+	b, err := exec.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func execRow(body []byte) row {
+	r := row{Type: typeURLAuthzExec}
+	r.MessageBytes = body
+	return r
+}
+
+// requireRefused plans one MsgExec and requires the refusal reason, with
+// its stored rows left exactly as they were.
+func requireRefused(t *testing.T, name string, body []byte, log *txlog.LogMessage, old []tax.TaxableEvent, want error) {
+	t.Helper()
+	codec, err := repairCodec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := slices.Clone(old)
+	got, _, refused := planMessage(codec, execRow(body), log, old)
+	if refused != want.Error() {
+		t.Errorf("%s: refused %q with %d planned rows, want %q", name, refused, len(got), want)
+	}
+	if !same(before, old) {
+		t.Errorf("%s: stored rows changed", name)
+	}
+}
+
+// Every message shape a second review showed losing, reordering or
+// deleting wallet rows when its legs were rebuilt from the stored log is
+// refused whole, and its stored rows are left alone.
+func TestAuthzSwapReplayRefusesWithoutBodyOrCompleteLog(t *testing.T) {
 	f := newAuthzSwapFixture()
-	log, credit := f.withLaterMessages()
-	sw := string(tax.CategorySwap)
-	later := []tax.TaxableEvent{
-		{Category: sw, FromAddr: f.wallet, Amount: "500", Denom: "uatom"},
-		{Category: sw, ToAddr: f.wallet, Amount: "70", Denom: "ibc/BBB"},
+	l, credit := f.withLaterMessages()
+	legs := f.laterLegs()
+
+	requireRefused(t, "per-hop rows, no body", nil, f.log, f.perHopRows(), errAuthzSwapNeedsBody)
+	requireRefused(t, "truncated", nil, f.log, legs, errAuthzSwapNeedsBody)
+	requireRefused(t, "placement", nil, l, append(f.perHopRows()[:4], credit), errAuthzSwapNeedsBody)
+
+	reward := withEvent(l, len(f.log.Events), authzEvent("withdraw_rewards", "amount", "500uatom", "validator", waValidator, "delegator", f.wallet, "authz_msg_index", "1"))
+	r := credit
+	r.Category, r.FromAddr, r.ValidatorAddress = categoryReward, "", waValidator
+	requireRefused(t, "reward", nil, reward, slices.Insert(slices.Clone(legs), 2, r), errAuthzSwapNeedsBody)
+
+	untagged := withEvent(f.log, 2, txlog.LogMessageEvent{Type: "transfer", Attributes: slices.Delete(slices.Clone(f.log.Events[2].Attributes), 3, 4)})
+	requireRefused(t, "untagged", nil, untagged, f.perHopRows(), errAuthzSwapNeedsBody)
+
+	onePayment := &txlog.LogMessage{Events: append(slices.Clone(f.log.Events),
+		authzEvent("transfer", "sender", f.router, "recipient", f.poolA, "amount", "900ibc/AAA", "authz_msg_index", "0"),
+		authzEvent("wasm", "_contract_address", f.poolA, "action", "swap", "ask_asset", "uatom", "offer_amount", "900", "offer_asset", "ibc/AAA", "receiver", f.wallet, "return_amount", "400", "sender", f.router, "authz_msg_index", "0"),
+		authzEvent("transfer", "sender", f.poolA, "recipient", f.wallet, "amount", "400uatom", "authz_msg_index", "0"))}
+	requireRefused(t, "one payment", nil, onePayment, nil, errAuthzSwapNeedsBody)
+
+	body := f.execBody(t)
+	trivial := &txlog.LogMessage{Events: f.log.Events[:1]}
+	requireRefused(t, "trivial", body, trivial, legs[:2], errAuthzSwapLogIncomplete)
+	requireRefused(t, "trivial, no stored legs left to keep", body, trivial, f.perHopRows(), errAuthzSwapLogIncomplete)
+	requireRefused(t, "untagged, with body", body, untagged, f.perHopRows(), errAuthzSwapLogUnassigned)
+
+	full := f.execBody(t,
+		&wasmtypes.MsgExecuteContract{Sender: f.wallet, Contract: f.poolB, Msg: []byte(`{"swap":{}}`), Funds: sdk.NewCoins(sdk.NewInt64Coin("uatom", 500))},
+		&wasmtypes.MsgExecuteContract{Sender: f.wallet, Contract: f.poolB, Msg: []byte(`{"swap":{}}`), Funds: sdk.NewCoins(sdk.NewInt64Coin("uatom", 500))})
+	requireRefused(t, "truncated, with body", full, f.log, legs, errAuthzSwapLogMissesMessage)
+}
+
+func withEvent(log *txlog.LogMessage, i int, e txlog.LogMessageEvent) *txlog.LogMessage {
+	out := &txlog.LogMessage{Events: slices.Clone(log.Events)}
+	out.Events[i] = e
+	return out
+}
+
+// With its body over a complete log, the router swap replays as the indexer
+// classifies it: the wallet disposes the coin it sent, once, and a second
+// replay is a no-op.
+func TestAuthzSwapReplaysFromBodyOverCompleteLog(t *testing.T) {
+	f := newAuthzSwapFixture()
+	codec, err := repairCodec()
+	if err != nil {
+		t.Fatal(err)
 	}
-	hops := f.perHopRows()[:4]
-	cases := []struct {
-		name string
-		log  *txlog.LogMessage
-		old  []tax.TaxableEvent
-	}{
-		{"no stored legs beside a kept row", log, []tax.TaxableEvent{credit}},
-		{"more runs than swap messages", f.log, append(append(append([]tax.TaxableEvent(nil), hops[:2]...), credit), hops[2:]...)},
-		{"runs in another message's order", log, append(append(append([]tax.TaxableEvent(nil), later...), credit), hops...)},
+	r := execRow(f.execBody(t))
+	got, fromBody, refused := planMessage(codec, r, f.log, f.perHopRows())
+	if refused != "" || !fromBody {
+		t.Fatalf("refused %q, from body %t", refused, fromBody)
 	}
-	for _, c := range cases {
-		_, err := authzFromStoredLog(c.log, c.old)
-		if !errors.Is(err, errAuthzSwapLegsUnplaced) {
-			t.Errorf("%s: got %v, want %v", c.name, err, errAuthzSwapLegsUnplaced)
-		}
-		var refusal storedRowsRefusal
-		if !errors.As(err, &refusal) {
-			t.Errorf("%s: a trivial log could override %v", c.name, err)
-		}
+	f.requireOneTrade(t, got)
+	again, _, refused := planMessage(codec, r, f.log, got)
+	if refused != "" || !same(got, again) {
+		t.Fatalf("second replay refused %q or changed the rows", refused)
+	}
+}
+
+func TestSkippedByReasonCountsEachReason(t *testing.T) {
+	c := map[string]int{}
+	for _, sk := range []skip{{1, "a", errAuthzSwapNeedsBody.Error()}, {2, "a", skipNoStoredBody}, {3, "b", errAuthzSwapNeedsBody.Error()}} {
+		c[sk.Reason]++
+	}
+	want := `{"` + errAuthzSwapNeedsBody.Error() + `":2,"no stored body":1}`
+	if got := jsonCounts(c); got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+	if got := jsonCounts(nil); got != "{}" {
+		t.Fatalf("no skips printed %s, want {}", got)
 	}
 }

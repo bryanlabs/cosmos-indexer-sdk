@@ -295,7 +295,7 @@ func TestCW20FundedRouterSwapKeepsReceiver(t *testing.T) {
 // real log carries. The indexer and the repair give the supplement only the
 // stored log, so the swap's owner must come from the log alone; otherwise
 // the granter's payment to the router is booked again as a fallback
-// transfer. The repair rebuilds the same legs from the log.
+// transfer.
 func TestAuthzRouterSwapBooksTheGranterOnce(t *testing.T) {
 	granter, err := bech32.ConvertAndEncode("cosmos", bytes.Repeat([]byte{7}, 20))
 	if err != nil {
@@ -342,13 +342,6 @@ func TestAuthzRouterSwapBooksTheGranterOnce(t *testing.T) {
 		}
 		if len(out) != 2 || out[0].FromAddr != granter || out[1].ToAddr != granter {
 			t.Fatalf("authz router swap rows wrong: %s", summary(out))
-		}
-		legs, err := AuthzSwapLegsForLog(log)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if summary(legs) != summary(out) {
-			t.Fatalf("repair legs differ from the indexer's:\n%s\nindexer:\n%s", summary(legs), summary(out))
 		}
 	}
 
