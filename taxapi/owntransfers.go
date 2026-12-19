@@ -202,6 +202,13 @@ func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
 // restored, so a leg is never both paired and marked unpaired. Rows are
 // changed in place and returned.
 func MarkOwnTransfers(rows []Row, wallets []string) []Row {
+	return markOwnTransfers(rows, wallets, checkCarries)
+}
+
+// markOwnTransfers is MarkOwnTransfers with check as its carry check, so a
+// test running in parallel can mark without the check and leave
+// checkCarries alone.
+func markOwnTransfers(rows []Row, wallets []string, check func([]Row)) []Row {
 	for i := range rows {
 		r := &rows[i]
 		if r.OwnTransfer {
@@ -317,7 +324,7 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 			r.OwnTransferUnpaired = ownUnpairedMoveNotCarried
 		}
 	}
-	checkCarries(rows)
+	check(rows)
 	return rows
 }
 

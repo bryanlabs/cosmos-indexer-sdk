@@ -442,6 +442,9 @@ func addSubsets(sums, values []decimal.Decimal, k int) []decimal.Decimal {
 //	    carried in a block whose order is not given (order_unconfirmed) or
 //	    whose own transfer it walled off (either mark), and is otherwise
 //	    carried unless a message of its block is marked (order_unconfirmed);
+//	    a transfer or move the carry check refuses (order_unconfirmed) is
+//	    one listing every order of its component finds ending in more than
+//	    one state (checkRefused);
 //	(c) each wallet holds exactly what the chain left it;
 //	(d) where nothing is paired or carried, each wallet's replay order,
 //	    positions and Form 8949 lines equal its own report with own
@@ -453,7 +456,7 @@ func addSubsets(sums, values []decimal.Decimal, k int) []decimal.Decimal {
 //	    choice of the reward lots of their messages moves out take.
 func TestRewardMovesBetweenWalletsConserveBasis(t *testing.T) {
 	const cases = 2000
-	var conserved, walledRuns, setMoves, outside, unnamed, orders, cycles, openRuns, offRuns, kept, given atomic.Int64
+	var conserved, walledRuns, setMoves, outside, unnamed, orders, cycles, openRuns, offRuns, kept, given, refusedRuns atomic.Int64
 	runNetBlocks(t, cases, func(seed int64, _ *netStats) string {
 		mc := randomMoveChain(rand.New(rand.NewSource(seed)))
 		setMoves.Add(int64(mc.setMoves))
@@ -472,6 +475,13 @@ func TestRewardMovesBetweenWalletsConserveBasis(t *testing.T) {
 			markOrderUnconfirmed(marked)
 			read := append([]Row(nil), marked...)
 			marked = MarkOwnTransfers(marked, mc.wallets)
+			refused, why := checkRefused(read, marked, mc.wallets)
+			if why != "" {
+				return fmt.Sprintf("read order %d: %s", i, why)
+			}
+			if len(refused) > 0 {
+				refusedRuns.Add(1)
+			}
 			unconfirmed := map[execBlock]bool{}
 			for _, r := range marked {
 				unconfirmed[blockOf(r)] = unconfirmed[blockOf(r)] || r.OrderUnconfirmed
@@ -487,7 +497,7 @@ func TestRewardMovesBetweenWalletsConserveBasis(t *testing.T) {
 						return fmt.Sprintf("%s move in %s, whose own transfer is walled off: carried %v, mark %q", r.wallet, r.TxHash, r.movePair != 0, r.OwnTransferUnpaired)
 					case (r.movePair == 0) != (r.OwnTransferUnpaired != ""):
 						return fmt.Sprintf("%s move in %s: carried %v, mark %q", r.wallet, r.TxHash, r.movePair != 0, r.OwnTransferUnpaired)
-					case !mc.open[r.TxHash] && !mc.walls[r.TxHash] && r.movePair == 0 && (r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed || !unconfirmed[blockOf(r)] && !doubt):
+					case !mc.open[r.TxHash] && !mc.walls[r.TxHash] && r.movePair == 0 && (r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed || !unconfirmed[blockOf(r)] && !doubt && !refused[r.TxHash]):
 						return fmt.Sprintf("%s move in %s not carried, mark %q, block order unconfirmed %v, any order not given %v", r.wallet, r.TxHash, r.OwnTransferUnpaired, unconfirmed[blockOf(r)], doubt)
 					}
 					uncarried = uncarried || r.movePair == 0
@@ -506,7 +516,7 @@ func TestRewardMovesBetweenWalletsConserveBasis(t *testing.T) {
 				switch {
 				case mc.paired[r.TxHash] && r.OwnTransfer && r.OwnTransferUnpaired != "":
 					return fmt.Sprintf("%s/%s paired, mark %q", r.wallet, r.TxHash, r.OwnTransferUnpaired)
-				case mc.paired[r.TxHash] && !r.OwnTransfer && (r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed || !doubt):
+				case mc.paired[r.TxHash] && !r.OwnTransfer && (r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed || !doubt && !refused[r.TxHash]):
 					return fmt.Sprintf("%s/%s not paired, mark %q, any order not given %v", r.wallet, r.TxHash, r.OwnTransferUnpaired, doubt)
 				case mc.walled[r.TxHash] && (r.OwnTransfer || r.OwnTransferUnpaired != ownUnpairedRewardMove && r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed):
 					return fmt.Sprintf("%s/%s in a block with a reward move: paired %v, mark %q", r.wallet, r.TxHash, r.OwnTransfer, r.OwnTransferUnpaired)
@@ -555,10 +565,50 @@ func TestRewardMovesBetweenWalletsConserveBasis(t *testing.T) {
 		}
 		return ""
 	})
-	t.Logf("%d chains, %d read orders, %d checked for basis, %d with an own transfer beside a reward move, %d with a block whose order is not given, %d reads with nothing paired or carried checked against own transfers off, %d moves between wallets, %d cycles, %d out of the set, %d naming no reward row, %d of %d legs of transfers in confirmed blocks paired", cases, orders.Load(), conserved.Load(), walledRuns.Load(), openRuns.Load(), offRuns.Load(), setMoves.Load(), cycles.Load(), outside.Load(), unnamed.Load(), kept.Load(), given.Load())
-	if conserved.Load() < cases/10 || offRuns.Load() < cases/10 || openRuns.Load() < cases/10 || kept.Load()*2 < given.Load() {
+	t.Logf("%d chains, %d read orders, %d checked for basis, %d with an own transfer beside a reward move, %d with a block whose order is not given, %d reads with nothing paired or carried checked against own transfers off, %d moves between wallets, %d cycles, %d out of the set, %d naming no reward row, %d of %d legs of transfers in confirmed blocks paired, %d reads with a carry the check refused", cases, orders.Load(), conserved.Load(), walledRuns.Load(), openRuns.Load(), offRuns.Load(), setMoves.Load(), cycles.Load(), outside.Load(), unnamed.Load(), kept.Load(), given.Load(), refusedRuns.Load())
+	if conserved.Load() < cases/10 || offRuns.Load() < cases/10 || openRuns.Load() < cases/10 || kept.Load()*3 < given.Load() {
 		t.Fatalf("too few chains of a kind: %d checked for basis, %d reads off, %d open, %d of %d legs paired", conserved.Load(), offRuns.Load(), openRuns.Load(), kept.Load(), given.Load())
 	}
+}
+
+// checkRefused is the transactions whose carries the carry check refused
+// in read (rows as read, before marking) marked as marked: each one
+// MarkOwnTransfers pairs or carries without the check and not with it. Why
+// is not empty when listing every order (bruteReplay) finds the component
+// of a refused carry ending in one state with the figures the report
+// gives, so the check refused a carry it should have kept.
+func checkRefused(read, marked []Row, wallets []string) (map[string]bool, string) {
+	without := markOwnTransfers(append([]Row(nil), read...), wallets, func([]Row) {})
+	refused := map[string]bool{}
+	for i, r := range marked {
+		if w := without[i]; w.movePair != 0 && r.movePair == 0 || w.OwnTransfer && !r.OwnTransfer {
+			refused[r.TxHash] = true
+		}
+	}
+	if len(refused) == 0 {
+		return refused, ""
+	}
+	o := newOwnOracle(without, assetClasses(without))
+	all := map[int]bool{}
+	for _, p := range o.pairs {
+		all[p] = true
+	}
+	with := o.withCarries(all)
+	for _, c := range o.components(all) {
+		hit := false
+		for _, p := range c.pairs {
+			for _, j := range o.legs[p] {
+				hit = hit || refused[o.base[j].TxHash]
+			}
+		}
+		if !hit {
+			continue
+		}
+		if safe, listed, _ := bruteReplay(o, with, c.nodes, bruteLimit); listed && safe {
+			return nil, "the check refused a carry whose every order ends in one state"
+		}
+	}
+	return refused, ""
 }
 
 // Lots of one date in a wallet's queue go by the place of the row that
