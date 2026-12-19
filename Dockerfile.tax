@@ -5,6 +5,7 @@
 #   taxwatch   - Cosmos Hub release watcher (CronJob)
 #   taxledger  - extends the balance ledger scan from the archive block cache (one-off Jobs)
 #   taxstatement - fills, refreshes and checks the validator statement summary (Job and CronJobs)
+#   taxevidence  - installs, prunes or drops the report evidence journal and its triggers (one-off Jobs)
 #   taxcoverage  - keeps the /coverage rollup current (CronJob)
 #   taxstaking   - seeds and extends the /tax/staking day tables from our node (CronJob)
 #   taxsanctions - downloads the sanctions lists and keeps the report screen current (CronJob)
@@ -26,6 +27,7 @@ RUN --mount=type=cache,target=/go/pkg/mod,id=cosmos-tax-sdk-go-mod \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxwatch ./taxwatch && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxledger ./taxledger && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxstatement ./taxstatement && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxevidence ./taxevidence && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxcoverage ./taxcoverage && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxstaking ./taxstaking && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxcommissionexport ./taxcommissionexport && \
@@ -53,6 +55,7 @@ COPY --from=build /out/taxrepair /usr/local/bin/taxrepair
 COPY --from=build /out/taxwatch /usr/local/bin/taxwatch
 COPY --from=build /out/taxledger /usr/local/bin/taxledger
 COPY --from=build /out/taxstatement /usr/local/bin/taxstatement
+COPY --from=build /out/taxevidence /usr/local/bin/taxevidence
 COPY --from=build /out/taxcoverage /usr/local/bin/taxcoverage
 COPY --from=build /out/taxstaking /usr/local/bin/taxstaking
 COPY --from=build /out/taxcommissionexport /usr/local/bin/taxcommissionexport
