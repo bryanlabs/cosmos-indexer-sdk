@@ -674,8 +674,9 @@ func swapEvents(log *indexerTxTypes.LogMessage, signer string) []TaxableEvent {
 // hop's sender or paid that sender at least the offer. Without one, the last
 // receiver owns it when it was the first sender or paid that sender at least
 // the offer. Otherwise it is the first hop alone, owned by its receiver. A
-// trade owned by a payment uses that much of it up, so one payment never
-// owns more trades than it paid for.
+// trade owned by a payment uses that much of it up, a single hop back to
+// the payer included, so one payment never owns more trades than it paid
+// for.
 func swapTrade(paid *offerPayments, hops []swapHop, signer string) (string, int) {
 	first := hops[0]
 	if signer != "" {
@@ -710,6 +711,9 @@ func swapTrade(paid *offerPayments, hops []swapHop, signer string) (string, int)
 			}
 			return owner, n
 		}
+	}
+	if first.sender != "" && first.sender != first.receiver && paid.covers(first.receiver, first) {
+		paid.spend(first.receiver, first)
 	}
 	return first.receiver, 1
 }

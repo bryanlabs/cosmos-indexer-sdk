@@ -383,3 +383,24 @@ func parseAuthzRouterSwap(t *testing.T, granter, grantee string, log *indexerTxT
 	}
 	return parseFixtureMsg(t, &authz.MsgExec{Grantee: grantee, Msgs: []*codectypes.Any{inner}}, log)
 }
+
+// A single-hop trade back to the payer uses its payment up as a router
+// trade does, so a later router trade cannot claim the same 900 again.
+func TestSingleHopTradeUsesUpItsPayment(t *testing.T) {
+	log := &indexerTxTypes.LogMessage{Events: []indexerTxTypes.LogMessageEvent{
+		transferEv(other, swapRouter, "900"+swapIBCA),
+		swapEv(swapPoolA, swapRouter, other, swapIBCA, "900", fixtureNativeDenom, "500"),
+		swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "900", fixtureNativeDenom, "400"),
+		swapEv(swapPoolB, swapRouter, other, fixtureNativeDenom, "400", swapIBCB, "60"),
+	}}
+	want := []TaxableEvent{
+		{FromAddr: other, Amount: "900", Denom: swapIBCA},
+		{ToAddr: other, Amount: "500", Denom: fixtureNativeDenom},
+		{FromAddr: swapRouter, Amount: "900", Denom: swapIBCA},
+		{ToAddr: swapRouter, Amount: "400", Denom: fixtureNativeDenom},
+		{FromAddr: other, Amount: "400", Denom: fixtureNativeDenom},
+		{ToAddr: other, Amount: "60", Denom: swapIBCB},
+	}
+	wantSwapLegs(t, swapEvents(log, ""), want...)
+	wantSwapLegs(t, swapEvents(log, other), want...)
+}
