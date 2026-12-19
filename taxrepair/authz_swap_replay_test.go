@@ -179,3 +179,36 @@ func TestAuthzSwapReplayLeavesSupplementedRows(t *testing.T) {
 		}
 	}
 }
+
+// A bodyless MsgExec whose stored log kept only the generic message event
+// still holds two stored swap legs. Its refusal stands: the planner's empty
+// replacement for a trivial log would delete them.
+func TestAuthzSwapRefusalOutranksTrivialLog(t *testing.T) {
+	f := newAuthzSwapFixture()
+	log := &txlog.LogMessage{Events: f.log.Events[:1]}
+	if !trivialLog(log) {
+		t.Fatal("fixture log is not trivial")
+	}
+	r := row{Type: "/cosmos.authz.v1beta1.MsgExec"}
+	expected, _, refused := planMessage(nil, r, log, f.perHopRows()[:4])
+	if refused == "" {
+		t.Fatalf("planned %d rows over 2 stored legs, want a refusal", len(expected))
+	}
+	if refused != errAuthzSwapRowsNotInLog.Error() {
+		t.Fatalf("refused for %q, want %q", refused, errAuthzSwapRowsNotInLog)
+	}
+}
+
+func TestSkippedByReasonCountsEachReason(t *testing.T) {
+	c := map[string]int{}
+	for _, sk := range []skip{{1, "a", errAuthzSwapRowsNotInLog.Error()}, {2, "a", skipNoStoredBody}, {3, "b", errAuthzSwapRowsNotInLog.Error()}} {
+		c[sk.Reason]++
+	}
+	want := `{"no stored body":1,"` + errAuthzSwapRowsNotInLog.Error() + `":2}`
+	if got := jsonCounts(c); got != want {
+		t.Fatalf("got %s, want %s", got, want)
+	}
+	if got := jsonCounts(nil); got != "{}" {
+		t.Fatalf("no skips printed %s, want {}", got)
+	}
+}

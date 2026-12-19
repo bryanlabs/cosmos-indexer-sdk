@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"hash"
@@ -343,6 +344,7 @@ func run() int {
 		defer b.file.Close()
 	}
 	scanned, changed, zeroed, skipped, cleared := 0, 0, 0, 0, 0
+	skippedBy := map[string]int{}
 	oldTotal, newTotal := totals{}, totals{}
 	last := *from
 	fmt.Printf("snapshot_max_message_id=%d apply=%t candidates=%d categories=%s message_types=%s\n", maxID, *apply, len(candidates), strings.Join(categories, ","), strings.Join(types, ","))
@@ -382,6 +384,7 @@ func run() int {
 		}
 		for _, sk := range skips {
 			fmt.Printf("skip message_id=%d type=%s reason=%s\n", sk.MessageID, sk.Type, sk.Reason)
+			skippedBy[sk.Reason]++
 		}
 		skipped += len(skips)
 		scanned += len(rows)
@@ -422,6 +425,7 @@ func run() int {
 		fmt.Printf("backup=%s sha256=%s records=%d\n", *path, sum, b.lines)
 	}
 	fmt.Printf("complete=true snapshot_max_message_id=%d scanned=%d changed=%d zeroed=%d skipped=%d cleared_parser_errors=%d apply=%t\nold_changed_totals=%s\nnew_changed_totals=%s\n", maxID, scanned, changed, zeroed, skipped, cleared, *apply, jsonTotals(oldTotal), jsonTotals(newTotal))
+	fmt.Printf("skipped_by_reason=%s\n", jsonCounts(skippedBy))
 	if skipped > 0 {
 		// Every skipped message is printed above; the run is incomplete until
 		// each one is explained or replayed from an archive node.
@@ -589,6 +593,34 @@ func oldRows(db *gorm.DB, ids []uint) (map[uint][]tax.TaxableEvent, error) {
 	return out, nil
 }
 
+// planMessage is the rows a replay writes for one message and whether its
+// stored body gave them, or why the message is refused and left as it is.
+func planMessage(codec codectypes.AnyUnpacker, r row, log *txlog.LogMessage, old []tax.TaxableEvent) ([]tax.TaxableEvent, bool, string) {
+	if len(r.MessageBytes) == 0 && slices.Contains(refundLifecycleTypeURLs, r.Type) {
+		return nil, false, skipNoStoredBody
+	}
+	var expected []tax.TaxableEvent
+	var err error
+	fromBody := false
+	if len(r.MessageBytes) == 0 {
+		expected, err = fromStoredLog(r.Type, log, old)
+	} else {
+		var msg sdk.Msg
+		if err = codec.UnpackAny(&codectypes.Any{TypeUrl: r.Type, Value: r.MessageBytes}, &msg); err == nil {
+			expected, err = parse(msg, log)
+			fromBody = err == nil
+		}
+	}
+	if err != nil {
+		var refusal storedRowsRefusal
+		if trivialLog(log) && !errors.As(err, &refusal) {
+			return nil, false, ""
+		}
+		return nil, false, err.Error()
+	}
+	return expected, fromBody, ""
+}
+
 func planBatch(db *gorm.DB, codec codectypes.AnyUnpacker, rows []row) ([]backup, []skip, error) {
 	plans, skips, _, err := planBatchParsed(db, codec, rows)
 	return plans, skips, err
@@ -654,28 +686,10 @@ func planBatchParsed(db *gorm.DB, codec codectypes.AnyUnpacker, rows []row) ([]b
 		if logs[r.ID] == nil {
 			return nil, nil, nil, fmt.Errorf("message %d missing event log", r.ID)
 		}
-		var expected []tax.TaxableEvent
-		fromBody := false
-		if len(r.MessageBytes) == 0 && slices.Contains(refundLifecycleTypeURLs, r.Type) {
-			skips = append(skips, skip{r.ID, r.Type, skipNoStoredBody})
+		expected, fromBody, refused := planMessage(codec, r, logs[r.ID], old[r.ID])
+		if refused != "" {
+			skips = append(skips, skip{r.ID, r.Type, refused})
 			continue
-		}
-		if len(r.MessageBytes) == 0 {
-			expected, err = fromStoredLog(r.Type, logs[r.ID], old[r.ID])
-		} else {
-			var msg sdk.Msg
-			if err = codec.UnpackAny(&codectypes.Any{TypeUrl: r.Type, Value: r.MessageBytes}, &msg); err == nil {
-				expected, err = parse(msg, logs[r.ID])
-				fromBody = err == nil
-			}
-		}
-		if err != nil {
-			if trivialLog(logs[r.ID]) {
-				expected, err = nil, nil
-			} else {
-				skips = append(skips, skip{r.ID, r.Type, err.Error()})
-				continue
-			}
 		}
 		if fromBody {
 			parsed = append(parsed, r.ID)
@@ -909,6 +923,16 @@ func add(t totals, events []tax.TaxableEvent) {
 	}
 }
 func jsonTotals(t totals) string { b, _ := json.Marshal(t); return string(b) }
+
+// jsonCounts is the number of messages refused for each reason, keyed by
+// the reason each skip line prints, so a run shows how many it left of each.
+func jsonCounts(c map[string]int) string {
+	if c == nil {
+		c = map[string]int{}
+	}
+	b, _ := json.Marshal(c)
+	return string(b)
+}
 func env(k string) string {
 	v := os.Getenv(k)
 	if v == "" {

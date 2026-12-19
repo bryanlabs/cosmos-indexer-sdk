@@ -193,6 +193,13 @@ func authzFromStoredLog(log *txlog.LogMessage, old []tax.TaxableEvent) ([]tax.Ta
 // its log holds no swap for.
 var errAuthzSwapRowsNotInLog = errors.New("stored authz swap rows are not in the log; needs original transaction body")
 
+// storedRowsRefusal refuses a message whose stored rows its log cannot give
+// back. Those rows exist, so the empty replacement the planner takes for a
+// trivial log would delete them: a refusal of this kind is never overridden.
+type storedRowsRefusal struct{ error }
+
+func (r storedRowsRefusal) Unwrap() error { return r.error }
+
 // replayAuthzSwapLegs is the swap legs a replay writes for a MsgExec in place of
 // its stored ones, and whether it replaces them. The supplement works out
 // which coins are booked from the legs the current classifier gives, so the
@@ -211,10 +218,10 @@ func replayAuthzSwapLegs(log *txlog.LogMessage, old []tax.TaxableEvent) ([]tax.T
 	}
 	legs, err := tax.AuthzSwapLegsForLog(log)
 	if err != nil {
-		return nil, false, err
+		return nil, false, storedRowsRefusal{err}
 	}
 	if stored && len(legs) == 0 {
-		return nil, false, errAuthzSwapRowsNotInLog
+		return nil, false, storedRowsRefusal{errAuthzSwapRowsNotInLog}
 	}
 	return legs, true, nil
 }
