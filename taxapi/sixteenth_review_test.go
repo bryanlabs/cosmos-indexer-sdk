@@ -122,8 +122,9 @@ func TestSixteenthLaterCarryKeepsEarlierUnpairedFigures(t *testing.T) {
 // sixteenthOffMismatch is the first row of rows, after MarkOwnTransfers,
 // whose lines in the report differ from the lines the single-wallet report
 // with own transfers off gives it, among the rows of each wallet before the
-// first block where a carry kept sends from or lands in that wallet; -1 when
-// none does.
+// first block where a carry kept sends from or lands in that wallet, and
+// the legs of every own transfer or reward move not paired, wherever they
+// lie; -1 when none does.
 func sixteenthOffMismatch(rows []Row, wallets []string) int {
 	marked := append([]Row(nil), rows...)
 	for i := range marked {
@@ -155,7 +156,9 @@ func sixteenthOffMismatch(rows []Row, wallets []string) int {
 		off := rowLines(lotOrder(own, false), false)
 		cut, carried := firstCarry[strings.ToLower(w)]
 		for _, r := range own {
-			if carried && !r.Time.Before(cut) {
+			k := marked[r.oracleID]
+			refused := k.OwnTransferUnpaired != "" || k.ownSeen && k.carryPair() == 0
+			if carried && !r.Time.Before(cut) && !refused {
 				continue
 			}
 			if report[r.oracleID] != off[r.oracleID] {
@@ -296,8 +299,9 @@ var sixteenthDensities = []struct {
 }
 
 // sixteenthHists is every history the rule's property runs on for seed:
-// each generator of the earlier reviews, each spread over several days, and
-// for the first seeds, the realistic classes and runs of twelfthHistories.
+// each generator of the earlier reviews, each spread over several days, the
+// seventeenth review's kinds, and for the first seeds, the realistic
+// classes and runs of twelfthHistories.
 func sixteenthHists(seed int64) map[string]fourteenthHist {
 	out := map[string]fourteenthHist{}
 	for name, h := range thirteenthGenerated(seed) {
@@ -311,6 +315,10 @@ func sixteenthHists(seed int64) map[string]fourteenthHist {
 			rows, ws := sixteenthYear(seed, c.days, c.unpositioned, c.freeShare)
 			out[c.name] = fourteenthHist{rows, ws}
 		}
+	}
+	for _, kind := range seventeenthKinds {
+		rows, ws := seventeenthHistory(seed, kind, 8)
+		out[kind] = fourteenthHist{rows, ws}
 	}
 	if seed <= 2 {
 		rows, ws := fifteenthRun(8 << (3 * (seed - 1)))

@@ -18,15 +18,22 @@ import (
 // (orderScopes, a block with a reward move of the class), then
 // keepCarries keeps a carry only when both of these hold:
 //
-//  1. The order of its component is fixed by the chain data. A lot node is a
-//     wallet and an asset class (assetClasses). A carry joins the lot nodes
-//     of its two legs, and its component is every lot node the carries join
-//     to them, transitively, over the whole history: a carry between A and
-//     B and one between B and C make one component of A, B and C. The
-//     component's order is fixed when, in every block, the rows of its lot
-//     nodes that move a lot (every row lotInert does not pass) have exactly
-//     one order the order model allows (chainOrders, pruneNode,
-//     singleOrder). When any block of a component allows two orders, every
+//  1. Its component holds no own transfer or reward move left unpaired, and
+//     the component's order is fixed by the chain data. A lot node is a
+//     wallet and an asset class (assetClasses). Every own transfer and
+//     reward move MarkOwnTransfers reads between two wallets of the set
+//     (ownSeen), kept or not, joins the lot nodes of its two legs, and a
+//     carry's component is every lot node they join to its legs,
+//     transitively, over the whole history: a transfer between A and B and
+//     one between B and C make one component of A, B and C. A component is
+//     kept or refused whole, so a component holding one transfer or move
+//     that is refused for any reason refuses all of its carries, marked
+//     order_unconfirmed. The component's order is fixed when, in every
+//     block, the rows of its lot nodes that move a lot (every row lotInert
+//     does not pass) have exactly one order the order model of the complete
+//     history allows, pruned to them (chainOrders, pruneNode, singleOrder):
+//     a row of another wallet or asset can take a message's order away.
+//     When any block of a component allows two orders, every
 //     carry of the component is unpaired and marked order_unconfirmed. The
 //     report must also run the component to the figures of that one order
 //     (sameAsChain): the joint calculation orders each wallet's rows as its
@@ -47,18 +54,21 @@ import (
 // When in doubt a carry is unpaired. An unpaired carry's rows run exactly as
 // with own transfers off. The joint calculation orders each wallet's rows as
 // its own report does (jointWallets) and moves none of them for a carry, so
-// a wallet with no carry, and every row of a wallet before its first carry,
-// gets the figures of its own report. offMismatchWallets checks this on
-// every call, cheaply, and unpairs every carry of a wallet where it fails.
-// It is an assertion: no test history has ever made it fire.
+// a wallet with no carry, every row of a wallet before its first carry,
+// every row of a lot node whose component keeps no carry, and every leg of
+// a transfer or move not paired, wherever it lies, gets the figures of its
+// own report. offMismatchWallets checks this on every call, cheaply, and
+// unpairs every carry of a wallet where it fails. It is an assertion: no
+// test history has ever made it fire.
 //
 // # What counts as an order not fixed by the chain data
 //
 // This definition is the whole safety argument. Blocks run in the order of
-// their chain era, block time and chain (chainOrders), which is a chain fact.
-// Inside a block, chainOrders lists more than one order in these cases,
-// and in no other:
+// their chain era and block time (chainOrders), which is a chain fact.
+// chainOrders lists more than one order in these cases, and in no other:
 //
+//   - Blocks of two chains of one era at one block time. Nothing on chain
+//     orders them, so they run in either order.
 //   - Unpositioned blocks. The transactions of a block keep their order only
 //     when each one has a stored position in the block (hasTxSeq). A
 //     transaction with no stored position, or two with the same position,
@@ -82,19 +92,25 @@ import (
 //     coin set (one wallet, validator and trigger, no denom twice) take one
 //     place in any order among themselves, because the parser sorts a coin
 //     set by denom. A withdraw-address move runs right after the reward row
-//     it names, or after a reward row its amount can end (moveAnchors). Two
-//     or more such reward rows give one alternative order each. Every other
-//     row of a message is free: it runs anywhere in its message.
+//     it names when the sending wallet's rows confirm it (anchorConfirmed),
+//     or after a reward row its amount can end (moveAnchors). Two or more
+//     such reward rows give one alternative order each. Moves that follow
+//     one reward row run in any order among themselves, since the parser
+//     writes them by denom. A move that names a row its sender's rows do not
+//     confirm (an outside delegator's, or one paying several reward groups
+//     with other rows between) is free. Every other row of a message is
+//     free: it runs anywhere in its message.
 //   - Same-message free rows. Rows of a contract message (contractWritten)
 //     run in any order, since the parser writes them by kind, not in the
 //     order the contract ran.
 //
 // A message with more alternatives than oracleMaxChoices is treated as not
 // fixed. Any row the list above does not place counts as unordered. The
-// parser sources and how each is classed are in the design note for this
-// rule (round 16); in short, only delegatorRewardEvents and
-// stakingRewardEvents (tax/parser.go) are placed, and every other source
-// is free.
+// parser sources and how each is classed are in the design notes for this
+// rule (rounds 16 and 17); in short, only the rewards of
+// delegatorRewardEvents and stakingRewardEvents (tax/parser.go) are placed,
+// the moves of withdrawAddressEvents only after a confirmed reward and not
+// among themselves, and every other source is free.
 //
 // Two rows of one chain event read for two wallets (the two legs of a
 // transfer, the two sides of a move) are one leaf and run together. Which
@@ -171,11 +187,13 @@ func freeNode(kids []*orderNode) *orderNode { return rankedNode(nil, kids) }
 
 // chainOrders is the order model of the carry rule: the one definition of
 // the orders of execution the chain allows for rows, used by the rule and
-// by its tests. It gives one piece per block, in the order execBefore runs
-// blocks (chain era, then block time), and every order of a block's pieces
-// it allows is a possible order of the chain. It allows some orders the
-// chain could not have run, never leaves one out that it could:
+// by its tests. It gives one piece per block time, in the order execBefore
+// runs blocks (chain era, then block time), and every order of a piece it
+// allows is a possible order of the chain. It allows some orders the chain
+// could not have run, never leaves one out that it could:
 //
+//   - blocks of two chains of one era at one block time run in either
+//     order: no chain fact orders them;
 //   - a block runs its begin-block rows, then its transactions, then its
 //     end-block rows; rows of one phase of no transaction run in any order;
 //   - each transaction runs whole. Transactions with a stored position keep
@@ -191,7 +209,10 @@ func freeNode(kids []*orderNode) *orderNode { return rankedNode(nil, kids) }
 //     (logOrdered) run by their stored row index, the rewards of one coin set
 //     (one wallet, validator and trigger, no denom twice) at one place in any
 //     order, and a withdraw-address move right after the reward row it
-//     names. Every other row of the message runs anywhere among them: the
+//     names, when the sending wallet's rows confirm it (anchorConfirmed).
+//     Moves that follow one reward row run in any order among themselves:
+//     the parser writes them by denom. Every other row of the message runs
+//     anywhere among them: the
 //     parser writes no other kind of row in the order the chain ran it
 //     (tokenized-share rewards sorted by validator, a coin set's rows sorted
 //     by denom, commission and burns by map, packets and made-up legs). A
@@ -210,7 +231,9 @@ func freeNode(kids []*orderNode) *orderNode { return rankedNode(nil, kids) }
 // transfer, the two sides of a move) are one leaf. The model says nothing of
 // which reward lots a move takes when its rows do not identify them
 // (rewardSpans): that is not an order, and MarkOwnTransfers pairs nothing in
-// such a block.
+// such a block. The model of a part of the rows is the model of all of them
+// pruned to that part (pruneNode), never the model of the part alone: a row
+// outside the part can take a message's order away (contractWritten).
 func chainOrders(rows []Row) []*orderNode {
 	type blockID struct {
 		era   int
@@ -237,13 +260,28 @@ func chainOrders(rows []Row) []*orderNode {
 		return x.chain < y.chain
 	})
 	out := make([]*orderNode, 0, len(ids))
-	for _, id := range ids {
-		if n := blockOrder(rows, byBlock[id]); n != nil {
+	for k := 0; k < len(ids); {
+		var same []*orderNode
+		j := k
+		for ; j < len(ids) && ids[j].era == ids[k].era && ids[j].at == ids[k].at; j++ {
+			same = append(same, blockOrder(rows, byBlock[ids[j]]))
+		}
+		if n := freeNode(same); n != nil {
 			out = append(out, n)
 		}
+		k = j
 	}
 	return out
 }
+
+// blockTime is the piece of chainOrders a row runs in: its chain era and
+// block time.
+type blockTime struct {
+	era int
+	at  int64
+}
+
+func blockTimeOf(r Row) blockTime { return blockTime{eraRank(r.ChainID), r.Time.UnixNano()} }
 
 // blockOrder is the piece of one block's rows (chainOrders).
 func blockOrder(rows []Row, idx []int) *orderNode {
@@ -381,19 +419,6 @@ func messageIndexOf(rows []Row, idx []int) (int, bool) {
 	return rows[idx[0]].MessageIndex, len(idx) > 0
 }
 
-// execPlace is a row's execution position inside its message, as execKeys
-// gives it to a placed row: position, tier, sub index and leg.
-func execPlace(r Row) [4]int {
-	if r.SubIndex < 0 {
-		host, nth := legHost(r.SubIndex)
-		return [4]int{host, 0, host, 1 + nth}
-	}
-	if a, ok := r.moveRewardSub(); ok {
-		return [4]int{a, 1, r.SubIndex, 0}
-	}
-	return [4]int{r.SubIndex, 0, r.SubIndex, 0}
-}
-
 func placeBefore(a, b [4]int) bool {
 	for i := range a {
 		if a[i] != b[i] {
@@ -457,7 +482,6 @@ func messageOrder(rows []Row, idx []int) *orderNode {
 	type move struct {
 		node    *orderNode
 		group   string
-		sub     int
 		anchors []int
 	}
 	var moves []move
@@ -481,7 +505,7 @@ func messageOrder(rows []Row, idx []int) *orderNode {
 		_, anchored := r.moveRewardSub()
 		switch {
 		case r.isRewardMove() && !anchored:
-			moves = append(moves, move{node: e, group: sender(r) + walletKeySep + r.Denom, sub: r.SubIndex, anchors: moveAnchors(rows, idx, r, sender(r))})
+			moves = append(moves, move{node: e, group: sender(r) + walletKeySep + r.Denom, anchors: moveAnchors(rows, idx, r, sender(r))})
 		case anchored:
 			named = append(named, e)
 		case logOrdered(r):
@@ -493,18 +517,23 @@ func messageOrder(rows []Row, idx []int) *orderNode {
 			loose = append(loose, e)
 		}
 	}
-	glued := func(free []*orderNode, wallet, denom string, sub int, m *orderNode) bool {
-		j, ok := rewards[rewardOf(wallet, denom, sub)]
-		if ok {
-			free[j] = chainNode(free[j], m)
-		}
-		return ok
-	}
+	// glue is the moves that follow each reward row of loose, by its place
+	// there: they run right after it, in any order among themselves. A
+	// move placed after a placed reward row has the place of its reward
+	// and the moves' tier, so moves after one reward run in any order too.
+	glue := map[int][]*orderNode{}
 	for _, e := range named {
 		r := rows[e.rows[0]]
-		if a, _ := r.moveRewardSub(); !glued(loose, sender(r), r.Denom, a, e) {
-			fixed = append(fixed, keyed{execPlace(r), e})
+		a, _ := r.moveRewardSub()
+		if !anchorConfirmed(rows, idx, r, sender(r), a) {
+			loose = append(loose, e)
+			continue
 		}
+		if j, ok := rewards[rewardOf(sender(r), r.Denom, a)]; ok {
+			glue[j] = append(glue[j], e)
+			continue
+		}
+		fixed = append(fixed, keyed{[4]int{a, 1, 0, 0}, e})
 	}
 	sort.SliceStable(paid, func(a, b int) bool { return rows[paid[a].rows[0]].SubIndex < rows[paid[b].rows[0]].SubIndex })
 	start := 0
@@ -525,15 +554,24 @@ func messageOrder(rows []Row, idx []int) *orderNode {
 	build := func(anchor []int) *orderNode {
 		all := append([]keyed(nil), fixed...)
 		free := append([]*orderNode(nil), loose...)
+		after := map[int][]*orderNode{}
+		for j, ms := range glue {
+			after[j] = append([]*orderNode(nil), ms...)
+		}
 		for k, m := range moves {
 			if anchor[k] < 0 {
 				free = append(free, m.node)
 				continue
 			}
 			wallet, denom, _ := strings.Cut(m.group, walletKeySep)
-			if !glued(free, wallet, denom, anchor[k], m.node) {
-				all = append(all, keyed{[4]int{anchor[k], 1, m.sub, 0}, m.node})
+			if j, ok := rewards[rewardOf(wallet, denom, anchor[k])]; ok {
+				after[j] = append(after[j], m.node)
+				continue
 			}
+			all = append(all, keyed{[4]int{anchor[k], 1, 0, 0}, m.node})
+		}
+		for j, ms := range after {
+			free[j] = chainNode(free[j], freeNode(ms))
 		}
 		sort.SliceStable(all, func(a, b int) bool { return placeBefore(all[a].place, all[b].place) })
 		var groups [][]*orderNode
@@ -582,7 +620,7 @@ func messageOrder(rows []Row, idx []int) *orderNode {
 	place(0)
 	switch {
 	case tooMany:
-		return &orderNode{tooMany: true}
+		return &orderNode{tooMany: true, rows: append([]int(nil), idx...)}
 	case len(alts) == 0:
 		for k := range anchor {
 			anchor[k] = -1
@@ -643,6 +681,60 @@ func moveAnchors(rows []Row, idx []int, m Row, sender string) []int {
 	return out
 }
 
+// anchorConfirmed reports whether the sending wallet's rows of a message
+// confirm that a withdraw-address move m runs right after the reward row a
+// it names: the run of the sender's rewards of m's denom back from a sums
+// exactly to m's amount, with no other row of the sender in the message
+// inside it, as moveAnchors asks of a move that names no row. The parser
+// names the last reward row of the whole withdrawal and books one move per
+// denom for it; when the withdrawal paid several reward groups with other
+// rows of the sender between them, or the sender's rows are not read, that
+// place is the parser's, not the chain's, and the move runs anywhere in its
+// message.
+func anchorConfirmed(rows []Row, idx []int, m Row, sender string, a int) bool {
+	if !m.Amount.IsPositive() {
+		return false
+	}
+	var q []int
+	amount := map[int]decimal.Decimal{}
+	var others []int
+	for _, i := range idx {
+		r := rows[i]
+		if rowWalletKey(r) != sender {
+			continue
+		}
+		switch {
+		case r.Category == apiReward && r.Direction == "in":
+			if r.Denom == m.Denom && r.SubIndex <= a {
+				if _, seen := amount[r.SubIndex]; !seen {
+					q = append(q, r.SubIndex)
+				}
+				amount[r.SubIndex] = amount[r.SubIndex].Add(r.Amount)
+			}
+		default:
+			others = append(others, r.SubIndex)
+		}
+	}
+	sort.Ints(q)
+	sum := decimal.Zero
+	for k := len(q) - 1; k >= 0; k-- {
+		sum = sum.Add(amount[q[k]])
+		if sum.LessThan(m.Amount) {
+			continue
+		}
+		if !sum.Equal(m.Amount) {
+			return false
+		}
+		for _, s := range others {
+			if s >= q[k] && s <= a {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // events gives each chain event among the rows its leaf: rows read for
 // different wallets of one transaction, message, sub index, category,
 // denom, amount, sender and receiver are one event, sending side first.
@@ -693,7 +785,12 @@ func pruneNode(n *orderNode, live func(int) bool) *orderNode {
 	case n == nil:
 		return nil
 	case n.tooMany:
-		return n
+		for _, i := range n.rows {
+			if live(i) {
+				return n
+			}
+		}
+		return nil
 	case len(n.alts) > 0:
 		var alts []*orderNode
 		for _, a := range n.alts {
@@ -901,11 +998,16 @@ func keepCarries(rows []Row, guard bool) {
 }
 
 // carryComponents gives each row's lot node its component (see the top of
-// this file), as the root of the node's set; a row whose lot node no carry
-// touches gets "". It also reports whether any row is a carry's leg.
+// this file), as the root of the node's set; a row whose lot node no own
+// transfer touches gets "". Every own transfer and reward move
+// MarkOwnTransfers read between two wallets of the set (ownSeen) joins the
+// lot nodes of its sender and receiver, paired or not. It also reports
+// whether any row joins two nodes.
 func carryComponents(rows []Row) (func(Row) string, bool) {
 	class := assetClasses(rows)
-	node := func(r Row) string { return rowWalletKey(r) + walletKeySep + class(r) }
+	node := func(wallet string, r Row) string {
+		return strings.ToLower(strings.TrimSpace(wallet)) + walletKeySep + class(r)
+	}
 	parent := map[string]string{}
 	var find func(string) string
 	find = func(x string) string {
@@ -918,28 +1020,24 @@ func carryComponents(rows []Row) (func(Row) string, bool) {
 		parent[x] = root
 		return root
 	}
-	first := map[int]string{}
+	some := false
 	for _, r := range rows {
-		p := r.carryPair()
-		if p == 0 {
+		if r.carryPair() == 0 && !r.ownSeen {
 			continue
 		}
-		n := find(node(r))
-		if f, ok := first[p]; ok {
-			if a := find(f); a != n {
-				parent[n] = a
-			}
-			continue
+		some = true
+		if a, b := find(node(r.From, r)), find(node(r.To, r)); a != b {
+			parent[b] = a
 		}
-		first[p] = n
+		find(node(r.wallet, r))
 	}
 	return func(r Row) string {
-		k := node(r)
+		k := node(r.wallet, r)
 		if _, ok := parent[k]; !ok {
 			return ""
 		}
 		return find(k)
-	}, len(first) > 0
+	}, some
 }
 
 // refuseUnorderedComponents unpairs, with order_unconfirmed, every carry of
@@ -958,55 +1056,106 @@ func refuseUnorderedComponents(rows []Row) bool {
 }
 
 // unorderedComponents gives each row's component (carryComponents) and the
-// components the rule refuses for their order: those whose order the chain
-// data does not fix (chainOrder), and those whose rows the report runs to
-// other figures than the chain's one order gives (sameAsChain).
+// components the rule refuses: those holding an own transfer or reward move
+// that is not paired, since a component is kept or refused whole; those
+// whose order the chain data does not fix (componentOrders); and those whose
+// rows the report runs to other figures than the chain's one order gives
+// (sameAsChain).
 func unorderedComponents(rows []Row) (func(Row) string, map[string]bool) {
 	component, some := carryComponents(rows)
 	if !some {
 		return component, nil
 	}
 	marked := append([]Row(nil), rows...)
-	subs := map[string][]Row{}
+	refused := map[string]bool{}
 	for i := range marked {
 		marked[i].oracleID = i
 		if c := component(marked[i]); c != "" {
-			subs[c] = append(subs[c], marked[i])
+			refused[c] = refused[c] || marked[i].ownSeen && marked[i].carryPair() == 0
 		}
 	}
+	orders, unfixed := componentOrders(marked, component)
 	report := map[string][]Row{}
 	for _, r := range lotOrder(marked, true) {
 		if c := component(r); c != "" && !lotInert(r) {
 			report[c] = append(report[c], r)
 		}
 	}
-	refused := map[string]bool{}
-	for c, sub := range subs {
-		order, fixed := chainOrder(sub)
-		refused[c] = !fixed || !sameAsChain(report[c], order)
+	for c := range refused {
+		refused[c] = refused[c] || unfixed[c] || !sameAsChain(report[c], orders[c])
 	}
 	return component, refused
 }
 
-// chainOrder is the one order the order model allows for the rows of sub
-// that move a lot (every row lotInert does not pass), block by block in the
-// order blocks run; fixed is false when some block allows more than one.
-func chainOrder(sub []Row) (order []Row, fixed bool) {
-	live := func(i int) bool { return !lotInert(sub[i]) }
-	for _, n := range chainOrders(sub) {
-		p := pruneNode(n, live)
-		if p == nil {
-			continue
-		}
-		idx, ok := singleOrder(p)
-		if !ok {
-			return nil, false
-		}
-		for _, i := range idx {
-			order = append(order, sub[i])
+// componentOrders is, for each component, the one order the order model of
+// all of rows allows for the component's rows that move a lot (every row
+// lotInert does not pass), block by block in the order blocks run, and the
+// components for which some block allows more than one. The model is built
+// over every row of each block that holds such a row, whatever its wallet
+// or asset, and then pruned to the component's rows.
+func componentOrders(rows []Row, component func(Row) string) (map[string][]Row, map[string]bool) {
+	of := make([]string, len(rows))
+	held := map[blockTime]bool{}
+	for i, r := range rows {
+		if c := component(r); c != "" && !lotInert(r) {
+			of[i] = c
+			held[blockTimeOf(r)] = true
 		}
 	}
-	return order, true
+	var block []Row
+	var back []int
+	for i, r := range rows {
+		if held[blockTimeOf(r)] {
+			block = append(block, r)
+			back = append(back, i)
+		}
+	}
+	orders, unfixed := map[string][]Row{}, map[string]bool{}
+	for _, n := range chainOrders(block) {
+		present := map[string]bool{}
+		var cs []string
+		for _, i := range nodeRows(n) {
+			if c := of[back[i]]; c != "" && !present[c] {
+				present[c] = true
+				cs = append(cs, c)
+			}
+		}
+		sort.Strings(cs)
+		for _, c := range cs {
+			if unfixed[c] {
+				continue
+			}
+			p := pruneNode(n, func(i int) bool { return of[back[i]] == c })
+			if p == nil {
+				continue
+			}
+			idx, ok := singleOrder(p)
+			if !ok {
+				unfixed[c] = true
+				delete(orders, c)
+				continue
+			}
+			for _, i := range idx {
+				orders[c] = append(orders[c], block[i])
+			}
+		}
+	}
+	return orders, unfixed
+}
+
+// nodeRows is every row of n's pieces.
+func nodeRows(n *orderNode) []int {
+	if n == nil {
+		return nil
+	}
+	out := append([]int(nil), n.rows...)
+	for _, k := range n.kids {
+		out = append(out, nodeRows(k)...)
+	}
+	for _, a := range n.alts {
+		out = append(out, nodeRows(a)...)
+	}
+	return out
 }
 
 // singleOrder is the one order n allows of its rows; ok is false when it
@@ -1206,14 +1355,19 @@ func refuseOffMismatch(rows []Row) bool {
 
 // offMismatchWallets is the wallets of rows where the report, with the
 // carries kept, gives a row other Form 8949 lines than the wallet's own
-// report with own transfers off gives it, among the rows before the
-// wallet's first carry leg, or all its rows when it has none. Both are the
+// report with own transfers off gives it. Every row is compared but the
+// rows that a kept carry may rightly change: rows of a lot node whose
+// component keeps a carry, from the wallet's first carry leg on. An own
+// transfer or reward move that is not paired is compared wherever it
+// lies: it must have exactly the figures of own transfers off. Both are the
 // lot engines over lotOrder: the report's joint replay, and each wallet's
 // rows alone with every carry unpaired.
 func offMismatchWallets(rows []Row) map[string]bool {
 	if !hasCarry(rows) {
 		return nil
 	}
+	component, _ := carryComponents(rows)
+	keeps := map[string]bool{}
 	marked := append([]Row(nil), rows...)
 	firstCarry := map[string]time.Time{}
 	byWallet := map[string][]Row{}
@@ -1222,6 +1376,7 @@ func offMismatchWallets(rows []Row) map[string]bool {
 		marked[i].oracleID = i
 		w := rowWalletKey(marked[i])
 		if marked[i].carryPair() != 0 {
+			keeps[component(marked[i])] = true
 			if t, ok := firstCarry[w]; !ok || marked[i].Time.Before(t) {
 				firstCarry[w] = marked[i].Time
 			}
@@ -1242,7 +1397,9 @@ func offMismatchWallets(rows []Row) map[string]bool {
 		off := rowLines(lotOrder(own, false), false)
 		cut, carried := firstCarry[w]
 		for _, r := range own {
-			if carried && !r.Time.Before(cut) {
+			k := marked[r.oracleID]
+			refused := k.OwnTransferUnpaired != "" || k.ownSeen && k.carryPair() == 0
+			if carried && !r.Time.Before(cut) && keeps[component(k)] && !refused {
 				continue
 			}
 			if report[r.oracleID] != off[r.oracleID] {

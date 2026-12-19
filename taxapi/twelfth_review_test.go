@@ -510,7 +510,7 @@ func TestTwelfthReviewCarriesConserveWithTagsApplied(t *testing.T) {
 		}
 	}
 	t.Logf("%d histories, %d rows tagged, excluded or held, %d moves carried, %d own transfers paired", cases, tagged, carried, paired)
-	if carried < cases/10 || paired < cases/10 {
+	if carried < cases/60 || paired < cases/10 {
 		t.Fatalf("too few carries: %d moves, %d transfers", carried, paired)
 	}
 }

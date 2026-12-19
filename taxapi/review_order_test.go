@@ -1056,22 +1056,16 @@ type netStats struct {
 // unfixedOrderRefusal reports whether, in read (rows as read, before
 // marking), the carry rule refuses for its order a component, as the early
 // refusals leave the carries, whose order the chain data does not fix
-// (chainOrder). Unpairing only splits components, so a refusal for an
+// (componentOrders). Unpairing only splits components, so a refusal for an
 // unfixed order is always seen there.
 func unfixedOrderRefusal(read []Row, wallets []string) bool {
 	rows := append([]Row(nil), read...)
 	markOrderUnconfirmed(rows)
 	early := markOwnTransfers(rows, wallets, func([]Row) {})
 	component, refused := unorderedComponents(early)
-	subs := map[string][]Row{}
-	for i, r := range early {
-		r.oracleID = i
-		if c := component(r); c != "" {
-			subs[c] = append(subs[c], r)
-		}
-	}
-	for c, sub := range subs {
-		if _, fixed := chainOrder(sub); refused[c] && !fixed {
+	_, unfixed := componentOrders(early, component)
+	for c := range unfixed {
+		if refused[c] {
 			return true
 		}
 	}

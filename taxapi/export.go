@@ -145,6 +145,11 @@ type Row struct {
 	ownPair  int
 	movePair int
 	ownTag   string
+	// ownSeen marks a row MarkOwnTransfers read as one leg of an own
+	// transfer or reward move between two wallets of the set, whether or
+	// not it ends up paired: the carry rule joins the two wallets' lot nodes
+	// by it (carryComponents).
+	ownSeen bool
 	// oracleID is the row's place in the rows the carry rule's check
 	// against own transfers off (offMismatchWallets) was given, set only on
 	// its own copies.

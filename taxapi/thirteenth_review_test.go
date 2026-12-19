@@ -436,8 +436,9 @@ type bruteResult struct {
 	report string
 }
 
-// bruteCompare lists every order chainOrders allows for the rows of nodes
-// and replays each one from scratch, judged on the report's whole outputs
+// bruteCompare lists every order chainOrders allows for the rows of nodes,
+// from the model of all the rows pruned to them, and replays each one from
+// scratch, judged on the report's whole outputs
 // from the ordinary engines (bruteRun), not on the rule's own texts: safe
 // when every row and queue gives the same figures in every order, or in
 // every order the same with the carries paired as with none, every order
@@ -445,11 +446,9 @@ type bruteResult struct {
 // figures, or the same with the carries as with none where every order
 // gives them so. listed is false past limit orders.
 func bruteCompare(o *bruteOracle, rows []Row, nodes map[string]bool, limit int) bruteResult {
-	var on, off []Row
 	keys := map[string]bool{}
 	for i := range rows {
 		if nodes[o.node[i]] {
-			on, off = append(on, rows[i]), append(off, o.off[i])
 			keys[strings.ToLower(rows[i].wallet)+walletKeySep+positionAsset(rows[i])] = true
 		}
 	}
@@ -464,10 +463,10 @@ func bruteCompare(o *bruteOracle, rows []Row, nodes map[string]bool, limit int) 
 	}
 	_, _, _, _, reportEnd := bruteRun(own, keys, false)
 	res := bruteResult{ends: map[string]bool{}, report: reportEnd}
-	live := func(i int) bool { return !lotInert(on[i]) || !lotInert(off[i]) }
+	live := func(i int) bool { return nodes[o.node[i]] && (!lotInert(rows[i]) || !lotInert(o.off[i])) }
 	var blocks [][][]int
 	total := 1
-	for _, b := range chainOrders(on) {
+	for _, b := range chainOrders(rows) {
 		if b = pruneNode(b, live); b == nil {
 			continue
 		}
@@ -494,7 +493,7 @@ func bruteCompare(o *bruteOracle, rows []Row, nodes map[string]bool, limit int) 
 		var x, y []Row
 		for b, listed := range blocks {
 			for _, i := range listed[pick[b]] {
-				x, y = append(x, on[i]), append(y, off[i])
+				x, y = append(x, rows[i]), append(y, o.off[i])
 			}
 		}
 		a, ap, marks, state, end := bruteRun(x, keys, true)

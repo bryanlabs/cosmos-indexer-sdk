@@ -191,8 +191,10 @@ func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
 //
 // Last the carry rule (keepCarries, order_oracle.go) unpairs, marked
 // order_unconfirmed, every carry of a component (the wallets and asset
-// classes carries join, over the whole history) in which some block allows
-// two orders of the rows that move a lot (chainOrders), and every move whose
+// classes the own transfers and moves it read join, paired or not, over the
+// whole history) that holds a transfer or move left unpaired, or in which
+// some block allows two orders of the rows that move a lot (chainOrders),
+// and every move whose
 // reward the sending wallet holds no lot for (the reward was tagged,
 // excluded or held, or booked under another asset), marked
 // move_not_carried.
@@ -214,7 +216,7 @@ func markOwnTransfers(rows []Row, wallets []string, check func([]Row)) []Row {
 		if r.OwnTransfer {
 			r.UserTag = r.ownTag
 		}
-		r.OwnTransfer, r.ownPair, r.movePair, r.ownTag, r.OwnTransferUnpaired = false, 0, 0, "", ""
+		r.OwnTransfer, r.ownPair, r.movePair, r.ownTag, r.OwnTransferUnpaired, r.ownSeen = false, 0, 0, "", "", false
 	}
 	set := map[string]bool{}
 	for _, w := range wallets {
@@ -246,11 +248,20 @@ func markOwnTransfers(rows []Row, wallets []string, check func([]Row)) []Row {
 				order = append(order, k)
 			}
 			outs[k] = append(outs[k], i)
+			rows[i].ownSeen = true
 		case r.Direction == "in" && wallet == to:
 			if len(outs[k]) == 0 && len(ins[k]) == 0 {
 				order = append(order, k)
 			}
 			ins[k] = append(ins[k], i)
+			rows[i].ownSeen = true
+		}
+	}
+	for i := range rows {
+		r := &rows[i]
+		from, to, wallet := strings.ToLower(strings.TrimSpace(r.From)), strings.ToLower(strings.TrimSpace(r.To)), rowWalletKey(*r)
+		if r.isRewardMove() && from != to && set[from] && set[to] && !engineSkips(*r) && (r.Direction == apiOut && wallet == from || r.Direction == "in" && wallet == to) {
+			r.ownSeen = true
 		}
 	}
 	scopes, class := scopesOf(rows), assetClasses(rows)
