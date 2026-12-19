@@ -491,10 +491,14 @@ func lotPicks(rows []Row) []bool {
 // livePicks is lotOrder with perWallet, and the rows it put among their
 // transaction's rows by their facts (jointWallets): each row txFacts marks,
 // and each row of a block whose order is unconfirmed (unconfirmedBlocks)
-// that, as the block starts, has a carried lot in a queue its lots go to.
-// Which lots a queue holds as a block starts depends only on the rows of
-// earlier blocks, so each pass over the rows settles at least one more
-// block, and the passes stop when the picks give themselves again.
+// that, as the block starts, has a carried lot in a queue its lots go to,
+// or whose lots go to a queue a carry's sending leg takes lots from at or
+// after the block, since which of the queue's lots the carry takes can
+// hang on the order of the block's rows. Which lots a queue holds as a
+// block starts depends only on the rows of earlier blocks, and which
+// queues a carry sends from depends on no order, so each pass over the
+// rows settles at least one more block, and the passes stop when the picks
+// give themselves again.
 func livePicks(rows []Row) ([]Row, []bool) {
 	picks := make([]bool, len(rows))
 	carries := false
@@ -538,9 +542,17 @@ type liveQueue struct {
 }
 
 // liveQueues runs the lot engines over order and gives each queue of a row
-// of byBlock that holds a carried lot as the row's block starts.
+// of byBlock that holds a carried lot as the row's block starts, or that a
+// carry's sending leg at or after the block's first row takes lots from.
 func liveQueues(order []Row, byBlock map[execBlock][]Row) map[liveQueue]bool {
 	e, p := newEngine8949(true), newEnginePositions(true)
+	lastSend := map[string]int{}
+	for i, r := range order {
+		if r.carryPair() != 0 && r.Direction == apiOut {
+			lastSend["l"+e.key(r, lotAsset(r))] = i + 1
+			lastSend["p"+p.key(r)] = i + 1
+		}
+	}
 	carried := func(q []lot) bool {
 		for _, l := range q {
 			if l.carried {
@@ -551,16 +563,16 @@ func liveQueues(order []Row, byBlock map[execBlock][]Row) map[liveQueue]bool {
 	}
 	live := map[liveQueue]bool{}
 	started := map[execBlock]bool{}
-	for _, r := range order {
+	for i, r := range order {
 		if b := blockOf(r); len(byBlock[b]) > 0 && !started[b] {
 			started[b] = true
 			e.carry.before(e.lots, r, e.receiverKey)
 			p.carry.before(p.lots, r, p.receiverKey)
 			for _, x := range byBlock[b] {
-				if k := e.key(x, lotAsset(x)); carried(e.lots[k]) {
+				if k := e.key(x, lotAsset(x)); carried(e.lots[k]) || lastSend["l"+k] > i {
 					live[liveQueue{b, "l" + k}] = true
 				}
-				if k := p.key(x); carried(p.lots[k]) {
+				if k := p.key(x); carried(p.lots[k]) || lastSend["p"+k] > i {
 					live[liveQueue{b, "p" + k}] = true
 				}
 			}
