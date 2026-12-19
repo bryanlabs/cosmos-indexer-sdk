@@ -26,6 +26,7 @@ var evidenceTestSchema = []string{
 	`CREATE TABLE blocks (id bigserial PRIMARY KEY, time_stamp timestamptz, height bigint, chain_id bigint REFERENCES chains(id), proposer_cons_address_id bigint REFERENCES addresses(id), tx_indexed boolean, block_events_indexed boolean)`,
 	`CREATE TABLE txes (id bigserial PRIMARY KEY, hash text, code bigint, block_id bigint REFERENCES blocks(id), memo text)`,
 	`CREATE TABLE failed_txes (id bigserial PRIMARY KEY, hash text, block_id bigint REFERENCES blocks(id))`,
+	`CREATE TABLE tx_block_positions (tx_id bigint PRIMARY KEY, block_index bigint NOT NULL)`,
 	`CREATE TABLE messages (id bigserial PRIMARY KEY, tx_id bigint REFERENCES txes(id), message_type_id bigint REFERENCES message_types(id), message_index bigint, message_bytes bytea, opaque boolean DEFAULT false NOT NULL)`,
 	`CREATE TABLE failed_messages (id bigserial PRIMARY KEY, message_index bigint, tx_id bigint REFERENCES txes(id))`,
 	`CREATE TABLE fees (id bigserial PRIMARY KEY, tx_id bigint REFERENCES txes(id), amount numeric(78,0), denomination_id bigint REFERENCES denoms(id), payer_address_id bigint REFERENCES addresses(id))`,
@@ -208,7 +209,7 @@ func TestReportEvidenceJournalPostgres(t *testing.T) {
 	trust, err := readEvidenceTrust(h.db)
 	require.NoError(t, err)
 	require.True(t, trust.ok(), "%+v", trust)
-	require.Equal(t, 64, trust.Triggers)
+	require.Equal(t, 68, trust.Triggers)
 	require.Equal(t, 17, trust.ForeignKeys)
 
 	fp := h.check(end)
@@ -300,6 +301,28 @@ func TestReportEvidenceJournalPostgres(t *testing.T) {
 		fp = h.check(end)
 		h.changed("failed transaction recorded in a wallet block", end, fp, func() {
 			h.exec(`INSERT INTO failed_txes (hash, block_id) VALUES ('AA01', 1)`)
+		})
+	})
+
+	t.Run("transaction position backfilled", func(t *testing.T) {
+		fp := h.check(end)
+		h.changed("position stored for a wallet transaction", end, fp, func() {
+			h.exec(`INSERT INTO tx_block_positions (tx_id, block_index) VALUES (1, 0)`)
+		})
+		fp = h.check(end)
+		h.changed("position rewritten", end, fp, func() {
+			h.exec(`UPDATE tx_block_positions SET block_index = 3 WHERE tx_id = 1`)
+		})
+		fp = h.check(end)
+		h.served("position stored for another wallet's transaction", end, fp, func() {
+			h.exec(`INSERT INTO tx_block_positions (tx_id, block_index) VALUES (3, 0)`)
+		})
+		h.refused("position stored for a transaction not yet written", end, func() {
+			h.exec(`INSERT INTO tx_block_positions (tx_id, block_index) VALUES (999, 0)`)
+		})
+		fp = h.check(end)
+		h.changed("position deleted", end, fp, func() {
+			h.exec(`DELETE FROM tx_block_positions WHERE tx_id = 1`)
 		})
 	})
 

@@ -104,10 +104,11 @@ import (
 //     run in any order, since the parser writes them by kind, not in the
 //     order the contract ran.
 //
-// A message with more alternatives than oracleMaxChoices is treated as not
-// fixed. Any row the list above does not place counts as unordered. The
-// parser sources and how each is classed are in the design notes for this
-// rule (rounds 16 and 17); in short, only the rewards of
+// A message with more alternatives than oracleMaxChoices, and a block time
+// with more rows than oracleMaxBlockRows, is treated as not fixed. Any row
+// the list above does not place counts as unordered. The parser sources and
+// how each is classed are in the design notes for this rule (rounds 16 and
+// 17); in short, only the rewards of
 // delegatorRewardEvents and stakingRewardEvents (tax/parser.go) are placed,
 // the moves of withdrawAddressEvents only after a confirmed reward and not
 // among themselves, and every other source is free.
@@ -125,6 +126,12 @@ import (
 // oracleMaxChoices is how many placings of one message's moves the order
 // model lists before it calls the message not fixed (messageOrder).
 const oracleMaxChoices = 64
+
+// oracleMaxBlockRows is the most rows at one block time the order model is
+// built for (componentOrders). A component with a row at a block time
+// holding more is not fixed, so its carries are refused: this bounds the
+// model's memory and time.
+const oracleMaxBlockRows = 20000
 
 // orderNode is one piece of the order model (chainOrders). A leaf runs its
 // rows, one chain event read for one or more wallets, in the order given:
@@ -810,23 +817,6 @@ func pruneNode(n *orderNode, live func(int) bool) *orderNode {
 		for i, k := range n.kids {
 			kept[i] = pruneNode(k, live)
 		}
-		memo := map[int][]int{}
-		var preds func(i int) []int
-		preds = func(i int) []int {
-			if p, ok := memo[i]; ok {
-				return p
-			}
-			var out []int
-			for _, p := range n.after[i] {
-				if kept[p] != nil {
-					out = append(out, p)
-				} else {
-					out = append(out, preds(p)...)
-				}
-			}
-			memo[i] = out
-			return out
-		}
 		at := make([]int, len(kept))
 		var kids []*orderNode
 		for i, k := range kept {
@@ -835,21 +825,50 @@ func pruneNode(n *orderNode, live func(int) bool) *orderNode {
 				kids = append(kids, k)
 			}
 		}
-		after := make([][]int, 0, len(kids))
-		for i, k := range kept {
-			if k == nil {
-				continue
+		memo := make([][]int, len(kept))
+		done := make([]bool, len(kept))
+		mark := make([]int, len(kids))
+		stamp := 0
+		var preds func(i int) []int
+		preds = func(i int) []int {
+			if done[i] {
+				return memo[i]
 			}
-			seen := map[int]bool{}
-			var a []int
-			for _, p := range preds(i) {
-				if !seen[at[p]] {
-					seen[at[p]] = true
-					a = append(a, at[p])
+			if i > 0 && sameSlice(n.after[i], n.after[i-1]) {
+				memo[i], done[i] = preds(i-1), true
+				return memo[i]
+			}
+			for _, p := range n.after[i] {
+				if kept[p] == nil {
+					preds(p)
 				}
 			}
-			sort.Ints(a)
-			after = append(after, a)
+			stamp++
+			var out []int
+			add := func(q int) {
+				if mark[q] != stamp {
+					mark[q] = stamp
+					out = append(out, q)
+				}
+			}
+			for _, p := range n.after[i] {
+				if kept[p] != nil {
+					add(at[p])
+					continue
+				}
+				for _, q := range memo[p] {
+					add(q)
+				}
+			}
+			sort.Ints(out)
+			memo[i], done[i] = out, true
+			return out
+		}
+		after := make([][]int, 0, len(kids))
+		for i, k := range kept {
+			if k != nil {
+				after = append(after, preds(i))
+			}
 		}
 		switch len(kids) {
 		case 0:
@@ -1092,7 +1111,9 @@ func unorderedComponents(rows []Row) (func(Row) string, map[string]bool) {
 // lotInert does not pass), block by block in the order blocks run, and the
 // components for which some block allows more than one. The model is built
 // over every row of each block that holds such a row, whatever its wallet
-// or asset, and then pruned to the component's rows.
+// or asset, and then pruned to the component's rows. A block time holding
+// more than oracleMaxBlockRows rows fixes no order: every component with a
+// row there is not fixed.
 func componentOrders(rows []Row, component func(Row) string) (map[string][]Row, map[string]bool) {
 	of := make([]string, len(rows))
 	held := map[blockTime]bool{}
@@ -1102,15 +1123,27 @@ func componentOrders(rows []Row, component func(Row) string) (map[string][]Row, 
 			held[blockTimeOf(r)] = true
 		}
 	}
+	size := map[blockTime]int{}
+	for _, r := range rows {
+		if held[blockTimeOf(r)] {
+			size[blockTimeOf(r)]++
+		}
+	}
+	orders, unfixed := map[string][]Row{}, map[string]bool{}
 	var block []Row
 	var back []int
 	for i, r := range rows {
-		if held[blockTimeOf(r)] {
+		switch at := blockTimeOf(r); {
+		case !held[at]:
+		case size[at] > oracleMaxBlockRows:
+			if of[i] != "" {
+				unfixed[of[i]] = true
+			}
+		default:
 			block = append(block, r)
 			back = append(back, i)
 		}
 	}
-	orders, unfixed := map[string][]Row{}, map[string]bool{}
 	for _, n := range chainOrders(block) {
 		present := map[string]bool{}
 		var cs []string
@@ -1141,6 +1174,12 @@ func componentOrders(rows []Row, component func(Row) string) (map[string][]Row, 
 		}
 	}
 	return orders, unfixed
+}
+
+// sameSlice reports whether a and b are one slice: the kids of one group of
+// rankedNode share their after entry.
+func sameSlice(a, b []int) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
 }
 
 // nodeRows is every row of n's pieces.

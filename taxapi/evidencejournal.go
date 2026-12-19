@@ -121,6 +121,7 @@ var evidenceJournalTables = []evidenceJournalTable{
 	{table: evTxes, blocks: "SELECT c.block_id FROM c WHERE c.block_id IS NOT NULL", reparent: "id, block_id"},
 	{table: "failed_txes", blocks: "SELECT c.block_id FROM c WHERE c.block_id IS NOT NULL"},
 	{table: evMessages, blocks: evidenceViaTx, reparent: "id, tx_id"},
+	{table: "tx_block_positions", blocks: evidenceViaTx, reparent: "tx_id"},
 	{table: "fees", blocks: evidenceViaTx, links: `SELECT a.address FROM (SELECT DISTINCT c.payer_address_id FROM c WHERE c.payer_address_id IS NOT NULL) k
  LEFT JOIN {s}.addresses a ON a.id = k.payer_address_id`},
 	{table: "tx_signer_addresses", blocks: evidenceViaTx, links: `SELECT a.address FROM (SELECT DISTINCT c.address_id FROM c WHERE c.address_id IS NOT NULL) k

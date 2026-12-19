@@ -320,6 +320,10 @@ func sixteenthHists(seed int64) map[string]fourteenthHist {
 		rows, ws := seventeenthHistory(seed, kind, 8)
 		out[kind] = fourteenthHist{rows, ws}
 	}
+	for _, kind := range eighteenthKinds {
+		rows, ws := eighteenthHistory(seed, kind, 8)
+		out[kind] = fourteenthHist{rows, ws}
+	}
 	if seed <= 2 {
 		rows, ws := fifteenthRun(8 << (3 * (seed - 1)))
 		out[fmt.Sprintf("twelfth %d in a row", 8<<(3*(seed-1)))] = fourteenthHist{rows, ws}
@@ -343,7 +347,9 @@ type sixteenthTally struct {
 // unchecked. The guard against own transfers off never changes a mark:
 // the rule without it keeps the same carries, and every row of a wallet
 // before its first kept carry has the lines of its own report with own
-// transfers off. It logs each generator's pairing rate (kept sending legs
+// transfers off. No kept carry shares a component with a transfer or move
+// between the wallets left unpaired (eighteenthUnpairedBeside). It logs
+// each generator's pairing rate (kept sending legs
 // of the own transfers detected) and the time the marking took.
 func TestSixteenthRuleKeepsOnlyOrderFreeCarries(t *testing.T) {
 	var mu sync.Mutex
@@ -370,6 +376,9 @@ func TestSixteenthRuleKeepsOnlyOrderFreeCarries(t *testing.T) {
 			}
 			if i := sixteenthOffMismatch(plain, h.wallets); i >= 0 {
 				return fmt.Sprintf("%s: row %d differs from its own report with own transfers off", name, i)
+			}
+			if i := eighteenthUnpairedBeside(kept, h.wallets); i >= 0 {
+				return fmt.Sprintf("%s: carry at row %d kept beside a row between the wallets left unpaired", name, i)
 			}
 			tl := sixteenthTally{histories: 1, took: took}
 			for _, r := range kept {

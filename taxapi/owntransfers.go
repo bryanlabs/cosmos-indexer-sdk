@@ -194,10 +194,11 @@ func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
 // classes the own transfers and moves it read join, paired or not, over the
 // whole history) that holds a transfer or move left unpaired, or in which
 // some block allows two orders of the rows that move a lot (chainOrders),
-// and every move whose
-// reward the sending wallet holds no lot for (the reward was tagged,
-// excluded or held, or booked under another asset), marked
-// move_not_carried.
+// and every move whose reward the sending wallet holds no lot for (the
+// reward was tagged, excluded or held, or booked under another asset),
+// marked move_not_carried. Every row between two wallets of the set counts
+// here (ownBetween), whatever kept the matcher from pairing it: excluded,
+// held for review, given a basis, tagged, with no hash, message or amount.
 //
 // Marking again gives what marking once gives: every pairing and mark an
 // earlier call made is cleared first and the tag a paired leg had before is
@@ -237,6 +238,7 @@ func markOwnTransfers(rows []Row, wallets []string, check func([]Row)) []Row {
 	outs, ins := map[legKey][]int{}, map[legKey][]int{}
 	var order []legKey
 	for i, r := range rows {
+		rows[i].ownSeen = ownBetween(r, set)
 		from, to, wallet := strings.ToLower(r.From), strings.ToLower(r.To), strings.ToLower(r.wallet)
 		if !ownTransferCandidate(r) || from == to || !set[from] || !set[to] {
 			continue
@@ -248,20 +250,11 @@ func markOwnTransfers(rows []Row, wallets []string, check func([]Row)) []Row {
 				order = append(order, k)
 			}
 			outs[k] = append(outs[k], i)
-			rows[i].ownSeen = true
 		case r.Direction == "in" && wallet == to:
 			if len(outs[k]) == 0 && len(ins[k]) == 0 {
 				order = append(order, k)
 			}
 			ins[k] = append(ins[k], i)
-			rows[i].ownSeen = true
-		}
-	}
-	for i := range rows {
-		r := &rows[i]
-		from, to, wallet := strings.ToLower(strings.TrimSpace(r.From)), strings.ToLower(strings.TrimSpace(r.To)), rowWalletKey(*r)
-		if r.isRewardMove() && from != to && set[from] && set[to] && !engineSkips(*r) && (r.Direction == apiOut && wallet == from || r.Direction == "in" && wallet == to) {
-			r.ownSeen = true
 		}
 	}
 	scopes, class := scopesOf(rows), assetClasses(rows)
@@ -396,6 +389,17 @@ func unplacedRowBlocks(rows []Row) map[execBlock]bool {
 		}
 	}
 	return open
+}
+
+// ownBetween reports whether r is a wallet's own row of a transfer or a
+// reward move between two different wallets of set, the rows the matcher
+// looks at, whatever else the row holds: excluded, held for review, given a
+// basis, tagged, with no hash, message or amount. Each such row is seen
+// (ownSeen), so the carry rule refuses its component whenever the matcher
+// leaves it unpaired, for any reason.
+func ownBetween(r Row, set map[string]bool) bool {
+	from, to, wallet := strings.ToLower(strings.TrimSpace(r.From)), strings.ToLower(strings.TrimSpace(r.To)), rowWalletKey(r)
+	return r.Category == apiTransfer && from != to && set[from] && set[to] && (wallet == from || wallet == to)
 }
 
 // ownTransferCandidate reports whether a row can be one leg of an own
