@@ -169,9 +169,20 @@ func flowArchiveUnbondingsRequest(addr string, key []byte) *stakingtypes.QueryDe
 	return &stakingtypes.QueryDelegatorUnbondingDelegationsRequest{DelegatorAddr: addr, Pagination: flowArchivePage(key)}
 }
 
+// flowArchiveResponses is the response message of each state query path the
+// commission archive sends.
+var flowArchiveResponses = map[string]func() flowProtoResponse{
+	flowArchiveBalancesPath:    func() flowProtoResponse { return &banktypes.QueryAllBalancesResponse{} },
+	flowArchiveDelegationsPath: func() flowProtoResponse { return &stakingtypes.QueryDelegatorDelegationsResponse{} },
+	flowArchiveUnbondingsPath:  func() flowProtoResponse { return &stakingtypes.QueryDelegatorUnbondingDelegationsResponse{} },
+}
+
 // flowArchiveGoodAnswer reports whether raw is a complete answer to the
-// request at the height it names: the only kind kept on disk. An error
-// answer is never kept, so a later run asks again.
+// request at the height it names: the only kind kept on disk. A state answer
+// is good only when its value decodes as the response its query path names,
+// so an answer the query would refuse is never kept or served from disk. An
+// error answer, or one to a path with no known response, is never kept, so a
+// later run asks again.
 func flowArchiveGoodAnswer(method string, q url.Values, raw []byte) bool {
 	height := q.Get("height")
 	switch method {
@@ -201,7 +212,15 @@ func flowArchiveGoodAnswer(method string, q url.Values, raw []byte) bool {
 			return false
 		}
 		value, err := base64.StdEncoding.DecodeString(r.Value)
-		return err == nil && len(value) > 0
+		if err != nil || len(value) == 0 {
+			return false
+		}
+		path, err := strconv.Unquote(q.Get("path"))
+		if err != nil {
+			return false
+		}
+		response, ok := flowArchiveResponses[path]
+		return ok && response().Unmarshal(value) == nil
 	}
 	return false
 }

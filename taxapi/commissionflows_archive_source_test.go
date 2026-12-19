@@ -1,6 +1,8 @@
 package taxapi
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -304,7 +306,7 @@ func TestFlowArchiveAheadAndDiskLeaveHoldingsAndEvidenceUnchanged(t *testing.T) 
 func TestFlowArchiveDiskKeepsOnlyCompleteAnswersAndChecksThem(t *testing.T) {
 	noArchiveBackoff(t)
 	dir := privateDir(t)
-	good := json.RawMessage(`{"result":{"response":{"code":0,"height":"123","value":"AA=="}}}`)
+	good := balancesAnswer(t, 123)
 	var hits atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -313,9 +315,12 @@ func TestFlowArchiveDiskKeepsOnlyCompleteAnswersAndChecksThem(t *testing.T) {
 	defer server.Close()
 	d, err := newFlowArchiveDisk(dir, server.URL)
 	require.NoError(t, err)
-	q := url64("abci", 123)
+	q := balancesQuery(123)
 	key := flowArchiveKey("abci_query", q)
+	unknown := map[string][]string{"path": {strconv.Quote("/abci")}, "height": {"123"}, "data": {"0x00"}}
+	require.False(t, d.put(flowArchiveKey("abci_query", unknown), "abci_query", unknown, good), "an answer to a path with no known response is not kept")
 	for name, bad := range map[string]string{
+		"undecodable":    `{"result":{"response":{"code":0,"height":"123","value":"AA=="}}}`,
 		"error answer":   `{"error":{"code":-32603,"message":"unavailable"},"result":{"response":{"code":0,"height":"123","value":"AA=="}}}`,
 		"failed query":   `{"result":{"response":{"code":38,"height":"123","value":"AA=="}}}`,
 		"another height": `{"result":{"response":{"code":0,"height":"124","value":"AA=="}}}`,
@@ -330,8 +335,22 @@ func TestFlowArchiveDiskKeepsOnlyCompleteAnswersAndChecksThem(t *testing.T) {
 	raw, ok := d.get(key, "abci_query", q)
 	require.True(t, ok)
 	require.Equal(t, string(good), string(raw))
+	// A file kept before answers were decoded is removed when read.
+	stale := `{"result":{"response":{"code":0,"height":"123","value":"AA=="}}}`
+	sum := sha256.Sum256([]byte(stale))
+	var kept bytes.Buffer
+	z := gzip.NewWriter(&kept)
+	require.NoError(t, json.NewEncoder(z).Encode(flowArchiveDiskEntry{Key: key, SHA256: hex.EncodeToString(sum[:]), Response: stale}))
+	require.NoError(t, z.Close())
+	saved, err := os.ReadFile(d.path(key))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(d.path(key), kept.Bytes(), 0o600))
+	_, ok = d.get(key, "abci_query", q)
+	require.False(t, ok)
+	require.False(t, d.has(key), "an undecodable answer on disk is removed")
+	require.NoError(t, os.WriteFile(d.path(key), saved, 0o600))
 	// The same bytes under another request's name are not that request's answer.
-	other := url64("abci", 124)
+	other := balancesQuery(124)
 	otherKey := flowArchiveKey("abci_query", other)
 	require.NoError(t, os.MkdirAll(filepath.Dir(d.path(otherKey)), 0o700))
 	body, err := os.ReadFile(d.path(key))
@@ -377,8 +396,58 @@ func TestFlowArchiveDiskKeepsOnlyCompleteAnswersAndChecksThem(t *testing.T) {
 	require.Error(t, err, "a directory others can read is refused")
 }
 
-func url64(kind string, height int64) map[string][]string {
-	return map[string][]string{"path": {strconv.Quote("/" + kind)}, "height": {strconv.FormatInt(height, 10)}, "data": {"0x00"}}
+func balancesQuery(height int64) map[string][]string {
+	return map[string][]string{"path": {strconv.Quote(flowArchiveBalancesPath)}, "height": {strconv.FormatInt(height, 10)}, "data": {"0x00"}}
+}
+
+// balancesAnswer is an archive's complete answer to a balances query at
+// height.
+func balancesAnswer(t *testing.T, height int64) json.RawMessage {
+	t.Helper()
+	resp := banktypes.QueryAllBalancesResponse{Balances: sdk.NewCoins(sdk.NewInt64Coin("uatom", 1234))}
+	raw, err := resp.Marshal()
+	require.NoError(t, err)
+	out, err := json.Marshal(map[string]any{"result": map[string]any{"response": map[string]any{"code": 0, "height": strconv.FormatInt(height, 10), "value": base64.StdEncoding.EncodeToString(raw)}}})
+	require.NoError(t, err)
+	return out
+}
+
+// An answer whose state is not the response its query names is never kept,
+// so a later run that shares the cache asks the endpoint again and gets its
+// answer.
+func TestFlowArchiveDiskRefusesUndecodableState(t *testing.T) {
+	noArchiveBackoff(t)
+	dir := privateDir(t)
+	var badHits, goodHits atomic.Int64
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		badHits.Add(1)
+		_, _ = w.Write([]byte(`{"result":{"response":{"code":0,"height":"123","value":"AA=="}}}`))
+	}))
+	defer bad.Close()
+	answer := balancesAnswer(t, 123)
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		goodHits.Add(1)
+		_, _ = w.Write(answer)
+	}))
+	defer good.Close()
+	d, err := newFlowArchiveDisk(dir, "one-endpoint")
+	require.NoError(t, err)
+	read := func(origin string) (banktypes.QueryAllBalancesResponse, error) {
+		a, err := newFlowArchive(origin)
+		require.NoError(t, err)
+		a.disk = d
+		var out banktypes.QueryAllBalancesResponse
+		return out, a.query(flowRowsHolder, 123, flowArchiveBalancesPath, &banktypes.QueryAllBalancesRequest{Address: flowRowsHolder}, &out)
+	}
+	_, err = read(bad.URL)
+	require.Error(t, err)
+	out, err := read(good.URL)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, goodHits.Load())
+	require.Equal(t, "1234uatom", out.Balances.String())
+	_, err = read(bad.URL)
+	require.NoError(t, err, "the good answer is kept and served")
+	require.EqualValues(t, 1, badHits.Load())
 }
 
 // An answer that is not a complete answer at the height asked is never taken
@@ -394,7 +463,7 @@ func TestFlowArchiveAheadLeavesBadAnswersToTheTrace(t *testing.T) {
 	a, err := newFlowArchive(server.URL)
 	require.NoError(t, err)
 	require.NoError(t, a.configure(CommissionArchiveOptions{Ahead: 4, CacheDir: privateDir(t)}))
-	q := url64("abci", 123)
+	q := balancesQuery(123)
 	key := a.warm("abci_query", q)
 	require.Eventually(t, func() bool { return a.stats.aheadFailed.Load() == 1 }, 5*time.Second, time.Millisecond)
 	_, ok := a.taken(key)
