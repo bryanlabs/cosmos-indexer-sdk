@@ -574,6 +574,23 @@ func TestFlowResumeEvidenceRefusals(t *testing.T) {
 	require.NoError(t, resume())
 }
 
+// A refused resume's double-sign reads go with its other evidence: the
+// receipts it added and the slash windows it cached, so the full trace reads
+// them again and keeps its own receipts.
+func TestFlowRefusedResumeRestoresSlashEvidence(t *testing.T) {
+	from, mid, prior := time.Unix(0, 0), time.Unix(50, 0), time.Unix(100, 0)
+	before := []flowEvent{{}}
+	l := &dbFlowLoader{mu: &sync.Mutex{}, slashReceipts: []FlowArchiveReceipt{{Address: flowSlashReceiptAddress, Height: 10}}, slashed: map[[2]time.Time][]flowEvent{{from, mid}: before}}
+	shared := l.slashed
+	restore := l.evidenceSnapshot()
+	l.slashReceipts = append(l.slashReceipts, FlowArchiveReceipt{Address: flowSlashReceiptAddress, Height: 20})
+	l.slashed[[2]time.Time{mid, prior}] = nil
+	restore()
+	require.Equal(t, []FlowArchiveReceipt{{Address: flowSlashReceiptAddress, Height: 10}}, l.slashReceipts)
+	require.Equal(t, map[[2]time.Time][]flowEvent{{from, mid}: before}, l.slashed)
+	require.Len(t, shared, 1)
+}
+
 // Each trace of a private run gets its own evidence maps and the run's label
 // clock, so a label it makes carries the run's as-of, not the wall clock.
 func TestPrivateProjectionTraceOwnsEvidence(t *testing.T) {

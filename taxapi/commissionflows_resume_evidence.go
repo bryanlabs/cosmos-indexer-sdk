@@ -2,6 +2,7 @@ package taxapi
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -454,6 +455,7 @@ func (l *dbFlowLoader) sharedEvidence() bool { return !l.ownEvidence }
 func (l *dbFlowLoader) evidenceSnapshot() func() {
 	l.mu.Lock()
 	labels, wide, made, chans, targets, probes := cloneMap(l.labels), cloneMap(l.wide), cloneMap(l.made), cloneMap(l.chans), cloneMap(l.targets), cloneMap(l.probes)
+	slashed, slashReceipts := cloneMap(l.slashed), slices.Clone(l.slashReceipts)
 	l.mu.Unlock()
 	facts := l.facts.snapshot()
 	return func() {
@@ -466,6 +468,8 @@ func (l *dbFlowLoader) evidenceSnapshot() func() {
 		l.chans = refill(l.chans, chans)
 		l.targets = refill(l.targets, targets)
 		l.probes = refill(l.probes, probes)
+		l.slashed = refill(l.slashed, slashed)
+		l.slashReceipts = slashReceipts
 	}
 }
 
