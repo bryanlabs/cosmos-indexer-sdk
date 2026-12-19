@@ -144,12 +144,27 @@ func TestAuthzSwapReplayRefusesUnrebuildableLogs(t *testing.T) {
 		}
 		untagged.Events = append(untagged.Events, txlog.LogMessageEvent{Type: e.Type, Attributes: attrs})
 	}
+	lastSwapUntagged := &txlog.LogMessage{Events: append([]txlog.LogMessageEvent(nil), f.log.Events...)}
+	last := 0
+	for i, e := range lastSwapUntagged.Events {
+		if e.Type == "wasm" {
+			last = i
+		}
+	}
+	var attrs []txlog.Attribute
+	for _, a := range lastSwapUntagged.Events[last].Attributes {
+		if a.Key != "authz_msg_index" {
+			attrs = append(attrs, a)
+		}
+	}
+	lastSwapUntagged.Events[last] = txlog.LogMessageEvent{Type: "wasm", Attributes: attrs}
 	cases := []struct {
 		name string
 		log  *txlog.LogMessage
 		want error
 	}{
 		{"no inner message index", untagged, tax.ErrAuthzSwapUnsplit},
+		{"one swap with no inner message index", lastSwapUntagged, tax.ErrAuthzSwapUnsplit},
 		{"no contract message", withoutEvents(f.log, func(e txlog.LogMessageEvent) bool { return e.Type == "execute" }), tax.ErrAuthzSwapOutsideContract},
 		{"stored legs with no swap in the log", withoutEvents(f.log, func(e txlog.LogMessageEvent) bool { return e.Type == "wasm" }), errAuthzSwapRowsNotInLog},
 	}
