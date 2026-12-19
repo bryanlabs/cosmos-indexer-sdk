@@ -397,3 +397,36 @@ func TestSingleHopTradeUsesUpItsPayment(t *testing.T) {
 	wantSwapLegs(t, swapEvents(log, ""), want...)
 	wantSwapLegs(t, swapEvents(log, other), want...)
 }
+
+// One payment of 900, a router trade that uses all of it, then a single hop
+// offering another 900 back to the payer: the payer disposes 900 once,
+// whichever trade comes first, with or without the signer. The uncovered
+// hop's disposal is the router's; the payer keeps its acquisition.
+func TestExhaustedPaymentOwnsNoFurtherTrade(t *testing.T) {
+	pay := transferEv(other, swapRouter, "900"+swapIBCA)
+	router := []indexerTxTypes.LogMessageEvent{
+		swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "900", fixtureNativeDenom, "400"),
+		swapEv(swapPoolB, swapRouter, other, fixtureNativeDenom, "400", swapIBCB, "60"),
+	}
+	single := swapEv(swapPoolA, swapRouter, other, swapIBCA, "900", fixtureNativeDenom, "500")
+	routerLegs := []TaxableEvent{
+		{FromAddr: other, Amount: "900", Denom: swapIBCA},
+		{ToAddr: other, Amount: "60", Denom: swapIBCB},
+	}
+	for _, signer := range []string{"", other} {
+		log := &indexerTxTypes.LogMessage{Events: append([]indexerTxTypes.LogMessageEvent{pay}, append(router, single)...)}
+		wantSwapLegs(t, swapEvents(log, signer), append(routerLegs,
+			TaxableEvent{FromAddr: swapRouter, Amount: "900", Denom: swapIBCA},
+			TaxableEvent{ToAddr: other, Amount: "500", Denom: fixtureNativeDenom},
+		)...)
+		log = &indexerTxTypes.LogMessage{Events: append([]indexerTxTypes.LogMessageEvent{pay, single}, router...)}
+		wantSwapLegs(t, swapEvents(log, signer),
+			TaxableEvent{FromAddr: other, Amount: "900", Denom: swapIBCA},
+			TaxableEvent{ToAddr: other, Amount: "500", Denom: fixtureNativeDenom},
+			TaxableEvent{FromAddr: swapRouter, Amount: "900", Denom: swapIBCA},
+			TaxableEvent{ToAddr: swapRouter, Amount: "400", Denom: fixtureNativeDenom},
+			TaxableEvent{FromAddr: other, Amount: "400", Denom: fixtureNativeDenom},
+			TaxableEvent{ToAddr: other, Amount: "60", Denom: swapIBCB},
+		)
+	}
+}

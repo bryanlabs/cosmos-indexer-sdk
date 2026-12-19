@@ -676,12 +676,14 @@ func swapEvents(log *indexerTxTypes.LogMessage, signer string) []TaxableEvent {
 // the offer. Otherwise it is the first hop alone, owned by its receiver. A
 // trade owned by a payment uses that much of it up, a single hop back to
 // the payer included, so one payment never owns more trades than it paid
-// for.
+// for. An uncovered first hop whose receiver already used up what it paid
+// that hop's sender of that coin is the sender's to dispose; the receiver
+// keeps the acquisition.
 func swapTrade(paid *offerPayments, hops []swapHop, signer string) (string, int) {
 	first := hops[0]
 	if signer != "" {
 		if first.sender == "" || (first.sender != signer && !paid.covers(signer, first)) {
-			return first.receiver, 1
+			return paid.fallbackOwner(first), 1
 		}
 		if first.sender != signer {
 			paid.spend(signer, first)
@@ -714,15 +716,27 @@ func swapTrade(paid *offerPayments, hops []swapHop, signer string) (string, int)
 	}
 	if first.sender != "" && first.sender != first.receiver && paid.covers(first.receiver, first) {
 		paid.spend(first.receiver, first)
+		return first.receiver, 1
 	}
-	return first.receiver, 1
+	return paid.fallbackOwner(first), 1
+}
+
+// fallbackOwner owns a first hop no payment covers: its receiver, unless the
+// receiver paid the sender this coin and an earlier trade used that payment
+// up, when the sender disposes the offer.
+func (p *offerPayments) fallbackOwner(h swapHop) string {
+	if h.sender != "" && h.sender != h.receiver && p.consumed[[3]string{h.receiver, h.sender, h.offerDenom}] && !p.covers(h.receiver, h) {
+		return h.sender
+	}
+	return h.receiver
 }
 
 // offerPayments is what each payer sent each hop sender of each coin in one
 // message and has not yet been matched to a trade's offer.
 type offerPayments struct {
-	log  *indexerTxTypes.LogMessage
-	left map[[3]string]sdkmath.Int
+	log      *indexerTxTypes.LogMessage
+	left     map[[3]string]sdkmath.Int
+	consumed map[[3]string]bool
 }
 
 func (p *offerPayments) remaining(payer string, h swapHop) sdkmath.Int {
@@ -761,7 +775,14 @@ func (p *offerPayments) spend(payer string, h swapHop) {
 		return
 	}
 	key := [3]string{payer, h.sender, h.offerDenom}
-	p.left[key] = p.remaining(payer, h).Sub(offer)
+	left := p.remaining(payer, h)
+	if left.IsPositive() && offer.IsPositive() {
+		if p.consumed == nil {
+			p.consumed = map[[3]string]bool{}
+		}
+		p.consumed[key] = true
+	}
+	p.left[key] = left.Sub(offer)
 }
 
 // routerHop reports whether next continues the trade of h: h paid a router,
