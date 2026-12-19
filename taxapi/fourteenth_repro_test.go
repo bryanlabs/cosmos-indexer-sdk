@@ -11,7 +11,7 @@ import (
 )
 
 // The fourteenth review of OPS-827 reproduced six results the carry check
-// let through. The replay itself held; what failed was around it: figures
+// let through. Under the carry rule each is now refused or correct. The replay itself held; what failed was around it: figures
 // compared as hand-picked sums, an order model tighter than the chain for
 // contract supplement rows, carries judged on rows after the periods they
 // belong to, and unpaired rows replayed in another order than the
@@ -48,9 +48,14 @@ func unpositionedFee(wallet, hash string, at time.Time) Row { return ownFee(wall
 
 // Finding 2: in January 2025 A sends two reward coins bought at 5 to B,
 // which sells one for 9 on January 3. In 2026 B sells again in a block that
-// also holds a failed transaction's fee with no stored position. The 2025
-// sale is the same in a report through 2025 and one through 2026: rows
-// after a period never change the carry decided in it.
+// also holds a failed transaction's fee with no stored position. A report
+// through 2025 pairs the transfer: B's 2025 sale has basis 5 and gain 4. The
+// carry rule judges a carry over the whole history of its component, so a
+// report through 2026 holds the unordered block and unpairs the transfer,
+// marked order_unconfirmed, and every wallet's lines are those of its own
+// report with own transfers off. Rows after a period can change the carry,
+// but never to figures other than those two. Positions as of a date are
+// those of a report through that date (positionsAsOf).
 func TestFourteenthPeriod(t *testing.T) {
 	a, b, h := ownWalletA, ownWalletB, ownDay1
 	u := h.AddDate(0, 0, 1)
@@ -59,32 +64,30 @@ func TestFourteenthPeriod(t *testing.T) {
 	sale26 := ownSale(b, later, 1, 9)
 	sale26.TxHash = "S26"
 	history := positioned([]Row{ownReward(a, h, 2, 5, 1), ownLeg(a, a, b, "T", u, 2, 4), ownLeg(b, a, b, "T", u, 2, 4), sale25, sale26, unpositionedFee(b, "F", later)}, "T")
-	type figures struct {
-		paired      bool
-		basis, gain string
-		disposals   int
-	}
-	at := func(rows []Row) figures {
-		rows = append([]Row(nil), rows...)
-		markOrderUnconfirmed(rows)
-		rows = MarkOwnTransfers(rows, ownTwoWallets())
-		var f figures
-		f.paired = hasOwnTransfer(rows)
-		for _, l := range form8949ForWallet(rows, b, true) {
-			if l.DateSold == "01/03/2025" {
-				f.basis, f.gain = l.CostBasis.String(), l.GainLoss.String()
-			}
+	through25 := append([]Row(nil), history[:4]...)
+	markOrderUnconfirmed(through25)
+	through25 = MarkOwnTransfers(through25, ownTwoWallets())
+	var basis, gain string
+	for _, l := range form8949ForWallet(through25, b, true) {
+		if l.DateSold == "01/03/2025" {
+			basis, gain = l.CostBasis.String(), l.GainLoss.String()
 		}
-		f.disposals = len(form8949ForWallet(rows, a, true))
-		return f
 	}
-	through25, through26 := at(history[:4]), at(history)
-	if through25 != through26 {
-		t.Fatalf("01/03/2025 B sale: through 2025 paired=%v basis=%s gain=%s; through 2026 paired=%v basis=%s gain=%s; A disposals %d -> %d",
-			through25.paired, through25.basis, through25.gain, through26.paired, through26.basis, through26.gain, through25.disposals, through26.disposals)
+	if !hasOwnTransfer(through25) || basis != "5" || gain != "4" {
+		t.Fatalf("through 2025 the transfer should be paired with basis 5: paired %v basis %s gain %s", hasOwnTransfer(through25), basis, gain)
 	}
-	if !through25.paired || through25.basis != "5" || through25.gain != "4" {
-		t.Fatalf("through 2025 the transfer should be paired with basis 5: %+v", through25)
+	through26 := append([]Row(nil), history...)
+	markOrderUnconfirmed(through26)
+	marked := MarkOwnTransfers(append([]Row(nil), through26...), ownTwoWallets())
+	for _, r := range marked {
+		if r.TxHash == "T" && (r.OwnTransfer || r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed) {
+			t.Fatalf("through 2026: %s leg paired %v, marked %q, want order_unconfirmed", r.Direction, r.OwnTransfer, r.OwnTransferUnpaired)
+		}
+	}
+	for _, w := range ownTwoWallets() {
+		if on, off := lineText(form8949ForWallet(marked, w, true)), lineText(form8949ForWallet(rowsOfWallet(through26, w), w, false)); on != off {
+			t.Fatalf("through 2026: %s lines with own transfers on:\n%s\non its own:\n%s", w, on, off)
+		}
 	}
 }
 
@@ -140,21 +143,20 @@ func TestFourteenthDenom(t *testing.T) {
 	}
 }
 
-// Finding 3 a day later: the transfer is decided on its own day, before the
-// spends exist, so it is paired in both read orders. The spends' block runs
-// as any block whose order is not given runs with own transfers off: in
-// read order, every row marked order_unconfirmed, and B's position follows
-// the read order exactly as it does with own transfers off.
+// Finding 3 a day later: the spends' block has no given order and lies in
+// the transfer's component, so the carry rule unpairs the transfer in both
+// read orders, marked order_unconfirmed, and every wallet's lines and
+// positions are those of its own report with own transfers off. The
+// spends' block runs in read order, every row marked order_unconfirmed, and
+// B's position follows the read order exactly as it does with own transfers
+// off.
 func TestFourteenthDenomLaterDay(t *testing.T) {
 	var on, off []string
 	for _, first := range []bool{false, true} {
 		rows := fourteenthDenomRows(first, true)
 		markOrderUnconfirmed(rows)
 		off = append(off, fourteenthPositions(rowsOfWallet(rows, ownWalletB), ownDay1.AddDate(0, 0, 3), ownWalletB))
-		rows = MarkOwnTransfers(rows, ownTwoWallets())
-		if !hasOwnTransfer(rows) {
-			t.Fatalf("voucher first %v: the transfer should be paired on its own day", first)
-		}
+		rows = sameAsOwnOff(t, fmt.Sprintf("voucher first %v", first), rows, ownTwoWallets())
 		for _, r := range rows {
 			if (r.TxHash == "S1" || r.TxHash == "S2") && !r.OrderUnconfirmed {
 				t.Fatalf("voucher first %v: spend %s not marked order_unconfirmed", first, r.TxHash)
@@ -162,8 +164,8 @@ func TestFourteenthDenomLaterDay(t *testing.T) {
 		}
 		on = append(on, fourteenthPositions(rows, ownDay1.AddDate(0, 0, 3), ownWalletB))
 	}
-	if (on[0] != on[1]) != (off[0] != off[1]) {
-		t.Fatalf("B's position follows the read order with own transfers on %v, off %v:\non %s\n   %s\noff %s\n    %s", on[0] != on[1], off[0] != off[1], on[0], on[1], off[0], off[1])
+	if on[0] != off[0] || on[1] != off[1] {
+		t.Fatalf("B's position with own transfers on differs from off:\non %s\n   %s\noff %s\n    %s", on[0], on[1], off[0], off[1])
 	}
 }
 

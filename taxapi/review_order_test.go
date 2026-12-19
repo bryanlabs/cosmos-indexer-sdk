@@ -308,7 +308,7 @@ func walletText(rows []Row, w string, joint bool) string {
 // against each wallet's own report with them off (rowsOfWallet, then the
 // one-wallet engines) on the same rows in the order they were read: with
 // nothing carried the joint calculation replays every row in its read place
-// (livePicks). With them on, no leg may be paired and no reward move
+// (jointWallets). With them on, no leg may be paired and no reward move
 // carried, every leg MarkOwnTransfers declines carries the order_unconfirmed,
 // reward_move_in_block or move_not_carried mark, and each wallet's replay
 // order, positions and Form 8949 lines must equal its report on its own. It
@@ -1050,7 +1050,32 @@ func netReadOrders(nb netBlock, seed int64) (full bool, reads [][]Row) {
 
 // netStats counts what a property run covered.
 type netStats struct {
-	permuted, orders, legs, execs, crossings, open, mixed atomic.Int64
+	permuted, orders, legs, execs, crossings, open, mixed, unfixed atomic.Int64
+}
+
+// unfixedOrderRefusal reports whether, in read (rows as read, before
+// marking), the carry rule refuses for its order a component, as the early
+// refusals leave the carries, whose order the chain data does not fix
+// (chainOrder). Unpairing only splits components, so a refusal for an
+// unfixed order is always seen there.
+func unfixedOrderRefusal(read []Row, wallets []string) bool {
+	rows := append([]Row(nil), read...)
+	markOrderUnconfirmed(rows)
+	early := markOwnTransfers(rows, wallets, func([]Row) {})
+	component, refused := unorderedComponents(early)
+	subs := map[string][]Row{}
+	for i, r := range early {
+		r.oracleID = i
+		if c := component(r); c != "" {
+			subs[c] = append(subs[c], r)
+		}
+	}
+	for c, sub := range subs {
+		if _, fixed := chainOrder(sub); refused[c] && !fixed {
+			return true
+		}
+	}
+	return false
 }
 
 // runNetBlocks checks cases random blocks in parallel, seeded 1 to cases.
@@ -1140,7 +1165,9 @@ func ownCounterparty(r Row, wallets []string) bool {
 //	(c) the known basis held and spent is exactly the basis the rows bring
 //	    in, so own transfers never make basis;
 //
-// and no leg carries the unpaired mark. A block with a crossing message
+// and no leg carries the unpaired mark, unless the carry rule refuses a
+// component whose order the chain data does not fix (unfixedOrderRefusal),
+// as when one transaction holds two fees of one asset. A block with a crossing message
 // whose move names no reward row, or names one that does not identify the
 // rewards it moves, is open inside that message: in every read order its
 // own transfers are not paired, each own leg of the block carries the
@@ -1216,6 +1243,7 @@ func TestOwnTransferConfirmedBlockConservesBasis(t *testing.T) {
 			}
 			return ""
 		}
+		read0 := append([]Row(nil), reads[0]...)
 		first := replayNetBlock(nb, reads[0])
 		stats.legs.Add(int64(first.paired))
 		for i, rows := range reads[1:] {
@@ -1224,7 +1252,11 @@ func TestOwnTransferConfirmedBlockConservesBasis(t *testing.T) {
 			}
 		}
 		if first.unpaired != 0 {
-			return fmt.Sprintf("%d legs unpaired in a placed block", first.unpaired)
+			if !unfixedOrderRefusal(read0, nb.wallets) {
+				return fmt.Sprintf("%d legs unpaired in a placed block", first.unpaired)
+			}
+			stats.unfixed.Add(1)
+			return ""
 		}
 		if !first.basis.Equal(nb.basis) {
 			return fmt.Sprintf("basis held and spent %s, brought in %s", first.basis, nb.basis)
@@ -1236,7 +1268,7 @@ func TestOwnTransferConfirmedBlockConservesBasis(t *testing.T) {
 		}
 		return ""
 	})
-	t.Logf("%d blocks, %d in every read order, %d read orders, %d paired legs, %d MsgExec messages, %d crossing messages, %d open blocks, %d walled for one asset with own transfers of another", cases, stats.permuted.Load(), stats.orders.Load(), stats.legs.Load(), stats.execs.Load(), stats.crossings.Load(), stats.open.Load(), stats.mixed.Load())
+	t.Logf("%d blocks, %d in every read order, %d read orders, %d paired legs, %d MsgExec messages, %d crossing messages, %d open blocks, %d walled for one asset with own transfers of another, %d placed blocks refused for rows of one transaction in no given order", cases, stats.permuted.Load(), stats.orders.Load(), stats.legs.Load(), stats.execs.Load(), stats.crossings.Load(), stats.open.Load(), stats.mixed.Load(), stats.unfixed.Load())
 	if stats.mixed.Load() == 0 {
 		t.Fatal("no block walled for one asset with own transfers of another")
 	}

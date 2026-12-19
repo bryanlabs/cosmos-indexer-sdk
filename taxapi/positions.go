@@ -104,17 +104,6 @@ func (e *enginePositions) receiverKey(in Row) string { return e.key(in) }
 
 func (e *enginePositions) close() { e.carry.close(e.lots, e.receiverKey) }
 
-// clone is a copy of e that shares no lot with it.
-func (e *enginePositions) clone() *enginePositions {
-	c := *e
-	c.lots, c.carry = cloneLots(e.lots), e.carry.clone()
-	c.denoms = make(map[string]string, len(e.denoms))
-	for k, v := range e.denoms {
-		c.denoms[k] = v
-	}
-	return &c
-}
-
 // step replays one row.
 func (e *enginePositions) step(r Row) {
 	lots, denoms, perWallet, receiverKey := e.lots, e.denoms, e.perWallet, e.receiverKey

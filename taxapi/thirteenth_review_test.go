@@ -16,14 +16,14 @@ import (
 )
 
 // The thirteenth review found three more orders the carry check's rules
-// missed. The check now decides by replaying every order the chain allows
-// (order_oracle.go); the rules left in MarkOwnTransfers only refuse early.
-// Each finding below is shown twice: with the check, the carry is unpaired
-// or comes out the same in every order, and with the check swapped out
-// (only the early refusals left) the same rows pair the carry, so the
-// result comes from the replay and from no rule.
+// missed. The carry rule (order_oracle.go) now keeps a carry only where the
+// chain data fixes the order of its component; the rules left in
+// MarkOwnTransfers only refuse early. Each finding below is shown twice:
+// with the rule, the carry is unpaired or comes out the same in every
+// order, and with the rule swapped out (only the early refusals left) the
+// same rows pair the carry, so the result comes from the rule.
 
-// withoutCheck runs f with the carry check swapped out.
+// withoutCheck runs f with the carry rule swapped out.
 func withoutCheck(f func()) {
 	saved := checkCarries
 	checkCarries = func([]Row) {}
@@ -300,12 +300,12 @@ func brutePrice(denom string) (decimal.Decimal, bool) {
 }
 
 // bruteRun runs fresh lot engines over rows in the order given and writes
-// the report's outputs with none of the carry check's helpers: each row's
+// the report's outputs with none of the carry rule's helpers: each row's
 // Form 8949 lines as the engine stamps them, printed whole, each queue of
 // keys as its wallet's position JSON under brutePrice, how many carries
-// the engines could not carry whole, and the engines' state after the last
-// row (bruteState).
-func bruteRun(rows []Row, keys map[string]bool, ties bool) (lines map[int]string, pos map[string]string, marks int, state string) {
+// the engines could not carry whole, the engines' state after the last row
+// (bruteState), and the same without the lots' ties (bruteQueues).
+func bruteRun(rows []Row, keys map[string]bool, ties bool) (lines map[int]string, pos map[string]string, marks int, state, queues string) {
 	e, p := newEngine8949(true), newEnginePositions(true)
 	lines = map[int]string{}
 	for seq, r := range rows {
@@ -320,7 +320,7 @@ func bruteRun(rows []Row, keys map[string]bool, ties bool) (lines map[int]string
 		}
 		p.step(r)
 	}
-	state = bruteState(e, p)
+	state, queues = bruteState(e, p), bruteQueues(e, p)
 	e.close()
 	p.close()
 	pos = map[string]string{}
@@ -333,12 +333,19 @@ func bruteRun(rows []Row, keys map[string]bool, ties bool) (lines map[int]string
 			}
 		}
 	}
-	return lines, pos, len(e.carry.failed) + len(p.carry.failed), state
+	return lines, pos, len(e.carry.failed) + len(p.carry.failed), state, queues
 }
 
 // bruteState writes every lot, waiting leg and mark the two engines hold,
 // field by field, each lot's tie by its rank among the ties they hold.
-func bruteState(e *engine8949, p *enginePositions) string {
+func bruteState(e *engine8949, p *enginePositions) string { return bruteText(e, p, true) }
+
+// bruteQueues is bruteState without the ties: what the engines hold, as
+// the report shows it once no row is left to place among them.
+func bruteQueues(e *engine8949, p *enginePositions) string { return bruteText(e, p, false) }
+
+// bruteText is bruteState, with the ties when ties is set.
+func bruteText(e *engine8949, p *enginePositions, ties bool) string {
 	var seqs []int
 	addLots := func(q []lot) {
 		for _, l := range q {
@@ -368,7 +375,11 @@ func bruteState(e *engine8949, p *enginePositions) string {
 	lotText := func(q []lot) string {
 		var b strings.Builder
 		for _, l := range q {
-			fmt.Fprintf(&b, "[%s %s %d %t %t %t %d %q %d %q %d %d %t]", l.qty, l.cost, l.date.UnixNano(), l.manual, l.basisUnknown, l.userPriced, l.msgID, l.rewardWallet, l.rewardSub, l.denom, l.tie.unit, rank[l.tie.seq], l.carried)
+			fmt.Fprintf(&b, "[%s %s %d %t %t %t %d %q %d %q", l.qty, l.cost, l.date.UnixNano(), l.manual, l.basisUnknown, l.userPriced, l.msgID, l.rewardWallet, l.rewardSub, l.denom)
+			if ties {
+				fmt.Fprintf(&b, " %d %d", l.tie.unit, rank[l.tie.seq])
+			}
+			b.WriteString("]")
 		}
 		return b.String()
 	}
@@ -391,7 +402,11 @@ func bruteState(e *engine8949, p *enginePositions) string {
 			out = append(out, fmt.Sprintf("%s sent %d %s %s %s", name, pair, lotText(s.lots), s.short, s.from))
 		}
 		for pair, w := range c.waiting {
-			out = append(out, fmt.Sprintf("%s waiting %d %d %d %d", name, pair, w.oracleID, w.tie.unit, rank[w.tie.seq]))
+			if ties {
+				out = append(out, fmt.Sprintf("%s waiting %d %d %d %d", name, pair, w.oracleID, w.tie.unit, rank[w.tie.seq]))
+			} else {
+				out = append(out, fmt.Sprintf("%s waiting %d %d", name, pair, w.oracleID))
+			}
 		}
 		out = append(out, fmt.Sprintf("%s block %s %d", name, c.block.chain, c.block.at.UnixNano()))
 	}
@@ -403,16 +418,33 @@ func bruteState(e *engine8949, p *enginePositions) string {
 // fourteenth review's split-receipt history.
 const bruteLimit = 25000
 
-// bruteReplay is ownOracle.replay by listing every order chainOrders allows
-// and replaying each one from scratch, judged on the report's whole outputs
-// from the ordinary engines (bruteRun), not on the check's own texts: safe
+// bruteReplay is bruteCompare's verdict alone.
+func bruteReplay(o *bruteOracle, rows []Row, nodes map[string]bool, limit int) (safe, ok bool, orders int) {
+	r := bruteCompare(o, rows, nodes, limit)
+	return r.safe, r.listed, r.orders
+}
+
+// bruteResult is what bruteCompare finds on one component.
+type bruteResult struct {
+	// safe and listed are bruteCompare's verdict, orders how many orders it
+	// listed.
+	safe, listed bool
+	orders       int
+	// ends is each order's lots at the end of the rows (bruteQueues), and
+	// report the same from the report's own order of the rows.
+	ends   map[string]bool
+	report string
+}
+
+// bruteCompare lists every order chainOrders allows for the rows of nodes
+// and replays each one from scratch, judged on the report's whole outputs
+// from the ordinary engines (bruteRun), not on the rule's own texts: safe
 // when every row and queue gives the same figures in every order, or in
 // every order the same with the carries paired as with none, every order
 // ends in one state (bruteState), and the report's own figures are those
 // figures, or the same with the carries as with none where every order
-// gives them so.
-// ok is false past limit orders.
-func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, limit int) (safe, ok bool, orders int) {
+// gives them so. listed is false past limit orders.
+func bruteCompare(o *bruteOracle, rows []Row, nodes map[string]bool, limit int) bruteResult {
 	var on, off []Row
 	keys := map[string]bool{}
 	for i := range rows {
@@ -421,8 +453,17 @@ func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, limit int) (sa
 			keys[strings.ToLower(rows[i].wallet)+walletKeySep+positionAsset(rows[i])] = true
 		}
 	}
-	lines, pos, _, _ := bruteRun(lotOrder(rows, true), keys, false)
-	offLines, offPos, _, _ := bruteRun(lotOrder(o.offRows(rows), true), keys, false)
+	report := lotOrder(rows, true)
+	lines, pos, _, _, _ := bruteRun(report, keys, false)
+	offLines, offPos, _, _, _ := bruteRun(lotOrder(o.offRows(rows), true), keys, false)
+	var own []Row
+	for _, r := range report {
+		if nodes[o.node[r.oracleID]] {
+			own = append(own, r)
+		}
+	}
+	_, _, _, _, reportEnd := bruteRun(own, keys, false)
+	res := bruteResult{ends: map[string]bool{}, report: reportEnd}
 	live := func(i int) bool { return !lotInert(on[i]) || !lotInert(off[i]) }
 	var blocks [][][]int
 	total := 1
@@ -432,11 +473,12 @@ func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, limit int) (sa
 		}
 		listed, fine := enumerateOrders(b, limit)
 		if !fine || total*len(listed) > limit {
-			return false, false, 0
+			return res
 		}
 		total *= len(listed)
 		blocks = append(blocks, listed)
 	}
+	res.listed, res.orders = true, total
 	type seen struct {
 		first, report, reportOff string
 		varies, differs          bool
@@ -455,12 +497,13 @@ func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, limit int) (sa
 				x, y = append(x, on[i]), append(y, off[i])
 			}
 		}
-		a, ap, marks, state := bruteRun(x, keys, true)
-		b, bp, _, _ := bruteRun(y, keys, true)
+		a, ap, marks, state, end := bruteRun(x, keys, true)
+		b, bp, _, _, _ := bruteRun(y, keys, true)
 		if marks > 0 {
-			return false, true, total
+			return res
 		}
 		states[state] = true
+		res.ends[end] = true
 		for _, r := range x {
 			id := r.oracleID
 			if rowsSeen[id] == nil {
@@ -486,7 +529,7 @@ func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, limit int) (sa
 		}
 	}
 	if len(states) > 1 {
-		return false, true, total
+		return res
 	}
 	judged := func(v *seen) bool {
 		if v.varies && v.differs {
@@ -496,63 +539,16 @@ func bruteReplay(o *ownOracle, rows []Row, nodes map[string]bool, limit int) (sa
 	}
 	for _, v := range rowsSeen {
 		if !judged(v) {
-			return false, true, total
+			return res
 		}
 	}
 	for _, v := range posSeen {
 		if !judged(v) {
-			return false, true, total
+			return res
 		}
 	}
-	return true, true, total
-}
-
-// The replay's merging of states is exact: on every component of every
-// random history whose orders can be listed, it gives the verdict that
-// replaying each order the model allows from scratch gives. The carries are
-// those the early refusals leave, before the check unpairs any.
-func TestThirteenthReviewReplayMatchesEveryOrder(t *testing.T) {
-	compared, unsafe, skipped, multi := 0, 0, 0, 0
-	for seed := int64(0); seed < thirteenthSeeds(400); seed++ {
-		for name, hist := range thirteenthGenerated(seed) {
-			rows := append([]Row(nil), hist.rows...)
-			markOrderUnconfirmed(rows)
-			withoutCheck(func() { MarkOwnTransfers(rows, hist.wallets) })
-			o := newOwnOracle(rows, assetClasses(rows))
-			if len(o.pairs) == 0 {
-				continue
-			}
-			all := map[int]bool{}
-			for _, p := range o.pairs {
-				all[p] = true
-			}
-			with := o.withCarries(all)
-			lines, pos, _ := oracleActual(with)
-			offLines, offPos, _ := oracleActual(o.offRows(with))
-			for _, c := range o.components(all) {
-				dp, trip := o.replay(with, c.nodes, lines, pos, offLines, offPos)
-				brute, listed, orders := bruteReplay(o, with, c.nodes, bruteLimit)
-				if trip || !listed {
-					skipped++
-					continue
-				}
-				compared++
-				if orders > 1 {
-					multi++
-				}
-				if !dp {
-					unsafe++
-				}
-				if dp != brute {
-					t.Fatalf("seed %d %s: carries %v: replay says %v, every order %v (%d orders)", seed, name, c.pairs, dp, brute, orders)
-				}
-			}
-		}
-	}
-	t.Logf("%d components compared (%d with more than one order, %d unsafe), %d past the listing bound", compared, multi, unsafe, skipped)
-	if compared < 200 || unsafe == 0 || unsafe == compared || multi < compared/4 {
-		t.Fatalf("too few cases: %d compared, %d with more than one order, %d unsafe", compared, multi, unsafe)
-	}
+	res.safe = true
+	return res
 }
 
 // chainOrders as a definition, on a block small enough to list by hand:
@@ -599,18 +595,16 @@ func TestThirteenthReviewChainOrdersListsTheAllowedOrders(t *testing.T) {
 	}
 }
 
-// The check's cost: every random history of the earlier rounds, each also
+// The rule's cost: every random history of the earlier rounds, each also
 // spread over several days (fourteenthSpread), and histories made of up to
-// 64 of them in a row, marked with the check and timed, with how often a
-// bound stopped a replay.
+// 64 of them in a row, marked with the rule and timed.
 func TestThirteenthReviewCarryCheckCost(t *testing.T) {
 	type tally struct {
-		histories, carried, tripped int
-		rows                        int
-		slowest                     time.Duration
+		histories, carried int
+		rows               int
+		slowest, total     time.Duration
 	}
 	by := map[string]*tally{}
-	replays0, trips0 := oracleStats.replays.Load(), oracleStats.trips.Load()
 	for seed := int64(0); seed < thirteenthSeeds(1000); seed++ {
 		hists := map[string]fourteenthHist{}
 		for name, h := range thirteenthGenerated(seed) {
@@ -627,18 +621,16 @@ func TestThirteenthReviewCarryCheckCost(t *testing.T) {
 			}
 			rows := append([]Row(nil), hist.rows...)
 			markOrderUnconfirmed(rows)
-			before := oracleStats.trips.Load()
 			start := time.Now()
 			MarkOwnTransfers(rows, hist.wallets)
-			if d := time.Since(start); d > tl.slowest {
+			d := time.Since(start)
+			tl.total += d
+			if d > tl.slowest {
 				tl.slowest = d
 			}
 			tl.histories++
 			if hasOwnTransfer(rows) {
 				tl.carried++
-			}
-			if oracleStats.trips.Load() > before {
-				tl.tripped++
 			}
 			if len(rows) > tl.rows {
 				tl.rows = len(rows)
@@ -652,36 +644,41 @@ func TestThirteenthReviewCarryCheckCost(t *testing.T) {
 	sort.Strings(names)
 	for _, n := range names {
 		tl := by[n]
-		t.Logf("%-12s %d histories, %d with a carry kept, %d with a bound tripped, largest %d rows, slowest %s", n, tl.histories, tl.carried, tl.tripped, tl.rows, tl.slowest)
+		t.Logf("%-20s %d histories, %d with a carry kept, largest %d rows, slowest %s, total %s", n, tl.histories, tl.carried, tl.rows, tl.slowest, tl.total)
 	}
-	t.Logf("%d replays, %d stopped by a bound (since the test binary started: states %d, downsets %d, choices %d, steps %d)", oracleStats.replays.Load()-replays0, oracleStats.trips.Load()-trips0, oracleStats.by[tripStates].Load(), oracleStats.by[tripDownsets].Load(), oracleStats.by[tripChoices].Load(), oracleStats.by[tripSteps].Load())
 	for _, n := range []int{1, 8, 64} {
-		var rows []Row
-		set := map[string]bool{}
-		var wallets []string
-		for k := 0; k < n; k++ {
-			tw, tww := twelfthHistories(int64(k))
-			for _, r := range tw {
-				r.Time = r.Time.AddDate(0, 0, 7*k)
-				if r.ManualAcquiredDate != nil {
-					at := r.ManualAcquiredDate.AddDate(0, 0, 7*k)
-					r.ManualAcquiredDate = &at
-				}
-				rows = append(rows, r)
-			}
-			for _, w := range tww {
-				if !set[w] {
-					set[w] = true
-					wallets = append(wallets, w)
-				}
-			}
-		}
+		rows, wallets := fifteenthRun(n)
 		markOrderUnconfirmed(rows)
-		replays, trips := oracleStats.replays.Load(), oracleStats.trips.Load()
 		start := time.Now()
 		MarkOwnTransfers(rows, wallets)
-		t.Logf("%d histories in a row: %d rows, %d wallets, marked in %s, %d replays, %d stopped by a bound, carries kept %v", n, len(rows), len(wallets), time.Since(start), oracleStats.replays.Load()-replays, oracleStats.trips.Load()-trips, hasOwnTransfer(rows))
+		t.Logf("%d histories in a row: %d rows, %d wallets, marked in %s, carries kept %v", n, len(rows), len(wallets), time.Since(start), hasOwnTransfer(rows))
 	}
+}
+
+// fifteenthRun is n of twelfthHistories in a row, a week apart, and their
+// wallets: a long history over many days.
+func fifteenthRun(n int) ([]Row, []string) {
+	var rows []Row
+	set := map[string]bool{}
+	var wallets []string
+	for k := 0; k < n; k++ {
+		tw, tww := twelfthHistories(int64(k))
+		for _, r := range tw {
+			r.Time = r.Time.AddDate(0, 0, 7*k)
+			if r.ManualAcquiredDate != nil {
+				at := r.ManualAcquiredDate.AddDate(0, 0, 7*k)
+				r.ManualAcquiredDate = &at
+			}
+			rows = append(rows, r)
+		}
+		for _, w := range tww {
+			if !set[w] {
+				set[w] = true
+				wallets = append(wallets, w)
+			}
+		}
+	}
+	return rows, wallets
 }
 
 // thirteenthSeeds is n, or the THIRTEENTH_SEEDS override for profiling.
@@ -692,16 +689,16 @@ func thirteenthSeeds(n int64) int64 {
 	return n
 }
 
-// A bound never samples: in each of seven blocks A gets two coins at
+// The rule refuses what it cannot see is fixed, even where every order
+// comes out the same: in each of seven blocks A gets two coins at
 // different prices in two transactions with no stored position, sends all
 // fourteen out of the set in a positioned transaction, gets one more coin
-// and sends it to B in a positioned transaction. Every order of the blocks
-// ends in one state, the fourteen lots gone whatever their order, so
-// listing every order says the transfer is safe, but the order of each
-// block's two lots gives 128 states before they leave, past
-// oracleMaxStates, so the check stops and the transfer is unpaired and
-// marked rather than judged on the states it kept.
-func TestThirteenthReviewBoundRefusesWithoutSampling(t *testing.T) {
+// and sends it to B in a positioned transaction. Every one of the 128
+// orders of the blocks ends in one state, the fourteen lots gone whatever
+// their order, so listing every order says the transfer is safe, but the
+// blocks allow two orders each, so the rule unpairs the transfer and marks
+// it order_unconfirmed.
+func TestThirteenthReviewRuleRefusesUnfixedOrderEvenWhenSafe(t *testing.T) {
 	a, b := ownWalletA, ownWalletB
 	var rows []Row
 	for k := 0; k < 7; k++ {
@@ -716,22 +713,14 @@ func TestThirteenthReviewBoundRefusesWithoutSampling(t *testing.T) {
 	rows = append(rows, ownLeg(a, a, b, "T", u, 1, 4), ownLeg(b, a, b, "T", u, 1, 4))
 	positioned(rows, "O", "T")
 	markOrderUnconfirmed(rows)
-	if 1<<7 <= oracleMaxStates {
-		t.Fatalf("the history should need more than %d states", oracleMaxStates)
-	}
 	paired := append([]Row(nil), rows...)
 	withoutCheck(func() { paired = MarkOwnTransfers(paired, ownTwoWallets()) })
 	if !hasOwnTransfer(paired) {
 		t.Fatal("the early refusals alone should pair the transfer")
 	}
-	o := newOwnOracle(paired, assetClasses(paired))
-	all := map[int]bool{}
-	for _, p := range o.pairs {
-		all[p] = true
-	}
+	o := newBruteOracle(paired, assetClasses(paired))
+	all := o.all()
 	with := o.withCarries(all)
-	lines, pos, _ := oracleActual(with)
-	offLines, offPos, _ := oracleActual(o.offRows(with))
 	comps := o.components(all)
 	if len(comps) != 1 {
 		t.Fatalf("%d components, want 1", len(comps))
@@ -739,13 +728,6 @@ func TestThirteenthReviewBoundRefusesWithoutSampling(t *testing.T) {
 	safe, listed, orders := bruteReplay(o, with, comps[0].nodes, bruteLimit)
 	if !listed || !safe || orders != 1<<7 {
 		t.Fatalf("listing every order: listed %v, safe %v, %d orders", listed, safe, orders)
-	}
-	before := oracleStats.by[tripStates].Load()
-	if ok, trip := o.replay(with, comps[0].nodes, lines, pos, offLines, offPos); ok || !trip {
-		t.Fatalf("replay ok %v, stopped by a bound %v", ok, trip)
-	}
-	if oracleStats.by[tripStates].Load() == before {
-		t.Fatal("the states bound did not stop the replay")
 	}
 	for _, r := range MarkOwnTransfers(append([]Row(nil), rows...), ownTwoWallets()) {
 		if r.TxHash == "T" && (r.OwnTransfer || r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed) {

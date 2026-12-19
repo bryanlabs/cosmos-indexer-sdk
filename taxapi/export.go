@@ -145,14 +145,10 @@ type Row struct {
 	ownPair  int
 	movePair int
 	ownTag   string
-	// oracleID is the row's place in the rows the carry check
-	// (order_oracle.go) was given, set only on its own copies.
+	// oracleID is the row's place in the rows the carry rule's check
+	// against own transfers off (offMismatchWallets) was given, set only on
+	// its own copies.
 	oracleID int
-	// txFacts puts the row among its transaction's rows by its facts in the
-	// joint calculation, as a row that holds a carried lot is (livePicks).
-	// The carry check sets it on its copies with no carry paired, so they
-	// run in the order the same rows run with their carries paired.
-	txFacts bool
 }
 
 // isRewardMove reports whether the row moves a reward the chain paid to the

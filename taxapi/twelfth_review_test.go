@@ -38,25 +38,42 @@ func twelfthSale(t *testing.T, label string, rows ...Row) ([]Row, Form8949Row) {
 }
 
 // Finding 1: A's reward at 5 in message 1 and a receipt of unknown basis in
-// message 2 of transaction P come in one block with a reward of asset Z in
-// transaction Z, which has no stored position, so the block's order is not
-// given. P's own messages are ordered, so A's transfer of one ATOM to B the
-// next minute takes the reward: B's sale has basis 5 and gain 4 in every
-// read order of the three rows, the transfer paired.
+// message 2 of transaction P, the next minute A's transfer of one ATOM to
+// B, which sells it. P's messages are ordered, so the chain spends the
+// reward: wherever the transfer is paired B's sale has basis 5 and gain 4.
+// Read alone, P's rows run in message order and the transfer is paired. Add
+// a reward of asset Z in transaction Z, which has no stored position, and
+// the report runs the block's rows in read order: read q first, that is no
+// order the chain allows, so the carry rule unpairs the transfer, marks it
+// order_unconfirmed, and B's lines are those of its own report.
 func TestTwelfthReviewStoredMessageOrderHoldsInAnUnorderedBlock(t *testing.T) {
-	a, h := ownWalletA, ownDay1
+	a, b, h := ownWalletA, ownWalletB, ownDay1
 	p, q, z := ownReward(a, h, 1, 5, 1), ownLeg(a, ownOutside, a, "P", h, 1, 5), ownReward(a, h, 1, 5, 3)
 	p.TxHash, p.hasMessageIndex = "P", true
 	q.MessageID, q.MessageIndex, q.hasMessageIndex = 2, 1, true
 	z.Symbol, z.Denom, z.TxHash = "Z", "uz", "Z"
-	for _, read := range [][]Row{{p, q}, {q, p}, {p, q, z}, {q, p, z}, {z, q, p}, {q, z, p}} {
-		label := fmt.Sprintf("%s %s", read[0].TxHash, read[1].TxHash)
+	for n, read := range [][]Row{{p, q}, {q, p}, {p, q, z}, {q, p, z}, {z, q, p}, {q, z, p}} {
+		label := fmt.Sprintf("read %d", n)
 		rows, f := twelfthSale(t, label, read...)
-		if !hasOwnTransfer(rows) {
+		if hasOwnTransfer(rows) {
+			if !f.CostBasis.Equal(d(5)) || !f.GainLoss.Equal(d(4)) || f.BasisUnknown {
+				t.Fatalf("%s: B's sale %+v, want basis 5 and gain 4", label, f)
+			}
+			continue
+		}
+		if len(read) == 2 {
 			t.Fatalf("%s: the transfer should be paired", label)
 		}
-		if !f.CostBasis.Equal(d(5)) || !f.GainLoss.Equal(d(4)) || f.BasisUnknown {
-			t.Fatalf("%s: B's sale %+v, want basis 5 and gain 4", label, f)
+		for _, r := range rows {
+			if r.TxHash == "T" && r.OwnTransferUnpaired != ownUnpairedOrderUnconfirmed {
+				t.Fatalf("%s: %s marked %q", label, r.Direction, r.OwnTransferUnpaired)
+			}
+		}
+		raw := append(append([]Row(nil), read...), ownLeg(a, a, b, "T", h.Add(time.Minute), 1, 4), ownLeg(b, a, b, "T", h.Add(time.Minute), 1, 4), ownSale(b, h.Add(time.Minute+time.Second), 1, 9))
+		positioned(raw, "P", "T", "A")
+		markOrderUnconfirmed(raw)
+		if c, o := walletText(rows, b, true), walletText(rowsOfWallet(raw, b), b, false); c != o {
+			t.Fatalf("%s: unpaired, B with own transfers on:\n%s\non its own:\n%s", label, c, o)
 		}
 	}
 }
@@ -353,7 +370,7 @@ func TestTwelfthReviewCarryWithAPassedByLegIsUnpaired(t *testing.T) {
 			t.Fatalf("%s: not carried to begin with", name)
 		}
 		rows[c.leg].Excluded = true
-		decideCarries(rows)
+		checkCarries(rows)
 		for _, r := range rows {
 			if r.Category == apiReward {
 				continue
@@ -567,7 +584,7 @@ func TestTwelfthReviewMarkingLeavesNoUnprovenCarry(t *testing.T) {
 				}
 			}
 			again := append([]Row(nil), rows...)
-			decideCarries(again)
+			checkCarries(again)
 			for k := range rows {
 				if again[k].carryPair() != rows[k].carryPair() || again[k].OwnTransferUnpaired != rows[k].OwnTransferUnpaired {
 					t.Fatalf("seed %d set %d: row %d carried %d marked %q, checked again carried %d marked %q", seed, i, k, rows[k].carryPair(), rows[k].OwnTransferUnpaired, again[k].carryPair(), again[k].OwnTransferUnpaired)
@@ -576,7 +593,7 @@ func TestTwelfthReviewMarkingLeavesNoUnprovenCarry(t *testing.T) {
 		}
 	}
 	t.Logf("%d histories, %d with a carry", cases, carried)
-	if carried < cases/4 {
+	if carried < cases/8 {
 		t.Fatalf("too few carries: %d of %d", carried, cases)
 	}
 }

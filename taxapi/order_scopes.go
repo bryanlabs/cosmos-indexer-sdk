@@ -4,9 +4,9 @@ import "strconv"
 
 // orderScopes is the stretches of rows whose order the stored facts do not
 // give, within which a take may have run before or after an acquisition.
-// MarkOwnTransfers pairs no carry with a leg in one, before the carry check
-// (order_oracle.go) computes anything: a fast refusal only, which never
-// makes a carry safe.
+// MarkOwnTransfers pairs no carry with a leg in one, before the carry rule
+// (order_oracle.go) runs: a fast refusal only, which never makes a carry
+// safe.
 type orderScopes struct {
 	blocks map[blockRef]bool
 	txs    map[txRef]bool

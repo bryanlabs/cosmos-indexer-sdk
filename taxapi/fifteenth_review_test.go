@@ -113,7 +113,9 @@ func TestFifteenthLSMSettlementOrder(t *testing.T) {
 
 // Finding 4: a carry on day one whose lots are all gone by day two must not
 // change day two's figures. A's day-two transfer is unpaired, so A's day
-// two must be exactly what own transfers off gives.
+// two must be exactly what own transfers off gives. Day two's block has no
+// given order and lies in the day-one carry's component, so the carry rule
+// unpairs both, and all of A's lines are those of own transfers off.
 func TestFifteenthExhaustedCarryIsOff(t *testing.T) {
 	a, b, h := ownWalletA, ownWalletB, ownDay1
 	u := h.Add(25 * time.Hour)
@@ -123,10 +125,13 @@ func TestFifteenthExhaustedCarryIsOff(t *testing.T) {
 	r[2].MessageID = 2
 	r[4].MessageID = 3
 	markOrderUnconfirmed(r)
-	off := form8949ForWallet(rowsOfWallet(r, a), a, false)[1:]
+	off := form8949ForWallet(rowsOfWallet(r, a), a, false)
 	MarkOwnTransfers(r, ownTwoWallets())
 	on := form8949ForWallet(r, a, true)
-	if fmt.Sprint(off) != fmt.Sprint(on) {
+	if r[1].OwnTransfer {
+		off = off[1:]
+	}
+	if r[5].OwnTransfer || fmt.Sprint(off) != fmt.Sprint(on) {
 		t.Fatalf("P paired=%t T mark=%s day two lines off=%d auto=%d", r[1].OwnTransfer, r[5].OwnTransferUnpaired, len(off), len(on))
 	}
 }

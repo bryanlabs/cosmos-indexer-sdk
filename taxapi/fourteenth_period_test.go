@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math/rand"
 	"sort"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -109,186 +108,69 @@ func eraTimed(rows []Row) []Row {
 	return rows
 }
 
-// periodMarks is what a report shows of a row's pairing and order.
-func periodMarks(r Row) string {
-	return fmt.Sprint(r.OwnTransfer, r.ownPair != 0, r.movePair != 0, r.OwnTransferUnpaired, r.OrderUnconfirmed, r.UserTag)
-}
-
-// periodLines is wallet w's Form 8949 lines, every field, of sales before
-// end.
-func periodLines(rows []Row, w string, end time.Time) string {
-	var out []string
-	for _, l := range form8949ForWallet(rows, w, true) {
-		sold, err := time.Parse(apiUSDateLayout, l.DateSold)
-		if err != nil || sold.Before(end) {
-			out = append(out, fmt.Sprintf("%+v", l))
-		}
-	}
-	return strings.Join(out, "\n")
-}
-
-// Finding 2 as a property: for every random history spread over several
-// days and every UTC midnight inside it (the end of any period a report or
-// a period close can name), every Form 8949 line of a sale before it and
-// every row's marks are the same from the whole history as from the
-// history cut there, read and marked as a report through that day reads and
-// marks it.
+// Verdicts are judged over the whole history, so a later row can refuse
+// an earlier carry, never keep one the earlier history refused: for every
+// random history spread over several days and every UTC midnight inside
+// it, every carry the whole history keeps whose legs all come before the
+// cut is also kept by the history cut there. How many carries the cut
+// keeps and the whole history refuses is counted.
 func TestFourteenthPeriodsIgnoreLaterRows(t *testing.T) {
-	var c periodCounts
-	runNetBlocks(t, thirteenthSeeds(300), func(seed int64, _ *netStats) string { return periodCuts(seed, &c) })
-	t.Logf("%d cuts, %d with a carry before the cut, %d of them with a later block whose order is not given", c.checked.Load(), c.carried.Load(), c.later.Load())
-	if c.later.Load() == 0 {
-		t.Fatal("no cut has a carry before it and a later block whose order is not given")
-	}
-}
-
-// The two histories past the 300 above that found rows of no transaction
-// sharing one block: an earlier day's move of no transaction was marked as
-// an unordered block only when a later day held a row of no transaction
-// whose order is not given.
-func TestFourteenthPeriodLooseRowsKeepTheirDay(t *testing.T) {
-	var c periodCounts
-	for _, seed := range []int64{2728, 2819} {
-		if err := periodCuts(seed, &c); err != "" {
-			t.Errorf("seed %d: %s", seed, err)
-		}
-	}
-}
-
-// periodCounts is what TestFourteenthPeriodsIgnoreLaterRows counts.
-type periodCounts struct{ checked, carried, later atomic.Int64 }
-
-// periodCuts checks every cut of the spread histories of seed (see
-// TestFourteenthPeriodsIgnoreLaterRows).
-func periodCuts(seed int64, c *periodCounts) string {
-	checked, carried, later := &c.checked, &c.carried, &c.later
-	for name, h := range fourteenthSpread(seed) {
-		rows := append([]Row(nil), h.rows...)
-		markOrderUnconfirmed(rows)
-		full := MarkOwnTransfers(append([]Row(nil), rows...), h.wallets)
-		days := map[int64]bool{}
-		for _, r := range h.rows {
-			days[reportDay(r.Time)] = true
-		}
-		for day := range days {
-			end := time.Unix(day, 0).UTC().AddDate(0, 0, 1)
-			var idx []int
-			for i, r := range h.rows {
-				if r.Time.Before(end) {
-					idx = append(idx, i)
-				}
-			}
-			if len(idx) == len(h.rows) {
-				continue
-			}
-			cut := make([]Row, len(idx))
-			for n, i := range idx {
-				cut[n] = h.rows[i]
-			}
-			markOrderUnconfirmed(cut)
-			cut = MarkOwnTransfers(cut, h.wallets)
-			for n, i := range idx {
-				if a, b := periodMarks(full[i]), periodMarks(cut[n]); a != b {
-					return fmt.Sprintf("%s through %s: %s %s %s marks %s with later rows, %s without", name, end.Format(apiDateLayout), full[i].wallet, full[i].TxHash, full[i].Direction, a, b)
-				}
-			}
-			for _, w := range h.wallets {
-				if a, b := periodLines(full, w, end), periodLines(cut, w, end); a != b {
-					return fmt.Sprintf("%s through %s: %s lines with later rows\n%s\nwithout\n%s", name, end.Format(apiDateLayout), w, a, b)
-				}
-			}
-			checked.Add(1)
-			if hasOwnTransfer(cut) || hasCarriedMove(cut) {
-				carried.Add(1)
-				for _, r := range full {
-					if !r.Time.Before(end) && r.OrderUnconfirmed {
-						later.Add(1)
-						break
-					}
-				}
-			}
-		}
-	}
-	return ""
-}
-
-// hasCarriedMove reports whether a withdraw-address move of rows is
-// carried.
-func hasCarriedMove(rows []Row) bool {
-	for _, r := range rows {
-		if r.movePair != 0 {
-			return true
-		}
-	}
-	return false
-}
-
-// Each day's carries hold on that day: for every random history spread over
-// several days and every day a carry ends on, the carries left paired
-// through that day, read on the rows through that day, give the same
-// figures in every order the chain could have run them, judged by the
-// replay alone. Carries of earlier days stay paired while a later day's are
-// judged, so a later carry that changes an earlier one's lots in some order
-// is refused.
-func TestFourteenthPeriodCarriesHoldOnTheirDay(t *testing.T) {
-	var judged, withEarlier atomic.Int64
+	var cuts, keptCut, refusedLater atomic.Int64
 	runNetBlocks(t, thirteenthSeeds(300), func(seed int64, _ *netStats) string {
 		for name, h := range fourteenthSpread(seed) {
+			for i := range h.rows {
+				h.rows[i].oracleID = i
+			}
 			rows := append([]Row(nil), h.rows...)
 			markOrderUnconfirmed(rows)
-			rows = MarkOwnTransfers(rows, h.wallets)
-			dayOf := map[int]int64{}
-			for _, r := range rows {
-				if p := r.carryPair(); p != 0 && reportDay(r.Time) > dayOf[p] {
-					dayOf[p] = reportDay(r.Time)
-				}
-			}
+			full := MarkOwnTransfers(append([]Row(nil), rows...), h.wallets)
 			days := map[int64]bool{}
-			for _, d := range dayOf {
-				days[d] = true
+			for _, r := range h.rows {
+				days[r.Time.UTC().Truncate(24*time.Hour).Unix()] = true
 			}
 			for day := range days {
 				end := time.Unix(day, 0).UTC().AddDate(0, 0, 1)
-				var sub []Row
-				for _, r := range rows {
+				var idx []int
+				for i, r := range h.rows {
 					if r.Time.Before(end) {
-						sub = append(sub, r)
+						idx = append(idx, i)
 					}
 				}
-				o := newOwnOracle(sub, assetClasses(sub))
-				all := map[int]bool{}
-				for _, p := range o.pairs {
-					all[p] = true
+				if len(idx) == len(h.rows) {
+					continue
 				}
-				with := o.withCarries(all)
-				lines, pos, failed := oracleActual(with)
-				offLines, offPos, _ := oracleActual(o.offRows(with))
-				for _, c := range o.components(all) {
-					today, earlier := false, false
-					for _, p := range c.pairs {
-						today = today || dayOf[p] == day
-						earlier = earlier || dayOf[p] < day
-						if failed[p] != "" {
-							return fmt.Sprintf("%s through %s: carry %d kept, engine refuses it: %s", name, end.Format(apiDateLayout), p, failed[p])
+				cut := make([]Row, len(idx))
+				for n, i := range idx {
+					cut[n] = h.rows[i]
+				}
+				markOrderUnconfirmed(cut)
+				cut = MarkOwnTransfers(cut, h.wallets)
+				cuts.Add(1)
+				late := map[int]bool{}
+				for _, r := range full {
+					if p := r.carryPair(); p != 0 && !r.Time.Before(end) {
+						late[p] = true
+					}
+				}
+				for n, i := range idx {
+					f, c := full[i], cut[n]
+					fullKept := f.carryPair() != 0 && !late[f.carryPair()]
+					if fullKept && c.carryPair() == 0 {
+						return fmt.Sprintf("%s through %s: %s %s %s kept with later rows, refused %q without", name, end.Format(apiDateLayout), f.wallet, f.TxHash, f.Direction, c.OwnTransferUnpaired)
+					}
+					if c.carryPair() != 0 && c.Direction == apiOut {
+						keptCut.Add(1)
+						if f.carryPair() == 0 {
+							refusedLater.Add(1)
 						}
-					}
-					if !today {
-						continue
-					}
-					if ok, _ := o.replay(with, c.nodes, lines, pos, offLines, offPos); !ok {
-						return fmt.Sprintf("%s through %s: carries %v kept, not the same in every order", name, end.Format(apiDateLayout), c.pairs)
-					}
-					judged.Add(1)
-					if earlier {
-						withEarlier.Add(1)
 					}
 				}
 			}
 		}
 		return ""
 	})
-	t.Logf("%d components with a carry of their day, %d of them with an earlier day's carry", judged.Load(), withEarlier.Load())
-	if withEarlier.Load() == 0 {
-		t.Fatal("no component holds carries of two days")
+	t.Logf("%d cuts, %d sending legs kept in a cut, %d of them refused once later rows are read", cuts.Load(), keptCut.Load(), refusedLater.Load())
+	if keptCut.Load() == 0 {
+		t.Fatal("no cut keeps a carry")
 	}
 }

@@ -12,11 +12,11 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// The carry check compares whole outputs and merges states by their whole
-// state, so a field added to the engines' state or to a report line or
-// position must be seen by the merge key or the comparison. The tests below
-// list every field by reflection and fail on one no change of which the key
-// or the comparison sees.
+// The brute-force comparison (bruteCompare) compares whole outputs and
+// whole engine states, so a field added to the engines' state or to a
+// report line or position must be seen by bruteState or the comparison. The
+// tests below list every field by reflection and fail on one no change of
+// which bruteState or the comparison sees.
 
 // fieldNames is every field of t and of the struct types it holds (through
 // pointers, slices and maps), as "type.field", stopping at the types of
@@ -70,103 +70,113 @@ func keyLot(seq int) lot {
 	return lot{qty: d(2), cost: d(3), date: ownDay1, manual: true, basisUnknown: false, userPriced: true, msgID: 4, rewardWallet: "w", rewardSub: 5, denom: "uatom", tie: lotTie{unit: 1, seq: seq}}
 }
 
-// keyState is a state with every field set, its engines unlike each other.
-func keyState() *oracleState {
-	carry := func(failed bool) *ownTransferCarry {
+// keyEngines is the two lot engines with every field of their state set.
+func keyEngines() (*engine8949, *enginePositions) {
+	carry := func() *ownTransferCarry {
 		c := newOwnTransferCarry()
-		if failed {
-			c.failed[7] = ownUnpairedOrderUnconfirmed
-		}
+		c.failed[7] = ownUnpairedOrderUnconfirmed
 		c.sent[8] = ownTransferSent{lots: []lot{keyLot(6)}, short: d(1), from: "a|ATOM"}
 		c.waiting[9] = Row{oracleID: 4, tie: lotTie{seq: 2}}
 		c.block.chain, c.block.at = apiHubChainID, ownDay1
 		return c
 	}
-	on := newEngine8949(true)
-	on.lots["a|ATOM"] = []lot{keyLot(1), keyLot(3)}
-	on.nftLots["a|nft"] = []lot{keyLot(5)}
-	on.carry = carry(true)
-	off := on.clone()
-	off.carry = carry(false)
-	onPos := newEnginePositions(true)
-	onPos.lots["a|ATOM"] = []lot{keyLot(1), keyLot(3)}
-	onPos.denoms["a|ATOM"] = "uatom"
-	onPos.carry = carry(true)
-	offPos := onPos.clone()
-	offPos.carry = carry(false)
-	return &oracleState{on: on, off: off, onPos: onPos, offPos: offPos, seq: 10}
+	e := newEngine8949(true)
+	e.lots["a|ATOM"] = []lot{keyLot(1), keyLot(3)}
+	e.nftLots["a|nft"] = []lot{keyLot(5)}
+	e.carry = carry()
+	p := newEnginePositions(true)
+	p.lots["a|ATOM"] = []lot{keyLot(1), keyLot(3)}
+	p.denoms["a|ATOM"] = "uatom"
+	p.carry = carry()
+	return e, p
 }
 
-// oracleKeyFields is every field of the carry check's state, each with a
-// change the merge key must see. A waiting leg's row is named by its
-// oracleID and tie: every other field of it is fixed by its oracleID in one
-// replay.
-var oracleKeyFields = map[string]func(s *oracleState){
-	"oracleState.on":                    func(s *oracleState) { s.on = s.off.clone() },
-	"oracleState.off":                   func(s *oracleState) { s.off = s.on.clone() },
-	"oracleState.onPos":                 func(s *oracleState) { s.onPos = s.offPos.clone() },
-	"oracleState.offPos":                func(s *oracleState) { s.offPos = s.onPos.clone() },
-	"oracleState.seq":                   func(s *oracleState) { s.seq++ },
-	"engine8949.perWallet":              func(s *oracleState) { s.on.perWallet = false },
-	"engine8949.lots":                   func(s *oracleState) { delete(s.on.lots, "a|ATOM") },
-	"engine8949.nftLots":                func(s *oracleState) { delete(s.on.nftLots, "a|nft") },
-	"engine8949.carry":                  func(s *oracleState) { s.on.carry = newOwnTransferCarry() },
-	"engine8949.out":                    func(s *oracleState) { s.on.out = append(s.on.out, Form8949Row{Description: "1 ATOM"}) },
-	"engine8949.stamped":                func(s *oracleState) { s.on.stamped = 1 },
-	"engine8949.rowChain":               func(s *oracleState) { s.on.rowChain = apiHubChainID },
-	"engine8949.rowWallet":              func(s *oracleState) { s.on.rowWallet = "w" },
-	"enginePositions.perWallet":         func(s *oracleState) { s.onPos.perWallet = false },
-	"enginePositions.lots":              func(s *oracleState) { delete(s.onPos.lots, "a|ATOM") },
-	"enginePositions.denoms":            func(s *oracleState) { s.onPos.denoms["a|ATOM"] = "ibc/X" },
-	"enginePositions.carry":             func(s *oracleState) { s.onPos.carry = newOwnTransferCarry() },
-	"ownTransferCarry.failed":           func(s *oracleState) { s.on.carry.failed[7] = ownUnpairedMoveNotCarried },
-	"ownTransferCarry.sent":             func(s *oracleState) { delete(s.on.carry.sent, 8) },
-	"ownTransferCarry.waiting":          func(s *oracleState) { delete(s.on.carry.waiting, 9) },
-	"ownTransferCarry.block":            func(s *oracleState) { s.on.carry.block.chain = "" },
-	"ownTransferCarry.block.chain":      func(s *oracleState) { s.on.carry.block.chain = "x" },
-	"ownTransferCarry.block.at":         func(s *oracleState) { s.on.carry.block.at = ownDay1.Add(time.Second) },
-	"ownTransferSent.lots":              func(s *oracleState) { x := s.on.carry.sent[8]; x.lots = nil; s.on.carry.sent[8] = x },
-	"ownTransferSent.short":             func(s *oracleState) { x := s.on.carry.sent[8]; x.short = d(2); s.on.carry.sent[8] = x },
-	"ownTransferSent.from":              func(s *oracleState) { x := s.on.carry.sent[8]; x.from = "b|ATOM"; s.on.carry.sent[8] = x },
-	"lot.qty":                           func(s *oracleState) { s.on.lots["a|ATOM"][0].qty = d(9) },
-	"lot.cost":                          func(s *oracleState) { s.on.lots["a|ATOM"][0].cost = d(9) },
-	"lot.date":                          func(s *oracleState) { s.on.lots["a|ATOM"][0].date = ownDay1.Add(time.Second) },
-	"lot.manual":                        func(s *oracleState) { s.on.lots["a|ATOM"][0].manual = false },
-	"lot.basisUnknown":                  func(s *oracleState) { s.on.lots["a|ATOM"][0].basisUnknown = true },
-	"lot.userPriced":                    func(s *oracleState) { s.on.lots["a|ATOM"][0].userPriced = false },
-	"lot.msgID":                         func(s *oracleState) { s.on.lots["a|ATOM"][0].msgID = 9 },
-	"lot.rewardWallet":                  func(s *oracleState) { s.on.lots["a|ATOM"][0].rewardWallet = "v" },
-	"lot.rewardSub":                     func(s *oracleState) { s.on.lots["a|ATOM"][0].rewardSub = 9 },
-	"lot.denom":                         func(s *oracleState) { s.on.lots["a|ATOM"][0].denom = "ibc/X" },
-	"lot.tie":                           func(s *oracleState) { s.on.lots["a|ATOM"][0].tie = lotTie{unit: 2, seq: 100} },
-	"lot.carried":                       func(s *oracleState) { s.on.lots["a|ATOM"][0].carried = !s.on.lots["a|ATOM"][0].carried },
-	"lotTie.unit":                       func(s *oracleState) { s.on.lots["a|ATOM"][0].tie.unit = 3 },
-	"lotTie.seq":                        func(s *oracleState) { s.on.lots["a|ATOM"][0].tie.seq = 100 },
-	"ownTransferCarry.waiting.oracleID": func(s *oracleState) { r := s.on.carry.waiting[9]; r.oracleID = 5; s.on.carry.waiting[9] = r },
-	"ownTransferCarry.waiting.tie":      func(s *oracleState) { r := s.on.carry.waiting[9]; r.tie.seq = 100; s.on.carry.waiting[9] = r },
+// bruteStateFields is every field of the lot engines' state, each with a
+// change bruteState must see, or nil for one it leaves out: the lines
+// written, which the comparison reads row by row, the chain and wallet of
+// the row just run, which the next row sets again, and perWallet, one value
+// in every run. A waiting leg's row is named by its oracleID and tie: every
+// other field of it is fixed by its oracleID in one run.
+var bruteStateFields = map[string]func(e *engine8949, p *enginePositions){
+	"engine8949.perWallet":         nil,
+	"engine8949.lots":              func(e *engine8949, p *enginePositions) { delete(e.lots, "a|ATOM") },
+	"engine8949.nftLots":           func(e *engine8949, p *enginePositions) { delete(e.nftLots, "a|nft") },
+	"engine8949.carry":             func(e *engine8949, p *enginePositions) { e.carry = newOwnTransferCarry() },
+	"engine8949.out":               nil,
+	"engine8949.stamped":           nil,
+	"engine8949.rowChain":          nil,
+	"engine8949.rowWallet":         nil,
+	"enginePositions.perWallet":    nil,
+	"enginePositions.lots":         func(e *engine8949, p *enginePositions) { delete(p.lots, "a|ATOM") },
+	"enginePositions.denoms":       func(e *engine8949, p *enginePositions) { p.denoms["a|ATOM"] = "ibc/X" },
+	"enginePositions.carry":        func(e *engine8949, p *enginePositions) { p.carry = newOwnTransferCarry() },
+	"ownTransferCarry.failed":      func(e *engine8949, p *enginePositions) { e.carry.failed[7] = ownUnpairedMoveNotCarried },
+	"ownTransferCarry.sent":        func(e *engine8949, p *enginePositions) { delete(e.carry.sent, 8) },
+	"ownTransferCarry.waiting":     func(e *engine8949, p *enginePositions) { delete(e.carry.waiting, 9) },
+	"ownTransferCarry.block":       func(e *engine8949, p *enginePositions) { e.carry.block.chain = "" },
+	"ownTransferCarry.block.chain": func(e *engine8949, p *enginePositions) { e.carry.block.chain = "x" },
+	"ownTransferCarry.block.at":    func(e *engine8949, p *enginePositions) { e.carry.block.at = ownDay1.Add(time.Second) },
+	"ownTransferSent.lots":         func(e *engine8949, p *enginePositions) { x := e.carry.sent[8]; x.lots = nil; e.carry.sent[8] = x },
+	"ownTransferSent.short":        func(e *engine8949, p *enginePositions) { x := e.carry.sent[8]; x.short = d(2); e.carry.sent[8] = x },
+	"ownTransferSent.from":         func(e *engine8949, p *enginePositions) { x := e.carry.sent[8]; x.from = "b|ATOM"; e.carry.sent[8] = x },
+	"lot.qty":                      func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].qty = d(9) },
+	"lot.cost":                     func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].cost = d(9) },
+	"lot.date":                     func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].date = ownDay1.Add(time.Second) },
+	"lot.manual":                   func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].manual = false },
+	"lot.basisUnknown":             func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].basisUnknown = true },
+	"lot.userPriced":               func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].userPriced = false },
+	"lot.msgID":                    func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].msgID = 9 },
+	"lot.rewardWallet":             func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].rewardWallet = "v" },
+	"lot.rewardSub":                func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].rewardSub = 9 },
+	"lot.denom":                    func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].denom = "ibc/X" },
+	"lot.tie":                      func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].tie = lotTie{unit: 2, seq: 100} },
+	"lotTie.unit":                  func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].tie.unit = 3 },
+	"lotTie.seq":                   func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].tie.seq = 100 },
+	"ownTransferCarry.waiting.oracleID": func(e *engine8949, p *enginePositions) {
+		r := e.carry.waiting[9]
+		r.oracleID = 5
+		e.carry.waiting[9] = r
+	},
+	"ownTransferCarry.waiting.tie": func(e *engine8949, p *enginePositions) {
+		r := e.carry.waiting[9]
+		r.tie.seq = 100
+		e.carry.waiting[9] = r
+	},
 }
 
-// Every field of the state is in the merge key: listing the fields by
-// reflection gives exactly the fields oracleKeyFields changes, and each
-// change gives another key.
+// Every field of the engines' state is in bruteState or left out on
+// purpose: listing the fields by reflection gives exactly the fields
+// bruteStateFields names, and each change it lists gives another text.
 func TestFourteenthStateKeyCoversEveryField(t *testing.T) {
 	listed := map[string]bool{}
-	for n := range oracleKeyFields {
+	for n := range bruteStateFields {
 		if !strings.HasPrefix(n, "ownTransferCarry.waiting.") {
 			listed[n] = true
 		}
 	}
-	sameNames(t, fieldNames(reflect.TypeOf(oracleState{}), map[reflect.Type]bool{reflect.TypeOf(Row{}): true, reflect.TypeOf(Form8949Row{}): true}), listed, "oracleState")
-	text := func(x decimal.Decimal) string { return x.String() }
-	base := keyState().key(text)
-	if again := keyState().key(text); again != base {
-		t.Fatal("the key of one state is not stable")
+	stop := map[reflect.Type]bool{reflect.TypeOf(Row{}): true, reflect.TypeOf(Form8949Row{}): true}
+	there := append(fieldNames(reflect.TypeOf(engine8949{}), stop), fieldNames(reflect.TypeOf(enginePositions{}), stop)...)
+	seen := map[string]bool{}
+	var names []string
+	for _, n := range there {
+		if !seen[n] {
+			seen[n] = true
+			names = append(names, n)
+		}
 	}
-	for n, change := range oracleKeyFields {
-		s := keyState()
-		change(s)
-		if s.key(text) == base {
-			t.Errorf("changing %s leaves the key as it was", n)
+	sameNames(t, names, listed, "lot engines")
+	base := bruteState(keyEngines())
+	if again := bruteState(keyEngines()); again != base {
+		t.Fatal("the text of one state is not stable")
+	}
+	for n, change := range bruteStateFields {
+		if change == nil {
+			continue
+		}
+		e, p := keyEngines()
+		change(e, p)
+		if bruteState(e, p) == base {
+			t.Errorf("changing %s leaves bruteState as it was", n)
 		}
 	}
 }
@@ -281,40 +291,40 @@ func TestFourteenthPositionTextDecidesThePosition(t *testing.T) {
 	t.Logf("%d queues, %d texts", 2*len(queues), len(by))
 }
 
-// The brute-force agreement reaches finding 4's history of 20,160 orders:
-// the replay and the listing of every order, judged on the ordinary
-// engines' whole outputs, agree on it in both read orders of the receipts.
+// The brute force reaches finding 4's history of 20,160 orders: listing
+// every order, judged on the ordinary engines' whole outputs, finds the
+// transfer unsafe in both read orders of the receipts, and the carry rule
+// refuses it without listing any.
 func TestFourteenthBruteForceCoversSplitHistory(t *testing.T) {
 	for _, twoFirst := range []bool{false, true} {
 		for _, sale := range []bool{false, true} {
 			rows := fourteenthSplitRows(twoFirst, sale)
 			markOrderUnconfirmed(rows)
 			withoutCheck(func() { rows = MarkOwnTransfers(rows, ownTwoWallets()) })
-			o := newOwnOracle(rows, assetClasses(rows))
+			o := newBruteOracle(rows, assetClasses(rows))
 			if len(o.pairs) == 0 {
 				t.Fatal("the early refusals alone should pair the transfer")
 			}
-			all := map[int]bool{}
-			for _, p := range o.pairs {
-				all[p] = true
-			}
+			all := o.all()
 			with := o.withCarries(all)
-			lines, pos, _ := oracleActual(with)
-			offLines, offPos, _ := oracleActual(o.offRows(with))
+			label := fmt.Sprintf("two first %v, sale %v", twoFirst, sale)
 			for _, c := range o.components(all) {
-				dp, trip := o.replay(with, c.nodes, lines, pos, offLines, offPos)
 				brute, listed, orders := bruteReplay(o, with, c.nodes, bruteLimit)
-				label := fmt.Sprintf("two first %v, sale %v", twoFirst, sale)
-				if trip || !listed {
-					t.Fatalf("%s: stopped by a bound %v, listed %v", label, trip, listed)
+				if !listed {
+					t.Fatalf("%s: not listed", label)
 				}
 				if orders < 20000 {
 					t.Fatalf("%s: %d orders after pruning, want past twenty thousand", label, orders)
 				}
-				if dp != brute || dp {
-					t.Fatalf("%s: replay %v, every order %v (%d orders); the lot structure differs between orders", label, dp, brute, orders)
+				if brute {
+					t.Fatalf("%s: every order agrees (%d orders); the lot structure should differ between orders", label, orders)
 				}
-				t.Logf("%s: %d orders, both unsafe", label, orders)
+				t.Logf("%s: %d orders, unsafe", label, orders)
+			}
+			kept := append([]Row(nil), rows...)
+			keepCarries(kept, true)
+			if hasOwnTransfer(kept) {
+				t.Fatalf("%s: the rule keeps the transfer", label)
 			}
 		}
 	}

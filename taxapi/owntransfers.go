@@ -155,10 +155,10 @@ func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
 // tagged with anything but internal_transfer keeps its tag, and its transfer
 // is not paired.
 //
-// A carry is kept only where the check can show its result is the same
-// under every order of execution the stored facts allow; every other one
-// is left unpaired and marked, which comes out exactly as with own
-// transfers off.
+// A carry is kept only where the chain data fixes the order of every row
+// that moves a lot in its component (the carry rule, order_oracle.go);
+// every other one is left unpaired and marked, which comes out exactly as
+// with own transfers off.
 //
 // A transfer is not paired, and both legs carry OwnTransferUnpaired,
 // ownUnpairedOrderUnconfirmed, when a leg names no message (rows of an
@@ -189,13 +189,13 @@ func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
 // pass by or whose other side was not read, is marked
 // ownUnpairedMoveNotCarried.
 //
-// Last the carry check (decideCarries, order_oracle.go) computes, for the
-// lot queues the carries touch, the lot engines' figures under every order
-// of execution the stored facts allow (chainOrders), and keeps a carry only
-// where they all agree with the report's own; it unpairs every other carry,
-// every carry the check cannot replay within its bounds, and every move
-// whose reward the sending wallet holds no lot for (the reward was tagged,
-// excluded or held, or booked under another asset).
+// Last the carry rule (keepCarries, order_oracle.go) unpairs, marked
+// order_unconfirmed, every carry of a component (the wallets and asset
+// classes carries join, over the whole history) in which some block allows
+// two orders of the rows that move a lot (chainOrders), and every move whose
+// reward the sending wallet holds no lot for (the reward was tagged,
+// excluded or held, or booked under another asset), marked
+// move_not_carried.
 //
 // Marking again gives what marking once gives: every pairing and mark an
 // earlier call made is cleared first and the tag a paired leg had before is
@@ -205,8 +205,8 @@ func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 	return markOwnTransfers(rows, wallets, checkCarries)
 }
 
-// markOwnTransfers is MarkOwnTransfers with check as its carry check, so a
-// test running in parallel can mark without the check and leave
+// markOwnTransfers is MarkOwnTransfers with check as its carry rule, so a
+// test running in parallel can mark without the rule and leave
 // checkCarries alone.
 func markOwnTransfers(rows []Row, wallets []string, check func([]Row)) []Row {
 	for i := range rows {
@@ -253,7 +253,7 @@ func markOwnTransfers(rows []Row, wallets []string, check func([]Row)) []Row {
 			ins[k] = append(ins[k], i)
 		}
 	}
-	scopes, class := scopesOf(rows), dayClasses(rows)
+	scopes, class := scopesOf(rows), assetClasses(rows)
 	open, moves := unplacedRowBlocks(rows), map[classBlock]bool{}
 	for i, g := range orderGroups(rows, true) {
 		if orderMarked(g) {
@@ -366,53 +366,6 @@ func assetClasses(rows []Row) func(Row) string {
 	return func(r Row) string { return find("l " + lotAsset(r)) }
 }
 
-// dayClasses is assetClasses as of each row's UTC day: a row's class joins
-// the assets the rows up to the end of its day join, so rows of a later day
-// never change it (see decideCarries).
-func dayClasses(rows []Row) func(Row) string {
-	type dayAsset struct {
-		day   int64
-		asset string
-	}
-	order := make([]int, len(rows))
-	for i := range order {
-		order[i] = i
-	}
-	sort.SliceStable(order, func(a, b int) bool { return reportDay(rows[order[a]].Time) < reportDay(rows[order[b]].Time) })
-	parent := map[string]string{}
-	var find func(string) string
-	find = func(x string) string {
-		p, ok := parent[x]
-		if !ok || p == x {
-			parent[x] = x
-			return x
-		}
-		root := find(p)
-		parent[x] = root
-		return root
-	}
-	roots := map[dayAsset]string{}
-	for start := 0; start < len(order); {
-		day, end := reportDay(rows[order[start]].Time), start
-		for ; end < len(order) && reportDay(rows[order[end]].Time) == day; end++ {
-			r := rows[order[end]]
-			if a, b := find("l "+lotAsset(r)), find("p "+positionAsset(r)); a != b {
-				parent[b] = a
-			}
-		}
-		for _, i := range order[start:end] {
-			roots[dayAsset{day, lotAsset(rows[i])}] = find("l " + lotAsset(rows[i]))
-		}
-		start = end
-	}
-	return func(r Row) string {
-		if c, ok := roots[dayAsset{reportDay(r.Time), lotAsset(r)}]; ok {
-			return c
-		}
-		return find("l " + lotAsset(r))
-	}
-}
-
 // unplacedRowBlocks is the blocks in which a wallet's rows of one
 // transaction include two or more that name no message and are not its fee,
 // as on rows of an earlier Hub chain: the stored facts give those rows no
@@ -472,122 +425,13 @@ func lotOrder(rows []Row, perWallet bool) []Row {
 		}
 		return sorted
 	}
-	order, _ := livePicks(sorted)
-	return order
+	return jointOrder(sorted)
 }
 
-// lotPicks is the rows livePicks puts among their transaction's rows by
-// their facts, in the order of rows.
-func lotPicks(rows []Row) []bool {
-	sorted := make([]Row, len(rows))
-	copy(sorted, rows)
-	for i, s := range rewardSpans(sorted) {
-		sorted[i].rewardSpan = s
-	}
-	_, picks := livePicks(sorted)
-	return picks
-}
-
-// livePicks is lotOrder with perWallet, and the rows it put among their
-// transaction's rows by their facts (jointWallets): each row txFacts marks,
-// and each row of a block whose order is unconfirmed (unconfirmedBlocks)
-// that, as the block starts, has a carried lot in a queue its lots go to,
-// or whose lots go to a queue a carry's sending leg takes lots from at or
-// after the block, since which of the queue's lots the carry takes can
-// hang on the order of the block's rows. Which lots a queue holds as a
-// block starts depends only on the rows of earlier blocks, and which
-// queues a carry sends from depends on no order, so each pass over the
-// rows settles at least one more block, and the passes stop when the picks
-// give themselves again.
-func livePicks(rows []Row) ([]Row, []bool) {
-	picks := make([]bool, len(rows))
-	carries := false
-	for i, r := range rows {
-		picks[i] = r.txFacts
-		carries = carries || r.carryPair() != 0
-	}
-	order := jointOrder(rows, picks)
-	open := unconfirmedBlocks(rows)
-	if !carries || len(open) == 0 {
-		return order, picks
-	}
-	byBlock := map[execBlock][]Row{}
-	for _, r := range rows {
-		if b := blockOf(r); open[b] {
-			byBlock[b] = append(byBlock[b], r)
-		}
-	}
-	e, p := newEngine8949(true), newEnginePositions(true)
-	for pass := 0; pass <= len(open); pass++ {
-		live := liveQueues(order, byBlock)
-		next, same := make([]bool, len(rows)), true
-		for i, r := range rows {
-			b := blockOf(r)
-			next[i] = r.txFacts || open[b] && (live[liveQueue{b, "l" + e.key(r, lotAsset(r))}] || live[liveQueue{b, "p" + p.key(r)}])
-			same = same && next[i] == picks[i]
-		}
-		if same {
-			break
-		}
-		picks = next
-		order = jointOrder(rows, picks)
-	}
-	return order, picks
-}
-
-// liveQueue is a queue, by engine and key, as a block starts.
-type liveQueue struct {
-	block execBlock
-	queue string
-}
-
-// liveQueues runs the lot engines over order and gives each queue of a row
-// of byBlock that holds a carried lot as the row's block starts, or that a
-// carry's sending leg at or after the block's first row takes lots from.
-func liveQueues(order []Row, byBlock map[execBlock][]Row) map[liveQueue]bool {
-	e, p := newEngine8949(true), newEnginePositions(true)
-	lastSend := map[string]int{}
-	for i, r := range order {
-		if r.carryPair() != 0 && r.Direction == apiOut {
-			lastSend["l"+e.key(r, lotAsset(r))] = i + 1
-			lastSend["p"+p.key(r)] = i + 1
-		}
-	}
-	carried := func(q []lot) bool {
-		for _, l := range q {
-			if l.carried {
-				return true
-			}
-		}
-		return false
-	}
-	live := map[liveQueue]bool{}
-	started := map[execBlock]bool{}
-	for i, r := range order {
-		if b := blockOf(r); len(byBlock[b]) > 0 && !started[b] {
-			started[b] = true
-			e.carry.before(e.lots, r, e.receiverKey)
-			p.carry.before(p.lots, r, p.receiverKey)
-			for _, x := range byBlock[b] {
-				if k := e.key(x, lotAsset(x)); carried(e.lots[k]) || lastSend["l"+k] > i {
-					live[liveQueue{b, "l" + k}] = true
-				}
-				if k := p.key(x); carried(p.lots[k]) || lastSend["p"+k] > i {
-					live[liveQueue{b, "p" + k}] = true
-				}
-			}
-		}
-		e.step(r)
-		p.step(r)
-	}
-	return live
-}
-
-// jointOrder merges the wallets' sequences of a copy of rows, pick as in
-// jointWallets (see lotOrder).
-func jointOrder(rows []Row, pick []bool) []Row {
+// jointOrder merges the wallets' sequences of a copy of rows (see lotOrder).
+func jointOrder(rows []Row) []Row {
 	sorted := append([]Row(nil), rows...)
-	joint := jointWallets(sorted, pick)
+	joint := jointWallets(sorted)
 	seqs := map[string][]Row{}
 	wallets := make([]string, 0, len(joint))
 	for w, jw := range joint {
@@ -740,7 +584,7 @@ func (m *jointMerge) step(w string) {
 // as a move to a wallet outside the rows is (moveLot).
 type ownTransferCarry struct {
 	// failed is the carries the run could not carry whole, with the reason
-	// the carry check (order_oracle.go) unpairs them by: a move whose reward
+	// the carry rule (order_oracle.go) unpairs them by: a move whose reward
 	// the sending wallet holds no lot for, and a carry one of whose legs
 	// never ran.
 	failed  map[int]string
@@ -763,22 +607,6 @@ type ownTransferSent struct {
 
 func newOwnTransferCarry() *ownTransferCarry {
 	return &ownTransferCarry{failed: map[int]string{}, sent: map[int]ownTransferSent{}, waiting: map[int]Row{}}
-}
-
-// clone is a copy of c that shares no lot with it.
-func (c *ownTransferCarry) clone() *ownTransferCarry {
-	out := &ownTransferCarry{failed: map[int]string{}, sent: map[int]ownTransferSent{}, waiting: map[int]Row{}, block: c.block}
-	for p, reason := range c.failed {
-		out.failed[p] = reason
-	}
-	for p, s := range c.sent {
-		s.lots = append([]lot(nil), s.lots...)
-		out.sent[p] = s
-	}
-	for p, r := range c.waiting {
-		out.waiting[p] = r
-	}
-	return out
 }
 
 // fail records the first reason carry pair could not be carried whole.
@@ -881,7 +709,7 @@ func (c *ownTransferCarry) finish(lots map[string][]lot, receiverKey func(Row) s
 // clearBlock forgets the block of the waiting legs once none is left. Only
 // a waiting leg reads it, and the next carried leg sets it again, so this
 // changes no figure; it keeps two runs that hold the same lots in one
-// state for the carry check's merge key.
+// state (the tests compare engine states).
 func (c *ownTransferCarry) clearBlock() {
 	if len(c.waiting) == 0 {
 		c.block.chain, c.block.at = "", time.Time{}
@@ -916,10 +744,7 @@ func takeLotsFIFO(q []lot, amount decimal.Decimal) (kept, taken []lot, short dec
 // unknown basis. On a reward move it arrives as the move's own lot
 // (moveLot), as without the carry.
 func receiveOwnLots(q []lot, sent ownTransferSent, in Row) []lot {
-	for _, l := range sent.lots {
-		l.carried = true
-		q = append(q, l)
-	}
+	q = append(q, sent.lots...)
 	switch {
 	case !sent.short.IsPositive():
 	case in.isRewardMove():

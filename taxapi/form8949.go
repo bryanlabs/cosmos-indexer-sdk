@@ -72,11 +72,6 @@ type lot struct {
 	// tie is the tie of the row that acquired the lot (lotOrder), which
 	// orders lots of one date.
 	tie lotTie
-	// carried says an own transfer or a reward move between two wallets of
-	// the rows brought the lot to its queue. It changes no figure: it puts
-	// the queue's rows of a later block whose order is unconfirmed in their
-	// transaction's order of facts (livePicks).
-	carried bool
 }
 
 // sortLots puts a lot queue in FIFO order: by acquisition date, and lots of
@@ -189,8 +184,7 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 }
 
 // engine8949 is the Form 8949 lot engine, run one row at a time in replay
-// order (step) and ended by close. clone copies it, so the carry check
-// (order_oracle.go) can run it on from one state under several orders.
+// order (step) and ended by close.
 type engine8949 struct {
 	perWallet bool
 	// lots holds each fungible asset's FIFO lots and nftLots each
@@ -231,23 +225,6 @@ func (e *engine8949) close() []Form8949Row {
 	e.carry.close(e.lots, e.receiverKey)
 	e.stamp()
 	return e.out
-}
-
-// clone is a copy of e that shares no lot with it.
-func (e *engine8949) clone() *engine8949 {
-	c := *e
-	c.lots, c.nftLots, c.carry = cloneLots(e.lots), cloneLots(e.nftLots), e.carry.clone()
-	c.out = append([]Form8949Row(nil), e.out...)
-	return &c
-}
-
-// cloneLots copies every queue of lots into a slice of its own.
-func cloneLots(m map[string][]lot) map[string][]lot {
-	out := make(map[string][]lot, len(m))
-	for k, q := range m {
-		out[k] = append([]lot(nil), q...)
-	}
-	return out
 }
 
 // step replays one row.

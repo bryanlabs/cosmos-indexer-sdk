@@ -142,7 +142,9 @@ func stripOwn(rows []Row) []Row {
 
 // A transfer that takes part of a lot splits it: the receiver gets the
 // older lot whole and part of the next, each with its own date and basis, and
-// the sender keeps the rest of the second lot.
+// the sender keeps the rest of the second lot. The two sales are a minute
+// apart: in one block with no stored positions their order would not be
+// given, and the carry rule would unpair the transfer.
 func TestOwnTransferSplitsPartialLots(t *testing.T) {
 	day2 := ownDay1.AddDate(0, 0, 1)
 	transfer := ownDay1.AddDate(0, 0, 5)
@@ -153,7 +155,7 @@ func TestOwnTransferSplitsPartialLots(t *testing.T) {
 		ownLeg(ownWalletA, ownWalletA, ownWalletB, "SPLIT", transfer, 4, 6),
 		ownLeg(ownWalletB, ownWalletA, ownWalletB, "SPLIT", transfer, 4, 6),
 		ownSale(ownWalletB, sale, 4, 10),
-		ownSale(ownWalletA, sale, 4, 10),
+		ownSale(ownWalletA, sale.Add(time.Minute), 4, 10),
 	}, ownTwoWallets())
 	form := build8949(rows, true)
 

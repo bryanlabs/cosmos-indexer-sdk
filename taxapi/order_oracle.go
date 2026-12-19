@@ -2,89 +2,113 @@ package taxapi
 
 import (
 	"fmt"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/DefiantLabs/cosmos-indexer/tax"
 	"github.com/shopspring/decimal"
 )
 
-// The carry check decides whether a carry, an own transfer or a
-// withdraw-address move whose lots go from one wallet of a report to
-// another, is kept, by computing, not by rules. MarkOwnTransfers first
+// The carry rule decides which carries MarkOwnTransfers keeps. A carry is an
+// own transfer or a withdraw-address move whose lots go from one wallet of a
+// report to another. There is no search over orders. MarkOwnTransfers first
 // refuses the carries whose legs sit where the stored facts give no order
-// (orderScopes, a block with a reward move of the class): a fast refusal
-// only. Every carry left is then judged by replay:
+// (orderScopes, a block with a reward move of the class), then
+// keepCarries keeps a carry only when both of these hold:
 //
-//   - The report's own figures: the lot engines exactly as a report runs
-//     them (lotOrder), once with the carries under test paired and once with
-//     none, give each row its Form 8949 figures and each lot queue its
-//     position.
-//   - The chain's figures: the same engines replay the rows of the lot
-//     queues the carries join (a component: each wallet and asset class
-//     a carry touches, and every other one a carry of the set joins to
-//     them) under every order of execution the stored facts allow
-//     (chainOrders), with the carries paired (on) and with none (off).
-//   - A carry set passes when, under every such order and for every row's
-//     Form 8949 figures and every queue's position, the paired replay gives
-//     the report's paired figure, or the carries do not touch that figure
-//     under that order (paired and unpaired replays agree) and the report
-//     gives it as it would with nothing paired.
+//  1. The order of its component is fixed by the chain data. A lot node is a
+//     wallet and an asset class (assetClasses). A carry joins the lot nodes
+//     of its two legs, and its component is every lot node the carries join
+//     to them, transitively, over the whole history: a carry between A and
+//     B and one between B and C make one component of A, B and C. The
+//     component's order is fixed when, in every block, the rows of its lot
+//     nodes that move a lot (every row lotInert does not pass) have exactly
+//     one order the order model allows (chainOrders, pruneNode,
+//     singleOrder). When any block of a component allows two orders, every
+//     carry of the component is unpaired and marked order_unconfirmed. The
+//     report must also run the component to the figures of that one order
+//     (sameAsChain): the joint calculation orders each wallet's rows as its
+//     own report does and merges wallets by facts and lot ties, which can
+//     differ from the chain's one order, for instance when a transaction
+//     with no stored position in another asset puts a block's rows in read
+//     order. Where the Form 8949 lines of any row, or the lots any queue
+//     holds at the end, differ from those of the chain's order, every carry
+//     of the component is unpaired and marked order_unconfirmed.
+//  2. The lot engines carry it whole (ownTransferCarry.failed). A carry they
+//     cannot carry whole is unpaired with that reason.
 //
-// Figures are whole outputs, not sums: a row's Form 8949 lines, each with
-// every field the report writes, in order (lineText), and a queue's
-// position, every field, its pricing denom included, with its exact basis
-// (positionText). A replay in which the engines could not carry a carry
-// whole (a mark the report would show) fails too.
+// The two steps repeat until nothing changes, since an unpaired carry can
+// split a component. Unpairing only ever removes carries, and a block whose
+// rows have one order keeps one order when rows are dropped from it, so the
+// repeat ends.
 //
-// The replay walks the blocks in order. Inside a block it keeps every state
-// the lot engines can be in after each set of pieces the order model allows
-// to have run (a downset of its partial order), merging equal states, so it
-// enumerates orders without listing them. Where that takes more than
-// oracleMaxStates states at one point, oracleMaxDownsets sets of pieces in
-// one block, oracleMaxChoices placings of one message's moves, or more than
-// oracleMaxSteps row steps beyond one pass (with oracleCutters, since the
-// last block after which every order reached one state), the carries are
-// not judged safe: a bound never samples.
+// When in doubt a carry is unpaired. An unpaired carry's rows run exactly as
+// with own transfers off. The joint calculation orders each wallet's rows as
+// its own report does (jointWallets) and moves none of them for a carry, so
+// a wallet with no carry, and every row of a wallet before its first carry,
+// gets the figures of its own report. offMismatchWallets checks this on
+// every call, cheaply, and unpairs every carry of a wallet where it fails.
+// It is an assertion: no test history has ever made it fire.
 //
-// MarkOwnTransfers (decideCarries) first judges every carry at once, and
-// keeps each component that passes. In one that fails it tries the carries
-// one at a time, in the order of their chain facts, keeping each one that
-// passes together with those kept before it, so the result depends on no
-// wallet address or read order; a carry that fails is unpaired with
-// order_unconfirmed, or with move_not_carried where the engines could not
-// carry it whole (ownTransferCarry.failed).
-const (
-	oracleMaxStates   = 64
-	oracleMaxDownsets = 4096
-	oracleMaxChoices  = 64
-	oracleMaxSteps    = 2_000_000
-)
+// # What counts as an order not fixed by the chain data
+//
+// This definition is the whole safety argument. Blocks run in the order of
+// their chain era, block time and chain (chainOrders), which is a chain fact.
+// Inside a block, chainOrders lists more than one order in these cases,
+// and in no other:
+//
+//   - Unpositioned blocks. The transactions of a block keep their order only
+//     when each one has a stored position in the block (hasTxSeq). A
+//     transaction with no stored position, or two with the same position,
+//     run anywhere among the others. Rows of no transaction run anywhere
+//     among the transactions, and the begin-block and end-block rows of one
+//     phase run in any order among themselves.
+//   - Same-time rows across wallets. Rows of every wallet of a component at
+//     one block time and chain are one block, whichever wallet read them.
+//     Their order against each other is fixed only by the stored positions
+//     and indexes above and below, never by the wallet or by the order the
+//     rows were read in.
+//   - Messages without stored order. Inside a transaction the fee runs
+//     first and messages run by their stored message index. A message with
+//     no stored index, or rows of one message that carry different indexes,
+//     run anywhere among the others. A transaction with two or more non-fee
+//     rows that name no message, or one beside named messages, runs every
+//     non-fee row in any order.
+//   - Rows of one message that the parser emits sorted or grouped. Inside a
+//     message only the staking reward rows the parser reads in log order
+//     (logOrdered) are placed, by their stored row index. The rewards of one
+//     coin set (one wallet, validator and trigger, no denom twice) take one
+//     place in any order among themselves, because the parser sorts a coin
+//     set by denom. A withdraw-address move runs right after the reward row
+//     it names, or after a reward row its amount can end (moveAnchors). Two
+//     or more such reward rows give one alternative order each. Every other
+//     row of a message is free: it runs anywhere in its message.
+//   - Same-message free rows. Rows of a contract message (contractWritten)
+//     run in any order, since the parser writes them by kind, not in the
+//     order the contract ran.
+//
+// A message with more alternatives than oracleMaxChoices is treated as not
+// fixed. Any row the list above does not place counts as unordered. The
+// parser sources and how each is classed are in the design note for this
+// rule (round 16); in short, only delegatorRewardEvents and
+// stakingRewardEvents (tax/parser.go) are placed, and every other source
+// is free.
+//
+// Two rows of one chain event read for two wallets (the two legs of a
+// transfer, the two sides of a move) are one leaf and run together. Which
+// reward lots a move takes when its rows do not identify them
+// (rewardSpans) is not an order. orderGroups marks such a block, and
+// MarkOwnTransfers pairs nothing there.
+//
+// A carry's verdict depends on the whole history of its component. So a
+// report that ends later, with rows an earlier report did not hold, can
+// refuse a carry the earlier report kept.
 
-// oracleStats counts the carry check's replays and the ones a bound
-// stopped, for the tests' cost report.
-var oracleStats struct {
-	replays, trips atomic.Int64
-	// outside counts the components refused because the report's own
-	// figures are not the ones every order gives: its read order is not one
-	// the model allows. The tests require it to stay 0.
-	outside atomic.Int64
-	// by is the trips by bound: states, downsets, choices, steps.
-	by [4]atomic.Int64
-	// resumed counts the replays that started from the memo (oracleMemo).
-	resumed atomic.Int64
-}
-
-const (
-	tripStates = iota
-	tripDownsets
-	tripChoices
-	tripSteps
-)
+// oracleMaxChoices is how many placings of one message's moves the order
+// model lists before it calls the message not fixed (messageOrder).
+const oracleMaxChoices = 64
 
 // orderNode is one piece of the order model (chainOrders). A leaf runs its
 // rows, one chain event read for one or more wallets, in the order given:
@@ -145,18 +169,8 @@ func chainNode(kids ...*orderNode) *orderNode {
 
 func freeNode(kids []*orderNode) *orderNode { return rankedNode(nil, kids) }
 
-// isChain reports whether n's kids run in exactly one order, as listed.
-func (n *orderNode) isChain() bool {
-	for i, a := range n.after {
-		if (i == 0 && len(a) != 0) || (i > 0 && (len(a) != 1 || a[0] != i-1)) {
-			return false
-		}
-	}
-	return true
-}
-
-// chainOrders is the order model of the carry check: the one definition of
-// the orders of execution the chain allows for rows, used by the check and
+// chainOrders is the order model of the carry rule: the one definition of
+// the orders of execution the chain allows for rows, used by the rule and
 // by its tests. It gives one piece per block, in the order execBefore runs
 // blocks (chain era, then block time), and every order of a block's pieces
 // it allows is a possible order of the chain. It allows some orders the
@@ -795,8 +809,7 @@ func lineText(lines []Form8949Row) string {
 // takeLines is the lines e wrote for the row it just ran, stamped with the
 // row's chain and wallet as the report stamps them, and clears them. It
 // clears the row's chain and wallet too: only stamp reads them, and step
-// sets them again, so two states that hold the same lots are one state
-// (oracleState.key).
+// sets them again.
 func takeLines(e *engine8949) string {
 	e.stamp()
 	t := lineText(e.out)
@@ -864,253 +877,35 @@ func unpairCarry(r *Row, reason string) {
 	r.OwnTransfer, r.ownPair, r.movePair, r.ownTag, r.OwnTransferUnpaired = false, 0, 0, "", reason
 }
 
-// checkCarries is the carry check MarkOwnTransfers runs last; the tests
-// swap it to see what the fast refusals alone would pair.
-var checkCarries = decideCarries
+// checkCarries is the carry rule MarkOwnTransfers runs last. The tests swap
+// it to see what the early refusals alone would pair.
+var checkCarries = func(rows []Row) { keepCarries(rows, true) }
 
-// reportDay is the UTC day t falls on, as the Unix time of its midnight.
-func reportDay(t time.Time) int64 { return utcDay(t).Unix() }
-
-// decideCarries runs the carry check over the carries MarkOwnTransfers
-// paired (see above) and unpairs every one it does not keep, in place. It
-// decides them one UTC day at a time, in time order: a day's carries are
-// judged on the rows up to the end of that day, with the carries of every
-// earlier day as already decided, so rows of a later day never change a
-// carry, or any figure or mark it gives, of an earlier one. The UTC day is
-// the finest period a report or a period close can end on: their dates are
-// UTC days (dateParam), and a report reads the rows before its end date, so
-// any report holds the rows that decided each carry it shows.
-//
-// A later block whose order is not given and that takes a carried lot runs
-// as every other lot of such a block runs with own transfers off: its
-// transactions in the order they were read, and its rows marked
-// order_unconfirmed (markOrderUnconfirmed). Only inside one transaction do
-// the rows of a carried asset go by their stored facts (txOrdered), which a
-// later block's read order cannot change.
-func decideCarries(rows []Row) {
-	days := map[int64]bool{}
-	dayOf := map[int]int64{}
-	for _, r := range rows {
-		if p := r.carryPair(); p != 0 {
-			if d, seen := dayOf[p]; !seen || reportDay(r.Time) > d {
-				dayOf[p] = reportDay(r.Time)
-			}
-		}
-	}
-	for _, d := range dayOf {
-		days[d] = true
-	}
-	order := make([]int64, 0, len(days))
-	for d := range days {
-		order = append(order, d)
-	}
-	sort.Slice(order, func(a, b int) bool { return order[a] < order[b] })
-	memo := map[string][]*oracleMemo{}
-	for _, day := range order {
-		end := time.Unix(day, 0).UTC().AddDate(0, 0, 1)
-		var idx []int
-		for i := range rows {
-			if rows[i].Time.Before(end) {
-				idx = append(idx, i)
-			}
-		}
-		sub := make([]Row, len(idx))
-		for n, i := range idx {
-			sub[n] = rows[i]
-		}
-		o := newOwnOracle(sub, assetClasses(sub))
-		if len(o.pairs) == 0 {
-			continue
-		}
-		if oracleCutters {
-			for n, i := range idx {
-				o.base[n].oracleID, o.off[n].oracleID = i, i
-			}
-			o.memo = memo
-		}
-		o.fixed = map[int]bool{}
-		for _, p := range o.pairs {
-			if dayOf[p] < day {
-				o.fixed[p] = true
-			}
-		}
-		reasons := o.decide()
-		for _, i := range idx {
-			if reason, ok := reasons[rows[i].carryPair()]; ok && rows[i].carryPair() != 0 {
-				unpairCarry(&rows[i], reason)
-			}
-		}
-	}
-}
-
-// ownOracle is the carry check over one set of rows.
-type ownOracle struct {
-	// base is a copy of the rows, each with its oracleID and rewardSpan,
-	// and off the same with no carry paired.
-	base, off []Row
-	// node is each row's lot node: its wallet and asset class.
-	node []string
-	legs map[int][]int
-	// pairs is the carries, in the order of their chain facts.
-	pairs         []int
-	componentsRun int
-	// fixed is the carries an earlier day decided: they stay paired, and
-	// only a component that holds an undecided carry is judged.
-	fixed map[int]bool
-	// memo is where earlier replays of each set of lot nodes ended, over
-	// every day decideCarries judges (oracleMemo), by nodeSetKey; nil runs
-	// every replay from its first block.
-	memo map[string][]*oracleMemo
-}
-
-func newOwnOracle(rows []Row, class func(Row) string) *ownOracle {
-	o := &ownOracle{legs: map[int][]int{}}
-	for i, r := range rows {
-		if p := r.carryPair(); p != 0 {
-			if len(o.legs[p]) == 0 {
-				o.pairs = append(o.pairs, p)
-			}
-			o.legs[p] = append(o.legs[p], i)
-		}
-	}
-	if len(o.pairs) == 0 {
-		return o
-	}
-	o.base = append([]Row(nil), rows...)
-	spans := rewardSpans(o.base)
-	o.node = make([]string, len(rows))
-	for i := range o.base {
-		o.base[i].oracleID, o.base[i].rewardSpan = i, spans[i]
-		o.node[i] = rowWalletKey(o.base[i]) + walletKeySep + class(o.base[i])
-	}
-	o.off = append([]Row(nil), o.base...)
-	for i := range o.off {
-		if o.off[i].carryPair() != 0 {
-			unpairCarry(&o.off[i], "")
-		}
-	}
-	sort.SliceStable(o.pairs, func(a, b int) bool { return o.carryBefore(o.pairs[a], o.pairs[b]) })
-	return o
-}
-
-// carryBefore orders two carries by the chain facts of their sending legs,
-// then of their receiving legs, then by sender and receiver.
-func (o *ownOracle) carryBefore(p, q int) bool {
-	leg := func(pair int, out bool) Row {
-		for _, i := range o.legs[pair] {
-			if (o.base[i].Direction == apiOut) == out {
-				return o.base[i]
-			}
-		}
-		return o.base[o.legs[pair][0]]
-	}
-	for _, out := range []bool{true, false} {
-		if c := factsOf(leg(p, out)).compare(factsOf(leg(q, out))); c != 0 {
-			return c < 0
-		}
-	}
-	a, b := leg(p, true), leg(q, true)
-	if x, y := strings.ToLower(a.From)+" "+strings.ToLower(a.To), strings.ToLower(b.From)+" "+strings.ToLower(b.To); x != y {
-		return x < y
-	}
-	return p < q
-}
-
-// oracleVerdict is the check's verdict on one component of a carry set.
-type oracleVerdict struct {
-	pairs []int
-	ok    bool
-	// failed is the carries the engines could not carry whole.
-	failed map[int]string
-}
-
-func (v oracleVerdict) reason(p int) string {
-	if r := v.failed[p]; r != "" {
-		return r
-	}
-	return ownUnpairedOrderUnconfirmed
-}
-
-// decide judges the carries not fixed (see above) and gives each one it
-// does not keep its reason.
-func (o *ownOracle) decide() map[int]string {
-	reasons := map[int]string{}
-	kept := map[int]bool{}
-	all := map[int]bool{}
-	for _, p := range o.pairs {
-		all[p] = true
-		if o.fixed[p] {
-			kept[p] = true
-		}
-	}
-	var retry []oracleVerdict
-	for _, v := range o.judge(all, 0) {
-		if !v.ok {
-			retry = append(retry, v)
-			continue
-		}
-		for _, p := range v.pairs {
-			kept[p] = true
-		}
-	}
-	if len(retry) == 0 {
-		return reasons
-	}
-	for _, v := range retry {
-		for _, p := range v.pairs {
-			if o.fixed[p] {
-				continue
-			}
-			set := map[int]bool{p: true}
-			for q := range kept {
-				set[q] = true
-			}
-			if w := o.judge(set, p); len(w) == 1 && w[0].ok {
-				kept[p] = true
-			} else if len(w) == 1 {
-				reasons[p] = w[0].reason(p)
-			} else {
-				reasons[p] = ownUnpairedOrderUnconfirmed
-			}
-		}
-	}
+// keepCarries applies the carry rule (see the top of this file) to the
+// carries MarkOwnTransfers paired and unpairs, in place, every carry it does
+// not keep. With guard, it last runs the check against own transfers off
+// (offMismatchWallets) and starts again if that unpairs anything.
+func keepCarries(rows []Row, guard bool) {
 	for {
-		again := false
-		for _, v := range o.judge(kept, 0) {
-			if v.ok {
-				continue
-			}
-			for _, p := range v.pairs {
-				if !o.fixed[p] {
-					again = true
-					delete(kept, p)
-					reasons[p] = v.reason(p)
-				}
+		for {
+			unordered := refuseUnorderedComponents(rows)
+			uncarried := refuseUncarried(rows)
+			if !unordered && !uncarried {
+				break
 			}
 		}
-		if !again {
-			return reasons
+		if !guard || !refuseOffMismatch(rows) {
+			return
 		}
 	}
 }
 
-// withCarries is the rows with only the carries of set paired.
-func (o *ownOracle) withCarries(set map[int]bool) []Row {
-	rows := append([]Row(nil), o.base...)
-	for i := range rows {
-		if p := rows[i].carryPair(); p != 0 && !set[p] {
-			unpairCarry(&rows[i], "")
-		}
-	}
-	return rows
-}
-
-// components splits set by the lot nodes its carries join, each with its
-// carries in chain-fact order.
-func (o *ownOracle) components(set map[int]bool) []struct {
-	pairs []int
-	nodes map[string]bool
-} {
+// carryComponents gives each row's lot node its component (see the top of
+// this file), as the root of the node's set; a row whose lot node no carry
+// touches gets "". It also reports whether any row is a carry's leg.
+func carryComponents(rows []Row) (func(Row) string, bool) {
+	class := assetClasses(rows)
+	node := func(r Row) string { return rowWalletKey(r) + walletKeySep + class(r) }
 	parent := map[string]string{}
 	var find func(string) string
 	find = func(x string) string {
@@ -1123,807 +918,359 @@ func (o *ownOracle) components(set map[int]bool) []struct {
 		parent[x] = root
 		return root
 	}
-	for _, p := range o.pairs {
-		if !set[p] {
+	first := map[int]string{}
+	for _, r := range rows {
+		p := r.carryPair()
+		if p == 0 {
 			continue
 		}
-		legs := o.legs[p]
-		for _, i := range legs[1:] {
-			if a, b := find(o.node[legs[0]]), find(o.node[i]); a != b {
-				parent[b] = a
+		n := find(node(r))
+		if f, ok := first[p]; ok {
+			if a := find(f); a != n {
+				parent[n] = a
 			}
-		}
-	}
-	at := map[string]int{}
-	var out []struct {
-		pairs []int
-		nodes map[string]bool
-	}
-	for _, p := range o.pairs {
-		if !set[p] {
 			continue
 		}
-		root := find(o.node[o.legs[p][0]])
-		n, ok := at[root]
+		first[p] = n
+	}
+	return func(r Row) string {
+		k := node(r)
+		if _, ok := parent[k]; !ok {
+			return ""
+		}
+		return find(k)
+	}, len(first) > 0
+}
+
+// refuseUnorderedComponents unpairs, with order_unconfirmed, every carry of
+// a component unorderedComponents names, and reports whether it unpaired
+// any.
+func refuseUnorderedComponents(rows []Row) bool {
+	component, refused := unorderedComponents(rows)
+	changed := false
+	for i := range rows {
+		if rows[i].carryPair() != 0 && refused[component(rows[i])] {
+			unpairCarry(&rows[i], ownUnpairedOrderUnconfirmed)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// unorderedComponents gives each row's component (carryComponents) and the
+// components the rule refuses for their order: those whose order the chain
+// data does not fix (chainOrder), and those whose rows the report runs to
+// other figures than the chain's one order gives (sameAsChain).
+func unorderedComponents(rows []Row) (func(Row) string, map[string]bool) {
+	component, some := carryComponents(rows)
+	if !some {
+		return component, nil
+	}
+	marked := append([]Row(nil), rows...)
+	subs := map[string][]Row{}
+	for i := range marked {
+		marked[i].oracleID = i
+		if c := component(marked[i]); c != "" {
+			subs[c] = append(subs[c], marked[i])
+		}
+	}
+	report := map[string][]Row{}
+	for _, r := range lotOrder(marked, true) {
+		if c := component(r); c != "" && !lotInert(r) {
+			report[c] = append(report[c], r)
+		}
+	}
+	refused := map[string]bool{}
+	for c, sub := range subs {
+		order, fixed := chainOrder(sub)
+		refused[c] = !fixed || !sameAsChain(report[c], order)
+	}
+	return component, refused
+}
+
+// chainOrder is the one order the order model allows for the rows of sub
+// that move a lot (every row lotInert does not pass), block by block in the
+// order blocks run; fixed is false when some block allows more than one.
+func chainOrder(sub []Row) (order []Row, fixed bool) {
+	live := func(i int) bool { return !lotInert(sub[i]) }
+	for _, n := range chainOrders(sub) {
+		p := pruneNode(n, live)
+		if p == nil {
+			continue
+		}
+		idx, ok := singleOrder(p)
 		if !ok {
-			n = len(out)
-			at[root] = n
-			out = append(out, struct {
-				pairs []int
-				nodes map[string]bool
-			}{nodes: map[string]bool{}})
+			return nil, false
 		}
-		out[n].pairs = append(out[n].pairs, p)
-	}
-	for x := range parent {
-		if n, ok := at[find(x)]; ok {
-			out[n].nodes[x] = true
+		for _, i := range idx {
+			order = append(order, sub[i])
 		}
 	}
-	return out
+	return order, true
 }
 
-// judge gives the verdict on each component of set that holds a carry not
-// fixed, or on only the one that holds carry only when it is not 0.
-func (o *ownOracle) judge(set map[int]bool, only int) []oracleVerdict {
-	rows := o.withCarries(set)
-	lines, pos, failed := oracleActual(rows)
-	var offLines map[int]string
-	var offPos map[string]string
-	var out []oracleVerdict
-	for _, c := range o.components(set) {
-		if only != 0 && !containsInt(c.pairs, only) {
-			continue
+// singleOrder is the one order n allows of its rows; ok is false when it
+// allows more than one. A piece with more placings than the model lists,
+// or with two alternatives, allows more than one, even when the
+// alternatives give the same rows in the same order.
+func singleOrder(n *orderNode) (order []int, ok bool) {
+	switch {
+	case n.tooMany:
+		return nil, false
+	case len(n.alts) > 0:
+		if len(n.alts) != 1 {
+			return nil, false
 		}
-		open := false
-		for _, p := range c.pairs {
-			open = open || !o.fixed[p]
-		}
-		if !open {
-			continue
-		}
-		v := oracleVerdict{pairs: c.pairs, ok: true, failed: failed}
-		for _, p := range c.pairs {
-			v.ok = v.ok && failed[p] == ""
-		}
-		if v.ok {
-			if offLines == nil {
-				offLines, offPos, _ = oracleActual(o.offRows(rows))
+		return singleOrder(n.alts[0])
+	case len(n.kids) == 0:
+		return append([]int(nil), n.rows...), true
+	}
+	done := make([]bool, len(n.kids))
+	for left := len(n.kids); left > 0; left-- {
+		next := -1
+		for j := range n.kids {
+			if done[j] {
+				continue
 			}
-			v.ok, _ = o.replay(rows, c.nodes, lines, pos, offLines, offPos)
+			ready := true
+			for _, p := range n.after[j] {
+				ready = ready && done[p]
+			}
+			if !ready {
+				continue
+			}
+			if next >= 0 {
+				return nil, false
+			}
+			next = j
 		}
-		out = append(out, v)
+		if next < 0 {
+			return nil, false
+		}
+		done[next] = true
+		kid, fine := singleOrder(n.kids[next])
+		if !fine {
+			return nil, false
+		}
+		order = append(order, kid...)
 	}
-	return out
+	return order, true
 }
 
-func containsInt(xs []int, x int) bool {
-	for _, y := range xs {
-		if y == x {
+// sameAsChain reports whether report, a component's rows that move a lot in
+// the report's own order with the report's lot ties, gives every row the
+// Form 8949 lines and every queue the lots at the end that the chain's one
+// order of the same rows gives, run with ties in that order. Both runs use
+// the report's rows (with their reward spans), matched by oracleID. Lots of one
+// date go by tie, and the report's ties are its joint calculation's, so
+// they need not follow the chain's order across wallets.
+func sameAsChain(report, chain []Row) bool {
+	if len(report) != len(chain) {
+		return false
+	}
+	byID := map[int]Row{}
+	for _, r := range report {
+		byID[r.oracleID] = r
+	}
+	ordered := make([]Row, len(chain))
+	for k, c := range chain {
+		r, ok := byID[c.oracleID]
+		if !ok {
+			return false
+		}
+		r.tie = lotTie{seq: k}
+		ordered[k] = r
+	}
+	lines, end := runFigures(report)
+	chainLines, chainEnd := runFigures(ordered)
+	if end != chainEnd || len(lines) != len(chainLines) {
+		return false
+	}
+	for id, l := range lines {
+		if chainLines[id] != l {
+			return false
+		}
+	}
+	return true
+}
+
+// runFigures runs fresh lot engines over order and gives each row's Form
+// 8949 lines by oracleID and the lots the engines hold at the end
+// (queueText).
+func runFigures(order []Row) (map[int]string, string) {
+	e, p := newEngine8949(true), newEnginePositions(true)
+	lines := map[int]string{}
+	for _, r := range order {
+		n := len(e.out)
+		e.step(r)
+		e.stamp()
+		if len(e.out) > n {
+			lines[r.oracleID] = lineText(e.out[n:])
+		}
+		p.step(r)
+	}
+	end := queueText(e, p)
+	e.close()
+	p.close()
+	return lines, end
+}
+
+// queueText is every lot the two engines hold, queue by queue in queue
+// order, every field but the tie, each position queue's pricing denom, and
+// the carries they could not carry whole or still wait on.
+func queueText(e *engine8949, p *enginePositions) string {
+	var out []string
+	lots := func(name string, m map[string][]lot) {
+		for k, q := range m {
+			if len(q) == 0 {
+				continue
+			}
+			var b strings.Builder
+			b.WriteString(name + " " + k)
+			for _, l := range q {
+				fmt.Fprintf(&b, " [%s %s %d %t %t %t %d %q %d %q]", l.qty, l.cost, l.date.UnixNano(), l.manual, l.basisUnknown, l.userPriced, l.msgID, l.rewardWallet, l.rewardSub, l.denom)
+			}
+			out = append(out, b.String())
+		}
+	}
+	lots("lots", e.lots)
+	lots("nft", e.nftLots)
+	lots("positions", p.lots)
+	for k, d := range p.denoms {
+		out = append(out, "denom "+k+" "+d)
+	}
+	for name, c := range map[string]*ownTransferCarry{"8949": e.carry, "positions": p.carry} {
+		for pair, reason := range c.failed {
+			out = append(out, fmt.Sprintf("%s failed %d %s", name, pair, reason))
+		}
+		for pair, w := range c.waiting {
+			out = append(out, fmt.Sprintf("%s waiting %d %d", name, pair, w.oracleID))
+		}
+		for pair, s := range c.sent {
+			out = append(out, fmt.Sprintf("%s sent %d %d %s %s", name, pair, len(s.lots), s.short, s.from))
+		}
+	}
+	sort.Strings(out)
+	return strings.Join(out, "\n")
+}
+
+// refuseUncarried runs the lot engines over rows as the report does and
+// unpairs, with its reason, every carry they could not carry whole. It
+// reports whether it unpaired any.
+func refuseUncarried(rows []Row) bool {
+	if !hasCarry(rows) {
+		return false
+	}
+	_, _, failed := oracleActual(rows)
+	changed := false
+	for i := range rows {
+		if reason, ok := failed[rows[i].carryPair()]; ok && rows[i].carryPair() != 0 {
+			unpairCarry(&rows[i], reason)
+			changed = true
+		}
+	}
+	return changed
+}
+
+// hasCarry reports whether any row is a carry's leg.
+func hasCarry(rows []Row) bool {
+	for _, r := range rows {
+		if r.carryPair() != 0 {
 			return true
 		}
 	}
 	return false
 }
 
-// oracleState is the four lot engines of one replay: Form 8949 and
-// positions, with the carries paired (on) and with none (off), and the next
-// tie.
-type oracleState struct {
-	on, off       *engine8949
-	onPos, offPos *enginePositions
-	seq           int
-}
-
-func (s *oracleState) clone() *oracleState {
-	return &oracleState{on: s.on.clone(), off: s.off.clone(), onPos: s.onPos.clone(), offPos: s.offPos.clone(), seq: s.seq}
-}
-
-// key is one canonical text of the state's every field (oracleKeyFields),
-// every tie by its rank among the state's ties, so two states the engines
-// cannot tell apart from here on are one. text writes a decimal
-// (oracleRun.text).
-func (s *oracleState) key(text func(decimal.Decimal) string) string {
-	return stateText(text, s.seq, []*engine8949{s.on, s.off}, []*enginePositions{s.onPos, s.offPos}, true)
-}
-
-// carriedKey is key of the engines with the carries paired alone, without
-// what only the row just run sets (its lines and the row's chain and
-// wallet): two states of one key give every later row the same figures
-// with the carries paired.
-func (s *oracleState) carriedKey(text func(decimal.Decimal) string) string {
-	return stateText(text, 0, []*engine8949{s.on}, []*enginePositions{s.onPos}, false)
-}
-
-// stateText writes key over the engines given; row says to write what the
-// row just run set.
-func stateText(text func(decimal.Decimal) string, seq int, lines []*engine8949, positions []*enginePositions, row bool) string {
-	k := stateKey{text: text, rank: map[int]int{}}
-	var ties []int
-	eachTie(lines, positions, func(t lotTie) { ties = append(ties, t.seq) })
-	sort.Ints(ties)
-	for _, t := range ties {
-		if _, ok := k.rank[t]; !ok {
-			k.rank[t] = len(k.rank)
-		}
-	}
-	k.int(seq)
-	for _, e := range lines {
-		k.bool(e.perWallet)
-		k.queues(e.lots)
-		k.queues(e.nftLots)
-		k.carry(e.carry)
-		if row {
-			k.str(lineText(e.out))
-			k.int(e.stamped)
-			k.str(e.rowChain)
-			k.str(e.rowWallet)
-		}
-	}
-	for _, e := range positions {
-		k.bool(e.perWallet)
-		k.queues(e.lots)
-		names := make([]string, 0, len(e.denoms))
-		for n := range e.denoms {
-			names = append(names, n)
-		}
-		sort.Strings(names)
-		for _, n := range names {
-			k.str(n)
-			k.str(e.denoms[n])
-		}
-		k.sep('#')
-		k.carry(e.carry)
-	}
-	return string(k.b)
-}
-
-// eachTie calls f with the tie of every lot and waiting leg of s.
-func (s *oracleState) eachTie(f func(lotTie)) {
-	eachTie([]*engine8949{s.on, s.off}, []*enginePositions{s.onPos, s.offPos}, f)
-}
-
-// eachTie calls f with the tie of every lot and waiting leg of the engines.
-func eachTie(lines []*engine8949, positions []*enginePositions, f func(lotTie)) {
-	queues := func(m map[string][]lot) {
-		for _, q := range m {
-			for _, l := range q {
-				f(l.tie)
-			}
-		}
-	}
-	carry := func(c *ownTransferCarry) {
-		for _, sent := range c.sent {
-			for _, l := range sent.lots {
-				f(l.tie)
-			}
-		}
-		for _, r := range c.waiting {
-			f(r.tie)
-		}
-	}
-	for _, e := range lines {
-		queues(e.lots)
-		queues(e.nftLots)
-		carry(e.carry)
-	}
-	for _, e := range positions {
-		queues(e.lots)
-		carry(e.carry)
-	}
-}
-
-// stateKey writes oracleState.key.
-type stateKey struct {
-	b    []byte
-	text func(decimal.Decimal) string
-	rank map[int]int
-}
-
-func (k *stateKey) sep(c byte) { k.b = append(k.b, c) }
-
-func (k *stateKey) str(s string) {
-	k.b = append(k.b, s...)
-	k.b = append(k.b, 0)
-}
-
-func (k *stateKey) int(n int) {
-	k.b = strconv.AppendInt(k.b, int64(n), 10)
-	k.b = append(k.b, ',')
-}
-
-func (k *stateKey) bool(v bool) {
-	k.b = strconv.AppendBool(k.b, v)
-	k.b = append(k.b, ',')
-}
-
-func (k *stateKey) tie(t lotTie) {
-	k.int(t.unit)
-	k.int(k.rank[t.seq])
-}
-
-func (k *stateKey) lot(l lot) {
-	k.str(k.text(l.qty))
-	k.str(k.text(l.cost))
-	k.b = strconv.AppendInt(k.b, l.date.UnixNano(), 10)
-	k.sep(',')
-	k.bool(l.manual)
-	k.bool(l.basisUnknown)
-	k.bool(l.userPriced)
-	k.int(int(l.msgID))
-	k.str(l.rewardWallet)
-	k.int(l.rewardSub)
-	k.str(l.denom)
-	k.tie(l.tie)
-	k.bool(l.carried)
-	k.sep(';')
-}
-
-// queues writes every queue that holds a lot: an empty queue and none are
-// the same to the engines.
-func (k *stateKey) queues(m map[string][]lot) {
-	names := make([]string, 0, len(m))
-	for n, q := range m {
-		if len(q) > 0 {
-			names = append(names, n)
-		}
-	}
-	sort.Strings(names)
-	for _, n := range names {
-		k.str(n)
-		k.sep('{')
-		for _, l := range m[n] {
-			k.lot(l)
-		}
-		k.sep('}')
-	}
-	k.sep('#')
-}
-
-// carry writes a carry's marks, the lots sent and the legs waiting. A
-// waiting leg is its row, which oracleID names, with its tie.
-func (k *stateKey) carry(c *ownTransferCarry) {
-	pairs := func(n int, each func(func(int))) []int {
-		out := make([]int, 0, n)
-		each(func(p int) { out = append(out, p) })
-		sort.Ints(out)
-		return out
-	}
-	for _, p := range pairs(len(c.failed), func(f func(int)) {
-		for p := range c.failed {
-			f(p)
-		}
-	}) {
-		k.int(p)
-		k.str(c.failed[p])
-	}
-	k.sep('<')
-	for _, p := range pairs(len(c.sent), func(f func(int)) {
-		for p := range c.sent {
-			f(p)
-		}
-	}) {
-		sent := c.sent[p]
-		k.int(p)
-		for _, l := range sent.lots {
-			k.lot(l)
-		}
-		k.str(k.text(sent.short))
-		k.str(sent.from)
-	}
-	k.sep('>')
-	for _, p := range pairs(len(c.waiting), func(f func(int)) {
-		for p := range c.waiting {
-			f(p)
-		}
-	}) {
-		k.int(p)
-		k.int(c.waiting[p].oracleID)
-		k.tie(c.waiting[p].tie)
-	}
-	k.str(c.block.chain)
-	k.b = strconv.AppendInt(k.b, c.block.at.UnixNano(), 10)
-	k.sep('#')
-}
-
-// oracleRun is one replay of a component's rows under the order model.
-type oracleRun struct {
-	on, off      []Row
-	steps, limit int
-	failed, trip bool
-	texts        map[decimal.Decimal]string
-	// seen is each row's figures, by oracleID, over every order run so far.
-	seen map[int]*oracleSeen
-}
-
-// oracleSeen is what one row's or queue's figures were over the orders run:
-// those of the first order, whether another order gave others (varies), and
-// whether every order gave the same with the carries paired as with none
-// (same).
-type oracleSeen struct {
-	text         string
-	varies, same bool
-}
-
-// see records one order's figures on and off and reports whether they still
-// leave the row or queue judged alike: the same figures in every order, or
-// in every order the same with the carries paired as with none.
-func see(seen map[int]*oracleSeen, id int, on, off string) bool {
-	v := seen[id]
-	if v == nil {
-		v = &oracleSeen{text: on, same: true}
-		seen[id] = v
-	}
-	v.varies = v.varies || v.text != on
-	v.same = v.same && on == off
-	return !v.varies || v.same
-}
-
-// stop ends the replay at bound kind.
-func (o *oracleRun) stop(kind int) {
-	o.failed, o.trip = true, true
-	oracleStats.by[kind].Add(1)
-}
-
-// step runs row i in s and checks its Form 8949 figures.
-func (o *oracleRun) step(s *oracleState, i int) bool {
-	if o.steps++; o.steps > o.limit {
-		o.stop(tripSteps)
+// refuseOffMismatch unpairs, with order_unconfirmed, every carry with a leg
+// in a wallet offMismatchWallets names, or every carry when no carry has a
+// leg there, and reports whether it unpaired any.
+func refuseOffMismatch(rows []Row) bool {
+	bad := offMismatchWallets(rows)
+	if len(bad) == 0 {
 		return false
 	}
-	on, off := o.on[i], o.off[i]
-	on.tie, off.tie = lotTie{seq: s.seq}, lotTie{seq: s.seq}
-	s.seq++
-	s.on.step(on)
-	s.onPos.step(on)
-	s.off.step(off)
-	s.offPos.step(off)
-	if !see(o.seen, on.oracleID, takeLines(s.on), takeLines(s.off)) {
-		o.failed = true
-		return false
+	pairs := map[int]bool{}
+	for _, r := range rows {
+		if p := r.carryPair(); p != 0 && bad[rowWalletKey(r)] {
+			pairs[p] = true
+		}
+	}
+	for i := range rows {
+		if p := rows[i].carryPair(); p != 0 && (pairs[p] || len(pairs) == 0) {
+			unpairCarry(&rows[i], ownUnpairedOrderUnconfirmed)
+		}
 	}
 	return true
 }
 
-// text is d.String(), kept for the replay: a Decimal never changes and
-// lots copied between states share theirs, so most are written once.
-func (o *oracleRun) text(d decimal.Decimal) string {
-	if t, ok := o.texts[d]; ok {
-		return t
-	}
-	if o.texts == nil {
-		o.texts = map[decimal.Decimal]string{}
-	}
-	t := d.String()
-	o.texts[d] = t
-	return t
-}
-
-// dedup merges equal states.
-func (o *oracleRun) dedup(states []*oracleState) []*oracleState {
-	if len(states) > 1 {
-		seen := map[string]bool{}
-		out := states[:0]
-		for _, s := range states {
-			if k := s.key(o.text); !seen[k] {
-				seen[k] = true
-				out = append(out, s)
-			}
-		}
-		states = out
-	}
-	if len(states) > oracleMaxStates {
-		o.stop(tripStates)
-	}
-	return states
-}
-
-// run replays piece n from each of the states in. It owns in when owned,
-// and leaves it as it is otherwise.
-func (o *oracleRun) run(n *orderNode, in []*oracleState, owned bool) []*oracleState {
-	if o.failed {
+// offMismatchWallets is the wallets of rows where the report, with the
+// carries kept, gives a row other Form 8949 lines than the wallet's own
+// report with own transfers off gives it, among the rows before the
+// wallet's first carry leg, or all its rows when it has none. Both are the
+// lot engines over lotOrder: the report's joint replay, and each wallet's
+// rows alone with every carry unpaired.
+func offMismatchWallets(rows []Row) map[string]bool {
+	if !hasCarry(rows) {
 		return nil
 	}
-	switch {
-	case n.tooMany:
-		o.stop(tripChoices)
-		return nil
-	case len(n.alts) > 0:
-		var out []*oracleState
-		for j, a := range n.alts {
-			out = append(out, o.run(a, in, owned && j == len(n.alts)-1)...)
-			if o.failed {
-				return nil
+	marked := append([]Row(nil), rows...)
+	firstCarry := map[string]time.Time{}
+	byWallet := map[string][]Row{}
+	var wallets []string
+	for i := range marked {
+		marked[i].oracleID = i
+		w := rowWalletKey(marked[i])
+		if marked[i].carryPair() != 0 {
+			if t, ok := firstCarry[w]; !ok || marked[i].Time.Before(t) {
+				firstCarry[w] = marked[i].Time
 			}
 		}
-		return o.dedup(out)
-	case len(n.kids) > 0:
-		return o.poset(n, in, owned)
-	}
-	states := in
-	if !owned {
-		states = make([]*oracleState, len(in))
-		for j, s := range in {
-			states[j] = s.clone()
+		if byWallet[w] == nil {
+			wallets = append(wallets, w)
 		}
+		off := marked[i]
+		if off.carryPair() != 0 {
+			unpairCarry(&off, "")
+		}
+		byWallet[w] = append(byWallet[w], off)
 	}
-	for _, s := range states {
-		for _, i := range n.rows {
-			if !o.step(s, i) {
-				return nil
+	report := rowLines(lotOrder(marked, true), true)
+	bad := map[string]bool{}
+	for _, w := range wallets {
+		own := byWallet[w]
+		off := rowLines(lotOrder(own, false), false)
+		cut, carried := firstCarry[w]
+		for _, r := range own {
+			if carried && !r.Time.Before(cut) {
+				continue
+			}
+			if report[r.oracleID] != off[r.oracleID] {
+				bad[w] = true
+				break
 			}
 		}
 	}
-	return states
+	return bad
 }
 
-// poset replays n's kids in every order n allows, keeping the states after
-// each downset of kids.
-func (o *oracleRun) poset(n *orderNode, in []*oracleState, owned bool) []*oracleState {
-	if n.isChain() {
-		cur, own := in, owned
-		for _, k := range n.kids {
-			if cur = o.run(k, cur, own); o.failed {
-				return nil
+// rowLines is each row's Form 8949 lines, by oracleID, from one lot engine
+// over order, with the address left out.
+func rowLines(order []Row, perWallet bool) map[int]string {
+	e := newEngine8949(perWallet)
+	lines := map[int]string{}
+	for _, r := range order {
+		n := len(e.out)
+		e.step(r)
+		e.stamp()
+		if len(e.out) > n {
+			got := append([]Form8949Row(nil), e.out[n:]...)
+			for i := range got {
+				got[i].Address = ""
 			}
-			own = true
-		}
-		return cur
-	}
-	k := len(n.kids)
-	words := (k + 63) / 64
-	keyOf := func(m []uint64) string {
-		b := make([]byte, 0, 8*len(m))
-		for _, w := range m {
-			b = strconv.AppendUint(b, w, 36)
-			b = append(b, '.')
-		}
-		return string(b)
-	}
-	has := func(m []uint64, j int) bool { return m[j/64]&(1<<(j%64)) != 0 }
-	type entry struct {
-		mask   []uint64
-		states []*oracleState
-		owned  bool
-	}
-	level := []*entry{{mask: make([]uint64, words), states: in, owned: owned}}
-	downsets := 1
-	for size := 0; size < k; size++ {
-		next := map[string]*entry{}
-		var order []*entry
-		for _, e := range level {
-			var add []int
-			for j := 0; j < k; j++ {
-				if has(e.mask, j) {
-					continue
-				}
-				ready := true
-				for _, p := range n.after[j] {
-					ready = ready && has(e.mask, p)
-				}
-				if ready {
-					add = append(add, j)
-				}
-			}
-			for x, j := range add {
-				res := o.run(n.kids[j], e.states, e.owned && x == len(add)-1)
-				if o.failed {
-					return nil
-				}
-				m := append([]uint64(nil), e.mask...)
-				m[j/64] |= 1 << (j % 64)
-				key := keyOf(m)
-				ne := next[key]
-				if ne == nil {
-					if downsets++; downsets > oracleMaxDownsets {
-						o.stop(tripDownsets)
-						return nil
-					}
-					ne = &entry{mask: m, owned: true}
-					next[key] = ne
-					order = append(order, ne)
-				}
-				ne.states = append(ne.states, res...)
-			}
-		}
-		for _, ne := range order {
-			if ne.states = o.dedup(ne.states); o.failed {
-				return nil
-			}
-		}
-		level = order
-	}
-	if len(level) != 1 {
-		o.failed = true
-		return nil
-	}
-	return level[0].states
-}
-
-// offRows is the rows with no carry paired, each row of a transaction in
-// the place the same row takes with the carries of rows paired
-// (livePicks), so the report's figures from the two differ only by the
-// carries.
-func (o *ownOracle) offRows(rows []Row) []Row {
-	off := append([]Row(nil), o.off...)
-	for i, picked := range lotPicks(rows) {
-		off[i].txFacts = picked
-	}
-	return off
-}
-
-// oracleCutters says replays start from the memo (oracleMemo) and cut at
-// every block after which all orders have reached one state: what follows
-// runs from that state alone, so the replay remembers it (a later day's
-// replay starts there) and counts the steps bound from it, the rows before
-// it out of the bound. Off, every replay runs from its first block and
-// counts every step, as the check did before; the verdicts are the same
-// either way wherever no bound stopped the replay without them, which a
-// test holds.
-var oracleCutters = true
-
-// oracleMemos is how many replay ends the memo keeps for one set of lot
-// nodes.
-const oracleMemos = 4
-
-// oracleMemo is where one replay ended before it closed its engines: the
-// blocks it ran, each by its text (nodeText), its rows by oracleID, with the
-// carries paired (on) and with none (off), and the states, the figures seen
-// and the steps after them. A replay's states, figures and steps after a run
-// of blocks are a function of those blocks, their rows and the states it
-// started from, so a later replay of the same lot nodes whose first blocks
-// are these, with the same rows, would reach exactly these at the end of
-// them, and starts there instead. decideCarries judges each day on every row
-// up to its end, so each day's replay of a component runs the blocks of the
-// days before it again: the memo runs only the new ones.
-type oracleMemo struct {
-	blocks  []string
-	on, off map[int]Row
-	states  []*oracleState
-	seen    map[int]*oracleSeen
-	steps   int
-}
-
-// nodeSetKey names a set of lot nodes.
-func nodeSetKey(nodes map[string]bool) string {
-	names := make([]string, 0, len(nodes))
-	for n := range nodes {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	return strings.Join(names, "\x00")
-}
-
-// nodeText is the whole of piece n, its rows by oracleID, so two pieces of
-// one text run the same rows under the same orders.
-func nodeText(n *orderNode, rows []Row) string {
-	var b []byte
-	var write func(n *orderNode)
-	write = func(n *orderNode) {
-		switch {
-		case n.tooMany:
-			b = append(b, 'T')
-		case len(n.alts) > 0:
-			b = append(b, 'a', '{')
-			for _, a := range n.alts {
-				write(a)
-			}
-			b = append(b, '}')
-		case len(n.kids) > 0:
-			b = append(b, 'k', '{')
-			for j, k := range n.kids {
-				write(k)
-				b = append(b, '<')
-				for _, p := range n.after[j] {
-					b = strconv.AppendInt(b, int64(p), 10)
-					b = append(b, ',')
-				}
-				b = append(b, '>')
-			}
-			b = append(b, '}')
-		default:
-			b = append(b, 'r', '{')
-			for _, i := range n.rows {
-				b = strconv.AppendInt(b, int64(rows[i].oracleID), 10)
-				b = append(b, ',')
-			}
-			b = append(b, '}')
+			lines[r.oracleID] = lineText(got)
 		}
 	}
-	write(n)
-	return string(b)
-}
-
-// nodeRows calls f with each row of piece n.
-func nodeRows(n *orderNode, f func(int)) {
-	for _, i := range n.rows {
-		f(i)
-	}
-	for _, k := range n.kids {
-		nodeRows(k, f)
-	}
-	for _, a := range n.alts {
-		nodeRows(a, f)
-	}
-}
-
-// resume is the memo of key that the most of blocks, of texts, start with,
-// with the same rows (r.on and r.off), or nil.
-func (o *ownOracle) resume(key string, texts []string, blocks []*orderNode, r *oracleRun) *oracleMemo {
-	var best *oracleMemo
-	for _, m := range o.memo[key] {
-		if len(m.blocks) > len(texts) || best != nil && len(m.blocks) <= len(best.blocks) {
-			continue
-		}
-		same := true
-		for j := range m.blocks {
-			same = same && m.blocks[j] == texts[j]
-		}
-		for j := 0; same && j < len(m.blocks); j++ {
-			nodeRows(blocks[j], func(i int) {
-				id := r.on[i].oracleID
-				same = same && reflect.DeepEqual(m.on[id], r.on[i]) && reflect.DeepEqual(m.off[id], r.off[i])
-			})
-		}
-		if same {
-			best = m
-		}
-	}
-	return best
-}
-
-// snapshot is the memo entry of replay r after blocks, of texts, with
-// states and steps as they were then: it shares nothing with r. A row runs
-// only in its own block, so its figures seen (r.seen) are final once its
-// block has run, and those of the rows of blocks are as they were then.
-func snapshot(texts []string, blocks []*orderNode, r *oracleRun, states []*oracleState, steps int) *oracleMemo {
-	m := &oracleMemo{blocks: texts, on: map[int]Row{}, off: map[int]Row{}, seen: map[int]*oracleSeen{}, steps: steps}
-	for _, b := range blocks {
-		nodeRows(b, func(i int) {
-			id := r.on[i].oracleID
-			m.on[id], m.off[id] = r.on[i], r.off[i]
-			if v := r.seen[id]; v != nil {
-				c := *v
-				m.seen[id] = &c
-			}
-		})
-	}
-	for _, s := range states {
-		m.states = append(m.states, s.clone())
-	}
-	return m
-}
-
-// remember adds m to the memo of key.
-func (o *ownOracle) remember(key string, m *oracleMemo) {
-	ms := append(o.memo[key], m)
-	if len(ms) > oracleMemos {
-		ms = ms[len(ms)-oracleMemos:]
-	}
-	o.memo[key] = ms
-}
-
-// replay judges one component: the rows of its lot nodes, replayed under
-// every order chainOrders allows, with the carries paired in rows and with
-// none (o.off). The verdict is a function of those outcomes alone: every row
-// gives the same Form 8949 figures in every order, or in every order the
-// same with the carries paired as with none, and so does every queue's
-// position; and every order ends in one state of the engines with the
-// carries paired (carriedKey), so no later row's figures depend on which
-// order ran. The report's own figures, lines and pos with the carries and
-// offLines and offPos with none (offRows), must then be those figures, or
-// the same with the carries as with none where every order gives them so:
-// a report whose read order is not one the model allows (the ranked order
-// of a block whose order is not given) and whose figures that breaks is
-// refused and counted (oracleStats.outside). trip says a bound stopped it.
-func (o *ownOracle) replay(rows []Row, nodes map[string]bool, lines map[int]string, pos map[string]string, offLines map[int]string, offPos map[string]string) (ok, trip bool) {
-	oracleStats.replays.Add(1)
-	o.componentsRun++
-	r := &oracleRun{seen: map[int]*oracleSeen{}}
-	keys := map[string]bool{}
-	for i := range rows {
-		if nodes[o.node[i]] {
-			r.on, r.off = append(r.on, rows[i]), append(r.off, o.off[i])
-			keys[strings.ToLower(rows[i].wallet)+walletKeySep+positionAsset(rows[i])] = true
-		}
-	}
-	r.limit = len(r.on) + oracleMaxSteps
-	live := func(i int) bool { return !lotInert(r.on[i]) || !lotInert(r.off[i]) }
-	states := []*oracleState{{on: newEngine8949(true), off: newEngine8949(true), onPos: newEnginePositions(true), offPos: newEnginePositions(true)}}
-	var blocks []*orderNode
-	for _, b := range chainOrders(r.on) {
-		if b = pruneNode(b, live); b != nil {
-			blocks = append(blocks, b)
-		}
-	}
-	key, from := "", 0
-	var texts []string
-	if oracleCutters && o.memo != nil {
-		key = nodeSetKey(nodes)
-		texts = make([]string, len(blocks))
-		for j, b := range blocks {
-			texts[j] = nodeText(b, r.on)
-		}
-		if m := o.resume(key, texts, blocks, r); m != nil {
-			states = make([]*oracleState, len(m.states))
-			for j, s := range m.states {
-				states[j] = s.clone()
-			}
-			for id, v := range m.seen {
-				c := *v
-				r.seen[id] = &c
-			}
-			r.steps, from = m.steps, len(m.blocks)
-			oracleStats.resumed.Add(1)
-		}
-	}
-	converged, convergedSteps := 0, 0
-	var one *oracleState
-	for j := from; j < len(blocks); j++ {
-		if states = r.run(blocks[j], states, true); r.failed {
-			break
-		}
-		if oracleCutters && len(states) == 1 {
-			r.steps = 0
-			if key != "" && j+1 < len(blocks) {
-				converged, convergedSteps, one = j+1, r.steps, states[0].clone()
-			}
-		}
-	}
-	if one != nil {
-		o.remember(key, snapshot(texts[:converged], blocks[:converged], r, []*oracleState{one}, convergedSteps))
-	}
-	if key != "" && !r.failed && from < len(blocks) {
-		o.remember(key, snapshot(texts, blocks, r, states, r.steps))
-	}
-	if r.failed {
-		if r.trip {
-			oracleStats.trips.Add(1)
-		}
-		return false, r.trip
-	}
-	end := ""
-	for n, s := range states {
-		if k := s.carriedKey(r.text); n == 0 {
-			end = k
-		} else if k != end {
-			return false, false
-		}
-	}
-	names := make([]string, 0, len(keys))
-	for k := range keys {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	held := map[int]*oracleSeen{}
-	for _, s := range states {
-		s.on.close()
-		s.off.close()
-		s.onPos.close()
-		s.offPos.close()
-		if len(s.on.carry.failed) > 0 || len(s.onPos.carry.failed) > 0 {
-			return false, false
-		}
-		for n, k := range names {
-			if !see(held, n, positionText(k, s.onPos.denoms[k], s.onPos.lots[k]), positionText(k, s.offPos.denoms[k], s.offPos.lots[k])) {
-				return false, false
-			}
-		}
-	}
-	reported := func(v *oracleSeen, on, off string) bool {
-		return !v.varies && on == v.text || v.same && on == off
-	}
-	for id, v := range r.seen {
-		if !reported(v, lines[id], offLines[id]) {
-			oracleStats.outside.Add(1)
-			return false, false
-		}
-	}
-	for n, k := range names {
-		if v := held[n]; v != nil && !reported(v, pos[k], offPos[k]) {
-			oracleStats.outside.Add(1)
-			return false, false
-		}
-	}
-	return true, false
+	e.close()
+	return lines
 }

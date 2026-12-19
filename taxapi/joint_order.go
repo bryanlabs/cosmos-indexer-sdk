@@ -24,19 +24,12 @@ import (
 // whose place the stored facts leave equal, the transactions of a block
 // without stored positions, which keep their read order, and the rows of a
 // block whose order is unconfirmed. Each such run is a read group
-// (readGroups). Before it sorts a wallet's rows, the joint calculation puts
-// the rows of each transaction that hold a carried lot in the order of
-// their facts, each taking a place one of them was read in (txOrdered), so a
-// transaction's stored message order holds even inside a read group, and a
-// wallet's sequence is its own report's sequence for that read order. Only
-// a block whose order is unconfirmed has rows whose place this changes, and
-// a row there holds a carried lot (livePicks) when, as that block starts, a
-// queue of its wallet that the row's lots go to (its Form 8949 asset or its
-// position asset) holds a lot an own transfer or a reward move carried in:
-// every other row keeps its read place, exactly as in the wallet's own
-// report, so a wallet whose transfers are all unpaired, or whose carried
-// lots are all gone, runs its rows as its own report does, and only rows
-// before a block decide its order.
+// (readGroups). A wallet's sequence is exactly its own report's sequence
+// (sortExecution over its rows in their read order): the joint calculation
+// moves no row of it, for a carry or for anything else, so a wallet whose
+// transfers are all unpaired runs its rows as its own report does. The
+// carry rule (order_oracle.go) keeps a carry only where no block of its
+// component leaves the order of a row that moves a lot to the read order.
 // Cutting a wallet's sequence only where every row before the cut has
 // smaller facts than every row after it, and never inside a read group,
 // gives tie units (tieUnits): sets of rows that do not depend on the read
@@ -188,46 +181,6 @@ func readGroups(keys []execKey) []int {
 		}
 	}
 	return out
-}
-
-// txOrdered puts the rows each wallet read for one transaction that pick
-// selects in the order of their facts, each such row taking a place one of
-// them was read in, and leaves every other row where it is. Rows read in
-// orders that differ only inside transactions come out the same on the
-// selected rows, but for the order of rows whose facts are equal.
-func txOrdered(rows []Row, pick []bool) {
-	type txKey struct{ wallet, chain, hash string }
-	places := map[txKey][]int{}
-	var keys []txKey
-	for i, r := range rows {
-		if r.TxHash == "" || !pick[i] {
-			continue
-		}
-		k := txKey{strings.ToLower(strings.TrimSpace(r.wallet)), r.ChainID, strings.ToUpper(r.TxHash)}
-		if places[k] == nil {
-			keys = append(keys, k)
-		}
-		places[k] = append(places[k], i)
-	}
-	for _, k := range keys {
-		at := places[k]
-		if len(at) < 2 {
-			continue
-		}
-		tx := make([]Row, len(at))
-		facts := make([]rowFacts, len(at))
-		for n, i := range at {
-			tx[n], facts[n] = rows[i], factsOf(rows[i])
-		}
-		order := make([]int, len(at))
-		for n := range order {
-			order[n] = n
-		}
-		sort.SliceStable(order, func(a, b int) bool { return facts[order[a]].compare(facts[order[b]]) < 0 })
-		for n, i := range at {
-			rows[i] = tx[order[n]]
-		}
-	}
 }
 
 // tieUnits splits members, indexes of a wallet's sorted rows in their order,
@@ -386,22 +339,18 @@ type jointWallet struct {
 
 // jointWallets sorts rows into each wallet's sequence, by the wallet the row
 // was read for, and gives every row its lot tie and joint place (see
-// above). The rows pick marks go among their transaction's rows by their
-// facts (txOrdered, livePicks).
-func jointWallets(rows []Row, pick []bool) map[string]*jointWallet {
+// above).
+func jointWallets(rows []Row) map[string]*jointWallet {
 	ws := map[string]*jointWallet{}
-	picks := map[string][]bool{}
-	for i, r := range rows {
+	for _, r := range rows {
 		w := strings.ToLower(strings.TrimSpace(r.wallet))
 		if ws[w] == nil {
 			ws[w] = &jointWallet{}
 		}
 		ws[w].rows = append(ws[w].rows, r)
-		picks[w] = append(picks[w], pick[i])
 	}
 	var lots, merge []*tieUnit
-	for k, w := range ws {
-		txOrdered(w.rows, picks[k])
+	for _, w := range ws {
 		sortExecution(w.rows)
 		group := readGroups(execKeys(w.rows))
 		facts := make([]rowFacts, len(w.rows))

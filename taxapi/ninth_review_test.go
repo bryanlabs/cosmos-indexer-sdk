@@ -442,9 +442,9 @@ func addSubsets(sums, values []decimal.Decimal, k int) []decimal.Decimal {
 //	    carried in a block whose order is not given (order_unconfirmed) or
 //	    whose own transfer it walled off (either mark), and is otherwise
 //	    carried unless a message of its block is marked (order_unconfirmed);
-//	    a transfer or move the carry check refuses (order_unconfirmed) is
-//	    one listing every order of its component finds ending in more than
-//	    one state (checkRefused);
+//	    a transfer or move the carry rule refuses (order_unconfirmed) lies
+//	    in a component whose order the chain data does not fix
+//	    (checkRefused);
 //	(c) each wallet holds exactly what the chain left it;
 //	(d) where nothing is paired or carried, each wallet's replay order,
 //	    positions and Form 8949 lines equal its own report with own
@@ -566,46 +566,38 @@ func TestRewardMovesBetweenWalletsConserveBasis(t *testing.T) {
 		return ""
 	})
 	t.Logf("%d chains, %d read orders, %d checked for basis, %d with an own transfer beside a reward move, %d with a block whose order is not given, %d reads with nothing paired or carried checked against own transfers off, %d moves between wallets, %d cycles, %d out of the set, %d naming no reward row, %d of %d legs of transfers in confirmed blocks paired, %d reads with a carry the check refused", cases, orders.Load(), conserved.Load(), walledRuns.Load(), openRuns.Load(), offRuns.Load(), setMoves.Load(), cycles.Load(), outside.Load(), unnamed.Load(), kept.Load(), given.Load(), refusedRuns.Load())
-	if conserved.Load() < cases/10 || offRuns.Load() < cases/10 || openRuns.Load() < cases/10 || kept.Load()*3 < given.Load() {
+	if conserved.Load() < cases/10 || offRuns.Load() < cases/10 || openRuns.Load() < cases/10 || kept.Load()*4 < given.Load() {
 		t.Fatalf("too few chains of a kind: %d checked for basis, %d reads off, %d open, %d of %d legs paired", conserved.Load(), offRuns.Load(), openRuns.Load(), kept.Load(), given.Load())
 	}
 }
 
-// checkRefused is the transactions whose carries the carry check refused
+// checkRefused is the transactions whose carries the carry rule refused
 // in read (rows as read, before marking) marked as marked: each one
-// MarkOwnTransfers pairs or carries without the check and not with it. Why
-// is not empty when listing every order (bruteReplay) finds the component
-// of a refused carry ending in one state with the figures the report
-// gives, so the check refused a carry it should have kept.
+// MarkOwnTransfers pairs or carries without the rule and not with it. Why
+// is not empty when a carry the rule refused as order_unconfirmed lies in a
+// component, as the early refusals leave the carries, that the rule does
+// not refuse for its order (unorderedComponents): unpairing only splits
+// components, and a part of such a component is fixed and run as the chain
+// runs it, so the rule never refuses such a carry for its order.
 func checkRefused(read, marked []Row, wallets []string) (map[string]bool, string) {
 	without := markOwnTransfers(append([]Row(nil), read...), wallets, func([]Row) {})
 	refused := map[string]bool{}
+	var order []int
 	for i, r := range marked {
 		if w := without[i]; w.movePair != 0 && r.movePair == 0 || w.OwnTransfer && !r.OwnTransfer {
 			refused[r.TxHash] = true
-		}
-	}
-	if len(refused) == 0 {
-		return refused, ""
-	}
-	o := newOwnOracle(without, assetClasses(without))
-	all := map[int]bool{}
-	for _, p := range o.pairs {
-		all[p] = true
-	}
-	with := o.withCarries(all)
-	for _, c := range o.components(all) {
-		hit := false
-		for _, p := range c.pairs {
-			for _, j := range o.legs[p] {
-				hit = hit || refused[o.base[j].TxHash]
+			if r.OwnTransferUnpaired == ownUnpairedOrderUnconfirmed {
+				order = append(order, i)
 			}
 		}
-		if !hit {
-			continue
-		}
-		if safe, listed, _ := bruteReplay(o, with, c.nodes, bruteLimit); listed && safe {
-			return nil, "the check refused a carry whose every order ends in one state"
+	}
+	if len(order) == 0 {
+		return refused, ""
+	}
+	component, unordered := unorderedComponents(without)
+	for _, i := range order {
+		if !unordered[component(without[i])] {
+			return nil, "the rule refused for its order a carry of a component whose order is fixed and run as the chain runs it"
 		}
 	}
 	return refused, ""
