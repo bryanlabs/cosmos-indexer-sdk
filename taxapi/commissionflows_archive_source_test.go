@@ -319,16 +319,17 @@ func TestFlowArchiveDiskKeepsOnlyCompleteAnswersAndChecksThem(t *testing.T) {
 	key := flowArchiveKey("abci_query", q)
 	unknown := map[string][]string{"path": {strconv.Quote("/abci")}, "height": {"123"}, "data": {"0x00"}}
 	require.False(t, d.put(flowArchiveKey("abci_query", unknown), "abci_query", unknown, good), "an answer to a path with no known response is not kept")
-	for name, bad := range map[string]string{
-		"undecodable":    `{"result":{"response":{"code":0,"height":"123","value":"AA=="}}}`,
-		"error answer":   `{"error":{"code":-32603,"message":"unavailable"},"result":{"response":{"code":0,"height":"123","value":"AA=="}}}`,
-		"failed query":   `{"result":{"response":{"code":38,"height":"123","value":"AA=="}}}`,
-		"another height": `{"result":{"response":{"code":0,"height":"124","value":"AA=="}}}`,
-		"no state":       `{"result":{"response":{"code":0,"height":"123","value":""}}}`,
-		"not base64":     `{"result":{"response":{"code":0,"height":"123","value":"!"}}}`,
-		"not an answer":  `<html>busy</html>`,
+	value := balancesValue(t)
+	for name, bad := range map[string]json.RawMessage{
+		"undecodable":    abciQueryAnswer(t, 0, "123", "AA==", nil),
+		"error answer":   abciQueryAnswer(t, 0, "123", value, map[string]any{"code": -32603, "message": "unavailable"}),
+		"failed query":   abciQueryAnswer(t, 38, "123", value, nil),
+		"another height": abciQueryAnswer(t, 0, "124", value, nil),
+		"no state":       abciQueryAnswer(t, 0, "123", "", nil),
+		"not base64":     abciQueryAnswer(t, 0, "123", "!", nil),
+		"not an answer":  json.RawMessage(`<html>busy</html>`),
 	} {
-		require.False(t, d.put(key, "abci_query", q, json.RawMessage(bad)), name)
+		require.False(t, d.put(key, "abci_query", q, bad), name)
 		require.False(t, d.has(key), name)
 	}
 	require.True(t, d.put(key, "abci_query", q, good))
@@ -404,10 +405,27 @@ func balancesQuery(height int64) map[string][]string {
 // height.
 func balancesAnswer(t *testing.T, height int64) json.RawMessage {
 	t.Helper()
+	return abciQueryAnswer(t, 0, strconv.FormatInt(height, 10), balancesValue(t), nil)
+}
+
+// balancesValue is an encoded balances response.
+func balancesValue(t *testing.T) string {
+	t.Helper()
 	resp := banktypes.QueryAllBalancesResponse{Balances: sdk.NewCoins(sdk.NewInt64Coin("uatom", 1234))}
 	raw, err := resp.Marshal()
 	require.NoError(t, err)
-	out, err := json.Marshal(map[string]any{"result": map[string]any{"response": map[string]any{"code": 0, "height": strconv.FormatInt(height, 10), "value": base64.StdEncoding.EncodeToString(raw)}}})
+	return base64.StdEncoding.EncodeToString(raw)
+}
+
+// abciQueryAnswer is an abci_query answer with the given code, height and value,
+// carrying rpcErr as its error when it is not nil.
+func abciQueryAnswer(t *testing.T, code uint32, height, value string, rpcErr map[string]any) json.RawMessage {
+	t.Helper()
+	body := map[string]any{"result": map[string]any{"response": map[string]any{"code": code, "height": height, "value": value}}}
+	if rpcErr != nil {
+		body["error"] = rpcErr
+	}
+	out, err := json.Marshal(body)
 	require.NoError(t, err)
 	return out
 }
