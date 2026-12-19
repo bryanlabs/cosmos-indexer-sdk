@@ -202,6 +202,80 @@ func TestRouterSwapUnderpaidBySignerKeepsReceiver(t *testing.T) {
 	)
 }
 
+// One payment to a router owns no more trades than it paid for: the signer
+// paid 100 once, so of two unchained swaps of 100 for other receivers it owns
+// the first, and the second keeps its receiver as owner.
+func TestRouterPaymentOwnsNoMoreThanItPaid(t *testing.T) {
+	second := "cosmos1secondreceiverxxxxxxxxxxxxxxxxxxxxxxxxx"
+	log := &indexerTxTypes.LogMessage{Events: []indexerTxTypes.LogMessageEvent{
+		transferEv(del, swapRouter, "100uatom"),
+		transferEv(swapRouter, swapPoolA, "100uatom"),
+		swapEv(swapPoolA, swapRouter, other, fixtureNativeDenom, "100", swapIBCA, "10"),
+		transferEv(swapPoolA, other, "10"+swapIBCA),
+		transferEv(swapRouter, swapPoolB, "100uatom"),
+		swapEv(swapPoolB, swapRouter, second, fixtureNativeDenom, "100", swapIBCB, "20"),
+		transferEv(swapPoolB, second, "20"+swapIBCB),
+	}}
+	wantSwapLegs(t, swapEvents(log, del),
+		TaxableEvent{FromAddr: del, Amount: "100", Denom: fixtureNativeDenom},
+		TaxableEvent{ToAddr: other, Amount: "10", Denom: swapIBCA},
+		TaxableEvent{FromAddr: second, Amount: "100", Denom: fixtureNativeDenom},
+		TaxableEvent{ToAddr: second, Amount: "20", Denom: swapIBCB},
+	)
+
+	// From the log alone: one payment of 900 and two router trades of 900
+	// back to the payer. The first is the payer's; the second is not shown
+	// to be, so its hops keep their receivers.
+	log = &indexerTxTypes.LogMessage{Events: []indexerTxTypes.LogMessageEvent{
+		transferEv(other, swapRouter, "900"+swapIBCA),
+		swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "900", fixtureNativeDenom, "500"),
+		swapEv(swapPoolB, swapRouter, other, fixtureNativeDenom, "500", swapIBCB, "70"),
+		swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "900", fixtureNativeDenom, "400"),
+		swapEv(swapPoolB, swapRouter, other, fixtureNativeDenom, "400", swapIBCB, "60"),
+	}}
+	wantSwapLegs(t, swapEvents(log, ""),
+		TaxableEvent{FromAddr: other, Amount: "900", Denom: swapIBCA},
+		TaxableEvent{ToAddr: other, Amount: "70", Denom: swapIBCB},
+		TaxableEvent{FromAddr: swapRouter, Amount: "900", Denom: swapIBCA},
+		TaxableEvent{ToAddr: swapRouter, Amount: "400", Denom: fixtureNativeDenom},
+		TaxableEvent{FromAddr: other, Amount: "400", Denom: fixtureNativeDenom},
+		TaxableEvent{ToAddr: other, Amount: "60", Denom: swapIBCB},
+	)
+}
+
+// A payment a router splits across routes that add up to it owns every
+// route, as before payments were used up.
+func TestRouterSplitRoutesStayWithThePayer(t *testing.T) {
+	second := "cosmos1secondreceiverxxxxxxxxxxxxxxxxxxxxxxxxx"
+	log := &indexerTxTypes.LogMessage{Events: []indexerTxTypes.LogMessageEvent{
+		transferEv(del, swapRouter, "100uatom"),
+		transferEv(swapRouter, swapPoolA, "60uatom"),
+		swapEv(swapPoolA, swapRouter, other, fixtureNativeDenom, "60", swapIBCA, "6"),
+		transferEv(swapRouter, swapPoolB, "40uatom"),
+		swapEv(swapPoolB, swapRouter, second, fixtureNativeDenom, "40", swapIBCB, "8"),
+	}}
+	wantSwapLegs(t, swapEvents(log, del),
+		TaxableEvent{FromAddr: del, Amount: "60", Denom: fixtureNativeDenom},
+		TaxableEvent{ToAddr: other, Amount: "6", Denom: swapIBCA},
+		TaxableEvent{FromAddr: del, Amount: "40", Denom: fixtureNativeDenom},
+		TaxableEvent{ToAddr: second, Amount: "8", Denom: swapIBCB},
+	)
+
+	log = &indexerTxTypes.LogMessage{Events: []indexerTxTypes.LogMessageEvent{
+		transferEv(other, swapRouter, "900"+swapIBCA),
+		swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "500", fixtureNativeDenom, "300"),
+		swapEv(swapPoolB, swapRouter, other, fixtureNativeDenom, "300", swapIBCB, "40"),
+		swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "400", fixtureNativeDenom, "200"),
+		swapEv(swapPoolB, swapRouter, other, fixtureNativeDenom, "200", swapIBCB, "30"),
+	}}
+	wantSwapLegs(t, swapEvents(log, ""),
+		TaxableEvent{FromAddr: other, Amount: "500", Denom: swapIBCA},
+		TaxableEvent{ToAddr: other, Amount: "40", Denom: swapIBCB},
+		TaxableEvent{FromAddr: other, Amount: "400", Denom: swapIBCA},
+		TaxableEvent{ToAddr: other, Amount: "30", Denom: swapIBCB},
+	)
+}
+
 // A router funded with a CW20 send moves no bank coins to the router, so
 // nothing in the log shows whose coin it offered: the receiver keeps the
 // disposal, as before the sender was read, and never the router.
