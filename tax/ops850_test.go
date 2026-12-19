@@ -291,10 +291,11 @@ func TestCW20FundedRouterSwapKeepsReceiver(t *testing.T) {
 	)
 }
 
-// A router swap inside a MsgExec. The indexer and the repair give the
-// supplement only the stored log, so the swap's owner must come from the log
-// alone; otherwise the granter's payment to the router is booked again as a
-// fallback transfer.
+// A router swap inside a MsgExec, with the execute event of each contract a
+// real log carries. The indexer and the repair give the supplement only the
+// stored log, so the swap's owner must come from the log alone; otherwise
+// the granter's payment to the router is booked again as a fallback
+// transfer. The repair rebuilds the same legs from the log.
 func TestAuthzRouterSwapBooksTheGranterOnce(t *testing.T) {
 	granter, err := bech32.ConvertAndEncode("cosmos", bytes.Repeat([]byte{7}, 20))
 	if err != nil {
@@ -304,36 +305,33 @@ func TestAuthzRouterSwapBooksTheGranterOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tag := func(e indexerTxTypes.LogMessageEvent) indexerTxTypes.LogMessageEvent {
-		e.Attributes = append(e.Attributes, indexerTxTypes.Attribute{Key: attributeAuthzMsgIndex, Value: "0"})
-		return e
+	execute := func(contract string) indexerTxTypes.LogMessageEvent {
+		return ev("execute", [2]string{attributeContractAddress, contract})
 	}
 	for _, hops := range [][]indexerTxTypes.LogMessageEvent{
 		{
+			execute(swapRouter),
 			transferEv(granter, swapRouter, "330000uatom"),
 			transferEv(swapRouter, swapPoolA, "330000uatom"),
+			execute(swapPoolA),
 			swapEv(swapPoolA, swapRouter, granter, fixtureNativeDenom, "330000", swapIBCA, "15362"),
 			transferEv(swapPoolA, granter, "15362"+swapIBCA),
 		},
 		{
+			execute(swapRouter),
 			transferEv(granter, swapRouter, "900"+swapIBCA),
 			transferEv(swapRouter, swapPoolA, "900"+swapIBCA),
+			execute(swapPoolA),
 			swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "900", fixtureNativeDenom, "500"),
 			transferEv(swapPoolA, swapRouter, "500uatom"),
 			transferEv(swapRouter, swapPoolB, "500uatom"),
+			execute(swapPoolB),
 			swapEv(swapPoolB, swapRouter, granter, fixtureNativeDenom, "500", swapIBCB, "70"),
 			transferEv(swapPoolB, granter, "70"+swapIBCB),
 		},
 	} {
-		log := &indexerTxTypes.LogMessage{}
-		for _, e := range hops {
-			log.Events = append(log.Events, tag(e))
-		}
-		inner, err := codectypes.NewAnyWithValue(&wasmtypes.MsgExecuteContract{Sender: granter, Contract: swapRouter})
-		if err != nil {
-			t.Fatal(err)
-		}
-		out := parseFixtureMsg(t, &authz.MsgExec{Grantee: grantee, Msgs: []*codectypes.Any{inner}}, log)
+		log := authzRouterLog(hops)
+		out := parseAuthzRouterSwap(t, granter, grantee, log)
 		for _, e := range out {
 			if e.Category != string(CategorySwap) {
 				t.Fatalf("authz router swap books more than its two legs: %s", summary(out))
@@ -345,5 +343,43 @@ func TestAuthzRouterSwapBooksTheGranterOnce(t *testing.T) {
 		if len(out) != 2 || out[0].FromAddr != granter || out[1].ToAddr != granter {
 			t.Fatalf("authz router swap rows wrong: %s", summary(out))
 		}
+		legs, err := AuthzSwapLegsForLog(log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if summary(legs) != summary(out) {
+			t.Fatalf("repair legs differ from the indexer's:\n%s\nindexer:\n%s", summary(legs), summary(out))
+		}
 	}
+
+	// A payment to the router that no swap explains: the indexer and the
+	// repair each book it once, as a bank fallback, so the fixtures above
+	// show the supplement ran and found nothing to add.
+	log := authzRouterLog([]indexerTxTypes.LogMessageEvent{execute(swapRouter), transferEv(granter, swapRouter, "330000uatom")})
+	out := parseAuthzRouterSwap(t, granter, grantee, log)
+	extra := AuthzWasmSupplementForLog(log)
+	if len(out) != 1 || len(extra) != 1 || summary(out) != summary(extra) {
+		t.Fatalf("unexplained payment: indexer\n%s\nrepair\n%s", summary(out), summary(extra))
+	}
+	if supplement, fallback := SupplementRow(out[0]); !supplement || !fallback || out[0].FromAddr != granter || out[0].Amount != "330000" {
+		t.Fatalf("unexplained payment is not the granter's bank fallback: %s", summary(out))
+	}
+}
+
+func authzRouterLog(events []indexerTxTypes.LogMessageEvent) *indexerTxTypes.LogMessage {
+	log := &indexerTxTypes.LogMessage{}
+	for _, e := range events {
+		e.Attributes = append(e.Attributes, indexerTxTypes.Attribute{Key: attributeAuthzMsgIndex, Value: "0"})
+		log.Events = append(log.Events, e)
+	}
+	return log
+}
+
+func parseAuthzRouterSwap(t *testing.T, granter, grantee string, log *indexerTxTypes.LogMessage) []TaxableEvent {
+	t.Helper()
+	inner, err := codectypes.NewAnyWithValue(&wasmtypes.MsgExecuteContract{Sender: granter, Contract: swapRouter})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return parseFixtureMsg(t, &authz.MsgExec{Grantee: grantee, Msgs: []*codectypes.Any{inner}}, log)
 }
