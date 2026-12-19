@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -147,10 +148,17 @@ var (
 // error, never a guess, a swap event without an inner message index beside
 // tagged ones included.
 func AuthzSwapLegsForLog(log *indexerTxTypes.LogMessage) ([]TaxableEvent, error) {
+	groups, err := authzSwapLegs(log, 0)
+	return slices.Concat(groups...), err
+}
+
+// AuthzSwapLegGroups is AuthzSwapLegsForLog split by inner contract
+// message: one group for each that holds a swap, in inner message order.
+func AuthzSwapLegGroups(log *indexerTxTypes.LogMessage) ([][]TaxableEvent, error) {
 	return authzSwapLegs(log, 0)
 }
 
-func authzSwapLegs(log *indexerTxTypes.LogMessage, depth int) ([]TaxableEvent, error) {
+func authzSwapLegs(log *indexerTxTypes.LogMessage, depth int) ([][]TaxableEvent, error) {
 	if log == nil {
 		return nil, nil
 	}
@@ -188,18 +196,20 @@ func authzSwapLegs(log *indexerTxTypes.LogMessage, depth int) ([]TaxableEvent, e
 		}
 	}
 	sort.Ints(idx)
-	var out []TaxableEvent
+	var out [][]TaxableEvent
 	for _, i := range idx {
 		sub := authzSubLog(log, i)
 		switch {
 		case authzIndexed(sub):
-			legs, err := authzSwapLegs(sub, depth+1)
+			groups, err := authzSwapLegs(sub, depth+1)
 			if err != nil {
 				return nil, err
 			}
-			out = append(out, legs...)
+			out = append(out, groups...)
 		case contractMessageLog(sub):
-			out = append(out, swapEvents(sub, "")...)
+			if legs := swapEvents(sub, ""); len(legs) != 0 {
+				out = append(out, legs)
+			}
 		case len(swapEvents(sub, "")) != 0:
 			return nil, ErrAuthzSwapOutsideContract
 		}

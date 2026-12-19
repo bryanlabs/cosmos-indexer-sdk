@@ -227,3 +227,89 @@ func TestSkippedByReasonCountsEachReason(t *testing.T) {
 		t.Fatalf("no skips printed %s, want {}", got)
 	}
 }
+
+// withLaterMessages adds two inner messages after the router swap: a bank
+// credit of 500 ATOM to the wallet, then a direct pool swap of that ATOM.
+func (f authzSwapFixture) withLaterMessages() (*txlog.LogMessage, tax.TaxableEvent) {
+	payer := sdk.AccAddress(bytes.Repeat([]byte{8}, 20)).String()
+	at := func(i string) func(typ string, kv ...string) txlog.LogMessageEvent {
+		return func(typ string, kv ...string) txlog.LogMessageEvent {
+			return authzEvent(typ, append(kv, "authz_msg_index", i, "msg_index", "0")...)
+		}
+	}
+	one, two := at("1"), at("2")
+	log := &txlog.LogMessage{Events: append(append([]txlog.LogMessageEvent(nil), f.log.Events...),
+		one("transfer", "recipient", f.wallet, "sender", payer, "amount", "500uatom"),
+		two("execute", "_contract_address", f.poolB),
+		two("transfer", "recipient", f.poolB, "sender", f.wallet, "amount", "500uatom"),
+		two("wasm", "_contract_address", f.poolB, "action", "swap", "ask_asset", "ibc/BBB", "offer_amount", "500", "offer_asset", "uatom", "receiver", f.wallet, "return_amount", "70", "sender", f.wallet),
+		two("transfer", "recipient", f.wallet, "sender", f.poolB, "amount", "70ibc/BBB"),
+	)}
+	credit := tax.TaxableEvent{Category: string(tax.CategoryTransfer), FromAddr: payer, ToAddr: f.wallet, Amount: "500", Denom: "uatom"}
+	return log, credit
+}
+
+// Each inner message's legs take the place of its own stored legs, so the
+// credit that funds a later swap stays ahead of it.
+func TestAuthzSwapReplayKeepsEachMessagesLegsInPlace(t *testing.T) {
+	f := newAuthzSwapFixture()
+	log, credit := f.withLaterMessages()
+	sw := string(tax.CategorySwap)
+	later := []tax.TaxableEvent{
+		{Category: sw, FromAddr: f.wallet, Amount: "500", Denom: "uatom"},
+		{Category: sw, ToAddr: f.wallet, Amount: "70", Denom: "ibc/BBB"},
+	}
+	old := append(append(f.perHopRows()[:4], credit), later...)
+	got, err := authzFromStoredLog(log, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 5 {
+		t.Fatalf("got %d rows, want 5", len(got))
+	}
+	f.requireOneTrade(t, got[:2])
+	for i, want := range append([]tax.TaxableEvent{credit}, later...) {
+		if rowKey(got[2+i]) != rowKey(want) {
+			t.Fatalf("row %d: got %s, want %s", 2+i, rowKey(got[2+i]), rowKey(want))
+		}
+	}
+	again, err := authzFromStoredLog(log, got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !same(got, again) {
+		t.Fatal("a second replay changed the rows")
+	}
+}
+
+// Where the stored rows do not show which run of legs is whose, the message
+// is refused rather than given legs in a guessed place.
+func TestAuthzSwapReplayRefusesUnplacedLegs(t *testing.T) {
+	f := newAuthzSwapFixture()
+	log, credit := f.withLaterMessages()
+	sw := string(tax.CategorySwap)
+	later := []tax.TaxableEvent{
+		{Category: sw, FromAddr: f.wallet, Amount: "500", Denom: "uatom"},
+		{Category: sw, ToAddr: f.wallet, Amount: "70", Denom: "ibc/BBB"},
+	}
+	hops := f.perHopRows()[:4]
+	cases := []struct {
+		name string
+		log  *txlog.LogMessage
+		old  []tax.TaxableEvent
+	}{
+		{"no stored legs beside a kept row", log, []tax.TaxableEvent{credit}},
+		{"more runs than swap messages", f.log, append(append(append([]tax.TaxableEvent(nil), hops[:2]...), credit), hops[2:]...)},
+		{"runs in another message's order", log, append(append(append([]tax.TaxableEvent(nil), later...), credit), hops...)},
+	}
+	for _, c := range cases {
+		_, err := authzFromStoredLog(c.log, c.old)
+		if !errors.Is(err, errAuthzSwapLegsUnplaced) {
+			t.Errorf("%s: got %v, want %v", c.name, err, errAuthzSwapLegsUnplaced)
+		}
+		var refusal storedRowsRefusal
+		if !errors.As(err, &refusal) {
+			t.Errorf("%s: a trivial log could override %v", c.name, err)
+		}
+	}
+}

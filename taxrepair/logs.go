@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/DefiantLabs/cosmos-indexer/config"
@@ -113,29 +114,33 @@ func authzFromStoredLog(log *txlog.LogMessage, old []tax.TaxableEvent) ([]tax.Ta
 	// are dropped from the old set so a second replay is a no-op; anything
 	// else the original indexing produced is preserved verbatim.
 	recomputed := map[string]bool{categoryReward: true, string(tax.CategoryDelegate): true, string(tax.CategoryUndelegate): true, string(tax.CategoryRedelegate): true, string(tax.CategoryCancelUnbonding): true}
-	legs, rebuild, err := replayAuthzSwapLegs(log, old)
+	groups, rebuild, err := replayAuthzSwapLegs(log, old)
 	if err != nil {
 		return nil, err
 	}
+	var at map[int][]tax.TaxableEvent
+	if rebuild {
+		dropped := func(e tax.TaxableEvent) bool {
+			_, fallback := tax.SupplementRow(e)
+			return recomputed[e.Category] || fallback
+		}
+		if at, err = placeAuthzSwapLegs(old, groups, dropped); err != nil {
+			return nil, storedRowsRefusal{err}
+		}
+	}
 	out := []tax.TaxableEvent{}
-	placed := false
-	for _, e := range old {
+	for i, e := range old {
 		if recomputed[e.Category] {
 			continue
 		}
 		if rebuild && tax.DEXSwapLeg(e) {
-			if !placed {
-				out = append(out, legs...)
-				placed = true
-			}
+			out = append(out, at[i]...)
 			continue
 		}
 		e.ID = 0
 		out = append(out, e)
 	}
-	if rebuild && !placed {
-		out = append(out, legs...)
-	}
+	out = append(out, at[len(old)]...)
 	// The delegator of each inner message, from its reward withdrawal when
 	// the staking event itself does not name one.
 	delegatorByIndex := map[string]string{}
@@ -208,7 +213,7 @@ func (r storedRowsRefusal) Unwrap() error { return r.error }
 // neither. A message an indexer with the supplement wrote keeps its rows, as
 // withAuthzWasmSupplement keeps them. A log that cannot give the legs back
 // refuses the message.
-func replayAuthzSwapLegs(log *txlog.LogMessage, old []tax.TaxableEvent) ([]tax.TaxableEvent, bool, error) {
+func replayAuthzSwapLegs(log *txlog.LogMessage, old []tax.TaxableEvent) ([][]tax.TaxableEvent, bool, error) {
 	stored := false
 	for _, e := range old {
 		if supplement, fallback := tax.SupplementRow(e); supplement && !fallback {
@@ -216,14 +221,81 @@ func replayAuthzSwapLegs(log *txlog.LogMessage, old []tax.TaxableEvent) ([]tax.T
 		}
 		stored = stored || tax.DEXSwapLeg(e)
 	}
-	legs, err := tax.AuthzSwapLegsForLog(log)
+	groups, err := tax.AuthzSwapLegGroups(log)
 	if err != nil {
 		return nil, false, storedRowsRefusal{err}
 	}
-	if stored && len(legs) == 0 {
+	if stored && len(groups) == 0 {
 		return nil, false, storedRowsRefusal{errAuthzSwapRowsNotInLog}
 	}
-	return legs, true, nil
+	return groups, true, nil
+}
+
+// errAuthzSwapLegsUnplaced is the class of a MsgExec whose rebuilt swap legs
+// cannot each be matched to the place of their own inner message among its
+// stored rows.
+var errAuthzSwapLegsUnplaced = errors.New("authz swap legs do not map onto the stored rows by inner message; needs original transaction body")
+
+// placeAuthzSwapLegs is where the rebuilt legs of each inner contract
+// message go among the stored rows: keyed by the position of the first
+// stored leg they replace, or by len(old) to follow every stored row. Each
+// run of stored legs with no kept row between them stands for one inner
+// message, or for all of them when there is a single run; the legs of a
+// message stay at its own run, so a row between two swap messages keeps its
+// place. Rows the replay drops do not end a run. A run whose stored legs do
+// not show each coin its rebuilt legs move, a run count that matches neither
+// one nor the number of messages, and rebuilt legs with no stored leg beside
+// other kept rows are refused: their place is not known.
+func placeAuthzSwapLegs(old []tax.TaxableEvent, groups [][]tax.TaxableEvent, dropped func(tax.TaxableEvent) bool) (map[int][]tax.TaxableEvent, error) {
+	var starts []int
+	var runs [][]tax.TaxableEvent
+	inRun, kept := false, false
+	for i, e := range old {
+		switch {
+		case tax.DEXSwapLeg(e):
+			if !inRun {
+				starts = append(starts, i)
+				runs = append(runs, nil)
+			}
+			runs[len(runs)-1] = append(runs[len(runs)-1], e)
+			inRun = true
+		case dropped(e):
+		default:
+			inRun, kept = false, true
+		}
+	}
+	at := map[int][]tax.TaxableEvent{}
+	if len(groups) == 0 {
+		return at, nil
+	}
+	var blocks [][]tax.TaxableEvent
+	switch {
+	case len(runs) == 0:
+		if kept {
+			return nil, errAuthzSwapLegsUnplaced
+		}
+		at[len(old)] = slices.Concat(groups...)
+		return at, nil
+	case len(runs) == len(groups):
+		blocks = groups
+	case len(runs) == 1:
+		blocks = [][]tax.TaxableEvent{slices.Concat(groups...)}
+	default:
+		return nil, errAuthzSwapLegsUnplaced
+	}
+	for k, run := range runs {
+		coins := map[[2]string]bool{}
+		for _, e := range run {
+			coins[[2]string{e.Amount, e.Denom}] = true
+		}
+		for _, e := range blocks[k] {
+			if !coins[[2]string{e.Amount, e.Denom}] {
+				return nil, errAuthzSwapLegsUnplaced
+			}
+		}
+		at[starts[k]] = blocks[k]
+	}
+	return at, nil
 }
 
 // withAuthzWasmSupplement appends the wasm supplement rows of each contract
