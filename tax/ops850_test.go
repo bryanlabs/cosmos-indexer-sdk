@@ -2,6 +2,8 @@ package tax
 
 import (
 	"bytes"
+	"math/rand"
+	"strconv"
 	"testing"
 
 	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
@@ -428,5 +430,70 @@ func TestExhaustedPaymentOwnsNoFurtherTrade(t *testing.T) {
 			TaxableEvent{FromAddr: other, Amount: "400", Denom: fixtureNativeDenom},
 			TaxableEvent{ToAddr: other, Amount: "60", Denom: swapIBCB},
 		)
+	}
+}
+
+// For generated runs of one to four independent router trades with random
+// offers and one or two bank payments to the router, with no signer, the
+// payer as signer, or a signer that paid nothing: no payer disposes more of
+// a coin than it paid the router, every acquisition stays with its
+// receiver, and a trade no payment funded is owned as it was before the
+// budget, by a paying signer or else its receiver.
+func TestPaymentBudgetHoldsForEveryOrder(t *testing.T) {
+	const stranger = "cosmos1strangeraddrxxxxxxxxxxxxxxxxxxxxxxx"
+	rng := rand.New(rand.NewSource(850))
+	wallets := []string{other, del}
+	for run := 0; run < 4000; run++ {
+		var events []indexerTxTypes.LogMessageEvent
+		paid := map[string]int64{}
+		for range 1 + rng.Intn(2) {
+			payer, amount := wallets[rng.Intn(2)], 1+rng.Int63n(300)
+			paid[payer] += amount
+			events = append(events, transferEv(payer, swapRouter, strconv.FormatInt(amount, 10)+fixtureNativeDenom))
+		}
+		type trade struct{ receiver, denom string }
+		var trades []trade
+		for range 1 + rng.Intn(4) {
+			tr := trade{wallets[rng.Intn(2)], fixtureNativeDenom}
+			if rng.Intn(4) == 0 {
+				tr.denom = "ufoo"
+			}
+			trades = append(trades, tr)
+			offer := strconv.FormatInt(1+rng.Int63n(300), 10)
+			events = append(events,
+				transferEv(swapRouter, swapPoolA, offer+tr.denom),
+				swapEv(swapPoolA, swapRouter, tr.receiver, tr.denom, offer, swapIBCA, "10"),
+				transferEv(swapPoolA, tr.receiver, "10"+swapIBCA))
+		}
+		log := &indexerTxTypes.LogMessage{Events: events}
+		for _, signer := range []string{"", other, stranger} {
+			out := swapEvents(log, signer)
+			if len(out) != 2*len(trades) {
+				t.Fatalf("run %d signer %q: %d legs for %d trades", run, signer, len(out), len(trades))
+			}
+			spent := map[string]int64{}
+			for i, tr := range trades {
+				d, a := out[2*i], out[2*i+1]
+				if a.ToAddr != tr.receiver {
+					t.Fatalf("run %d signer %q trade %d: acquisition moved to %s", run, signer, i, a.ToAddr)
+				}
+				if tr.denom == fixtureNativeDenom {
+					n, _ := strconv.ParseInt(d.Amount, 10, 64)
+					spent[d.FromAddr] += n
+					continue
+				}
+				if d.FromAddr != tr.receiver {
+					t.Fatalf("run %d signer %q trade %d: unfunded disposal moved to %s", run, signer, i, d.FromAddr)
+				}
+			}
+			for _, w := range wallets {
+				if paid[w] > 0 && spent[w] > paid[w] {
+					t.Fatalf("run %d signer %q: %s paid %d and disposes %d\n%s", run, signer, w, paid[w], spent[w], summary(out))
+				}
+			}
+			if spent[stranger] != 0 {
+				t.Fatalf("run %d: a signer that paid nothing disposes %d", run, spent[stranger])
+			}
+		}
 	}
 }
