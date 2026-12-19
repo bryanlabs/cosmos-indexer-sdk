@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/DefiantLabs/cosmos-indexer/tax"
@@ -487,6 +488,20 @@ type dbFlowLoader struct {
 	// They are never stored as address labels, since they depend on the
 	// trace window.
 	wide map[string]AddressLabel
+	// made names the addresses whose label in labels one of this loader's
+	// rules made.
+	made map[string]bool
+	// probes are the deposit-address rule's parent and receiver pairs, by
+	// window.
+	probes map[string]flowSavedProbe
+	// ownEvidence is whether this loader's labels, channels and probes are
+	// this trace's alone.
+	ownEvidence bool
+	// labelsSince and labelsAt fix a private run's evidence: a label made
+	// at or after labelsSince (inferred or derived by this run, never one
+	// read from the index or a label file) carries labelsAt there, the run's
+	// as-of, instead of the moment it was made.
+	labelsSince, labelsAt time.Time
 	// fanoutLimit overrides flowFanoutMaxReceivers in tests.
 	fanoutLimit int
 	chans       map[string]string
@@ -512,6 +527,40 @@ type dbFlowLoader struct {
 	targets map[string]flowStop
 	// state keeps resumable traces between runs; nil traces in full.
 	state *flowStateStore
+	// waits is where the job's wall time went, for the progress file.
+	waits *flowWaits
+	// nodeDown is set once our own node or the index database could not
+	// answer a read whose failure the trace would otherwise paper over.
+	nodeDown *atomic.Bool
+	// logf is the run's log, for a resume's progress lines.
+	logf func(string, ...any)
+	// facts keeps the stop rules' answers by address and window, for the
+	// trace state; nil reads every answer.
+	facts *flowFactBook
+}
+
+// sourceDown reports whether a source this job reads had an outage: the
+// archive gave no answer after every attempt, or our own node could not be
+// reached. A trace that ends after one stores nothing.
+func (l *dbFlowLoader) sourceDown() bool {
+	return (l.nodeDown != nil && l.nodeDown.Load()) || (l.archive != nil && l.archive.gaveUp.Load())
+}
+
+// flowSourceDownError ends a job on an outage of a source it reads. Nothing
+// was stored for the trace that met it, so the next run traces it again.
+type flowSourceDownError struct{ err error }
+
+func (e *flowSourceDownError) Error() string {
+	return "a source the commission trace reads was unavailable, nothing was stored: " + e.err.Error()
+}
+func (e *flowSourceDownError) Unwrap() error { return e.err }
+
+// CommissionSourceDown reports whether a commission build ended because a
+// source it reads was unavailable. Nothing was stored for the trace that met
+// the outage, so the same command can simply be run again.
+func CommissionSourceDown(err error) bool {
+	var down *flowSourceDownError
+	return errors.As(err, &down)
 }
 
 func (l *dbFlowLoader) opening(addr string, day time.Time) (flowHoldings, bool, error) {
@@ -521,6 +570,8 @@ func (l *dbFlowLoader) opening(addr string, day time.Time) (flowHoldings, bool, 
 	return l.holdingsAt(addr, day)
 }
 
+func (l *dbFlowLoader) openingWorkers() int { return l.prefetchN }
+
 func (l *dbFlowLoader) holdingsAt(addr string, day time.Time) (flowHoldings, bool, error) {
 	return l.holdingsWith(addr, day, nil)
 }
@@ -528,6 +579,10 @@ func (l *dbFlowLoader) holdingsAt(addr string, day time.Time) (flowHoldings, boo
 // holdingsWith is holdingsAt with db, when set, as the index read already
 // made for this wallet and day.
 func (l *dbFlowLoader) holdingsWith(addr string, day time.Time, db *flowHoldingRead) (flowHoldings, bool, error) {
+	if l.sourceDown() {
+		// Nothing this job traces from here on would be stored.
+		return flowHoldings{}, false, &flowSourceUnavailableError{msg: "a source the commission trace reads was unavailable earlier in this job"}
+	}
 	if l.archive != nil && l.chain == apiMainnet {
 		if h, ok := l.archive.cachedHoldings(addr, day); ok {
 			if l.private && h.Source.Kind != "archive_exact" {
@@ -545,6 +600,11 @@ func (l *dbFlowLoader) holdingsWith(addr string, day time.Time, db *flowHoldingR
 		h, source, err = l.flowHoldingsAt(addr, day)
 	}
 	known := source.Kind != ""
+	if err != nil && l.archive != nil && l.chain == apiMainnet && nodeStateNotHeld(err) {
+		// Our node pruned a height the index read needed: the archive's
+		// exact holdings answer instead.
+		err = nil
+	}
 	if err != nil || known || l.archive == nil {
 		h.Source = source
 		return h, known, err
@@ -565,8 +625,14 @@ func (s *Server) flowHoldingsAt(chain, addr string, day time.Time, strict bool) 
 	return s.readFlowHoldingsAt(chain, addr, day, strict)
 }
 
+// flowHoldingsAmountsOnly reads a trace's balances without labels and prices.
+// flowHistoricalHoldings reads only the height, the status and each line's
+// denomination, bucket, validator, base amount and approximate mark, which
+// that leaves untouched; a test compares both ways.
+var flowHoldingsAmountsOnly = true
+
 func (s *Server) readFlowHoldingsAt(chain, addr string, day time.Time, strict bool) (flowHoldings, CommissionFlowHoldingSource, error) {
-	bals, err := s.HistoricalBalances(chain, addr, []time.Time{day})
+	bals, err := s.historicalBalances(chain, addr, []time.Time{day}, flowHoldingsAmountsOnly)
 	if err != nil {
 		return flowHoldings{}, CommissionFlowHoldingSource{}, err
 	}
@@ -630,6 +696,11 @@ func (l *dbFlowLoader) prefetchedEvents(addr string, start, end time.Time) ([]fl
 		if j.eventsOK && j.day.AddDate(0, 0, 1).Equal(start) && j.end.Equal(end) {
 			l.s.mergePrefetchReceipts(j.reader)
 			return j.events, nil
+		}
+		if l.archive != nil && !j.day.AddDate(0, 0, 1).Equal(start) {
+			// Read ahead for another opening day: its archive requests
+			// are not this opening's.
+			l.archive.forget(j.warm)
 		}
 	}
 	return flowRead(func() ([]flowEvent, error) { return l.s.flowEvents(l.chain, addr, start, end) })
@@ -1316,9 +1387,12 @@ func (l *dbFlowLoader) classify(addr string, start, end time.Time, deposit bool)
 	j := l.pre.wait(addr)
 	var n int
 	var err error
-	if j != nil && j.memoOK && j.end.Equal(end) {
-		n = j.memo
-	} else if n, err = flowRead(func() (int, error) { return l.s.memoDepositSenders(addr, end) }); err != nil {
+	if n, err = l.factMemo(addr, start, end, func() (int, error) {
+		if j != nil && j.memoOK && j.end.Equal(end) {
+			return j.memo, nil
+		}
+		return flowRead(func() (int, error) { return l.s.memoDepositSenders(addr, end) })
+	}); err != nil {
 		return flowStop{}, err
 	}
 	if n >= flowMemoMinSenders {
@@ -1331,15 +1405,16 @@ func (l *dbFlowLoader) classify(addr string, start, end time.Time, deposit bool)
 				return flowStop{}, err
 			}
 		}
-		l.mu.Lock()
-		l.labels[addr] = lab
-		l.mu.Unlock()
+		l.keepMade(lab)
 		return flowStop{Class: flowExchangeLike, Detail: flowMemoHeuristic}, nil
 	}
-	var rows int64
-	if j != nil && j.rowsOK && j.end.Equal(end) {
-		rows = j.rows
-	} else if rows, err = flowRead(func() (int64, error) { return l.s.walletRowsBefore(addr, ledgerHeavyRows, end) }); err != nil {
+	rows, err := l.factRows(addr, start, end, func() (int64, error) {
+		if j != nil && j.rowsOK && j.end.Equal(end) {
+			return j.rows, nil
+		}
+		return flowRead(func() (int64, error) { return l.s.walletRowsBefore(addr, ledgerHeavyRows, end) })
+	})
+	if err != nil {
 		return flowStop{}, err
 	}
 	if rows > ledgerHeavyRows {
@@ -1367,9 +1442,7 @@ func (l *dbFlowLoader) classify(addr string, start, end time.Time, deposit bool)
 // rule depends on the run's window, so a stored label could carry one
 // window's answer into another run.
 func (l *dbFlowLoader) inferred(lab AddressLabel) (flowStop, error) {
-	l.mu.Lock()
-	l.labels[lab.Address] = lab
-	l.mu.Unlock()
+	l.keepMade(lab)
 	return flowStop{Class: flowExchangeLike, Detail: lab.Source}, nil
 }
 
@@ -1379,7 +1452,7 @@ func (l *dbFlowLoader) hotWallet(addr string, rows int64, start, end time.Time) 
 	if rows < flowHotMinSenders {
 		return flowStop{}, nil
 	}
-	n, err := flowRead(func() (int, error) { return l.s.hotSenders(addr, start, end, flowHotMinSenders) })
+	n, err := l.factHotSenders(addr, start, end)
 	if err != nil || n < flowHotMinSenders {
 		return flowStop{}, err
 	}
@@ -1390,7 +1463,7 @@ func (l *dbFlowLoader) hotWallet(addr string, rows int64, start, end time.Time) 
 	if err != nil || !sweepExchange(read[0], read[1]) {
 		return flowStop{}, err
 	}
-	staked, err := flowRead(func() (bool, error) { return l.s.staked(addr, end) })
+	staked, err := l.factStaked(addr, start, end)
 	if err != nil || staked {
 		return flowStop{}, err
 	}
@@ -1404,15 +1477,16 @@ func (l *dbFlowLoader) hotWallet(addr string, rows int64, start, end time.Time) 
 
 // depositAddress is the deposit-address rule.
 func (l *dbFlowLoader) depositAddress(addr string, start, end time.Time) (flowStop, error) {
-	to, err := flowRead(func() (string, error) { return l.s.soleReceiver(addr, start, end) })
+	to, err := l.factReceiver(addr, start, end)
 	if err != nil || to == "" {
 		return flowStop{}, err
 	}
+	l.keepProbe(addr, to, start, end)
 	target, err := l.target(to, start, end)
 	if err != nil || target.Class != flowExchangeLike || target.Detail != flowHotHeuristic {
 		return flowStop{}, err
 	}
-	pass, err := flowRead(func() (bool, error) { return l.s.passesThrough(addr, to, start, end) })
+	pass, err := l.factPass(addr, to, start, end)
 	if err != nil || !pass {
 		return flowStop{}, err
 	}
@@ -1427,7 +1501,7 @@ func (l *dbFlowLoader) depositAddress(addr string, start, end time.Time) (flowSt
 // target is the stop of a deposit address's one receiver, without the
 // deposit-address rule, cached for the run.
 func (l *dbFlowLoader) target(addr string, start, end time.Time) (flowStop, error) {
-	key := addr + "|" + start.Format(time.RFC3339) + "|" + end.Format(time.RFC3339)
+	key := flowTargetKey(addr, start, end)
 	l.mu.Lock()
 	s, ok := l.targets[key]
 	l.mu.Unlock()
@@ -1470,9 +1544,7 @@ func (l *dbFlowLoader) busy(addr string, rows int64, start, end time.Time) (flow
 				return flowStop{}, err
 			}
 		}
-		l.mu.Lock()
-		l.labels[addr] = lab
-		l.mu.Unlock()
+		l.keepMade(lab)
 		return flowStop{Class: flowExchangeLike, Detail: flowSweepHeuristic}, nil
 	}
 	stop, err := l.distributor(addr, start, end)
@@ -1558,6 +1630,10 @@ func (l *dbFlowLoader) channelChain(port, channel string) string {
 	var row IBCChannel
 	if err := l.s.db.Where("chain = ? AND port = ? AND channel = ?", l.chain, port, channel).Limit(1).Find(&row).Error; err == nil && row.ChainID != "" {
 		v = row.ChainID
+	} else if err != nil && l.nodeDown != nil && flowDatabaseUnavailable(err) {
+		// The stored channel may name its chain; without the database the
+		// answer could differ, so the trace must not store it.
+		l.nodeDown.Store(true)
 	} else if l.node != nil && l.node.rest != nil {
 		var body struct {
 			Identified struct {
@@ -1567,7 +1643,13 @@ func (l *dbFlowLoader) channelChain(port, channel string) string {
 				} `json:"client_state"`
 			} `json:"identified_client_state"`
 		}
-		if err := l.node.rest.GetJSON("/ibc/core/channel/v1/channels/"+channel+"/ports/"+port+"/client_state", nil, &body); err == nil && body.Identified.ClientState.ChainID != "" {
+		err := l.node.rest.GetJSON("/ibc/core/channel/v1/channels/"+channel+"/ports/"+port+"/client_state", nil, &body)
+		if l.nodeDown != nil && nodeOutage(err) {
+			// The channel would be named by itself only because the node
+			// was unreachable; the trace must not store that.
+			l.nodeDown.Store(true)
+		}
+		if err == nil && body.Identified.ClientState.ChainID != "" {
 			v = body.Identified.ClientState.ChainID
 			if !l.private {
 				_ = l.s.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&IBCChannel{Chain: l.chain, Port: port, Channel: channel, ClientID: body.Identified.ClientID, ChainID: v, FetchedAt: nowUTC()}).Error
@@ -1622,6 +1704,11 @@ func (s *Server) commissionUntracked(chain, validator string, from, to time.Time
 		out[r.Month][r.Denom] = r.Amount
 	}
 	return out, nil
+}
+
+// CommissionValidators lists every validator that paid commission on chain.
+func (s *Server) CommissionValidators(chain string) ([]string, error) {
+	return s.commissionValidators(chain)
 }
 
 // commissionValidators lists every validator that paid commission on chain.
@@ -1720,6 +1807,7 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 	if err != nil {
 		return err
 	}
+	labelsSince := nowUTC()
 	derived := derivedFlowLabels(chain, validators)
 	if len(options) == 0 {
 		if err := s.seedAddressLabels(chain, validators); err != nil {
@@ -1748,10 +1836,11 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 			reader.privateProjectionReceipts = &commissionProjectionJournal{rows: map[string]CommissionPrivateProjectionReceipt{}}
 		}
 	}
-	loader = &dbFlowLoader{s: reader, chain: chain, node: node, labels: map[string]AddressLabel{}, mu: &sync.Mutex{}, chans: map[string]string{}, private: len(options) == 1, targets: map[string]flowStop{}}
+	loader = &dbFlowLoader{s: reader, chain: chain, node: node, labels: map[string]AddressLabel{}, mu: &sync.Mutex{}, chans: map[string]string{}, private: len(options) == 1, targets: map[string]flowStop{}, waits: &flowWaits{}, nodeDown: &atomic.Bool{}, logf: logf, facts: newFlowFactBook()}
 	if len(options) == 1 {
 		loader.maxHops = options[0].MaxHops
 		loader.prefetchN = options[0].WalletPrefetch
+		loader.labelsSince, loader.labelsAt = labelsSince, options[0].AsOf
 	}
 	var progressSink *commissionProgressSink
 	if root := os.Getenv("COSMOS_TAX_COMMISSION_CAPTURE_DIR"); loader.private && root != "" {
@@ -1769,22 +1858,28 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 				p.JobArchiveCallRetries = loader.archive.callRetries.Load()
 				p.JobArchiveFailureCauses = loader.archive.causeCounts()
 			}
+			p.JobWaits = loader.waits.snapshot(loader.archive)
 			progressSink.update(p)
 		}
 	}
 	if len(options) == 1 && options[0].StateDir != "" {
-		if options[0].DryRunDir != "" {
-			return fmt.Errorf("commission trace state is kept only for stored versions")
-		}
-		loader.state, err = newFlowStateStore(reader, chain, options[0].StateDir, options[0].Build, commissionStateRules(options[0], from), options[0].StateAcceptBuilds)
+		loader.state, err = newFlowStateStore(reader, chain, options[0].StateDir, options[0].Build, commissionStateRules(options[0], from), options[0].StateAcceptBuilds, asOf)
 		if err != nil {
 			return err
 		}
+		// A dry run may resume from saved traces, so a resume can be
+		// compared with a full trace, but keeps nothing (trace state is
+		// kept only for stored versions) unless it is asked to make a
+		// proof's prior trace on its own private directory.
+		loader.state.readOnly = options[0].DryRunDir != "" && !options[0].DryRunKeepState
 	}
 	if len(options) == 1 && options[0].ArchiveRPC != "" {
 		var err error
 		loader.archive, err = newFlowArchive(options[0].ArchiveRPC)
 		if err != nil {
+			return err
+		}
+		if err := loader.archive.configure(options[0].Archive); err != nil {
 			return err
 		}
 	}
@@ -1818,18 +1913,28 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 	if loader.state != nil {
 		loader.state.setLabels(loader.labels)
 	}
-	if workers < 1 {
-		workers = 1
+	workers, err = commissionTraceWorkers(loader.private, workers, len(validators))
+	if err != nil {
+		return err
 	}
 	jobs := make(chan string)
 	var wg sync.WaitGroup
 	var failed int
 	var failMu sync.Mutex
+	var down error
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for v := range jobs {
+				failMu.Lock()
+				stop := down != nil
+				failMu.Unlock()
+				if stop {
+					// A source is down: the validators not yet traced are
+					// left for the next run instead of failing one by one.
+					continue
+				}
 				if len(options) == 1 && options[0].DryRunDir == "" {
 					exists, err := s.reuseCommissionFlowVersion(options[0], chain, v, from)
 					if err != nil {
@@ -1849,6 +1954,10 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 				if err != nil {
 					failMu.Lock()
 					failed++
+					var gone *flowSourceDownError
+					if errors.As(err, &gone) && down == nil {
+						down = err
+					}
 					failMu.Unlock()
 					logf("commission flows: %s: %v", v, err)
 					continue
@@ -1867,6 +1976,9 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 		if err := progressSink.close(); err != nil {
 			progressErr = fmt.Errorf("private progress snapshots: %w", err)
 		}
+	}
+	if down != nil {
+		return errors.Join(down, progressErr)
 	}
 	if failed > 0 {
 		return errors.Join(fmt.Errorf("%d of %d validators failed", failed, len(validators)), progressErr)
@@ -1904,9 +2016,16 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	if loader.private {
 		tr.progress = loader.progress
 	}
+	tr.waits = loader.waits
 	tr.reportProgress("root_started", "", -1)
 	var walletEvidence []CommissionFlowWalletEvidence
 	fail := func(err error) (CommissionFlowRun, error) {
+		if flowSourceUnavailable(err) || loader.sourceDown() {
+			// An outage is not a finding. A stored row is immutable, so
+			// nothing is stored and the next run traces this root again.
+			tr.reportProgress("source_unavailable", "", -1)
+			return run, &flowSourceDownError{err: err}
+		}
 		run.Status, run.Reason = flowStatusError, err.Error()
 		if errors.Is(err, errAwaitingCorrection) {
 			run.Reason = "a receiving wallet has rows awaiting a methodology correction"
@@ -1945,7 +2064,14 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	run.Receivers = len(receivers)
 	var resumeEvidence *CommissionFlowResumeEvidence
 	if loader.state != nil {
+		// A run that keeps trace state logs where its time goes every
+		// minute, so a slow resume or settle can be told from a stuck one.
+		meter := newFlowResumeMeter(loader.logf, time.Minute)
+		defer meter.end("and settle ended")
+		tr.meter = meter
 		resumeEvidence = &CommissionFlowResumeEvidence{}
+		kept := s.receiptJournals()
+		restoreEvidence := loader.evidenceSnapshot()
 		resumed, err := loader.state.resumeTrace(tr, group, resumeEvidence)
 		if err != nil {
 			return fail(err)
@@ -1953,11 +2079,17 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 		if resumed != nil {
 			tr = resumed
 		} else {
+			// A refused resume's reads are not the full trace's: its
+			// receipts go, and the full trace keeps its own.
+			s.restoreReceiptJournals(kept)
+			// Nor its channels and labels: the full trace makes its own.
+			restoreEvidence()
 			tr.keepOpen = true
 			tr.stateTag, tr.marks = loader.state.tag, loader.state.marks
 		}
 	}
 	if resumeEvidence == nil || resumeEvidence.PriorSHA256 == "" || resumeEvidence.Refused != "" {
+		tr.meter.begin("full_trace", 0)
 		if err := tr.run(group); err != nil {
 			return fail(err)
 		}
@@ -1981,7 +2113,9 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	}
 	closing := loader.closingReads(unread, asOfDay)
 	defer closing.close()
+	tr.meter.begin("closings", len(tr.order))
 	for i, w := range tr.order {
+		tr.meter.set(i)
 		run.Wallets++
 		if !w.Known {
 			run.OpeningUnknown++
@@ -1996,8 +2130,13 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 		actual, known, err := w.closed, true, error(nil)
 		if actual == nil {
 			var h flowHoldings
+			began := time.Now()
 			h, known, err = closing.holdingsAt(loader, unreadAt[i], w.Addr, asOfDay)
+			tr.waits.since(flowWaitClosing, began)
 			actual = &h
+		}
+		if err != nil && (flowSourceUnavailable(err) || loader.sourceDown()) {
+			return fail(err)
 		}
 		if err != nil || !known {
 			if loader.private {
@@ -2016,6 +2155,7 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 			walletEvidence = append(walletEvidence, e)
 		}
 	}
+	tr.meter.begin("settle", 0)
 	for r := 0; r < flowRules; r++ {
 		overdraw[flowRuleNames[r]] = total[r].String()
 	}
@@ -2051,12 +2191,30 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	b, _ = json.Marshal(untracked)
 	run.Untracked = string(b)
 
-	rows := make([]CommissionFlow, 0, len(tr.Fates))
+	keys := make([]FlowFateKey, 0, len(tr.Fates))
 	for k, v := range tr.Fates {
-		if !v.IsPositive() {
-			continue
+		if v.IsPositive() {
+			keys = append(keys, k)
 		}
-		rows = append(rows, CommissionFlow{Chain: chain, Validator: validator, Rule: flowRuleNames[k.Rule], Month: k.Month, Class: k.Class, Detail: k.Detail, ViaUnbonding: k.ViaUnbonding, AmountBase: v.String()})
+	}
+	// In fate key order, so the same fates always make the same rows.
+	sort.Slice(keys, func(i, j int) bool {
+		a, b := keys[i], keys[j]
+		switch {
+		case a.Rule != b.Rule:
+			return a.Rule < b.Rule
+		case a.Month != b.Month:
+			return a.Month < b.Month
+		case a.Class != b.Class:
+			return a.Class < b.Class
+		case a.Detail != b.Detail:
+			return a.Detail < b.Detail
+		}
+		return !a.ViaUnbonding && b.ViaUnbonding
+	})
+	rows := make([]CommissionFlow, 0, len(keys))
+	for _, k := range keys {
+		rows = append(rows, CommissionFlow{Chain: chain, Validator: validator, Rule: flowRuleNames[k.Rule], Month: k.Month, Class: k.Class, Detail: k.Detail, ViaUnbonding: k.ViaUnbonding, AmountBase: tr.Fates[k].String()})
 	}
 	evidence := loader.evidence()
 	evidence.Wallets = walletEvidence
@@ -2074,7 +2232,7 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	stateTmp := ""
 	if resumeEvidence != nil {
 		evidence.Resume = resumeEvidence
-		if run.Status == flowStatusReconciled || run.Status == flowStatusOK {
+		if (run.Status == flowStatusReconciled || run.Status == flowStatusOK) && !loader.state.readOnly {
 			tmp, sum, err := loader.state.stage(tr)
 			if err != nil {
 				return fail(fmt.Errorf("commission trace state: %w", err))
@@ -2083,6 +2241,10 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 			defer os.Remove(stateTmp)
 		}
 	}
+	if loader.sourceDown() {
+		return fail(fmt.Errorf("a source was unavailable during this trace"))
+	}
+	tr.meter.begin("saving", 0)
 	tr.reportProgress("saving_started", "", 0)
 	if err := save(run, rows, evidence); err != nil {
 		tr.reportProgress("save_failed", "", 0)
@@ -2095,6 +2257,22 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 		}
 	}
 	return run, nil
+}
+
+// commissionTraceWorkers is how many validators are traced at once. A private
+// job's archive receipts are collected on the one archive client its traces
+// share and handed to a trace by wallet, so two traces that reach the same
+// wallet at once could each store the other's receipts in an order that
+// depends on timing: such a job is refused rather than run until archive
+// receipts are kept per trace.
+func commissionTraceWorkers(private bool, workers, validators int) (int, error) {
+	if workers < 1 {
+		workers = 1
+	}
+	if private && workers > 1 && validators > 1 {
+		return 0, fmt.Errorf("a versioned commission job traces one validator at a time: %d validators with %d workers would mix their evidence receipts; use one worker", validators, workers)
+	}
+	return workers, nil
 }
 
 // saveCommissionFlows replaces a validator's stored result. A failed run

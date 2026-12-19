@@ -29,7 +29,8 @@ RUN --mount=type=cache,target=/go/pkg/mod,id=cosmos-tax-sdk-go-mod \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxcoverage ./taxcoverage && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxstaking ./taxstaking && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxcommissionexport ./taxcommissionexport && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxsanctions ./taxsanctions
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxsanctions ./taxsanctions && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxflowcompare ./taxflowcompare
 
 FROM build AS test
 # Pure decoder/classification and bounded-enqueue tests only; no live DB or RPC.
@@ -56,6 +57,7 @@ COPY --from=build /out/taxcoverage /usr/local/bin/taxcoverage
 COPY --from=build /out/taxstaking /usr/local/bin/taxstaking
 COPY --from=build /out/taxcommissionexport /usr/local/bin/taxcommissionexport
 COPY --from=build /out/taxsanctions /usr/local/bin/taxsanctions
+COPY --from=build /out/taxflowcompare /usr/local/bin/taxflowcompare
 USER tax
 # Default entrypoint is the API; the indexer Deployment overrides command.
 ENTRYPOINT ["/usr/local/bin/taxapid"]

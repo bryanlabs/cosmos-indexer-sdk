@@ -512,7 +512,9 @@ func vaultLegs(log *indexerTxTypes.LogMessage, contract, sender, payee, atomAmou
 }
 
 // wasmExecuteEvents is the full classification of one MsgExecuteContract.
-func wasmExecuteEvents(log *indexerTxTypes.LogMessage, sender string) []TaxableEvent {
+// swapSigner is the signer swap owners are read against, empty when the rows
+// must come from the stored log alone.
+func wasmExecuteEvents(log *indexerTxTypes.LogMessage, sender, swapSigner string) []TaxableEvent {
 	var out []TaxableEvent
 	sales := nftSaleEvents(log)
 	sales = append(sales, auctionSaleEvents(log)...)
@@ -526,7 +528,7 @@ func wasmExecuteEvents(log *indexerTxTypes.LogMessage, sender string) []TaxableE
 		minted[m.Asset] = true
 	}
 	out = append(out, sales...)
-	out = append(out, swapEvents(log)...)
+	out = append(out, swapEvents(log, swapSigner)...)
 	out = append(out, mints...)
 	out = append(out, auctionEscrowEvents(log)...)
 	actions := protocolActionEvents(log)

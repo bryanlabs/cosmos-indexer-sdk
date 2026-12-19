@@ -270,6 +270,52 @@ a timeout, budget and zero RPC retries; a 403/429 stops the run. Historical
 execution results (`skip-block-by-height-rpc-request=true`) and independently
 verify their counts before claiming completeness.
 
+## Hourly balance-day append (INF-782)
+
+`taxledger -days-append` (CronJob `balance-append` in bare-metal
+`cosmos-tax-sdk-backfill/`) extends `tax_balance_days` past the built span.
+Code: `taxapi/balanceappend.go`, dry run in `balanceappenddry.go`.
+
+- Which wallets: a day is appended only once its blocks are indexed and the
+  ledger scan and validator rates cover it. Rebuilt are the wallets an event
+  of the window names (as account or operator), fee payers and grant
+  covers, wallets an index hole names, stakers of a validator whose tokens
+  per share changed when the tokens their shares show move at a day end or
+  their stored row cannot be trusted (`appendStakes`), wallets with
+  unbonding entries a slash reaches, wallets whose last stored row has a
+  status, and wallets whose
+  window reads as `not_reached` (a stored row in the window, or the latest
+  row before it, which stays in force while no row follows). Every other
+  wallet keeps its last row. A window it cannot bound (a hole with unknown
+  addresses, a slash of an unknown validator, a double sign) falls back to a
+  full build of the window.
+- Node behind: every rebuild path (append, full build, `-days-deferred`,
+  `-days-rebuild`) refuses a walk anchored below the last day end it builds
+  (`reachedEnds`, `belowEnd`, retried as a transient read), and finishing an
+  unfinished build refuses while the node or the scan is below its last day
+  (`finishReached`). So no path stores a `not_reached` row any more; older
+  ones are rebuilt when an append or a full build resumes.
+- Atomic marker: each wallet's rows and its `tax_balance_appended` record
+  commit in one transaction, so a run killed part way resumes with every
+  recorded wallet fully written. A resume skips recorded wallets except
+  those whose window reads as `not_reached`.
+- Dry run, read only: `-days-append-dry-run=<new dir>` plans the next
+  append, writes `plan.txt`, `selected.txt`, `skipped.txt` and
+  `results.jsonl`, and rebuilds `-days-append-dry-run-sample` wallets of
+  each kind (seed `-days-append-dry-run-seed`, extra wallets from
+  `-days-append-dry-run-wallets`) against the stored rows. A skipped staker
+  whose rebuild would store a row is an error. Per-statement limit:
+  `-days-append-dry-run-statement-timeout`.
+- Replay a past day: add `-days-append-dry-run-day=YYYY-MM-DD` (a built
+  day) and `-days-append-dry-run-tip-blocks=N` (default 600). The replay
+  pins the ledger scan and resolves its tip once, N blocks past that day's
+  end, so every rebuild walks back from the same block; a node below the
+  pin fails the rebuild. It also checks every staker of each validator
+  slashed from that day to the tip (unbonding ones first). Pass
+  `-absent-proofs` and `-absent-proofs-sha256` as the CronJob does, and run
+  it against a read-only role with a memory watch (about 1.4 GiB peak for
+  a mainnet day).
+
 ## Gotchas
 - Token names and suffixes are not asset identity. The Juno tokenfactory `uatom`
   voucher in `taxapi/assetidentity.go` is not native ATOM. Retain its reported

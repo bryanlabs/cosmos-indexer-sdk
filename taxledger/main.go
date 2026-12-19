@@ -45,6 +45,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -65,11 +66,29 @@ func env(k, d string) string {
 	return d
 }
 
+// commissionRuntimeParams is the session settings a commission flow run
+// connects with. The Go driver does not read PGOPTIONS, and the flow Jobs'
+// PGOPTIONS stays unapplied on purpose: with its 15 minute statement
+// timeout and no parallel workers, the operator account's message event
+// read failed for every validator tried.
+// The trace's stop rules run the same statements thousands of times with
+// very different wallets, and the driver prepares each once per connection:
+// after five runs Postgres may switch to a generic plan, which for the
+// deposit-sweep count scans the whole window's time index once per sender
+// and ran for over an hour. Custom plans keep each wallet's own plan.
+// A run's pod can end while one of its reads is still running (a deleted
+// proof pod left two such reads competing with the daily shards for
+// hours). client_connection_check_interval makes Postgres notice the
+// closed connection between rows and cancel the read. The statement
+// timeout is only a backstop against a read that never ends: two hours,
+// eight times the 15 minutes the operator account's message event read
+// outran with parallel workers off. Reads inside a private read snapshot
+// keep their own, shorter, transaction timeout.
 func commissionRuntimeParams(flows bool, version string) []string {
 	if !flows {
 		return nil
 	}
-	params := []string{"jit=off"}
+	params := []string{"jit=off", "plan_cache_mode=force_custom_plan", "client_connection_check_interval=5000", "statement_timeout=7200000"}
 	if version != "" {
 		// Private full-history bitmap reads benefit from page prefetch. This
 		// is a connection startup parameter, never a global database change.
@@ -102,17 +121,31 @@ func main() {
 	daysBatch := flag.Int("days-batch", 2000, "addresses read per batch of the build")
 	daysWorkers := flag.Int("days-workers", 8, "addresses built in parallel")
 	daysAppend := flag.Bool("days-append", false, "append the finished days after the stored balance build")
-	daysRebuild := flag.String("days-rebuild", "", "file of address ids or account addresses, one per line, whose stored balance days are rebuilt over the built span")
+	daysAppendDry := flag.String("days-append-dry-run", "", "read only: plan the next append into this new directory and run the full rebuild, without storing it, for a sample of the stakers it skips and the wallets it rebuilds")
+	daysAppendSample := flag.Int("days-append-dry-run-sample", 500, "wallets of each kind -days-append-dry-run rebuilds")
+	daysAppendSeed := flag.Int64("days-append-dry-run-seed", 1, "seed of the -days-append-dry-run sample")
+	daysAppendNamed := flag.String("days-append-dry-run-wallets", "", "file of further account addresses, one per line, -days-append-dry-run rebuilds")
+	daysAppendDay := flag.String("days-append-dry-run-day", "", "read only: with -days-append-dry-run, replay the append of this built day (YYYY-MM-DD) instead of planning the next one")
+	daysAppendTip := flag.Int64("days-append-dry-run-tip-blocks", 600, "blocks past the end of -days-append-dry-run-day the replayed plan takes as the tip")
+	daysAppendTimeout := flag.Duration("days-append-dry-run-statement-timeout", time.Minute, "read only: per-statement limit of -days-append-dry-run")
+	daysRebuild := flag.String("days-rebuild", "", "file of address ids, account addresses or module:<name> lines for filtered module accounts, one per line, whose stored balance days are rebuilt over the built span")
 	daysRebuildSHA := flag.String("days-rebuild-sha256", "", "exact digest of -days-rebuild")
 	daysRebuildOut := flag.String("days-rebuild-out", "", "new directory for the rebuild's before.jsonl, after.jsonl and rollback.sql")
 	daysRebuildWrite := flag.Bool("days-rebuild-write", false, "replace the rows; without it the rebuild only writes its files")
+	daysRebuildBefore := flag.String("days-rebuild-expect-before-sha256", "", "with -days-rebuild, store nothing unless the before.jsonl it writes has this digest")
+	daysRebuildAfter := flag.String("days-rebuild-expect-after-sha256", "", "with -days-rebuild, store nothing unless the after.jsonl it writes, anchor_height fields removed, has this digest")
 	daysDeferred := flag.Bool("days-deferred", false, "build the deferred heavy wallets over the stored balance build's span")
 	daysSegment := flag.Int64("days-segment", 2000, "blocks read at a time by -days-deferred")
+	daysReaders := flag.Int("days-readers", 1, "segments -days-deferred reads at once, each on its own connection")
 	daysOnly := flag.String("days-only", "", "comma-separated deferred wallets -days-deferred builds, default all")
+	daysWriteWait := flag.Duration("days-write-wait", time.Hour, "how long -days-deferred waits for a running append before it gives up without writing")
+	flag.StringVar(&absentPath, "absent-proofs", "", "file of operator|height lines at which archive reads proved the validator did not exist")
+	flag.StringVar(&absentSHA, "absent-proofs-sha256", "", "exact digest of -absent-proofs")
 	flows := flag.Bool("commission-flows", false, "trace where each validator's commission went")
 	flowsFrom := flag.String("commission-flows-from", "2023-01-01", "first day of the commission trace")
 	flowsOnly := flag.String("commission-validators", "", "comma-separated valoper addresses to trace, default every validator")
-	flowsWorkers := flag.Int("commission-workers", 4, "validators traced in parallel")
+	flowsExcept := flag.String("commission-validators-except", "", "comma-separated files of valoper lists, one per line: trace every commission validator none of them lists (the rest of a sharded run)")
+	flowsWorkers := flag.Int("commission-workers", 1, "validators traced in parallel (every taxledger trace is versioned, so a job with more than one validator takes one)")
 	flowsVersion := flag.String("commission-output-version", "", "required immutable output version, leaves existing serving rows untouched")
 	flowsBuild := flag.String("commission-build", "", "required image digest or source build for this output version")
 	flowsAsOf := flag.String("commission-as-of", "", "required exclusive end date (YYYY-MM-DD UTC) for this output version")
@@ -127,15 +160,26 @@ func main() {
 	deriveLabels := flag.String("commission-derive-follow-labels", "", "read only: write the deposit-follow label file for --commission-flows-from to --commission-as-of to this path and exit")
 	deriveTimeout := flag.Duration("commission-derive-statement-timeout", 2*time.Minute, "read only: per-query limit while deriving labels; a condition whose query hits it is recorded unmeasured")
 	flowsPrefetch := flag.Int("commission-wallet-prefetch", 0, "opt-in private versioned wallets one trace reads from the index ahead of its queue, each on its own connection (0 reads each wallet only when asked; results do not depend on it)")
+	flowsNodeRetry := flag.Duration("commission-node-retry", 40*time.Minute, "how long a commission flows read keeps retrying when our own node refuses, resets, times out or answers 5xx, before the job exits with nothing stored for that root (0 gives up on the first such error)")
+	flowsArchiveRate := flag.Float64("commission-archive-rate", 0, "most archive requests a second this job sends, ahead or not (0 does not pace; results do not depend on it)")
+	flowsArchiveAhead := flag.Int("commission-archive-ahead", 0, "archive requests this job may have in flight ahead of the trace (0 sends each only when the trace asks; results do not depend on it)")
+	flowsArchiveCache := flag.String("commission-archive-cache-dir", "", "existing private directory that keeps every complete archive answer and answers a repeated request, so a rerun does not ask the archive again (empty keeps nothing; results do not depend on it)")
 	flowsSharedMiB := flag.Int("commission-shared-history-mib", 0, "opt-in private versioned: share index reads across this process's traces, keeping up to this many MiB (0 shares nothing; results do not depend on it)")
 	flowsHopPlan := flag.String("commission-hop-plan", "", "private versioned runs only: a file of '<hop limit> <validator>' lines, run hop limit by hop limit in file order in this process; --commission-output-version names each run with {hops}")
 	flowsDryRun := flag.String("commission-dry-run-dir", "", "read only: write each versioned trace's run, rows and evidence here as <validator>.json.gz instead of saving it")
-	flowsStateDir := flag.String("commission-state-dir", "", "private versioned runs only: keep each passing trace in this private directory and resume from the latest earlier one (results do not depend on it)")
+	flowsStateDir := flag.String("commission-state-dir", "", "private versioned runs only: keep each passing trace in this private directory and resume from the latest earlier one; with --commission-dry-run-dir it resumes and keeps nothing (results do not depend on it)")
 	flowsStateAccept := flag.String("commission-state-accept-builds", "", "comma-separated earlier builds whose saved traces this build may resume (their rules must match this build's)")
+	flowsDryRunKeep := flag.Bool("commission-dry-run-keep-state", false, "with --commission-dry-run-dir and --commission-state-dir: keep each passing trace's state in the state directory as a stored run would, to make a resume proof's prior trace; still writes nothing to the database")
 	flowsDaily := flag.String("commission-daily-inputs-dir", "", "daily generation: derive the --commission-as-of profile and source corrections from the served base files into this private directory and name the version from them (needs --commission-state-dir, no --commission-output-version)")
 	flowsReadTimeout := flag.Duration("commission-read-snapshot-timeout", 0, "opt-in private versioned read snapshot deadline (0 keeps 30s; does not change public API reads)")
 	failedTo := flag.Int64("failed-fees-to", 0, "record failed-tx fee outcomes from -floor below this height, then stop")
 	failedWrite := flag.Bool("failed-fees-write", false, "write the outcomes -failed-fees-to settles; without it the run only counts them")
+	feeFix := flag.String("failed-fees-correct", "", "file of failed transaction ids, one per line, whose stored \"charged nothing\" outcomes are reread from the cached block their row is dated at and corrected when it shows a charge")
+	feeFixSHA := flag.String("failed-fees-correct-sha256", "", "exact digest of -failed-fees-correct")
+	feeFixOut := flag.String("failed-fees-correct-out", "", "new directory for the correction's before.jsonl, after.jsonl and rollback.sql")
+	feeFixWrite := flag.Bool("failed-fees-correct-write", false, "update the rows; without it the correction only writes its files")
+	feeFixBefore := flag.String("failed-fees-correct-expect-before-sha256", "", "store nothing unless the correction's before.jsonl has this digest")
+	feeFixAfter := flag.String("failed-fees-correct-expect-after-sha256", "", "store nothing unless the correction's after.jsonl has this digest")
 	recheck := flag.Bool("recheck-holes", false, "recheck recorded index holes against cached blocks (dry run unless --apply)")
 	apply := flag.Bool("apply", false, "apply an index-hole recheck or a ledger scan back, requires --backup")
 	backup := flag.String("backup", "", "new private JSONL backup file on durable storage for an index-hole recheck or a ledger scan back")
@@ -176,7 +220,13 @@ func main() {
 	if *flowsPrefetch != 0 && (!*flows || strings.TrimSpace(*flowsVersion) == "") {
 		log.Fatal("commission wallet prefetch requires private versioned commission collection")
 	}
-	otherOp := *flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != ""
+	otherOp := *flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *feeFix != ""
+	if *feeFix != "" && (*flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *daysRebuild != "" || *daysDeferred) {
+		log.Fatal("-failed-fees-correct cannot be combined with another ledger operation")
+	}
+	if *daysAppendDry != "" && (otherOp || *recheck || *repeated || *daysRebuild != "" || *daysDeferred || *apply || *backup != "") {
+		log.Fatal("-days-append-dry-run cannot be combined with another ledger operation")
+	}
 	if *repeated && (otherOp || *recheck) {
 		log.Fatal("--repeated-inclusions cannot be combined with another ledger operation")
 	}
@@ -192,6 +242,18 @@ func main() {
 	if *flowsSharedMiB != 0 && (!*flows || strings.TrimSpace(*flowsVersion) == "" || *flowsSharedMiB < 0) {
 		log.Fatal("commission shared history requires private versioned commission collection and a positive size")
 	}
+	exceptSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "commission-validators-except" {
+			exceptSet = true
+		}
+	})
+	if exceptSet && strings.TrimSpace(*flowsExcept) == "" {
+		log.Fatal("--commission-validators-except names no shard list; an empty value would trace every validator")
+	}
+	if *flowsExcept != "" && (!*flows || *flowsOnly != "" || *flowsHopPlan != "") {
+		log.Fatal("--commission-validators-except takes the place of --commission-validators and --commission-hop-plan")
+	}
 	if *flowsHopPlan != "" && (!*flows || !strings.Contains(*flowsVersion, "{hops}") || *flowsOnly != "" || *flowsMaxHops != 0) {
 		log.Fatal("commission hop plan requires private versioned commission collection, {hops} in the version, and no --commission-only or --commission-max-hops")
 	}
@@ -205,6 +267,12 @@ func main() {
 	if *repeated {
 		runtime = append(runtime, "jit=off")
 	}
+	// The deferred build's segment reads take 2 to 4 s; their row estimates
+	// are far off, so JIT compiled over 100 functions a read for about a
+	// second of the time.
+	if *daysDeferred {
+		runtime = append(runtime, "jit=off")
+	}
 	if *flowsDryRun != "" {
 		if !*flows || strings.TrimSpace(*flowsVersion) == "" {
 			log.Fatal("a dry run requires versioned commission collection")
@@ -216,6 +284,12 @@ func main() {
 	}
 	if *daysRebuild != "" && !*daysRebuildWrite {
 		runtime = append(runtime, "default_transaction_read_only=on")
+	}
+	if *feeFix != "" && !*feeFixWrite {
+		runtime = append(runtime, "default_transaction_read_only=on")
+	}
+	if *daysAppendDry != "" {
+		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", daysAppendTimeout.Milliseconds()))
 	}
 	db, err := indexerDB.PostgresDbConnect(
 		env("DB_HOST", "localhost"),
@@ -272,8 +346,11 @@ func main() {
 				log.Fatal(err)
 			}
 		}
-		state := commissionState{dir: *flowsStateDir}
-		if *flowsStateDir != "" && (profile == nil || *flowsDryRun != "") {
+		if *flowsDryRunKeep && (*flowsDryRun == "" || *flowsStateDir == "") {
+			log.Fatal("--commission-dry-run-keep-state needs --commission-dry-run-dir and --commission-state-dir")
+		}
+		state := commissionState{dir: *flowsStateDir, keep: *flowsDryRunKeep}
+		if *flowsStateDir != "" && profile == nil {
 			log.Fatal("commission trace state requires private versioned commission collection")
 		}
 		for _, b := range strings.Split(*flowsStateAccept, ",") {
@@ -282,8 +359,17 @@ func main() {
 			}
 		}
 		var failed []string
+		var except map[string]bool
+		if *flowsExcept != "" {
+			if except, err = readCommissionShardLists(*flowsExcept); err != nil {
+				log.Fatal(err)
+			}
+		}
 		for _, r := range runs {
-			if err := commissionFlows(db, *chain, *flowsFrom, r.only, *flowsWorkers, r.version, *flowsBuild, *flowsAsOf, *flowsArchive, *flowsReadTimeout, profile, corrections, labels, r.hops, *flowsPrefetch, shared, *flowsDryRun, state); err != nil {
+			if err := commissionFlows(db, *chain, *flowsFrom, r.only, except, *flowsWorkers, r.version, *flowsBuild, *flowsAsOf, *flowsArchive, *flowsReadTimeout, profile, corrections, labels, r.hops, *flowsPrefetch, shared, *flowsDryRun, state, *flowsNodeRetry, taxapi.CommissionArchiveOptions{Rate: *flowsArchiveRate, Ahead: *flowsArchiveAhead, CacheDir: *flowsArchiveCache}); err != nil {
+				if taxapi.CommissionSourceDown(err) {
+					log.Fatalf("commission flows: %s: %v", r.version, err)
+				}
 				log.Printf("commission flows: %s: %v", r.version, err)
 				failed = append(failed, r.version)
 			}
@@ -297,16 +383,28 @@ func main() {
 		}
 		return
 	}
+	if *daysAppendDry != "" {
+		var past *taxapi.AppendDryRunPast
+		if *daysAppendDay != "" {
+			day, err := time.Parse(time.DateOnly, *daysAppendDay)
+			if err != nil {
+				log.Fatalf("-days-append-dry-run-day: %v", err)
+			}
+			past = &taxapi.AppendDryRunPast{Day: day, TipBlocks: *daysAppendTip}
+		}
+		dryRunAppend(db, *chain, *daysAppendDry, *daysAppendNamed, past, *daysAppendSample, *daysWorkers, *daysAppendSeed)
+		return
+	}
 	if *daysAppend {
 		appendDays(db, *chain, *daysWorkers)
 		return
 	}
 	if *daysRebuild != "" {
-		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysWorkers, *daysRebuildWrite)
+		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysWorkers, *daysRebuildWrite, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter})
 		return
 	}
 	if *daysDeferred {
-		deferredDays(db, *chain, *daysSegment, *daysOnly)
+		deferredDays(db, *chain, *daysSegment, *daysReaders, *daysOnly, *daysWriteWait)
 		return
 	}
 	if *daysFrom != "" {
@@ -323,6 +421,13 @@ func main() {
 		}
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	if *feeFix != "" {
+		expect := taxapi.RebuildExpect{Before: *feeFixBefore, After: *feeFixAfter}
+		correctFailedFees(*feeFix, *feeFixSHA, *feeFixOut, *feeFixWrite, expect, func(ids []uint, before, after, rollback io.Writer) (taxapi.FailedFeeCorrection, error) {
+			return srv.CorrectFailedTxFees(*chain, node, ids, *feeFixWrite, before, after, rollback, expect, log.Printf)
+		})
+		return
+	}
 	if *failedTo > 0 {
 		n, err := srv.RecordFailedTxFees(*chain, node, *floor, *failedTo, *chunk, *workers, *failedWrite, log.Printf)
 		if err != nil {
@@ -332,6 +437,7 @@ func main() {
 		return
 	}
 	if *repeated {
+		useAbsent(srv)
 		hs, err := heightList(*repeatedHeights)
 		if err != nil {
 			log.Fatal(err)
@@ -401,12 +507,13 @@ func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int) 
 		log.Fatal(err)
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
 	if err := srv.BuildBalanceDays(chain, "cosmos", node, from, to, batch, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
 	}
 }
 
-func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers int, write bool) {
+func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers int, write bool, expect taxapi.RebuildExpect) {
 	raw, err := os.ReadFile(idsPath)
 	if err != nil {
 		log.Fatal(err)
@@ -419,6 +526,14 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers in
 	for n, line := range strings.Fields(string(raw)) {
 		if strings.HasPrefix(line, "cosmos1") {
 			listed = append(listed, line)
+			continue
+		}
+		if name, ok := strings.CutPrefix(line, "module:"); ok {
+			a := taxapi.FilteredModuleAddress(chain, name)
+			if a == "" {
+				log.Fatalf("-days-rebuild: line %d names no module account the index filters", n+1)
+			}
+			listed = append(listed, a)
 			continue
 		}
 		id, err := strconv.ParseInt(line, 10, 64)
@@ -446,7 +561,8 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers in
 		log.Fatal(err)
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
-	r, err := srv.RebuildBalanceDaysFor(chain, "cosmos", node, ids, listed, workers, write, before, after, rollback, log.Printf)
+	useAbsent(srv)
+	r, err := srv.RebuildBalanceDaysFor(chain, "cosmos", node, ids, listed, workers, write, before, after, rollback, expect, log.Printf)
 	for _, f := range []*os.File{before, after, rollback} {
 		if cerr := f.Close(); cerr != nil && err == nil {
 			err = cerr
@@ -458,6 +574,77 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers in
 	log.Printf("balance rebuild: %d addresses, %s to %s, %d rows before, %d after, written=%v", r.Addresses, r.From.Format(time.DateOnly), r.To.Format(time.DateOnly), r.Before, r.After, r.Written)
 }
 
+// correctFailedFees reads the listed failed transaction ids and corrects
+// their stored fee outcomes (taxapi.CorrectFailedTxFees).
+func correctFailedFees(idsPath, wantSHA, outDir string, write bool, expect taxapi.RebuildExpect, run func(ids []uint, before, after, rollback io.Writer) (taxapi.FailedFeeCorrection, error)) {
+	raw, err := os.ReadFile(idsPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sum := fmt.Sprintf("%x", sha256.Sum256(raw)); wantSHA == "" || sum != wantSHA {
+		log.Fatalf("-failed-fees-correct digest %s does not match -failed-fees-correct-sha256", sum)
+	}
+	var ids []uint
+	for n, line := range strings.Fields(string(raw)) {
+		id, err := strconv.ParseUint(line, 10, 64)
+		if err != nil || id == 0 {
+			log.Fatalf("-failed-fees-correct: line %d is not a transaction id", n+1)
+		}
+		ids = append(ids, uint(id))
+	}
+	if outDir == "" {
+		log.Fatal("-failed-fees-correct requires -failed-fees-correct-out")
+	}
+	if write && (expect.Before == "" || expect.After == "") {
+		log.Fatal("-failed-fees-correct-write requires both expect digests")
+	}
+	if err := os.Mkdir(outDir, 0o700); err != nil {
+		log.Fatal(err)
+	}
+	create := func(name string) *os.File {
+		f, err := os.OpenFile(filepath.Join(outDir, name), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			log.Fatal(err)
+		}
+		return f
+	}
+	before, after, rollback := create("before.jsonl"), create("after.jsonl"), create("rollback.sql")
+	r, err := run(ids, before, after, rollback)
+	for _, f := range []*os.File{before, after, rollback} {
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+	}
+	if err != nil {
+		log.Fatalf("failed-fee correction: %v", err)
+	}
+	walk := create("wallets.txt")
+	for _, a := range r.Walk {
+		if _, err := fmt.Fprintln(walk, a); err != nil {
+			log.Fatal(err)
+		}
+	}
+	if err := walk.Close(); err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("failed-fee correction: %d listed, %d corrected, %d wallets to walk again, %d ready reports marked stale, written=%v", r.Listed, r.Corrected, r.Wallets, r.StaleMarked, r.Written)
+}
+
+var absentPath, absentSHA string
+
+// useAbsent hands srv the proved validator absences named by -absent-proofs.
+func useAbsent(srv *taxapi.Server) {
+	if absentPath == "" && absentSHA == "" {
+		return
+	}
+	absent, err := taxapi.LoadAbsentProofs(absentPath, absentSHA)
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv.UseAbsentProofs(absent)
+	log.Printf("absent proofs: %d validator heights", len(absent))
+}
+
 func appendDays(db *gorm.DB, chain string, workers int) {
 	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
 		log.Fatalf("migrate: %v", err)
@@ -467,13 +654,36 @@ func appendDays(db *gorm.DB, chain string, workers int) {
 		log.Fatal(err)
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
 	through := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
 	if err := srv.AppendBalanceDays(chain, "cosmos", node, through, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
 	}
 }
 
-func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, version, build, asOfText, archiveConfig string, readTimeout time.Duration, profile *taxapi.CommissionPrivateProfile, corrections *taxapi.CommissionSourceCorrections, labels *taxapi.CommissionLabelFile, maxHops, prefetch int, shared *taxapi.CommissionSharedHistory, dryRun string, state commissionState) error {
+// dryRunAppend plans the next append and checks its plan against the full
+// rebuild, through a connection that cannot write.
+func dryRunAppend(db *gorm.DB, chain, dir, namedPath string, past *taxapi.AppendDryRunPast, sample, workers int, seed int64) {
+	node, err := taxapi.NewLedgerNode()
+	if err != nil {
+		log.Fatal(err)
+	}
+	var named []string
+	if namedPath != "" {
+		raw, err := os.ReadFile(namedPath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		named = strings.Fields(string(raw))
+	}
+	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
+	through := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
+	if _, err := srv.DryRunBalanceAppend(chain, "cosmos", node, through, past, sample, workers, seed, named, dir, log.Printf); err != nil {
+		log.Fatalf("balance days dry run: %v", err)
+	}
+}
+func commissionFlows(db *gorm.DB, chain, fromText, only string, except map[string]bool, workers int, version, build, asOfText, archiveConfig string, readTimeout time.Duration, profile *taxapi.CommissionPrivateProfile, corrections *taxapi.CommissionSourceCorrections, labels *taxapi.CommissionLabelFile, maxHops, prefetch int, shared *taxapi.CommissionSharedHistory, dryRun string, state commissionState, nodeRetry time.Duration, archive taxapi.CommissionArchiveOptions) error {
 	if strings.TrimSpace(version) == "" || strings.TrimSpace(build) == "" || asOfText == "" {
 		log.Fatal("commission flows require --commission-output-version, --commission-build and --commission-as-of; replacement of prior output is disabled")
 	}
@@ -484,18 +694,6 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, ver
 	from, err := time.Parse(time.DateOnly, fromText)
 	if err != nil {
 		log.Fatalf("-commission-flows-from: %v", err)
-	}
-	node, err := taxapi.NewLedgerNode()
-	if err != nil {
-		log.Fatal(err)
-	}
-	oracle := taxapi.NewOracle(env("ORACLE_URL", "http://wasm-indexer:8080"), os.Getenv("NODE_REST_API"))
-	srv := taxapi.NewServer(db, oracle, taxapi.DefaultNativeAsset)
-	var validators []string
-	for _, v := range strings.Split(only, ",") {
-		if v = strings.TrimSpace(v); v != "" {
-			validators = append(validators, v)
-		}
 	}
 	archiveRPC := ""
 	if archiveConfig != "" {
@@ -508,11 +706,88 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, ver
 		if archiveRPC == "" {
 			log.Fatal("commission archive configuration has no RPC endpoint")
 		}
+		// The ledger archive is deliberately not started here. A balance our
+		// node pruned comes back unread, and the wallet's holding is then read
+		// from the commission archive, which keeps a receipt for every answer.
+		// The ledger archive keeps none, so a holding it answered would lose
+		// that evidence.
 	}
-	if err := srv.BuildCommissionFlows(chain, node, from, validators, workers, log.Printf, taxapi.CommissionFlowBuildOptions{Version: version, Build: build, AsOf: asOf, ArchiveRPC: archiveRPC, ReadSnapshotTimeout: readTimeout, WalletPrefetch: prefetch, PrivateProfile: profile, SourceCorrections: corrections, Labels: labels, MaxHops: maxHops, SharedHistory: shared, DryRunDir: dryRun, StateDir: state.dir, StateAcceptBuilds: state.accept}); err != nil {
+	taxapi.SetLedgerNodeRetry(nodeRetry, log.Printf)
+	node, err := taxapi.NewLedgerNode()
+	if err != nil {
+		log.Fatal(err)
+	}
+	oracle := taxapi.NewOracle(env("ORACLE_URL", "http://wasm-indexer:8080"), os.Getenv("NODE_REST_API"))
+	srv := taxapi.NewServer(db, oracle, taxapi.DefaultNativeAsset)
+	var validators []string
+	for _, v := range strings.Split(only, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			validators = append(validators, v)
+		}
+	}
+	if except != nil {
+		all, err := srv.CommissionValidators(chain)
+		if err != nil {
+			return err
+		}
+		validators = commissionValidatorsOutside(all, except)
+		log.Printf("commission flows: %d of %d commission validators are in none of the shard lists", len(validators), len(all))
+		if len(validators) == 0 {
+			return nil
+		}
+	}
+	if err := srv.BuildCommissionFlows(chain, node, from, validators, workers, log.Printf, taxapi.CommissionFlowBuildOptions{Version: version, Build: build, AsOf: asOf, ArchiveRPC: archiveRPC, ReadSnapshotTimeout: readTimeout, WalletPrefetch: prefetch, PrivateProfile: profile, SourceCorrections: corrections, Labels: labels, MaxHops: maxHops, SharedHistory: shared, DryRunDir: dryRun, StateDir: state.dir, StateAcceptBuilds: state.accept, DryRunKeepState: state.keep, Archive: archive}); err != nil {
 		return err
 	}
 	return nil
+}
+
+// readCommissionShardLists reads the validators a sharded run's other parts
+// trace. A missing or empty list is refused: tracing "every validator not
+// listed" against it would retrace every validator.
+func readCommissionShardLists(paths string) (map[string]bool, error) {
+	out := map[string]bool{}
+	parts := strings.Split(paths, ",")
+	for i, p := range parts {
+		if p = strings.TrimSpace(p); p == "" {
+			// One trailing comma is a list writer's habit; an empty slot
+			// anywhere else is a list that went missing.
+			if i > 0 && i == len(parts)-1 {
+				continue
+			}
+			return nil, fmt.Errorf("commission shard list %d of %d is empty", i+1, len(parts))
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("read commission shard list: %w", err)
+		}
+		n := 0
+		for _, line := range strings.Split(string(raw), "\n") {
+			if v := strings.TrimSpace(line); v != "" {
+				out[v] = true
+				n++
+			}
+		}
+		if n == 0 {
+			return nil, fmt.Errorf("commission shard list %s lists no validator", p)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("no commission shard list given")
+	}
+	return out, nil
+}
+
+// commissionValidatorsOutside keeps, in order, the validators no shard list
+// names.
+func commissionValidatorsOutside(all []string, except map[string]bool) []string {
+	var out []string
+	for _, v := range all {
+		if !except[v] {
+			out = append(out, v)
+		}
+	}
+	return out
 }
 
 // commissionState is where passing traces are kept for the next run, and
@@ -520,6 +795,7 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, workers int, ver
 type commissionState struct {
 	dir    string
 	accept []string
+	keep   bool
 }
 
 // commissionHopRun is one versioned run of a hop plan.
@@ -605,7 +881,10 @@ func heightList(v string) ([]int64, error) {
 	return out, nil
 }
 
-func deferredDays(db *gorm.DB, chain string, segment int64, only string) {
+func deferredDays(db *gorm.DB, chain string, segment int64, readers int, only string, writeWait time.Duration) {
+	if writeWait <= 0 {
+		log.Fatal("-days-write-wait must be above zero")
+	}
 	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}
@@ -614,6 +893,9 @@ func deferredDays(db *gorm.DB, chain string, segment int64, only string) {
 		log.Fatal(err)
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
+	srv.SetDeferredWriteWait(writeWait)
+	srv.SetSegmentReaders(readers)
 	var wallets []string
 	for _, w := range strings.Split(only, ",") {
 		if w = strings.TrimSpace(w); w != "" {

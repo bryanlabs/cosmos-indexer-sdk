@@ -82,9 +82,16 @@ type CommissionFlowBuildOptions struct {
 	// directory and resumes the next run from the latest earlier one, so a
 	// daily run reads only the new days. Results do not depend on it.
 	StateDir string
+	// DryRunKeepState, with DryRunDir and StateDir, keeps each passing
+	// trace's state as a stored run would, so a resume proof can make its
+	// own prior trace. The dry run still writes nothing to the database.
+	DryRunKeepState bool
 	// StateAcceptBuilds are earlier builds whose saved traces this build may
 	// resume: builds whose rules are the same as this one's.
 	StateAcceptBuilds []string
+	// Archive tunes how archive requests are sent. Results do not depend on
+	// it.
+	Archive CommissionArchiveOptions
 }
 
 func (o CommissionFlowBuildOptions) profileSHA() string {
@@ -98,14 +105,23 @@ func (o CommissionFlowBuildOptions) profileSHA() string {
 	return ""
 }
 
-const maxCommissionWalletPrefetch = 16
+const maxCommissionWalletPrefetch = 64
 
 func (o CommissionFlowBuildOptions) validate() error {
 	if o.ReadSnapshotTimeout < 0 {
 		return fmt.Errorf("commission read snapshot timeout must not be negative")
 	}
+	if o.DryRunKeepState && (o.DryRunDir == "" || o.StateDir == "") {
+		return fmt.Errorf("keeping a dry run's trace state needs a dry-run directory and a state directory")
+	}
 	if o.WalletPrefetch < 0 || o.WalletPrefetch > maxCommissionWalletPrefetch {
 		return fmt.Errorf("commission wallet prefetch must be 0 to %d", maxCommissionWalletPrefetch)
+	}
+	if err := o.Archive.validate(); err != nil {
+		return err
+	}
+	if (o.Archive != CommissionArchiveOptions{}) && o.ArchiveRPC == "" {
+		return fmt.Errorf("commission archive tuning requires an archive")
 	}
 	if strings.TrimSpace(o.Version) == "" || strings.TrimSpace(o.Build) == "" || o.AsOf.IsZero() {
 		return fmt.Errorf("versioned commission output requires version, build and exclusive as-of date")
@@ -129,10 +145,12 @@ func (o CommissionFlowBuildOptions) validate() error {
 	}
 	// The daily prefix is the API's to serve on release acceptance, so only a
 	// run on inputs derived from the served ones, keeping its trace and so
-	// checking its commission against the withdrawals, may write it.
+	// checking its commission against the withdrawals, may write it. A dry
+	// run writes no version and keeps no trace, so it may take the daily
+	// name to measure a run exactly as the daily job makes it.
 	if strings.HasPrefix(o.Version, flowDailyPrefix) {
 		day, ok := dailyVersionDay(o.Version)
-		if !ok || !day.Equal(o.AsOf) || o.StateDir == "" || o.DryRunDir != "" || o.Labels != nil || o.MaxHops != flowDailyHops ||
+		if !ok || !day.Equal(o.AsOf) || o.StateDir == "" || o.Labels != nil || o.MaxHops != flowDailyHops ||
 			o.PrivateProfile == nil || !o.PrivateProfile.daily || o.SourceCorrections == nil || !o.SourceCorrections.daily {
 			return fmt.Errorf("a daily commission generation is written only from derived daily inputs with its trace kept")
 		}
@@ -281,6 +299,16 @@ func (e *CommissionFlowEvidence) retainReadFailure(err error, order []*flowWalle
 	}
 }
 
+// evidenceLabel is label as a private run's evidence keeps it: one this run
+// made carries the run's as-of, so two runs of the same inputs keep the same
+// evidence.
+func (l *dbFlowLoader) evidenceLabel(label AddressLabel) AddressLabel {
+	if !l.labelsAt.IsZero() && !label.CreatedAt.Before(l.labelsSince) {
+		label.CreatedAt = l.labelsAt
+	}
+	return label
+}
+
 func (l *dbFlowLoader) evidence() CommissionFlowEvidence {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -292,10 +320,10 @@ func (l *dbFlowLoader) evidence() CommissionFlowEvidence {
 		e.SourceCorrectionReads = l.s.sourceCorrectionReceipts.receipts()
 	}
 	for _, label := range l.labels {
-		e.Labels = append(e.Labels, label)
+		e.Labels = append(e.Labels, l.evidenceLabel(label))
 	}
 	for _, label := range l.wide {
-		e.Labels = append(e.Labels, label)
+		e.Labels = append(e.Labels, l.evidenceLabel(label))
 	}
 	for key, chain := range l.chans {
 		e.Channels[key] = chain

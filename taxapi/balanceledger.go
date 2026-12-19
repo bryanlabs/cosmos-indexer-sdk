@@ -130,9 +130,20 @@ type ledgerInput struct {
 	// OnAbsent, when set, hears of each delegation RateAt found no validator
 	// for at a target, and whether it was shown as zero.
 	OnAbsent func(v string, height int64, sp shareSpan, accepted bool)
+	// Absent holds the validator and height pairs at which archive reads
+	// proved the validator was not in state (before its creation block or
+	// after its removal). A target there is settled by the archive's absent
+	// rule without reading or valuing a rate.
+	Absent map[AbsentAt]bool
 	// FetchSamples, when set, reads a validator's recorded rates the first
 	// time the walk needs them, in place of Samples.
 	FetchSamples func(validator string) ([]rateSample, error)
+	// RecordsNamedFrom, when set, is the first height from which every
+	// redemption of a share record names the record's account (Gaia v15,
+	// SDK 0.47, added the delegator to the reward withdrawal each redemption
+	// makes). Below it a redemption can be missing from a record account's
+	// events, so the account's targets there are refused.
+	RecordsNamedFrom int64
 }
 
 // ledgerHoldings is the rebuilt state at one block, in base units.
@@ -622,6 +633,15 @@ func (w *ledgerWalker) add(events []ledgerEvent) {
 
 // undo reverses the queued events and the fees above h.
 func (w *ledgerWalker) undo(h int64) error {
+	// A share record's account is walked back only through the blocks whose
+	// redemptions name it: the end of block h undoes blocks h+1 on.
+	if cut := w.in.RecordsNamedFrom; h+1 < cut && isShareRecordAccount(w.in.Address) {
+		if err := w.undo(cut - 1); err != nil {
+			return err
+		}
+		w.failedAt = cut
+		return ledgerUnknown{fmt.Sprintf("a share record's account is not named by its redemptions before height %d", cut)}
+	}
 	ei := 0
 	for ei < len(w.pending) && w.pending[ei].Height > h {
 		ev := w.pending[ei]
@@ -687,6 +707,13 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 		UnbondingError:  unbErr,
 	}
 	tiny := shareEpsilon.Mul(decimal.NewFromInt(1000))
+	// Shares on a validator proved absent refuse the whole wallet, whatever
+	// another validator's rates say, so they are checked first.
+	for v, sp := range w.shares {
+		if in.Absent[AbsentAt{v, h}] && (sp.lo.GreaterThan(tiny) || sp.hi.LessThan(tiny.Neg())) {
+			return ledgerHoldings{}, ledgerInconsistent{fmt.Sprintf("the rebuilt delegation on %s at height %d is not zero, but the validator did not exist then", v, h)}
+		}
+	}
 	for v, sp := range w.shares {
 		if sp.hi.LessThanOrEqual(tiny.Neg()) {
 			// Fewer than no shares: the index lacks an event that added
@@ -700,12 +727,20 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 			// Emptied: no tokens at any rate, so no rate is needed.
 			continue
 		}
-		amt, bound, err := book.shown(v, h, *sp)
-		if err != nil && book.absent[rateRead{v, h}] {
-			// The archive answered that v did not exist at h, so no one
-			// held a delegation on it. That is the wallet's figure only
-			// if its own rebuild allows zero and none of its staking
-			// records on v leaves a delegator or validator unnamed.
+		// A pinned proof that v did not exist at h settles the day before
+		// any rate is read or valued.
+		proved := in.Absent[AbsentAt{v, h}]
+		var amt, bound *big.Int
+		var err error
+		if !proved {
+			amt, bound, err = book.shown(v, h, *sp)
+		}
+		if proved || (err != nil && book.absent[rateRead{v, h}]) {
+			// The archive answered (or a proof shows) that v did not
+			// exist at h, so no one held a delegation on it. That is the
+			// wallet's figure only if its own rebuild allows zero and
+			// none of its staking records on v leaves a delegator or
+			// validator unnamed.
 			switch {
 			case sp.lo.GreaterThan(tiny) || sp.hi.LessThan(tiny.Neg()):
 				if in.OnAbsent != nil {
@@ -717,6 +752,11 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 					in.OnAbsent(v, h, *sp, true)
 				}
 				continue
+			}
+			if proved {
+				// An unnamed record may be the wallet's, so the day is
+				// valued as it would be without the proof.
+				amt, bound, err = book.shown(v, h, *sp)
 			}
 		}
 		if err != nil {
@@ -933,6 +973,17 @@ func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledge
 					return wrap(err)
 				}
 				remove(dst, lo, hi)
+			}
+		case ledgerRecordTokenize, ledgerRecordRedeem:
+			unitAt := func(v string, h int64) (bool, error) {
+				if book.unit[v] {
+					return true, nil
+				}
+				lo, hi, err := book.at(v, h-1, h, h)
+				return err == nil && lo.Equal(one) && hi.Equal(one), err
+			}
+			if err := undoShareRecord(ev, rec, span, unitAt); err != nil {
+				return err
 			}
 		case "create_validator":
 			// The self-bond of a new validator names only the operator, and

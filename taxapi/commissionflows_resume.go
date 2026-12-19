@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/shopspring/decimal"
@@ -24,7 +25,15 @@ import (
 // differently; when something would, resume refuses and the caller traces in
 // full. It never rewrites what the saved trace decided.
 
-const flowStateSchema = "commission-flow-trace-state-v2"
+// v3 keeps the trace's IBC channels, the labels its rules made and the
+// deposit receivers it classified, which its evidence names. v4 adds the
+// stop facts (flowStopFacts), which a resume needs for every quiet address
+// and only a full trace reads for all of them, so an older state is refused
+// and the trace runs in full.
+const flowStateSchema = "commission-flow-trace-state-v4"
+
+// errFlowStateSchema is a saved state written under another schema.
+var errFlowStateSchema = errors.New("commission trace state schema mismatch")
 
 // errFlowResumeRefused is resume's refusal: the saved trace no longer
 // matches what a full trace to the new as-of would decide.
@@ -63,6 +72,21 @@ type flowStateHeader struct {
 	// the digest of every slash in [From, AsOf) it applied.
 	Marks   flowHistoryMarks
 	Slashes string
+	// Channels, Labels and Probes are the trace's evidence that a resume
+	// does not read again: the IBC channels its sends crossed with the
+	// chain each resolved to, the labels its rules made, and the wallets
+	// whose stop decisions classified a receiver for the deposit-address
+	// rule.
+	Channels []flowSavedChannel
+	Labels   []flowSavedLabel
+	Probes   []flowSavedProbe
+	// ProbesCurrent is whether Probes holds only the receivers each parent
+	// classified over [From, AsOf). Earlier states also kept probes a
+	// parent no longer made, so their parents are decided again once.
+	ProbesCurrent bool
+	// StopFacts are the stop rules' answers about each address the stop
+	// decisions name, over [From, AsOf).
+	StopFacts map[string]flowStopFacts
 }
 
 // flowStateTag names the build and the rule inputs a saved trace ran under.
@@ -87,6 +111,9 @@ type flowWalletState struct {
 	Overdraw      [flowRules]decimal.Decimal
 	Entries       []flowEntry
 	EventsSHA256  string
+	// OpeningSHA256 is the digest of the wallet's opening (flowOpeningDigest),
+	// empty in a state written before openings were kept.
+	OpeningSHA256 string
 	// ClosingTotal is the wallet's holdings total at the trace's closing
 	// read, empty when none was made.
 	ClosingTotal string
@@ -132,11 +159,14 @@ func (t *flowTrace) writeState(w io.Writer) (string, error) {
 		Fates: t.openFates, Commission: t.Commission, StopSums: t.Stops, Unresolved: t.Unresolved, Tag: t.stateTag,
 		Marks: t.marks, Slashes: flowEventsDigest(slashes),
 	}
+	hdr.Channels, hdr.Labels, hdr.Probes = t.savedEvidence()
+	hdr.ProbesCurrent = true
+	hdr.StopFacts = t.stopFacts()
 	if err := enc.Encode(&hdr); err != nil {
 		return "", err
 	}
 	for _, w := range t.order {
-		ws := flowWalletState{Addr: w.Addr, Hop: w.Hop, Since: w.Since, Known: w.Known, OpeningSource: w.OpeningSource, Overdraw: w.Overdraw, Entries: w.entries, EventsSHA256: w.eventsSHA}
+		ws := flowWalletState{Addr: w.Addr, Hop: w.Hop, Since: w.Since, Known: w.Known, OpeningSource: w.OpeningSource, Overdraw: w.Overdraw, Entries: w.entries, EventsSHA256: w.eventsSHA, OpeningSHA256: w.openingSHA}
 		if w.closingKnown {
 			ws.ClosingTotal = w.closing.String()
 		}
@@ -200,11 +230,16 @@ func readFlowState(r io.Reader, load flowLoader) (*flowTrace, error) {
 	if err := dec.Decode(&hdr); err != nil {
 		return nil, err
 	}
-	if hdr.Schema != flowStateSchema || hdr.Validator == "" || !hdr.From.Before(hdr.AsOf) {
-		return nil, fmt.Errorf("commission trace state schema or window mismatch")
+	if hdr.Schema != flowStateSchema {
+		return nil, errFlowStateSchema
+	}
+	if hdr.Validator == "" || !hdr.From.Before(hdr.AsOf) {
+		return nil, fmt.Errorf("commission trace state window mismatch")
 	}
 	t := newFlowTrace(hdr.Validator, hdr.From, hdr.AsOf, load)
 	t.maxHops, t.group, t.Unresolved, t.stateTag, t.marks, t.savedSlashes = hdr.MaxHops, hdr.Group, hdr.Unresolved, hdr.Tag, hdr.Marks, hdr.Slashes
+	t.savedChannels, t.savedLabels, t.probes, t.probesStale = hdr.Channels, hdr.Labels, hdr.Probes, !hdr.ProbesCurrent
+	t.savedFacts = hdr.StopFacts
 	if hdr.Stops != nil {
 		t.stops = hdr.Stops
 	}
@@ -228,7 +263,7 @@ func readFlowState(r io.Reader, load flowLoader) (*flowTrace, error) {
 		if err := dec.Decode(&ws); err != nil {
 			return nil, fmt.Errorf("commission trace state truncated: %w", err)
 		}
-		w := &flowWallet{Addr: ws.Addr, Hop: ws.Hop, Since: ws.Since, Known: ws.Known, OpeningSource: ws.OpeningSource, Overdraw: ws.Overdraw, entries: ws.Entries, eventsSHA: ws.EventsSHA256}
+		w := &flowWallet{Addr: ws.Addr, Hop: ws.Hop, Since: ws.Since, Known: ws.Known, OpeningSource: ws.OpeningSource, Overdraw: ws.Overdraw, entries: ws.Entries, eventsSHA: ws.EventsSHA256, openingSHA: ws.OpeningSHA256}
 		if ws.ClosingTotal != "" {
 			if w.closing, err = decimal.NewFromString(ws.ClosingTotal); err != nil {
 				return nil, fmt.Errorf("commission trace state closing total invalid")
@@ -276,6 +311,10 @@ type flowResumeStats struct {
 	LoadedWallets int
 	SlashedOnly   int
 	Rechecked     int
+	// DependentRechecked counts the rechecked decisions about an address
+	// with no rows in the new days, made again because their rules read an
+	// address that has some.
+	DependentRechecked int
 	// Moved counts wallets with no row named in the new days whose holdings
 	// changed anyway, which were then loaded.
 	Moved int
@@ -302,7 +341,9 @@ func (t *flowTrace) closeUntouched(asOf time.Time, active func(string) bool) (ma
 			untouched = append(untouched, w)
 		}
 	}
+	t.meter.begin("untouched_closings", len(untouched))
 	err := reader.closingHoldings(untouched, asOf.AddDate(0, 0, -1), func(i int, h flowHoldings, known bool) error {
+		t.meter.step()
 		w := untouched[i]
 		if !known {
 			return fmt.Errorf("commission closing requires exact archive state")
@@ -336,28 +377,43 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 	}
 	t.AsOf = asOf
 	// Every stop or distributor decision the saved trace made counts over
-	// [From, as-of), so one about an address with rows in the new days is
-	// made again over the longer window. A different answer would change
+	// [From, as-of), so one about an address with rows in the new days, or
+	// one whose rules read the rows of an address with rows in the new days,
+	// is made again over the longer window. A different answer would change
 	// the past, which a full trace must decide.
-	for _, addr := range sortedStopKeys(t.stops) {
-		s := t.stops[addr]
-		if s.Class == flowIndexGap || s.Class == flowUnresolved || !active(addr) {
+	// An index_gap or unresolved stop records what tracing the wallet
+	// found after its rules made no stop, so the rules must still make none.
+	addrs := sortedStopKeys(t.stops)
+	t.meter.begin("recheck_stops", len(addrs))
+	stopRechecked, sourceRechecked := map[string]bool{}, map[string]bool{}
+	for _, r := range t.recheckStops(addrs, asOf, active, prior) {
+		if r.err != nil {
+			return stats, r.err
+		}
+		if !r.need {
 			continue
 		}
+		stopRechecked[r.addr] = true
 		stats.Rechecked++
-		now, err := t.load.stop(addr, t.From, asOf)
-		if err != nil {
-			return stats, err
+		if r.dependent {
+			stats.DependentRechecked++
 		}
-		if now != s {
+		want := t.stops[r.addr]
+		if want.Class == flowIndexGap || want.Class == flowUnresolved {
+			want = flowStop{}
+		}
+		if r.now != want {
 			return stats, flowResumeRefusal("a stop decision changed over the longer window")
 		}
 	}
+	t.meter.begin("distributors", len(t.sources))
 	for _, addr := range sortedStopKeys(t.sources) {
 		if !active(addr) {
+			t.meter.step()
 			continue
 		}
 		stats.Rechecked++
+		sourceRechecked[addr] = true
 		now, err := t.load.distributor(addr, t.From, asOf)
 		if err != nil {
 			return stats, err
@@ -365,7 +421,23 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 		if now != t.sources[addr] {
 			return stats, flowResumeRefusal("a distributor decision changed over the longer window")
 		}
+		t.meter.step()
 	}
+	// The channels the saved days' sends crossed and the labels their
+	// decisions made are the full trace's evidence too.
+	t.meter.begin("evidence", 0)
+	if err := t.resumeEvidence(prior, asOf, stopRechecked, sourceRechecked, active); err != nil {
+		return stats, err
+	}
+	// A wallet's opening is read again the way a full trace reads it. The
+	// index rebuilds it from stored balance days or walks it back from the
+	// ledger tip, so a rewritten day or a row added after the saved as-of
+	// can move it even when the wallet's own earlier events are unchanged.
+	t.meter.begin("openings", len(t.order))
+	if err := t.recheckOpenings(); err != nil {
+		return stats, err
+	}
+	t.meter.begin("new_slashes", 0)
 	slashes, err := t.load.slashes(prior, asOf)
 	if err != nil {
 		return stats, err
@@ -379,6 +451,9 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 		return stats, err
 	}
 	stats.Moved = len(moved)
+	corrections, _ := t.load.(flowCorrectionReader)
+	var unread []*flowWallet
+	t.meter.begin("wallet_events", len(t.order))
 	for _, w := range t.order {
 		vals := map[string]bool{}
 		for r := 0; r < flowRules; r++ {
@@ -394,7 +469,11 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 		}
 		var events []flowEvent
 		loaded := false
-		if active(w.Addr) || len(w.pools[0].bids) > 0 || len(w.pools[1].bids) > 0 || moved[w.Addr] {
+		// A wallet a source correction names in its window is read again
+		// too, so the correction is applied and receipted as a full trace
+		// does it.
+		corrected := corrections != nil && corrections.correctionWallet(w.Addr, w.Since, asOf)
+		if active(w.Addr) || len(w.pools[0].bids) > 0 || len(w.pools[1].bids) > 0 || moved[w.Addr] || corrected {
 			all, err := t.load.events(w.Addr, w.Since, asOf)
 			if err != nil {
 				if _, gap := flowIndexGapStop(err); gap {
@@ -410,6 +489,8 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 			events = append(events, all[cut:]...)
 			stats.LoadedWallets++
 			loaded = true
+		} else {
+			unread = append(unread, w)
 		}
 		for _, e := range events {
 			if e.Validator != "" {
@@ -438,8 +519,119 @@ func (t *flowTrace) resume(asOf time.Time, group []string, active func(string) b
 			heap.Push(&t.queue, q)
 			t.ahead.offer(t.load, q)
 		}
+		t.meter.step()
 	}
+	// A full trace reads every wallet's whole window and keeps a receipt
+	// of the source corrections it checked for each. The wallets not read
+	// again get the receipt that read would keep.
+	t.meter.begin("correction_receipts", len(unread))
+	if corrections != nil {
+		if err := corrections.correctionReceipts(unread, asOf, t.meter.step); err != nil {
+			return stats, err
+		}
+	}
+	t.meter.begin("drain", 0)
 	return stats, t.drain()
+}
+
+// flowOpeningDigest is the digest of an opening as the trace used it: whether
+// it was known, where it was read and every amount.
+func flowOpeningDigest(h flowHoldings, known bool) string {
+	type amounts map[string]string
+	d := struct {
+		Known             bool
+		Kind              string
+		Height            int64
+		Liquid            string
+		Staked, Unbonding amounts
+	}{Known: known, Kind: h.Source.Kind, Height: h.Source.Height, Staked: amounts{}, Unbonding: amounts{}}
+	if known {
+		d.Liquid = h.Liquid.String()
+		for v, a := range h.Staked {
+			d.Staked[v] = a.String()
+		}
+		for v, a := range h.Unbonding {
+			d.Unbonding[v] = a.String()
+		}
+	}
+	b, _ := json.Marshal(d)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// flowOpeningWorkers is a loader that can read several openings at once.
+type flowOpeningWorkers interface {
+	openingWorkers() int
+}
+
+// recheckOpenings reads every saved wallet's opening again and refuses when
+// one differs from what the saved trace used.
+func (t *flowTrace) recheckOpenings() error {
+	workers := 1
+	if p, ok := t.load.(flowOpeningWorkers); ok && p.openingWorkers() > 1 {
+		workers = p.openingWorkers()
+	}
+	for _, w := range t.order {
+		if w.openingSHA == "" {
+			return flowResumeRefusal("saved trace has no opening digest")
+		}
+	}
+	type result struct {
+		same   bool
+		source CommissionFlowHoldingSource
+		err    error
+	}
+	results := make([]result, len(t.order))
+	check := func(i int) {
+		w := t.order[i]
+		day := w.Since.AddDate(0, 0, -1)
+		// Every opening, the archive's too, is read exactly as a full trace
+		// reads it: a run without the archive, or one the index now answers
+		// first, must not keep an opening a full trace would not get, and the
+		// wallet's evidence cites this run's own archive receipts.
+		h, known, err := t.load.opening(w.Addr, day)
+		t.meter.step()
+		results[i] = result{same: err == nil && flowOpeningDigest(h, known) == w.openingSHA, source: h.Source, err: err}
+	}
+	if workers == 1 {
+		for i := range t.order {
+			if check(i); results[i].err != nil || !results[i].same {
+				break
+			}
+		}
+	} else {
+		next := make(chan int)
+		var wg sync.WaitGroup
+		for k := 0; k < workers; k++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for i := range next {
+					check(i)
+				}
+			}()
+		}
+		for i := range t.order {
+			next <- i
+		}
+		close(next)
+		wg.Wait()
+	}
+	for i := range t.order {
+		if results[i].err != nil {
+			if _, gap := flowIndexGapStop(results[i].err); gap {
+				return flowResumeRefusal("a traced wallet's opening is now refused")
+			}
+			return results[i].err
+		}
+		if !results[i].same {
+			return flowResumeRefusal("a traced wallet's opening changed")
+		}
+	}
+	for i, w := range t.order {
+		w.OpeningSource = results[i].source
+	}
+	return nil
 }
 
 func sortedStopKeys(m map[string]flowStop) []string {

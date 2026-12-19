@@ -427,7 +427,7 @@ func (s *Server) RepairRepeatedInclusions(chain string, node *ledgerNode, opts R
 				preview.effective = append(preview.effective, p.Effective...)
 			}
 		}
-		sv := &Server{db: s.db, oracle: s.oracle, native: s.native, preview: preview, blockReads: true}
+		sv := &Server{db: s.db, oracle: s.oracle, native: s.native, preview: preview, blockReads: true, ledgerAbsent: s.ledgerAbsent}
 		if err := sv.checkInclusionPlans(chain, ids, node, plans, workers, &rates); err != nil {
 			return sum, err
 		}
@@ -546,7 +546,7 @@ func (s *Server) RepairRepeatedInclusions(chain string, node *ledgerNode, opts R
 				preview.cleared[p.Height] = true
 			}
 		}
-		sv := &Server{db: s.db, oracle: s.oracle, native: s.native, preview: preview}
+		sv := &Server{db: s.db, oracle: s.oracle, native: s.native, preview: preview, ledgerAbsent: s.ledgerAbsent}
 		rows, err := sv.compareHoles(chain, ids, node, plans, opts.Compare, max(opts.CompareAccounts, 1), logf)
 		if err != nil {
 			return sum, err
@@ -594,7 +594,7 @@ func (s *Server) RepairRepeatedInclusions(chain string, node *ledgerNode, opts R
 		}
 		// Prove again from the rows just written, inside the transaction,
 		// before anything commits.
-		sv := &Server{db: tx, oracle: s.oracle, native: s.native, blockReads: true}
+		sv := &Server{db: tx, oracle: s.oracle, native: s.native, blockReads: true, ledgerAbsent: s.ledgerAbsent}
 		var proven []*inclusionHole
 		for _, p := range plans {
 			if p.Proven {
@@ -853,7 +853,7 @@ func (s *Server) walkAcross(chain string, ids []int64, node *ledgerNode, addr st
 	if err != nil {
 		return nil, "", err
 	}
-	held, err := walkBack(ledgerInput{Address: addr, Operator: operator, BondDenom: s.native.Denom, Anchor: anchor, Events: events, Fees: fees, Slashes: slashes, Samples: samples}, targets)
+	held, err := walkBack(ledgerInput{Address: addr, Operator: operator, BondDenom: s.native.Denom, Anchor: anchor, Events: events, Fees: fees, Slashes: slashes, Samples: samples, Absent: s.ledgerAbsent}, targets)
 	if err != nil {
 		var inc ledgerInconsistent
 		var unk ledgerUnknown

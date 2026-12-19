@@ -124,21 +124,38 @@ SELECT (SELECT count(*) FROM (SELECT 1 FROM message_event_attributes a
 // ledgerHeavyRows attribute rows, and removes any rows stored for it, so no
 // day is served from a row that later days were not appended to.
 func (s *Server) deferHeavyWallet(chain, addr string) (bool, error) {
-	n, err := s.walletRows(addr, ledgerHeavyRows)
+	n, err := s.heavyRows(chain, addr)
 	if err != nil || n <= ledgerHeavyRows {
 		return false, err
 	}
-	return true, s.deferWallet(chain, addr, n)
+	return true, s.deferWallet(chain, addr, n, nil)
+}
+
+// heavyRows is walletRows up to ledgerHeavyRows for the balance build. A
+// module account whose block movements the index leaves out counts as light:
+// its walk refuses every day as incomplete without reading its events, so it
+// is never deferred to a build that would rebuild it a segment at a time.
+func (s *Server) heavyRows(chain, addr string) (int64, error) {
+	if filteredModuleAccount(chain, addr) != "" {
+		return 0, nil
+	}
+	return s.walletRows(addr, ledgerHeavyRows)
 }
 
 // deferWallet records addr, naming n attribute rows, as deferred and removes
 // any rows stored for it.
-func (s *Server) deferWallet(chain, addr string, n int64) error {
+func (s *Server) deferWallet(chain, addr string, n int64, mark func(tx *gorm.DB) error) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Where("chain = ? AND address = ?", chain, addr).Delete(&BalanceDay{}).Error; err != nil {
 			return err
 		}
-		return tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&BalanceDeferred{Chain: chain, Address: addr, Rows: n}).Error
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&BalanceDeferred{Chain: chain, Address: addr, Rows: n}).Error; err != nil {
+			return err
+		}
+		if mark != nil {
+			return mark(tx)
+		}
+		return nil
 	})
 }
 
@@ -257,38 +274,93 @@ func NewLedgerNode() (*ledgerNode, error) { return newLedgerNode() }
 // from the day before. Rows already stored in the span are replaced, so a
 // rebuild after a correction leaves no stale row. A wallet too heavy to load
 // whole is built a segment of blocks at a time once BuildDeferredBalanceDays
-// has stored it, and deferred until then.
-func (s *Server) buildWalletDays(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime) (int, error) {
-	n, err := s.walletRows(addr, ledgerHeavyRows)
+// has stored it, and deferred until then. mark, when set, runs in the same
+// transaction as the write, so what it records commits with the rows or not
+// at all.
+func (s *Server) buildWalletDays(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime, mark func(tx *gorm.DB) error) (int, error) {
+	rows, deferRows, err := s.walletDayChange(chain, ids, node, addr, days, ends)
 	if err != nil {
 		return 0, err
 	}
-	var rows []BalanceDay
+	return s.storeWalletDays(chain, addr, days, rows, deferRows, mark)
+}
+
+// storeWalletDays writes what walletDayChange gave for addr, and runs mark,
+// in one transaction.
+func (s *Server) storeWalletDays(chain, addr string, days []time.Time, rows []BalanceDay, deferRows int64, mark func(tx *gorm.DB) error) (int, error) {
+	if deferRows > 0 {
+		return 0, s.deferWallet(chain, addr, deferRows, mark)
+	}
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		if err := replaceWalletDays(tx, chain, addr, days, rows); err != nil {
+			return err
+		}
+		if mark != nil {
+			return mark(tx)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return len(rows), nil
+}
+
+// reachedEnds refuses a walk anchored below the last of ends, as when the
+// node restarted from older state: the days it does not reach would be
+// stored as not reached and recorded built.
+func reachedEnds(anchor int64, ends []heightTime) error {
+	var end int64
+	for _, e := range ends {
+		end = max(end, e.Height)
+	}
+	if anchor < end {
+		return belowEnd{anchor: anchor, end: end}
+	}
+	return nil
+}
+
+// belowEnd is a walk anchored below the end of a day it builds. The node
+// catches up, so it is retried as a read that may succeed later.
+type belowEnd struct{ anchor, end int64 }
+
+func (e belowEnd) Error() string {
+	return fmt.Sprintf("the node answers to height %d, below the end of the last day built at %d", e.anchor, e.end)
+}
+
+// walletDayChange is what buildWalletDays would store for addr, read without
+// writing: the rows, or, for a heavy wallet it would defer, its attribute row
+// count in deferRows.
+func (s *Server) walletDayChange(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime) (rows []BalanceDay, deferRows int64, err error) {
+	n, err := s.heavyRows(chain, addr)
+	if err != nil {
+		return nil, 0, err
+	}
 	if n > ledgerHeavyRows {
 		built, err := s.heavyWalletBuilt(chain, addr)
 		if err != nil {
-			return 0, err
+			return nil, 0, err
 		}
 		if !built {
-			return 0, s.deferWallet(chain, addr, n)
+			return nil, n, nil
 		}
 		got, anchor, failed, err := s.segmentedHoldings(chain, ids, node, []string{addr}, ends, ledgerSegmentBlocks, nil)
 		if err != nil {
-			return 0, err
+			return nil, 0, err
+		}
+		if err := reachedEnds(anchor, ends); err != nil {
+			return nil, 0, err
 		}
 		if failed[addr] != nil {
 			// The wallet cannot be built exactly a segment at a time now,
 			// so it waits for the deferred build again.
-			return 0, s.deferWallet(chain, addr, n)
+			return nil, n, nil
 		}
-		if rows, err = dayRows(s.db, chain, addr, days, ends, sameAnchor(len(days), anchor), got[addr]); err != nil {
-			return 0, err
-		}
-	} else if rows, err = s.walletDayRows(chain, ids, node, addr, days, ends); err != nil {
-		return 0, err
+		rows, err = dayRows(s.db, chain, addr, days, ends, sameAnchor(len(days), anchor), got[addr])
+		return rows, 0, err
 	}
-	err = s.db.Transaction(func(tx *gorm.DB) error { return replaceWalletDays(tx, chain, addr, days, rows) })
-	return len(rows), err
+	rows, err = s.walletDayRows(chain, ids, node, addr, days, ends)
+	return rows, 0, err
 }
 
 // heavyWalletBuilt reports whether a heavy wallet has stored rows and is not
@@ -308,6 +380,9 @@ func (s *Server) heavyWalletBuilt(chain, addr string) (bool, error) {
 func (s *Server) walletDayRows(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime) ([]BalanceDay, error) {
 	rebuilt, anchor, err := s.rebuildHoldings(chain, ids, node, addr, ends)
 	if err != nil {
+		return nil, err
+	}
+	if err := reachedEnds(anchor, ends); err != nil {
 		return nil, err
 	}
 	return dayRows(s.db, chain, addr, days, ends, sameAnchor(len(days), anchor), rebuilt)
@@ -358,6 +433,10 @@ func replaceWalletDays(tx *gorm.DB, chain, addr string, days []time.Time, rows [
 	}
 	return tx.CreateInBatches(rows, 1000).Error
 }
+
+// SetDeferredWriteWait sets how long, in all, BuildDeferredBalanceDays waits
+// for running appends to finish before it gives up without writing.
+func (s *Server) SetDeferredWriteWait(d time.Duration) { s.deferredWriteWait = d }
 
 // BuildDeferredBalanceDays stores the deferred wallets' holdings over the
 // built span, walking them back together a segment of blocks at a time, and
@@ -421,6 +500,9 @@ func (s *Server) BuildDeferredBalanceDays(chain string, node *ledgerNode, segmen
 		if err != nil {
 			return err
 		}
+		if err := reachedEnds(anchor, de); err != nil {
+			return err
+		}
 		for _, addr := range addrs {
 			if e := walletErrs[addr]; e != nil && failed[addr] == nil {
 				failed[addr] = e
@@ -437,10 +519,13 @@ func (s *Server) BuildDeferredBalanceDays(chain string, node *ledgerNode, segmen
 	if err := walk(from, to); err != nil {
 		return err
 	}
-	for attempt := 0; ; attempt++ {
-		if attempt == 120 {
-			return errors.New("the build stayed busy with appends; nothing was written")
-		}
+	// waitLeft is the time left to wait for running appends; walking the
+	// days they added does not use it.
+	waitLeft := s.deferredWriteWait
+	if waitLeft <= 0 {
+		waitLeft = time.Hour
+	}
+	for {
 		var busy bool
 		var newTo time.Time
 		stored, written := 0, 0
@@ -481,8 +566,13 @@ func (s *Server) BuildDeferredBalanceDays(chain string, node *ledgerNode, segmen
 		}
 		switch {
 		case busy:
+			if waitLeft <= 0 {
+				return errors.New("the build stayed busy with appends; nothing was written")
+			}
 			logf("balance days: an append is running; waiting to write")
-			time.Sleep(30 * time.Second)
+			nap := min(30*time.Second, waitLeft)
+			time.Sleep(nap)
+			waitLeft -= nap
 		case !newTo.IsZero():
 			if err := walk(to.AddDate(0, 0, 1), newTo); err != nil {
 				return err
@@ -602,11 +692,7 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 		return append(append([]time.Time(nil), days...), fillDays...), append(append([]heightTime(nil), ends...), fillEnds...), nil
 	}
 	var built, stored int
-	for {
-		addrs, next, err := s.LedgerAddresses(prefix, cursor, batch)
-		if err != nil {
-			return err
-		}
+	buildEach := func(addrs []string) error {
 		var mu sync.Mutex
 		var firstErr error
 		work := make(chan string)
@@ -619,7 +705,7 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 					wd, we, err := walletDays(a)
 					n := 0
 					if err == nil {
-						n, err = s.buildWalletDays(chain, ids, node, a, wd, we)
+						n, err = s.buildWalletDays(chain, ids, node, a, wd, we, nil)
 					}
 					mu.Lock()
 					if err != nil && firstErr == nil {
@@ -635,8 +721,31 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 		}
 		close(work)
 		wg.Wait()
-		if firstErr != nil {
-			return firstErr
+		return firstErr
+	}
+	// A wallet behind the cursor was built by an earlier run, whose node may
+	// have been behind and stored days it did not reach as not reached. A
+	// rebuild now refuses such a node, so those wallets are built again
+	// before the build resumes.
+	if cursor != "" {
+		redo, err := s.unreachedWallets(chain, from, to)
+		if err != nil {
+			return err
+		}
+		if len(redo) > 0 {
+			logf("balance days: %d addresses have a day of %s to %s that reads as not reached, so they are rebuilt before the build resumes", len(redo), from.Format(apiDateLayout), to.Format(apiDateLayout))
+			if err := buildEach(withWallets(nil, redo)); err != nil {
+				return err
+			}
+		}
+	}
+	for {
+		addrs, next, err := s.LedgerAddresses(prefix, cursor, batch)
+		if err != nil {
+			return err
+		}
+		if err := buildEach(addrs); err != nil {
+			return err
 		}
 		built += len(addrs)
 		if next == "" {

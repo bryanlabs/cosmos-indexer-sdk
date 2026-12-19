@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sdk "github.com/cosmos/cosmos-sdk/types"
@@ -174,6 +175,8 @@ func BalanceHistoryMigrate(db *gorm.DB) error {
 
 const heightHeader = "x-cosmos-block-height"
 
+var errNoIndexedTip = errors.New("no indexed block the node can answer for")
+
 // ledgerNode reads state at a height from the chain's REST API and block
 // results from its RPC.
 type ledgerNode struct {
@@ -185,6 +188,9 @@ type ledgerNode struct {
 	// archive, when set, answers balance history's delegation and rate reads
 	// below the lowest height the node holds.
 	archive *ledgerArchive
+	// transient, set only on one rebuild walk's copy, counts the walk's
+	// reads that failed in transport.
+	transient *atomic.Int64
 }
 
 func newLedgerNode() (*ledgerNode, error) {
@@ -210,11 +216,43 @@ func newLedgerNode() (*ledgerNode, error) {
 	if err != nil {
 		return nil, err
 	}
+	if r := ledgerNodeRetry.Load(); r != nil {
+		rest, rpc = rest.WithRetry(*r), rpc.WithRetry(*r)
+	}
 	return &ledgerNode{rest: rest, rpc: rpc, archive: servingArchive.Load()}, nil
 }
 
+var ledgerNodeRetry atomic.Pointer[servicehttp.Retry]
+
+// SetLedgerNodeRetry makes every ledger node opened after it retry a read our
+// own node refused, reset, timed out on or answered with a 5xx, with backoff, for d before
+// failing it, logging each retry. It never reads another source. A long
+// collection run uses it so a node restart does not end hours of work; the
+// API's live reads do not.
+func SetLedgerNodeRetry(d time.Duration, logf func(string, ...any)) {
+	if d <= 0 {
+		ledgerNodeRetry.Store(nil)
+		return
+	}
+	// A historical delegation the node cannot price answers 500 "invalid
+	// denom" every time (it is read from the staking store instead), and a
+	// height the node has pruned answers 500 "failed to load state" every
+	// time. Both are returned at once rather than waited out as an outage.
+	answer := func(se *servicehttp.StatusError) bool { return ledgerNodeAnswer(se) }
+	ledgerNodeRetry.Store(&servicehttp.Retry{For: d, Max: 30 * time.Second, Timeouts: true, Answer: answer, Logf: logf})
+}
+
 func (n *ledgerNode) at(path string, q url.Values, height int64, out any) error {
-	return n.rest.GetJSONWithHeaders(path, q, map[string]string{heightHeader: strconv.FormatInt(height, 10)}, out)
+	return n.note(n.rest.GetJSONWithHeaders(path, q, map[string]string{heightHeader: strconv.FormatInt(height, 10)}, out))
+}
+
+// note counts a read that failed in transport on a rebuild walk's node, so
+// the walk is repeated even when it went on without that read.
+func (n *ledgerNode) note(err error) error {
+	if err != nil && n.transient != nil && rebuildTransient(err) {
+		n.transient.Add(1)
+	}
+	return err
 }
 
 func (n *ledgerNode) latestHeight() (int64, error) {
@@ -225,7 +263,7 @@ func (n *ledgerNode) latestHeight() (int64, error) {
 			} `json:"header"`
 		} `json:"block"`
 	}
-	if err := n.rest.GetJSON("/cosmos/base/tendermint/v1beta1/blocks/latest", nil, &body); err != nil {
+	if err := n.note(n.rest.GetJSON("/cosmos/base/tendermint/v1beta1/blocks/latest", nil, &body)); err != nil {
 		return 0, err
 	}
 	return strconv.ParseInt(body.Block.Header.Height, 10, 64)
@@ -487,7 +525,7 @@ func (a rpcAttr) decoded() (string, string) {
 	}
 	k, err1 := base64.StdEncoding.DecodeString(a.Key)
 	v, err2 := base64.StdEncoding.DecodeString(a.Value)
-	if err1 == nil && err2 == nil && (string(k) == "amount" || string(k) == "spender" || string(k) == "granter") {
+	if err1 == nil && err2 == nil && (string(k) == "amount" || string(k) == "spender" || string(k) == "granter" || string(k) == "fee") {
 		return string(k), string(v)
 	}
 	return a.Key, a.Value
@@ -573,7 +611,10 @@ func (s *Server) dayEndBlock(ids []int64, day time.Time) (heightTime, error) {
 		}
 	}
 	next, ok, err := first(l)
-	if err != nil || !ok {
+	if err != nil {
+		return heightTime{}, fmt.Errorf("day boundary lookup: %w", err)
+	}
+	if !ok {
 		return heightTime{}, fmt.Errorf("day boundary lookup: %v", err)
 	}
 	var h heightTime
@@ -605,6 +646,12 @@ func (s *Server) ledgerTip(ids []int64, node *ledgerNode, scannedTo int64) (heig
 	if err != nil {
 		return heightTime{}, fmt.Errorf("node latest height: %w", err)
 	}
+	if s.pinnedTip != nil {
+		if latest < s.pinnedTip.Height || (scannedTo > 0 && scannedTo < s.pinnedTip.Height) {
+			return heightTime{}, fmt.Errorf("the node answers to height %d and the scan to %d, below the pinned tip %d", latest, scannedTo, s.pinnedTip.Height)
+		}
+		return *s.pinnedTip, nil
+	}
 	if scannedTo > 0 && scannedTo < latest {
 		latest = scannedTo
 	}
@@ -616,40 +663,92 @@ func (s *Server) ledgerTip(ids []int64, node *ledgerNode, scannedTo int64) (heig
 		return heightTime{}, res.Error
 	}
 	if res.RowsAffected == 0 {
-		return heightTime{}, errors.New("no indexed block the node can answer for")
+		return heightTime{}, errNoIndexedTip
 	}
 	return t, nil
 }
 
 type ledgerCoverage struct {
 	mu       sync.Mutex
-	verified map[int64]int64
+	verified map[coverKey]coveredSpan
+}
+
+// coverKey names a window's start and the chain rows it was counted over.
+type coverKey struct {
+	ids string
+	lo  int64
+}
+
+// coveredSpan is a window (lo, hi] found fully indexed, and when the count
+// that found it had finished.
+type coveredSpan struct {
+	hi int64
+	at time.Time
+}
+
+// ledgerCoverageMemory is the verified-window memory this reader shares with the Server
+// it was made from, so the per-read facades the commission trace builds do
+// not each count the whole window again.
+func (s *Server) ledgerCoverageMemory() *ledgerCoverage {
+	if s.ledgerCovShared != nil {
+		return s.ledgerCovShared
+	}
+	return &s.ledgerCov
 }
 
 // windowIndexed reports whether every block in (lo, hi] has its transactions
-// and block events indexed. Verified spans are remembered per lo.
+// and block events indexed. Verified spans are remembered per lo. Blocks stay
+// indexed once they are, so a remembered span still holds; a read snapshot
+// uses one only if it was verified before the snapshot began, since a block
+// indexed later (a retried failed block) is not visible to it. Over one chain
+// row, whose heights are unique, any remembered span that starts at or below
+// lo and reaches past it proves the blocks it covers, so only the rest is
+// counted and that span is extended; across several rows a duplicate height
+// could hide a hole, so only a span remembered for this exact lo is used.
 func (s *Server) windowIndexed(ids []int64, lo, hi int64) (int64, error) {
-	s.ledgerCov.mu.Lock()
-	if s.ledgerCov.verified == nil {
-		s.ledgerCov.verified = map[int64]int64{}
+	cov := s.ledgerCoverageMemory()
+	cov.mu.Lock()
+	if cov.verified == nil {
+		cov.verified = map[coverKey]coveredSpan{}
 	}
+	key := coverKey{ids: fmt.Sprint(ids), lo: lo}
+	usable := func(v coveredSpan) bool { return s.ledgerCovSince.IsZero() || v.at.Before(s.ledgerCovSince) }
 	from := lo
-	if v, ok := s.ledgerCov.verified[lo]; ok && v <= hi {
-		from = v
+	if len(ids) == 1 {
+		for k, v := range cov.verified {
+			if k.ids == key.ids && k.lo <= lo && v.hi > from && usable(v) {
+				from, key = v.hi, k
+			}
+		}
+	} else if v, ok := cov.verified[key]; ok && usable(v) {
+		if v.hi == hi {
+			from = hi
+		} else if v.hi < hi {
+			from = v.hi
+		}
 	}
-	s.ledgerCov.mu.Unlock()
 	if from >= hi {
+		cov.mu.Unlock()
 		return 0, nil
 	}
+	cov.mu.Unlock()
 	var n int64
-	if err := s.db.Table("blocks").Where("chain_id IN ? AND height > ? AND height <= ? AND tx_indexed AND block_events_indexed", ids, from, hi).Count(&n).Error; err != nil {
+	q := s.db.Table("blocks").Where("chain_id IN ? AND height > ? AND height <= ? AND tx_indexed AND block_events_indexed", ids, from, hi)
+	if len(ids) > 1 {
+		// Several chain rows can each hold a height; count each height once.
+		q = q.Distinct("height")
+	}
+	if err := q.Count(&n).Error; err != nil {
 		return 0, err
 	}
 	missing := (hi - from) - n
 	if missing == 0 {
-		s.ledgerCov.mu.Lock()
-		s.ledgerCov.verified[lo] = hi
-		s.ledgerCov.mu.Unlock()
+		at := time.Now()
+		cov.mu.Lock()
+		if v, ok := cov.verified[key]; !ok || v.hi <= hi {
+			cov.verified[key] = coveredSpan{hi: hi, at: at}
+		}
+		cov.mu.Unlock()
 	}
 	return missing, nil
 }
@@ -692,6 +791,9 @@ func (s *Server) clearIndexHoles(chain string, ids []int64) (int64, error) {
 // ledgerScan is the span whose fee grant use and index holes are recorded,
 // zero when no scan has run for the chain.
 func (s *Server) ledgerScan(chain string) (LedgerScan, error) {
+	if s.pinnedScan != nil {
+		return *s.pinnedScan, nil
+	}
 	var scan LedgerScan
 	if err := s.db.Where("chain = ?", chain).Limit(1).Find(&scan).Error; err != nil {
 		return scan, fmt.Errorf("ledger scan span: %w", err)
@@ -761,7 +863,61 @@ func (s *Server) ledgerStakeEvents(ids []int64, addr, operator string, lo, hi in
 		return nil, nil, err
 	}
 	events := append(groupLedgerRows(msgRows), groupLedgerRows(blockRows)...)
+	records, err := s.shareRecordEventsFor(rel, rp, ids, addr, lo, hi)
+	if err != nil {
+		return nil, nil, err
+	}
+	events = append(events, records...)
 	return append(events, redelegations...), unmatched, nil
+}
+
+// shareRecordEventsFor reads, when addr is a 32-byte account, the
+// tokenize_shares and redeem_shares events in (lo, hi] of the messages that
+// name it, and gives it those of its own share record (shareRecordEvents).
+func (s *Server) shareRecordEventsFor(rel string, rp map[string]any, ids []int64, addr string, lo, hi int64) ([]ledgerEvent, error) {
+	if _, ok := moduleLength(addr); !ok {
+		return nil, nil
+	}
+	if s.blockReads {
+		got, err := windowShareRecordEvents(s.db, rel, rp, ids, []string{addr}, lo, hi)
+		return got[addr], err
+	}
+	var rows []ledgerAttrRow
+	if err := s.db.Raw(shareRecordQuery(rel), withParams(rp, map[string]any{qpAddr: addr, "types": lsmEventTypes, qpIDs: ids, "lo": lo, "hi": hi})).Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("share record events: %w", err)
+	}
+	events := groupLedgerRows(rows)
+	named := map[uint64]bool{}
+	for _, ev := range events {
+		named[ev.Msg] = true
+	}
+	return shareRecordEvents(addr, events, named), nil
+}
+
+// shareRecordQuery is shareRecordEventsFor's read: every tokenize_shares
+// and redeem_shares event, dated at its transaction's effective inclusion in
+// (@lo, @hi], of a message one of whose events names @addr.
+func shareRecordQuery(rel string) string {
+	// The messages that name the account come first, materialized, so the
+	// planner starts from the attribute index and never scans every
+	// tokenize_shares and redeem_shares event for the window.
+	return `WITH named AS MATERIALIZED (
+  SELECT DISTINCT me0.message_id FROM message_event_attributes a0
+  JOIN message_events me0 ON me0.id = a0.message_event_id
+  WHERE left(a0.value, 100) = left(@addr, 100) AND a0.value = @addr)
+SELECT * FROM (` + datedBranches(`
+SELECT me.id AS event_id, me.message_id, b.height, b.time_stamp, 1 AS phase, t.type, k.key, a.value, a.index AS attr_index
+FROM named n
+JOIN messages m ON m.id = n.message_id
+JOIN message_events me ON me.message_id = m.id
+JOIN message_event_types t ON t.id = me.message_event_type_id
+JOIN txes x ON x.id = m.tx_id
+{{BLOCK}}
+JOIN message_event_attributes a ON a.message_event_id = me.id
+JOIN message_event_attribute_keys k ON k.id = a.message_event_attribute_key_id
+WHERE t.type IN @types
+AND b.chain_id IN @ids AND b.height > @lo AND b.height <= @hi {{OWN}}`, rel) + `) u
+ORDER BY height, event_id, attr_index`
 }
 
 // ledgerQueries are ledgerStakeEvents' reads of a wallet's message events,
@@ -1355,7 +1511,15 @@ ORDER BY height, tx_id`,
 	}
 	// A repair run's preview never records fee outcomes.
 	if len(pending) > 0 && node != nil && s.preview == nil {
-		resolved := s.resolveFailedFees(chain, pending, node)
+		resolved, outage, err := s.resolveFailedFees(chain, pending, node)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(resolved) < len(pending) && outage != nil {
+			// A fee outcome left unknown only because the node could not
+			// answer is an outage, never an unknown fee.
+			return nil, 0, fmt.Errorf("failed transaction fee outcomes: %w", outage)
+		}
 		for id, charged := range resolved {
 			r := failed[id]
 			r.Resolved, r.Charged = true, charged
@@ -1381,16 +1545,25 @@ ORDER BY height, tx_id`,
 }
 
 // resolveFailedFees reads failed transactions' fee outcomes from the node's
-// block results and records them.
-func (s *Server) resolveFailedFees(chain string, rows []ledgerFeeRow, node *ledgerNode) map[uint]string {
+// block results and records them. A block it cannot read leaves its outcomes
+// unknown, except on a balance rebuild's reader, where a read that failed in
+// transport is returned as err so the walk is repeated. outage is the first
+// read that failed because the node could not answer, if any.
+func (s *Server) resolveFailedFees(chain string, rows []ledgerFeeRow, node *ledgerNode) (out map[uint]string, outage error, err error) {
 	byHeight := map[int64][]ledgerFeeRow{}
 	for _, r := range rows {
 		byHeight[r.Height] = append(byHeight[r.Height], r)
 	}
-	out := map[uint]string{}
+	out = map[uint]string{}
 	for h, rs := range byHeight {
 		charges, err := node.failedTxCharges(h, chainParam(chain) == apiMainnet && h < hubFailedTxEventsFrom)
 		if err != nil {
+			if s.rebuildStrict != nil && rebuildTransient(err) {
+				return nil, nil, fmt.Errorf("failed transaction fees at height %d: %w", h, err)
+			}
+			if outage == nil && nodeOutage(err) {
+				outage = err
+			}
 			continue
 		}
 		for _, r := range rs {
@@ -1408,7 +1581,7 @@ func (s *Server) resolveFailedFees(chain string, rows []ledgerFeeRow, node *ledg
 			out[r.TxID] = charged
 		}
 	}
-	return out
+	return out, outage, nil
 }
 
 // SweepFailedTxFees records fee outcomes for failed transactions in the
@@ -1442,7 +1615,7 @@ WHERE b.chain_id IN @ids AND b.height > @lo AND x.code <> 0 AND o.tx_id IS NULL`
 	if len(rows) == 0 {
 		return
 	}
-	done := s.resolveFailedFees(chain, rows, node)
+	done, _, _ := s.resolveFailedFees(chain, rows, node)
 	logf("failed-fee sweep: recorded %d of %d failed transactions", len(done), len(rows))
 }
 
@@ -1691,6 +1864,15 @@ const rewardsNote = "Unclaimed staking rewards are not included in a past-date b
 // HistoricalBalances rebuilds addr at the end of each day. One anchor and one
 // event read serve every day.
 func (s *Server) HistoricalBalances(chain, addr string, days []time.Time) ([]HistoricalBalance, error) {
+	return s.historicalBalances(chain, addr, days, false)
+}
+
+// historicalBalances is HistoricalBalances; with amountsOnly it leaves every
+// line's symbol, quantity, price and value unset and asks the price service
+// nothing, for a caller that reads only base amounts, buckets, validators,
+// the approximate marks, the status and the height. Those are the same
+// either way.
+func (s *Server) historicalBalances(chain, addr string, days []time.Time, amountsOnly bool) ([]HistoricalBalance, error) {
 	out := make([]HistoricalBalance, len(days))
 	for i, d := range days {
 		out[i] = HistoricalBalance{Address: addr, Date: d.UTC().Format(apiDateLayout), Lines: []BalanceLine{}}
@@ -1727,7 +1909,10 @@ func (s *Server) HistoricalBalances(chain, addr string, days []time.Time) ([]His
 	if err != nil {
 		return nil, err
 	}
-	meta := s.oracle.Denoms(chain)
+	var meta map[string]DenomMeta
+	if !amountsOnly {
+		meta = s.oracle.Denoms(chain)
+	}
 	var idx []int
 	var targets []heightTime
 	for i, d := range days {
@@ -1756,7 +1941,7 @@ func (s *Server) HistoricalBalances(chain, addr string, days []time.Time) ([]His
 			hb := &out[i]
 			bt := ht.TimeStamp.UTC()
 			hb.Height, hb.BlockTime, hb.AnchorHeight = ht.Height, &bt, row.AnchorHeight
-			s.fillBalanceLines(chain, meta, hb, h, d)
+			s.fillBalanceLinesWith(chain, meta, hb, h, d, amountsOnly)
 			continue
 		}
 		idx, targets = append(idx, i), append(targets, ht)
@@ -1776,7 +1961,7 @@ func (s *Server) HistoricalBalances(chain, addr string, days []time.Time) ([]His
 		}
 		bt := targets[j].TimeStamp.UTC()
 		hb.Height, hb.BlockTime, hb.AnchorHeight = targets[j].Height, &bt, anchor
-		s.fillBalanceLines(chain, meta, hb, r.Holdings, days[idx[j]])
+		s.fillBalanceLinesWith(chain, meta, hb, r.Holdings, days[idx[j]], amountsOnly)
 	}
 	return out, nil
 }
@@ -1799,7 +1984,17 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 	}
 	tip, err := s.ledgerTip(ids, node, scan.FeeGrantsTo)
 	if err != nil {
+		// A rebuild's node that answers below every indexed block has
+		// restarted from older state; the span's end proves it served more.
+		if g := s.rebuildStrict; g != nil && errors.Is(err, errNoIndexedTip) && g.tipFloor.Load() > 0 {
+			return nil, 0, nodeBehind{floor: g.tipFloor.Load()}
+		}
 		return nil, 0, err
+	}
+	if s.rebuildStrict != nil {
+		if err := s.rebuildStrict.holdTip(tip.Height); err != nil {
+			return nil, 0, err
+		}
 	}
 	out, usable, lowest, err := s.ledgerTargets(chain, ids, addr, targets, scan, tip)
 	if err != nil {
@@ -1808,6 +2003,10 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 	mainnet := chainParam(chain) == apiMainnet
 	transfers := mainnet && s.earlyHub.transfers
 	attribute := mainnet && s.earlyHub.unnamedStaking
+	var recordsNamedFrom int64
+	if mainnet {
+		recordsNamedFrom = hubStakingDelegatorFrom
+	}
 	if len(usable) == 0 {
 		return out, tip.Height, nil
 	}
@@ -1956,7 +2155,7 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 	for _, i := range usable {
 		heights = append(heights, targets[i].Height)
 	}
-	held, err := walkBack(ledgerInput{Address: addr, Operator: operator, BondDenom: s.native.Denom, Anchor: anchor, Events: events, Fees: fees, Slashes: slashes, Samples: samples, RateAt: rateAt, OnAbsent: onAbsent, TransfersBelow: transfersBelow}, heights)
+	held, err := walkBack(ledgerInput{Address: addr, Operator: operator, BondDenom: s.native.Denom, Anchor: anchor, Events: events, Fees: fees, Slashes: slashes, Samples: samples, RateAt: rateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent, TransfersBelow: transfersBelow, RecordsNamedFrom: recordsNamedFrom}, heights)
 	if err != nil {
 		var inc ledgerInconsistent
 		if errors.As(err, &inc) {
@@ -2070,13 +2269,34 @@ func touchedValidators(anchor ledgerAnchor, events []ledgerEvent) map[string]boo
 	}
 	for _, e := range events {
 		for _, a := range e.Attrs {
-			if hrp, _, ok := strings.Cut(a.Value, "1"); ok && strings.HasSuffix(hrp, apiValoper) {
+			if isOperatorValue(a.Value) {
 				out[a.Value] = true
 			}
 		}
 	}
 	return out
 }
+
+// isOperatorValue says whether an event attribute's value has the form of a
+// validator's operator address as a whole: a letters-only prefix ending in
+// valoper, a 1, then bech32 characters only. A share token amount such as
+// 400cosmosvaloper1.../42 also has valoper before its first 1, but is not
+// one.
+func isOperatorValue(v string) bool {
+	hrp, data, ok := strings.Cut(v, "1")
+	if !ok || data == "" || !strings.HasSuffix(hrp, apiValoper) {
+		return false
+	}
+	for _, c := range hrp {
+		if c < 'a' || c > 'z' {
+			return false
+		}
+	}
+	return strings.Trim(data, bech32Charset) == ""
+}
+
+// bech32Charset is the characters a bech32 address's data part is written in.
+const bech32Charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
 // sampledValidators is every validator the wallet touched whose rate is not
 // known to be one throughout the window.
@@ -2228,7 +2448,7 @@ func needsSlashes(anchor ledgerAnchor, events []ledgerEvent) bool {
 	}
 	for _, e := range events {
 		switch e.Type {
-		case "delegate", "unbond", "redelegate", "cancel_unbonding_delegation", "tokenize_shares", "redeem_shares", "create_validator":
+		case "delegate", "unbond", "redelegate", "cancel_unbonding_delegation", "tokenize_shares", "redeem_shares", "create_validator", ledgerRecordTokenize, ledgerRecordRedeem:
 			return true
 		}
 	}
@@ -2250,6 +2470,10 @@ func balanceStatusFor(err error) (string, string) {
 
 // fillBalanceLines prices each holding at the day's close and totals them.
 func (s *Server) fillBalanceLines(chain string, meta map[string]DenomMeta, hb *HistoricalBalance, h ledgerHoldings, day time.Time) {
+	s.fillBalanceLinesWith(chain, meta, hb, h, day, false)
+}
+
+func (s *Server) fillBalanceLinesWith(chain string, meta map[string]DenomMeta, hb *HistoricalBalance, h ledgerHoldings, day time.Time, amountsOnly bool) {
 	for _, m := range []map[string]*big.Int{h.DelegationError, h.UnbondingError} {
 		for _, v := range sortedKeys(m) {
 			if m[v].Cmp(balanceMaxError) > 0 {
@@ -2261,8 +2485,17 @@ func (s *Server) fillBalanceLines(chain string, meta map[string]DenomMeta, hb *H
 	}
 	hb.Status = balanceExact
 	add := func(bucket, validator, denom string, amt, bound *big.Int) {
-		row := s.buildRow(chain, meta, day, "", "balance", "", denom, amt.String(), "", "")
 		approx := bound != nil && bound.Sign() > 0
+		if amountsOnly {
+			line := BalanceLine{Bucket: bucket, Validator: validator, Denom: denom, AmountBase: amt.String(), Approximate: approx}
+			if approx {
+				line.MaxErrorBase = bound.String()
+				hb.Status = balanceApproximate
+			}
+			hb.Lines = append(hb.Lines, line)
+			return
+		}
+		row := s.buildRow(chain, meta, day, "", "balance", "", denom, amt.String(), "", "")
 		line := BalanceLine{
 			Bucket: bucket, Validator: validator, Denom: denom, Symbol: row.exportSymbol(),
 			AmountBase: amt.String(), Quantity: row.Amount, PriceMissing: row.PriceMissing,

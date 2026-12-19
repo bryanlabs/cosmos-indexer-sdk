@@ -54,8 +54,14 @@ func TestFlowArchiveGivesUpAfterBound(t *testing.T) {
 	defer srv.Close()
 	a, _ := newFlowArchive(srv.URL)
 	var out struct{}
-	if err := a.response("x", 7, "abci_query", url.Values{}, &out); err == nil {
+	err := a.response("x", 7, "abci_query", url.Values{}, &out)
+	if err == nil {
 		t.Fatal("want error")
+	}
+	// No answer after every attempt is an outage, not a finding: the trace
+	// that asked must store nothing, however the error is wrapped.
+	if !flowSourceUnavailable(err) || !flowSourceUnavailable(fmt.Errorf("opening: %w", err)) || !a.gaveUp.Load() {
+		t.Fatalf("a request that never got an answer must be an outage: %v", err)
 	}
 	if hits.Load() != int64(flowArchiveAttempts) || len(a.receipts) != 0 {
 		t.Fatalf("hits %d receipts %d", hits.Load(), len(a.receipts))
@@ -150,5 +156,41 @@ func TestFlowArchiveBackoffCappedAtOneMinute(t *testing.T) {
 	}
 	if total < 2*time.Minute {
 		t.Fatalf("retries wait only %s in all", total)
+	}
+}
+
+func TestFlowArchiveBackoffIsCappedAndOutlastsASlowSpell(t *testing.T) {
+	var total time.Duration
+	for attempt := 1; attempt < flowArchiveAttempts; attempt++ {
+		wait := flowArchiveBackoff(attempt)
+		if wait <= 0 || wait > time.Minute {
+			t.Fatalf("attempt %d waits %s", attempt, wait)
+		}
+		total += wait
+	}
+	if total < 30*time.Minute {
+		t.Fatalf("all waits together are %s, under the half hour a slow archive spell must not outlast", total)
+	}
+}
+
+func TestFlowArchiveAnswersAreNotOutages(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"jsonrpc":"2.0","id":-1,"error":{"code":-32603,"message":"Internal error"}}`))
+	}))
+	defer srv.Close()
+	a, _ := newFlowArchive(srv.URL)
+	var out struct{}
+	err := a.response("x", 7, "abci_query", url.Values{}, &out)
+	if err == nil || flowSourceUnavailable(err) || a.gaveUp.Load() {
+		t.Fatalf("an error the archive answered with stays a stored finding, as before: %v", err)
+	}
+	for _, finding := range []error{
+		fmt.Errorf("commission opening requires exact archive state"),
+		fmt.Errorf("commission archive day boundary differs from indexed boundary"),
+		fmt.Errorf("slash at height 5 has no power"),
+	} {
+		if flowSourceUnavailable(finding) {
+			t.Fatalf("%v is not an outage of a source", finding)
+		}
 	}
 }

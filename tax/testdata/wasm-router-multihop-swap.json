@@ -1,0 +1,491 @@
+{
+ "source": "cosmoshub-4 production index, addresses replaced by same-length placeholders",
+ "message_type": "/cosmwasm.wasm.v1.MsgExecuteContract",
+ "height": "30789913",
+ "code": 0,
+ "events": [
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "action",
+     "value": "/cosmwasm.wasm.v1.MsgExecuteContract"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1q3sy7v5ukkkwurn4tjchdgfemumkrjehc3zp48"
+    },
+    {
+     "key": "module",
+     "value": "wasm"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "spender",
+     "value": "cosmos1q3sy7v5ukkkwurn4tjchdgfemumkrjehc3zp48"
+    },
+    {
+     "key": "amount",
+     "value": "4607399436ibc/0F8D3C0F081E126A4E275703DA67165DA5353C81F45E945140D0F961B9F7692A"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "receiver",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "amount",
+     "value": "4607399436ibc/0F8D3C0F081E126A4E275703DA67165DA5353C81F45E945140D0F961B9F7692A"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "recipient",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1q3sy7v5ukkkwurn4tjchdgfemumkrjehc3zp48"
+    },
+    {
+     "key": "amount",
+     "value": "4607399436ibc/0F8D3C0F081E126A4E275703DA67165DA5353C81F45E945140D0F961B9F7692A"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "execute",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "execute",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "4607399436ibc/0F8D3C0F081E126A4E275703DA67165DA5353C81F45E945140D0F961B9F7692A"
+    },
+    {
+     "key": "spender",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "4607399436ibc/0F8D3C0F081E126A4E275703DA67165DA5353C81F45E945140D0F961B9F7692A"
+    },
+    {
+     "key": "receiver",
+     "value": "cosmos17ar7wjaynrluhkwkzuncjytf4xzydt429lhzd58f7wvz2q6nxzzqrpx8dd"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "4607399436ibc/0F8D3C0F081E126A4E275703DA67165DA5353C81F45E945140D0F961B9F7692A"
+    },
+    {
+     "key": "recipient",
+     "value": "cosmos17ar7wjaynrluhkwkzuncjytf4xzydt429lhzd58f7wvz2q6nxzzqrpx8dd"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "execute",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos17ar7wjaynrluhkwkzuncjytf4xzydt429lhzd58f7wvz2q6nxzzqrpx8dd"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "wasm",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos17ar7wjaynrluhkwkzuncjytf4xzydt429lhzd58f7wvz2q6nxzzqrpx8dd"
+    },
+    {
+     "key": "action",
+     "value": "swap"
+    },
+    {
+     "key": "ask_asset",
+     "value": "uatom"
+    },
+    {
+     "key": "burn_fee_amount",
+     "value": "0"
+    },
+    {
+     "key": "offer_amount",
+     "value": "4607399436"
+    },
+    {
+     "key": "offer_asset",
+     "value": "ibc/0F8D3C0F081E126A4E275703DA67165DA5353C81F45E945140D0F961B9F7692A"
+    },
+    {
+     "key": "protocol_fee_amount",
+     "value": "1079"
+    },
+    {
+     "key": "receiver",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "return_amount",
+     "value": "536981"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "spread_amount",
+     "value": "321"
+    },
+    {
+     "key": "swap_fee_amount",
+     "value": "1619"
+    },
+    {
+     "key": "swap_type",
+     "value": "ConstantProduct"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "536981uatom"
+    },
+    {
+     "key": "spender",
+     "value": "cosmos17ar7wjaynrluhkwkzuncjytf4xzydt429lhzd58f7wvz2q6nxzzqrpx8dd"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "536981uatom"
+    },
+    {
+     "key": "receiver",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "536981uatom"
+    },
+    {
+     "key": "recipient",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos17ar7wjaynrluhkwkzuncjytf4xzydt429lhzd58f7wvz2q6nxzzqrpx8dd"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "execute",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "536981uatom"
+    },
+    {
+     "key": "spender",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "536981uatom"
+    },
+    {
+     "key": "receiver",
+     "value": "cosmos1uw4znlnl27vc28l7w9ra56fd5u57yhnylmd7tgzs0m47z98ut3hqx906zc"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "536981uatom"
+    },
+    {
+     "key": "recipient",
+     "value": "cosmos1uw4znlnl27vc28l7w9ra56fd5u57yhnylmd7tgzs0m47z98ut3hqx906zc"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "execute",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos1uw4znlnl27vc28l7w9ra56fd5u57yhnylmd7tgzs0m47z98ut3hqx906zc"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "wasm",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos1uw4znlnl27vc28l7w9ra56fd5u57yhnylmd7tgzs0m47z98ut3hqx906zc"
+    },
+    {
+     "key": "action",
+     "value": "swap"
+    },
+    {
+     "key": "ask_asset",
+     "value": "ibc/985E70DE9FDED9F0772CF561D3779903F49D5293C214EA2C5B1370D9B78C4D7B"
+    },
+    {
+     "key": "burn_fee_amount",
+     "value": "0"
+    },
+    {
+     "key": "offer_amount",
+     "value": "536981"
+    },
+    {
+     "key": "offer_asset",
+     "value": "uatom"
+    },
+    {
+     "key": "protocol_fee_amount",
+     "value": "16637516"
+    },
+    {
+     "key": "receiver",
+     "value": "cosmos1q3sy7v5ukkkwurn4tjchdgfemumkrjehc3zp48"
+    },
+    {
+     "key": "return_amount",
+     "value": "1642122846"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos16039r563l90v2hqfejqk7xndmtltz52l5w9hn50jpkhw5tkj8kfshpjw2e"
+    },
+    {
+     "key": "spread_amount",
+     "value": "10446065"
+    },
+    {
+     "key": "swap_fee_amount",
+     "value": "4991254"
+    },
+    {
+     "key": "swap_type",
+     "value": "ConstantProduct"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "1642122846ibc/985E70DE9FDED9F0772CF561D3779903F49D5293C214EA2C5B1370D9B78C4D7B"
+    },
+    {
+     "key": "spender",
+     "value": "cosmos1uw4znlnl27vc28l7w9ra56fd5u57yhnylmd7tgzs0m47z98ut3hqx906zc"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "1642122846ibc/985E70DE9FDED9F0772CF561D3779903F49D5293C214EA2C5B1370D9B78C4D7B"
+    },
+    {
+     "key": "receiver",
+     "value": "cosmos1q3sy7v5ukkkwurn4tjchdgfemumkrjehc3zp48"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "1642122846ibc/985E70DE9FDED9F0772CF561D3779903F49D5293C214EA2C5B1370D9B78C4D7B"
+    },
+    {
+     "key": "recipient",
+     "value": "cosmos1q3sy7v5ukkkwurn4tjchdgfemumkrjehc3zp48"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1uw4znlnl27vc28l7w9ra56fd5u57yhnylmd7tgzs0m47z98ut3hqx906zc"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  }
+ ]
+}
