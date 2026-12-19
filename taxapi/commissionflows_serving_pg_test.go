@@ -321,7 +321,7 @@ func TestDefaultCommissionServingSources(t *testing.T) {
 		require.NotEmpty(t, src.Build)
 		require.NotEmpty(t, src.Profile)
 	}
-	require.Len(t, seen, 260)
+	require.Len(t, seen, 261)
 	require.Empty(t, defaultCommissionServingSources[apiTestnet])
 }
 
