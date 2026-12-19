@@ -441,3 +441,34 @@ func TestEighteenthOversizedBlockRefusesItsCarries(t *testing.T) {
 	}
 	seventeenthRefusedAsOff(t, big, len(big)-3)
 }
+
+// The block bound counts every row of the block time: A's reward is carried
+// to B beside a claim whose 20,002 rows at one block time are all excluded
+// rewards, lot-inert, of A's component. The block fixes no order, so the
+// carry is refused and B's sale keeps its gain with own transfers off.
+// Round 19 review.
+func TestNineteenthOversizedInertBlockRefusesTheComponent(t *testing.T) {
+	r := ownReward(ownWalletA, ownDay1.Add(-time.Hour), 1, 5, 42)
+	rows := append([]Row{r}, eighteenthWideClaim(5000)...)
+	n := len(rows) - 4
+	for i := 1; i <= n; i++ {
+		rows[i].Excluded = true
+	}
+	if n <= oracleMaxBlockRows {
+		t.Fatalf("%d excluded rows at the block time, not over the bound", n)
+	}
+	inert := 0
+	for i := 1; i <= n; i++ {
+		if lotInert(rows[i]) && blockTimeOf(rows[i]) == blockTimeOf(rows[1]) {
+			inert++
+		}
+	}
+	if inert != n {
+		t.Fatalf("%d of %d claim rows are lot-inert at one block time", inert, n)
+	}
+	seventeenthRefusedAsOff(t, rows, n+1)
+	c, _ := carryComponents(rows)
+	if c(rows[1]) == "" || c(rows[1]) != c(rows[n+1]) {
+		t.Fatalf("the excluded claim rows are not in the carry's component")
+	}
+}

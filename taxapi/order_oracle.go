@@ -1112,34 +1112,31 @@ func unorderedComponents(rows []Row) (func(Row) string, map[string]bool) {
 // components for which some block allows more than one. The model is built
 // over every row of each block that holds such a row, whatever its wallet
 // or asset, and then pruned to the component's rows. A block time holding
-// more than oracleMaxBlockRows rows fixes no order: every component with a
-// row there is not fixed.
+// more than oracleMaxBlockRows rows, of any wallet or asset, fixes no order:
+// every component with a row there, lot-inert or not, is not fixed.
 func componentOrders(rows []Row, component func(Row) string) (map[string][]Row, map[string]bool) {
+	size := map[blockTime]int{}
+	for _, r := range rows {
+		size[blockTimeOf(r)]++
+	}
+	orders, unfixed := map[string][]Row{}, map[string]bool{}
 	of := make([]string, len(rows))
 	held := map[blockTime]bool{}
 	for i, r := range rows {
-		if c := component(r); c != "" && !lotInert(r) {
+		c := component(r)
+		switch at := blockTimeOf(r); {
+		case c == "":
+		case size[at] > oracleMaxBlockRows:
+			unfixed[c] = true
+		case !lotInert(r):
 			of[i] = c
-			held[blockTimeOf(r)] = true
+			held[at] = true
 		}
 	}
-	size := map[blockTime]int{}
-	for _, r := range rows {
-		if held[blockTimeOf(r)] {
-			size[blockTimeOf(r)]++
-		}
-	}
-	orders, unfixed := map[string][]Row{}, map[string]bool{}
 	var block []Row
 	var back []int
 	for i, r := range rows {
-		switch at := blockTimeOf(r); {
-		case !held[at]:
-		case size[at] > oracleMaxBlockRows:
-			if of[i] != "" {
-				unfixed[of[i]] = true
-			}
-		default:
+		if held[blockTimeOf(r)] {
 			block = append(block, r)
 			back = append(back, i)
 		}
