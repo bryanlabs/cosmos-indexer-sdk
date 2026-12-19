@@ -693,10 +693,12 @@ func thirteenthSeeds(n int64) int64 {
 }
 
 // A bound never samples: in each of seven blocks A gets two coins at
-// different prices in two transactions with no stored position, then sends
-// all fourteen to B in a positioned transaction. Every order of the blocks
-// leaves B the same coins, so listing every order says the transfer is
-// safe, but the order of each block's two lots gives 128 states, past
+// different prices in two transactions with no stored position, sends all
+// fourteen out of the set in a positioned transaction, gets one more coin
+// and sends it to B in a positioned transaction. Every order of the blocks
+// ends in one state, the fourteen lots gone whatever their order, so
+// listing every order says the transfer is safe, but the order of each
+// block's two lots gives 128 states before they leave, past
 // oracleMaxStates, so the check stops and the transfer is unpaired and
 // marked rather than judged on the states it kept.
 func TestThirteenthReviewBoundRefusesWithoutSampling(t *testing.T) {
@@ -709,9 +711,10 @@ func TestThirteenthReviewBoundRefusesWithoutSampling(t *testing.T) {
 			rows = append(rows, r)
 		}
 	}
+	rows = append(rows, ownLeg(a, a, ownOutside, "O", ownDay1.Add(8*time.Hour), 14, 4), ownLeg(a, ownOutside, a, "R8", ownDay1.Add(9*time.Hour), 1, 50))
 	u := ownDay1.Add(10 * time.Hour)
-	rows = append(rows, ownLeg(a, a, b, "T", u, 14, 4), ownLeg(b, a, b, "T", u, 14, 4))
-	positioned(rows, "T")
+	rows = append(rows, ownLeg(a, a, b, "T", u, 1, 4), ownLeg(b, a, b, "T", u, 1, 4))
+	positioned(rows, "O", "T")
 	markOrderUnconfirmed(rows)
 	if 1<<7 <= oracleMaxStates {
 		t.Fatalf("the history should need more than %d states", oracleMaxStates)
