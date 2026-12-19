@@ -9,7 +9,6 @@ import (
 	txlog "github.com/DefiantLabs/cosmos-indexer/cosmos/modules/tx"
 	"github.com/DefiantLabs/cosmos-indexer/tax"
 	sdk "github.com/cosmos/cosmos-sdk/types"
-	"github.com/cosmos/cosmos-sdk/x/authz"
 	dist "github.com/cosmos/cosmos-sdk/x/distribution/types"
 )
 
@@ -173,41 +172,11 @@ func authzFromStoredLog(log *txlog.LogMessage, old []tax.TaxableEvent) ([]tax.Ta
 	return withAuthzWasmSupplement(out, log), nil
 }
 
-// Reasons a MsgExec holding a DEX swap is refused on replay. Its rows are
-// classified only from its original body over a complete log: rebuilding
-// them from the stored log alone lost, reordered or deleted wallet rows in
-// every way that was tried.
-var (
-	errAuthzSwapNeedsBody        = errors.New("authz swap needs original transaction body")
-	errAuthzSwapLogIncomplete    = errors.New("authz swap log holds fewer swaps than its stored rows; needs complete transaction log")
-	errAuthzSwapLogUnassigned    = errors.New("authz swap log has events no inner message carries; needs complete transaction log")
-	errAuthzSwapLogMissesMessage = errors.New("authz swap log has no events for an inner message of its body; needs complete transaction log")
-	errAuthzSwapLegsDropped      = errors.New("authz swap replay drops the stored swap legs; needs complete transaction log")
-)
-
-// authzSwapRefusal refuses a MsgExec whose stored rows hold DEX swap legs or
-// whose log holds a wasm swap, before it is planned, unless its decoded body
-// (nil when there is none) is replayed over a log complete for it. A log is
-// not complete when it holds fewer swaps than the stored legs need (two legs
-// a hop at most, so a trivial or truncated log never replaces them), has
-// events or swaps no inner message carries, or has no events for one of the
-// body's inner messages.
-func authzSwapRefusal(exec *authz.MsgExec, log *txlog.LogMessage, old []tax.TaxableEvent) error {
-	stored, swaps := swapLegs(old), tax.SwapActions(log)
-	switch {
-	case stored == 0 && swaps == 0:
-		return nil
-	case exec == nil:
-		return errAuthzSwapNeedsBody
-	case stored > 2*swaps:
-		return errAuthzSwapLogIncomplete
-	case tax.AuthzLogUnassigned(log):
-		return errAuthzSwapLogUnassigned
-	case !tax.AuthzLogCovers(log, len(exec.Msgs)):
-		return errAuthzSwapLogMissesMessage
-	}
-	return nil
-}
+// errAuthzSwapNotReplayed refuses every MsgExec whose stored rows hold DEX
+// swap legs or whose stored log holds a wasm swap, with or without its body.
+// Replaying one from the stored log lost, re-owned or deleted wallet rows in
+// every way that was tried; its rows come only from a reindex of its block.
+var errAuthzSwapNotReplayed = errors.New("authz swap is not replayed from a stored log; needs a reindex from the block")
 
 func swapLegs(rows []tax.TaxableEvent) int {
 	n := 0

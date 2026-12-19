@@ -7,8 +7,10 @@ import (
 
 	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
 	txlog "github.com/DefiantLabs/cosmos-indexer/cosmos/modules/tx"
+	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/cosmos-sdk/x/authz"
+	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 
 	"github.com/DefiantLabs/cosmos-indexer/tax"
 )
@@ -59,22 +61,6 @@ func (f authzSwapFixture) perHopRows() []tax.TaxableEvent {
 		{Category: sw, FromAddr: f.wallet, Amount: "500", Denom: "uatom"},
 		{Category: sw, ToAddr: f.wallet, Amount: "70", Denom: "ibc/BBB"},
 		{Category: string(tax.CategoryTransfer), FromAddr: f.wallet, ToAddr: f.router, Amount: "900", Denom: "ibc/AAA", Detail: `{"contract":"` + f.router + `","fallback":"bank","review_reason":"unclassified_contract_movement","review_required":"true"}`},
-	}
-}
-
-func (f authzSwapFixture) requireOneTrade(t *testing.T, got []tax.TaxableEvent) {
-	t.Helper()
-	want := []tax.TaxableEvent{
-		{Category: string(tax.CategorySwap), FromAddr: f.wallet, Amount: "900", Denom: "ibc/AAA"},
-		{Category: string(tax.CategorySwap), ToAddr: f.wallet, Amount: "70", Denom: "ibc/BBB"},
-	}
-	if len(got) != len(want) {
-		t.Fatalf("got %d rows, want the wallet's one trade in %d", len(got), len(want))
-	}
-	for i := range want {
-		if rowKey(got[i]) != rowKey(want[i]) {
-			t.Fatalf("row %d: got %s, want %s", i, rowKey(got[i]), rowKey(want[i]))
-		}
 	}
 }
 
@@ -131,60 +117,93 @@ func execRow(body []byte) row {
 	return r
 }
 
-// requireRefused plans one MsgExec and requires the refusal reason, with
-// its stored rows left exactly as they were.
-func requireRefused(t *testing.T, name string, body []byte, log *txlog.LogMessage, old []tax.TaxableEvent, want error) {
+// requireRefused plans one MsgExec, with its body and without, and requires
+// the swap refusal with its stored rows left exactly as they were.
+func requireRefused(t *testing.T, name string, body []byte, log *txlog.LogMessage, old []tax.TaxableEvent) {
 	t.Helper()
 	codec, err := repairCodec()
 	if err != nil {
 		t.Fatal(err)
 	}
-	before := slices.Clone(old)
-	got, _, refused := planMessage(codec, execRow(body), log, old)
-	if refused != want.Error() {
-		t.Errorf("%s: refused %q with %d planned rows, want %q", name, refused, len(got), want)
-	}
-	if !same(before, old) {
-		t.Errorf("%s: stored rows changed", name)
+	for _, b := range [][]byte{nil, body} {
+		before := slices.Clone(old)
+		got, _, refused := planMessage(codec, execRow(b), log, old)
+		if refused != errAuthzSwapNotReplayed.Error() {
+			t.Errorf("%s, body %t: refused %q with %d planned rows, want %q", name, b != nil, refused, len(got), errAuthzSwapNotReplayed)
+		}
+		if !same(before, old) {
+			t.Errorf("%s, body %t: stored rows changed", name, b != nil)
+		}
 	}
 }
 
-// Every message shape a second review showed losing, reordering or
-// deleting wallet rows when its legs were rebuilt from the stored log is
-// refused whole, and its stored rows are left alone.
-func TestAuthzSwapReplayRefusesWithoutBodyOrCompleteLog(t *testing.T) {
+// indexed is what the indexer writes for a MsgExec body over its full log.
+func indexed(t *testing.T, body []byte, log *txlog.LogMessage) []tax.TaxableEvent {
+	t.Helper()
+	codec, err := repairCodec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var msg sdk.Msg
+	if err := codec.UnpackAny(&codectypes.Any{TypeUrl: typeURLAuthzExec, Value: body}, &msg); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := parse(msg, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rows
+}
+
+// Every message shape three reviews showed losing, re-owning, reordering
+// or deleting wallet rows on replay is refused whole, body or no body, and
+// its stored rows are left alone.
+func TestAuthzSwapIsNeverReplayedFromStoredLog(t *testing.T) {
 	f := newAuthzSwapFixture()
 	l, credit := f.withLaterMessages()
 	legs := f.laterLegs()
+	body := f.execBody(t)
 
-	requireRefused(t, "per-hop rows, no body", nil, f.log, f.perHopRows(), errAuthzSwapNeedsBody)
-	requireRefused(t, "truncated", nil, f.log, legs, errAuthzSwapNeedsBody)
-	requireRefused(t, "placement", nil, l, append(f.perHopRows()[:4], credit), errAuthzSwapNeedsBody)
+	requireRefused(t, "per-hop rows", body, f.log, f.perHopRows())
+	requireRefused(t, "truncated", body, f.log, legs)
+	requireRefused(t, "placement", body, l, append(f.perHopRows()[:4], credit))
 
 	reward := withEvent(l, len(f.log.Events), authzEvent("withdraw_rewards", "amount", "500uatom", "validator", waValidator, "delegator", f.wallet, "authz_msg_index", "1"))
 	r := credit
 	r.Category, r.FromAddr, r.ValidatorAddress = categoryReward, "", waValidator
-	requireRefused(t, "reward", nil, reward, slices.Insert(slices.Clone(legs), 2, r), errAuthzSwapNeedsBody)
+	requireRefused(t, "reward", body, reward, slices.Insert(slices.Clone(legs), 2, r))
 
 	untagged := withEvent(f.log, 2, txlog.LogMessageEvent{Type: "transfer", Attributes: slices.Delete(slices.Clone(f.log.Events[2].Attributes), 3, 4)})
-	requireRefused(t, "untagged", nil, untagged, f.perHopRows(), errAuthzSwapNeedsBody)
+	requireRefused(t, "untagged", body, untagged, f.perHopRows())
 
 	onePayment := &txlog.LogMessage{Events: append(slices.Clone(f.log.Events),
 		authzEvent("transfer", "sender", f.router, "recipient", f.poolA, "amount", "900ibc/AAA", "authz_msg_index", "0"),
 		authzEvent("wasm", "_contract_address", f.poolA, "action", "swap", "ask_asset", "uatom", "offer_amount", "900", "offer_asset", "ibc/AAA", "receiver", f.wallet, "return_amount", "400", "sender", f.router, "authz_msg_index", "0"),
 		authzEvent("transfer", "sender", f.poolA, "recipient", f.wallet, "amount", "400uatom", "authz_msg_index", "0"))}
-	requireRefused(t, "one payment", nil, onePayment, nil, errAuthzSwapNeedsBody)
+	requireRefused(t, "one payment", body, onePayment, nil)
 
-	body := f.execBody(t)
 	trivial := &txlog.LogMessage{Events: f.log.Events[:1]}
-	requireRefused(t, "trivial", body, trivial, legs[:2], errAuthzSwapLogIncomplete)
-	requireRefused(t, "trivial, no stored legs left to keep", body, trivial, f.perHopRows(), errAuthzSwapLogIncomplete)
-	requireRefused(t, "untagged, with body", body, untagged, f.perHopRows(), errAuthzSwapLogUnassigned)
+	requireRefused(t, "trivial", body, trivial, legs[:2])
 
-	full := f.execBody(t,
-		&wasmtypes.MsgExecuteContract{Sender: f.wallet, Contract: f.poolB, Msg: []byte(`{"swap":{}}`), Funds: sdk.NewCoins(sdk.NewInt64Coin("uatom", 500))},
-		&wasmtypes.MsgExecuteContract{Sender: f.wallet, Contract: f.poolB, Msg: []byte(`{"swap":{}}`), Funds: sdk.NewCoins(sdk.NewInt64Coin("uatom", 500))})
-	requireRefused(t, "truncated, with body", full, f.log, legs, errAuthzSwapLogMissesMessage)
+	es := f.log.Events
+	full := &txlog.LogMessage{Events: es}
+	requireRefused(t, "first hop", body, &txlog.LogMessage{Events: es[:7]}, indexed(t, body, full))
+	requireRefused(t, "no payment", body, &txlog.LogMessage{Events: slices.Delete(slices.Clone(es), 2, 3)}, indexed(t, body, full))
+	paidBack := &txlog.LogMessage{Events: append(slices.Clone(es), authzEvent("transfer", "sender", f.router, "recipient", f.wallet, "amount", "25uatom", "authz_msg_index", "0"))}
+	requireRefused(t, "lost credit", body, full, indexed(t, body, paidBack))
+
+	var tail []txlog.LogMessageEvent
+	for _, e := range l.Events[12:] {
+		e.Attributes = slices.Clone(e.Attributes)
+		for i, a := range e.Attributes {
+			if a.Key == "authz_msg_index" {
+				e.Attributes[i].Value = "1"
+			}
+		}
+		tail = append(tail, e)
+	}
+	two := f.execBody(t, &wasmtypes.MsgExecuteContract{Sender: f.wallet, Contract: f.poolB, Msg: []byte(`{"swap":{}}`), Funds: sdk.NewCoins(sdk.NewInt64Coin("uatom", 500))})
+	requireRefused(t, "execute only", two, &txlog.LogMessage{Events: slices.Concat(es, tail[:1])}, indexed(t, two, &txlog.LogMessage{Events: slices.Concat(es, tail)}))
 }
 
 func withEvent(log *txlog.LogMessage, i int, e txlog.LogMessageEvent) *txlog.LogMessage {
@@ -193,33 +212,45 @@ func withEvent(log *txlog.LogMessage, i int, e txlog.LogMessageEvent) *txlog.Log
 	return out
 }
 
-// With its body over a complete log, the router swap replays as the indexer
-// classifies it: the wallet disposes the coin it sent, once, and a second
-// replay is a no-op.
-func TestAuthzSwapReplaysFromBodyOverCompleteLog(t *testing.T) {
-	f := newAuthzSwapFixture()
+// A MsgExec with no swap in its stored rows or its log replays as before:
+// from its body, and without one its rows are kept.
+func TestAuthzWithoutSwapStillReplays(t *testing.T) {
 	codec, err := repairCodec()
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := execRow(f.execBody(t))
-	got, fromBody, refused := planMessage(codec, r, f.log, f.perHopRows())
-	if refused != "" || !fromBody {
-		t.Fatalf("refused %q, from body %t", refused, fromBody)
+	grantee := sdk.AccAddress(bytes.Repeat([]byte{4}, 20))
+	wallet := sdk.AccAddress(bytes.Repeat([]byte{9}, 20)).String()
+	payee := sdk.AccAddress(bytes.Repeat([]byte{8}, 20)).String()
+	exec := authz.NewMsgExec(grantee, []sdk.Msg{&banktypes.MsgSend{FromAddress: wallet, ToAddress: payee, Amount: sdk.NewCoins(sdk.NewInt64Coin("uatom", 5))}})
+	body, err := exec.Marshal()
+	if err != nil {
+		t.Fatal(err)
 	}
-	f.requireOneTrade(t, got)
-	again, _, refused := planMessage(codec, r, f.log, got)
+	log := &txlog.LogMessage{Events: []txlog.LogMessageEvent{
+		authzEvent("message", "action", typeURLAuthzExec, "msg_index", "0"),
+		authzEvent("transfer", "sender", wallet, "recipient", payee, "amount", "5uatom", "authz_msg_index", "0", "msg_index", "0"),
+	}}
+	got, fromBody, refused := planMessage(codec, execRow(body), log, nil)
+	if refused != "" || !fromBody || len(got) == 0 {
+		t.Fatalf("bodied send refused %q, from body %t, %d rows", refused, fromBody, len(got))
+	}
+	again, _, refused := planMessage(codec, execRow(body), log, got)
 	if refused != "" || !same(got, again) {
 		t.Fatalf("second replay refused %q or changed the rows", refused)
+	}
+	kept, _, refused := planMessage(codec, execRow(nil), log, got)
+	if refused != "" || !same(got, kept) {
+		t.Fatalf("bodyless send refused %q or changed the rows", refused)
 	}
 }
 
 func TestSkippedByReasonCountsEachReason(t *testing.T) {
 	c := map[string]int{}
-	for _, sk := range []skip{{1, "a", errAuthzSwapNeedsBody.Error()}, {2, "a", skipNoStoredBody}, {3, "b", errAuthzSwapNeedsBody.Error()}} {
+	for _, sk := range []skip{{1, "a", errAuthzSwapNotReplayed.Error()}, {2, "a", skipNoStoredBody}, {3, "b", errAuthzSwapNotReplayed.Error()}} {
 		c[sk.Reason]++
 	}
-	want := `{"` + errAuthzSwapNeedsBody.Error() + `":2,"no stored body":1}`
+	want := `{"` + errAuthzSwapNotReplayed.Error() + `":2,"no stored body":1}`
 	if got := jsonCounts(c); got != want {
 		t.Fatalf("got %s, want %s", got, want)
 	}

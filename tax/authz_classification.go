@@ -288,51 +288,6 @@ func authzRecords(attrs []txlog.Attribute) []authzRecord {
 	return out
 }
 
-// AuthzLogUnassigned reports a MsgExec log tagged with inner message indexes
-// that holds an event, other than the MsgExec's own message event, or a swap
-// action that no inner message index assigns, at any nesting level. Splitting
-// the log by inner message drops those, so rows read from it miss them.
-func AuthzLogUnassigned(log *txlog.LogMessage) bool {
-	return authzLogUnassigned(log, 0)
-}
-
-func authzLogUnassigned(log *txlog.LogMessage, depth int) bool {
-	if log == nil || !authzIndexed(log) {
-		return false
-	}
-	if depth >= maxAuthzDepth {
-		return true
-	}
-	seen := map[int]bool{}
-	for _, ev := range log.Events {
-		records := authzRecords(ev.Attributes)
-		if len(records) == 0 {
-			if ev.Type != "message" {
-				return true
-			}
-			continue
-		}
-		assigned := 0
-		for _, r := range records {
-			i, err := strconv.Atoi(r.index)
-			if err != nil {
-				return true
-			}
-			seen[i] = true
-			assigned += swapActions(r.attrs)
-		}
-		if ev.Type == eventWasm && assigned != swapActions(ev.Attributes) {
-			return true
-		}
-	}
-	for i := range seen {
-		if authzLogUnassigned(authzSubLog(log, i), depth+1) {
-			return true
-		}
-	}
-	return false
-}
-
 // SwapActions counts the swap actions among a log's wasm events.
 func SwapActions(log *txlog.LogMessage) int {
 	if log == nil {
@@ -355,25 +310,4 @@ func swapActions(attrs []txlog.Attribute) int {
 		}
 	}
 	return n
-}
-
-// AuthzLogCovers reports whether a MsgExec log tagged with inner message
-// indexes holds events for each of its n inner messages. A log with no
-// index cannot show it and is reported as covering them.
-func AuthzLogCovers(log *txlog.LogMessage, n int) bool {
-	if log == nil || !authzIndexed(log) {
-		return true
-	}
-	seen := map[string]bool{}
-	for _, ev := range log.Events {
-		for _, r := range authzRecords(ev.Attributes) {
-			seen[r.index] = true
-		}
-	}
-	for i := 0; i < n; i++ {
-		if !seen[strconv.Itoa(i)] {
-			return false
-		}
-	}
-	return true
 }
