@@ -647,10 +647,9 @@ func swapEvents(log *indexerTxTypes.LogMessage, signer string) []TaxableEvent {
 		})
 	}
 	var out []TaxableEvent
-	paid := &offerPayments{log: log}
 	for i := 0; i < len(hops); {
 		first := hops[i]
-		owner, n := swapTrade(paid, hops[i:], signer)
+		owner, n := swapTrade(log, hops[i:], signer)
 		last := hops[i+n-1]
 		i += n
 		// Disposal: the offered asset leaves its owner.
@@ -671,16 +670,14 @@ func swapEvents(log *indexerTxTypes.LogMessage, signer string) []TaxableEvent {
 
 // swapTrade is the owner of the trade that starts at hops[0] and how many
 // hops it spans. With a signer, the signer owns it when it was the first
-// hop's sender or its payments to that sender still cover the offer.
-// Without one, the last receiver owns it on the same terms. Otherwise it is
-// the first hop alone, owned as fallbackOwner says. Every trade a payment
-// owns is claimed from that payment, so a payer never disposes more of a
-// coin to a sender than it paid that sender in the message.
-func swapTrade(paid *offerPayments, hops []swapHop, signer string) (string, int) {
+// hop's sender or paid that sender at least the offer. Without one, the last
+// receiver owns it when it was the first sender or paid that sender at least
+// the offer. Otherwise it is the first hop alone, owned by its receiver.
+func swapTrade(log *indexerTxTypes.LogMessage, hops []swapHop, signer string) (string, int) {
 	first := hops[0]
 	if signer != "" {
-		if first.sender == "" || (first.sender != signer && !paid.claim(signer, first)) {
-			return paid.fallbackOwner(first), 1
+		if first.sender == "" || (first.sender != signer && !paidOffer(log, signer, first)) {
+			return first.receiver, 1
 		}
 		n := 1
 		for n < len(hops) && hops[n-1].receiver != signer && routerHop(hops[n-1], hops[n]) {
@@ -694,82 +691,34 @@ func swapTrade(paid *offerPayments, hops []swapHop, signer string) (string, int)
 	}
 	for ; n > 1; n-- {
 		owner := hops[n-1].receiver
-		if first.sender == "" {
+		if first.sender == "" || (first.sender != owner && !paidOffer(log, owner, first)) {
 			continue
 		}
 		through := false
 		for _, h := range hops[:n-1] {
 			through = through || h.receiver == owner
 		}
-		if !through && (first.sender == owner || paid.claim(owner, first)) {
+		if !through {
 			return owner, n
 		}
 	}
-	return paid.fallbackOwner(first), 1
+	return first.receiver, 1
 }
 
-// fallbackOwner owns a first hop no signer or router chain owns: its
-// receiver, claimed from the receiver's payments to the sender when they
-// cover the offer. When the receiver paid the sender that coin in the
-// message but what is left does not cover the offer, the sender disposes it
-// and the receiver keeps the acquisition. With no such payment at all the
-// receiver owns it.
-func (p *offerPayments) fallbackOwner(h swapHop) string {
-	if h.sender == "" || h.sender == h.receiver || p.claim(h.receiver, h) {
-		return h.receiver
-	}
-	if offer, ok := sdkmath.NewIntFromString(h.offerAmount); ok && offer.IsPositive() && p.funded(h.receiver, h) {
-		return h.sender
-	}
-	return h.receiver
-}
-
-// offerPayments is what each payer sent each hop sender of each coin in one
-// message, and how much of it trades have not yet claimed.
-type offerPayments struct {
-	log  *indexerTxTypes.LogMessage
-	paid map[[3]string]sdkmath.Int
-	left map[[3]string]sdkmath.Int
-}
-
-func (p *offerPayments) remaining(payer string, h swapHop) sdkmath.Int {
-	key := [3]string{payer, h.sender, h.offerDenom}
-	if v, ok := p.left[key]; ok {
-		return v
-	}
-	if p.left == nil {
-		p.left, p.paid = map[[3]string]sdkmath.Int{}, map[[3]string]sdkmath.Int{}
-	}
-	sum := sdkmath.ZeroInt()
-	for _, c := range coinsBetween(p.log, payer, h.sender) {
-		if c.Denom == h.offerDenom {
-			sum = sum.Add(c.Amount)
-		}
-	}
-	p.left[key], p.paid[key] = sum, sum
-	return sum
-}
-
-// funded reports whether payer sent the hop's sender any of the offered
-// coin in this message.
-func (p *offerPayments) funded(payer string, h swapHop) bool {
-	p.remaining(payer, h)
-	return p.paid[[3]string{payer, h.sender, h.offerDenom}].IsPositive()
-}
-
-// claim uses up the hop's offer from what payer sent its sender when what
-// is left covers it, and reports whether it did.
-func (p *offerPayments) claim(payer string, h swapHop) bool {
+// paidOffer reports whether payer sent the hop's sender at least the offered
+// amount of the offered coin in this message.
+func paidOffer(log *indexerTxTypes.LogMessage, payer string, h swapHop) bool {
 	offer, ok := sdkmath.NewIntFromString(h.offerAmount)
 	if !ok || !offer.IsPositive() {
 		return false
 	}
-	left := p.remaining(payer, h)
-	if left.LT(offer) {
-		return false
+	paid := sdkmath.ZeroInt()
+	for _, c := range coinsBetween(log, payer, h.sender) {
+		if c.Denom == h.offerDenom {
+			paid = paid.Add(c.Amount)
+		}
 	}
-	p.left[[3]string{payer, h.sender, h.offerDenom}] = left.Sub(offer)
-	return true
+	return paid.GTE(offer)
 }
 
 // routerHop reports whether next continues the trade of h: h paid a router,

@@ -2,8 +2,6 @@ package tax
 
 import (
 	"bytes"
-	"math/rand"
-	"strconv"
 	"testing"
 
 	wasmtypes "github.com/CosmWasm/wasmd/x/wasm/types"
@@ -204,47 +202,6 @@ func TestRouterSwapUnderpaidBySignerKeepsReceiver(t *testing.T) {
 	)
 }
 
-// One payment to a router owns no more trades than it paid for: the signer
-// paid 100 once, so of two unchained swaps of 100 for other receivers it owns
-// the first, and the second keeps its receiver as owner.
-func TestRouterPaymentOwnsNoMoreThanItPaid(t *testing.T) {
-	second := "cosmos1secondreceiverxxxxxxxxxxxxxxxxxxxxxxxxx"
-	log := &indexerTxTypes.LogMessage{Events: []indexerTxTypes.LogMessageEvent{
-		transferEv(del, swapRouter, "100uatom"),
-		transferEv(swapRouter, swapPoolA, "100uatom"),
-		swapEv(swapPoolA, swapRouter, other, fixtureNativeDenom, "100", swapIBCA, "10"),
-		transferEv(swapPoolA, other, "10"+swapIBCA),
-		transferEv(swapRouter, swapPoolB, "100uatom"),
-		swapEv(swapPoolB, swapRouter, second, fixtureNativeDenom, "100", swapIBCB, "20"),
-		transferEv(swapPoolB, second, "20"+swapIBCB),
-	}}
-	wantSwapLegs(t, swapEvents(log, del),
-		TaxableEvent{FromAddr: del, Amount: "100", Denom: fixtureNativeDenom},
-		TaxableEvent{ToAddr: other, Amount: "10", Denom: swapIBCA},
-		TaxableEvent{FromAddr: second, Amount: "100", Denom: fixtureNativeDenom},
-		TaxableEvent{ToAddr: second, Amount: "20", Denom: swapIBCB},
-	)
-
-	// From the log alone: one payment of 900 and two router trades of 900
-	// back to the payer. The first is the payer's; the second is not shown
-	// to be, so its hops keep their receivers.
-	log = &indexerTxTypes.LogMessage{Events: []indexerTxTypes.LogMessageEvent{
-		transferEv(other, swapRouter, "900"+swapIBCA),
-		swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "900", fixtureNativeDenom, "500"),
-		swapEv(swapPoolB, swapRouter, other, fixtureNativeDenom, "500", swapIBCB, "70"),
-		swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "900", fixtureNativeDenom, "400"),
-		swapEv(swapPoolB, swapRouter, other, fixtureNativeDenom, "400", swapIBCB, "60"),
-	}}
-	wantSwapLegs(t, swapEvents(log, ""),
-		TaxableEvent{FromAddr: other, Amount: "900", Denom: swapIBCA},
-		TaxableEvent{ToAddr: other, Amount: "70", Denom: swapIBCB},
-		TaxableEvent{FromAddr: swapRouter, Amount: "900", Denom: swapIBCA},
-		TaxableEvent{ToAddr: swapRouter, Amount: "400", Denom: fixtureNativeDenom},
-		TaxableEvent{FromAddr: other, Amount: "400", Denom: fixtureNativeDenom},
-		TaxableEvent{ToAddr: other, Amount: "60", Denom: swapIBCB},
-	)
-}
-
 // A payment a router splits across routes that add up to it owns every
 // route, as before payments were used up.
 func TestRouterSplitRoutesStayWithThePayer(t *testing.T) {
@@ -377,123 +334,4 @@ func parseAuthzRouterSwap(t *testing.T, granter, grantee string, log *indexerTxT
 		t.Fatal(err)
 	}
 	return parseFixtureMsg(t, &authz.MsgExec{Grantee: grantee, Msgs: []*codectypes.Any{inner}}, log)
-}
-
-// A single-hop trade back to the payer uses its payment up as a router
-// trade does, so a later router trade cannot claim the same 900 again.
-func TestSingleHopTradeUsesUpItsPayment(t *testing.T) {
-	log := &indexerTxTypes.LogMessage{Events: []indexerTxTypes.LogMessageEvent{
-		transferEv(other, swapRouter, "900"+swapIBCA),
-		swapEv(swapPoolA, swapRouter, other, swapIBCA, "900", fixtureNativeDenom, "500"),
-		swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "900", fixtureNativeDenom, "400"),
-		swapEv(swapPoolB, swapRouter, other, fixtureNativeDenom, "400", swapIBCB, "60"),
-	}}
-	want := []TaxableEvent{
-		{FromAddr: other, Amount: "900", Denom: swapIBCA},
-		{ToAddr: other, Amount: "500", Denom: fixtureNativeDenom},
-		{FromAddr: swapRouter, Amount: "900", Denom: swapIBCA},
-		{ToAddr: swapRouter, Amount: "400", Denom: fixtureNativeDenom},
-		{FromAddr: other, Amount: "400", Denom: fixtureNativeDenom},
-		{ToAddr: other, Amount: "60", Denom: swapIBCB},
-	}
-	wantSwapLegs(t, swapEvents(log, ""), want...)
-	wantSwapLegs(t, swapEvents(log, other), want...)
-}
-
-// One payment of 900, a router trade that uses all of it, then a single hop
-// offering another 900 back to the payer: the payer disposes 900 once,
-// whichever trade comes first, with or without the signer. The uncovered
-// hop's disposal is the router's; the payer keeps its acquisition.
-func TestExhaustedPaymentOwnsNoFurtherTrade(t *testing.T) {
-	pay := transferEv(other, swapRouter, "900"+swapIBCA)
-	router := []indexerTxTypes.LogMessageEvent{
-		swapEv(swapPoolA, swapRouter, swapRouter, swapIBCA, "900", fixtureNativeDenom, "400"),
-		swapEv(swapPoolB, swapRouter, other, fixtureNativeDenom, "400", swapIBCB, "60"),
-	}
-	single := swapEv(swapPoolA, swapRouter, other, swapIBCA, "900", fixtureNativeDenom, "500")
-	routerLegs := []TaxableEvent{
-		{FromAddr: other, Amount: "900", Denom: swapIBCA},
-		{ToAddr: other, Amount: "60", Denom: swapIBCB},
-	}
-	for _, signer := range []string{"", other} {
-		log := &indexerTxTypes.LogMessage{Events: append([]indexerTxTypes.LogMessageEvent{pay}, append(router, single)...)}
-		wantSwapLegs(t, swapEvents(log, signer), append(routerLegs,
-			TaxableEvent{FromAddr: swapRouter, Amount: "900", Denom: swapIBCA},
-			TaxableEvent{ToAddr: other, Amount: "500", Denom: fixtureNativeDenom},
-		)...)
-		log = &indexerTxTypes.LogMessage{Events: append([]indexerTxTypes.LogMessageEvent{pay, single}, router...)}
-		wantSwapLegs(t, swapEvents(log, signer),
-			TaxableEvent{FromAddr: other, Amount: "900", Denom: swapIBCA},
-			TaxableEvent{ToAddr: other, Amount: "500", Denom: fixtureNativeDenom},
-			TaxableEvent{FromAddr: swapRouter, Amount: "900", Denom: swapIBCA},
-			TaxableEvent{ToAddr: swapRouter, Amount: "400", Denom: fixtureNativeDenom},
-			TaxableEvent{FromAddr: other, Amount: "400", Denom: fixtureNativeDenom},
-			TaxableEvent{ToAddr: other, Amount: "60", Denom: swapIBCB},
-		)
-	}
-}
-
-// For generated runs of one to four independent router trades with random
-// offers and one or two bank payments to the router, with no signer, the
-// payer as signer, or a signer that paid nothing: no payer disposes more of
-// a coin than it paid the router, every acquisition stays with its
-// receiver, and a trade no payment funded is owned as it was before the
-// budget, by a paying signer or else its receiver.
-func TestPaymentBudgetHoldsForEveryOrder(t *testing.T) {
-	const stranger = "cosmos1strangeraddrxxxxxxxxxxxxxxxxxxxxxxx"
-	rng := rand.New(rand.NewSource(850))
-	wallets := []string{other, del}
-	for run := 0; run < 4000; run++ {
-		var events []indexerTxTypes.LogMessageEvent
-		paid := map[string]int64{}
-		for range 1 + rng.Intn(2) {
-			payer, amount := wallets[rng.Intn(2)], 1+rng.Int63n(300)
-			paid[payer] += amount
-			events = append(events, transferEv(payer, swapRouter, strconv.FormatInt(amount, 10)+fixtureNativeDenom))
-		}
-		type trade struct{ receiver, denom string }
-		var trades []trade
-		for range 1 + rng.Intn(4) {
-			tr := trade{wallets[rng.Intn(2)], fixtureNativeDenom}
-			if rng.Intn(4) == 0 {
-				tr.denom = "ufoo"
-			}
-			trades = append(trades, tr)
-			offer := strconv.FormatInt(1+rng.Int63n(300), 10)
-			events = append(events,
-				transferEv(swapRouter, swapPoolA, offer+tr.denom),
-				swapEv(swapPoolA, swapRouter, tr.receiver, tr.denom, offer, swapIBCA, "10"),
-				transferEv(swapPoolA, tr.receiver, "10"+swapIBCA))
-		}
-		log := &indexerTxTypes.LogMessage{Events: events}
-		for _, signer := range []string{"", other, stranger} {
-			out := swapEvents(log, signer)
-			if len(out) != 2*len(trades) {
-				t.Fatalf("run %d signer %q: %d legs for %d trades", run, signer, len(out), len(trades))
-			}
-			spent := map[string]int64{}
-			for i, tr := range trades {
-				d, a := out[2*i], out[2*i+1]
-				if a.ToAddr != tr.receiver {
-					t.Fatalf("run %d signer %q trade %d: acquisition moved to %s", run, signer, i, a.ToAddr)
-				}
-				if tr.denom == fixtureNativeDenom {
-					n, _ := strconv.ParseInt(d.Amount, 10, 64)
-					spent[d.FromAddr] += n
-					continue
-				}
-				if d.FromAddr != tr.receiver {
-					t.Fatalf("run %d signer %q trade %d: unfunded disposal moved to %s", run, signer, i, d.FromAddr)
-				}
-			}
-			for _, w := range wallets {
-				if paid[w] > 0 && spent[w] > paid[w] {
-					t.Fatalf("run %d signer %q: %s paid %d and disposes %d\n%s", run, signer, w, paid[w], spent[w], summary(out))
-				}
-			}
-			if spent[stranger] != 0 {
-				t.Fatalf("run %d: a signer that paid nothing disposes %d", run, spent[stranger])
-			}
-		}
-	}
 }
