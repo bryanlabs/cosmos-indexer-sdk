@@ -65,6 +65,14 @@ func ReconstructMsg(typeURL string, log *indexerTxTypes.LogMessage) (sdk.Msg, er
 		return &govv1beta1.MsgSubmitProposal{Proposer: sender}, needSender()
 	case TypeURLTokenizeShares:
 		return &MsgTokenizeShares{DelegatorAddress: sender}, needSender()
+	case LegacyTypeURLTokenizeShares:
+		if err := needSender(); err != nil {
+			return nil, err
+		}
+		if err := tokenizeDelegatorIs(log, sender); err != nil {
+			return nil, err
+		}
+		return &LegacyMsgTokenizeShares{MsgTokenizeShares{DelegatorAddress: sender}}, nil
 	case TypeURLRedeemTokensForShares:
 		return &MsgRedeemTokensForShares{DelegatorAddress: sender}, needSender()
 	case TypeURLTransferTokenizeShareRecord:
@@ -160,8 +168,37 @@ func ReconstructMsg(typeURL string, log *indexerTxTypes.LogMessage) (sdk.Msg, er
 	return nil, fmt.Errorf("unsupported stored type %s", typeURL)
 }
 
+// tokenizeDelegatorIs checks that the stored tokenize_shares events name the
+// message sender as the delegator. The pre-v24 SDK fork's message event is
+// merged with the bank's in older logs, so its sender alone is not taken as
+// the delegator: the tokenize event, which the fork writes from the message's
+// own delegator field, has to say the same, or the message is not rebuilt.
+func tokenizeDelegatorIs(log *indexerTxTypes.LogMessage, sender string) error {
+	seen := false
+	for _, e := range log.Events {
+		if e.Type != eventTokenizeShares {
+			continue
+		}
+		for _, a := range e.Attributes {
+			if a.Key != attributeDelegator {
+				continue
+			}
+			if a.Value != sender {
+				return fmt.Errorf("tokenize_shares names another delegator than the message sender")
+			}
+			seen = true
+		}
+	}
+	if !seen {
+		return fmt.Errorf("stored message has no tokenize_shares delegator")
+	}
+	return nil
+}
+
 // ReplayableTypeURLs lists the message types ReconstructMsg can rebuild from
 // events alone, so a repair can replay them without an archive node.
+// The legacy tokenize rebuilds too but is not listed: this list is the set
+// taxrepair's full replay walks, and the legacy tokenize has never been in it.
 var ReplayableTypeURLs = []string{
 	typeURLDelegate,
 	typeURLUndelegate,
