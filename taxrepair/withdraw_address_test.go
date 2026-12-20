@@ -198,3 +198,90 @@ func TestWithdrawAddressPlanPartsRoundTrip(t *testing.T) {
 		t.Fatalf("kept %+v", kept)
 	}
 }
+
+const waRedelegateURL = "/cosmos.staking.v1beta1.MsgBeginRedelegate"
+
+// waRedelegateLog is a redelegation that paid the delegator's rewards from
+// both validators to the withdraw address: two reward rows to the same
+// delegator, then the principal row, then one move after the last reward.
+func waRedelegateLog() *txlog.LogMessage {
+	return &txlog.LogMessage{Events: []txlog.LogMessageEvent{
+		waEvent("message", "action", waRedelegateURL, "sender", waDelegator, "module", "staking"),
+		waEvent("transfer", "recipient", waWithdraw, "sender", waDistribution, "amount", "100uatom"),
+		waEvent("withdraw_rewards", "amount", "100uatom", "validator", "cosmosvaloper1source", "delegator", waDelegator),
+		waEvent("transfer", "recipient", waWithdraw, "sender", waDistribution, "amount", "200uatom"),
+		waEvent("withdraw_rewards", "amount", "200uatom", "validator", "cosmosvaloper1dest", "delegator", waDelegator),
+		waEvent("redelegate", "source_validator", "cosmosvaloper1source", "destination_validator", "cosmosvaloper1dest", "amount", "5000uatom"),
+	}}
+}
+
+// waStoreParse stores what today's parser writes for the message, numbered
+// with subs, with every move's anchor left out as older indexers wrote it.
+func waStoreParse(t *testing.T, m waMessage, log *txlog.LogMessage, subs ...int) []tax.TaxableEvent {
+	t.Helper()
+	fresh, err := parse(mustMsg(t, m, log), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(subs) == 0 {
+		for i := range fresh {
+			subs = append(subs, i)
+		}
+	}
+	if len(subs) != len(fresh) {
+		t.Fatalf("%d subs for %d rows", len(subs), len(fresh))
+	}
+	stored := make([]tax.TaxableEvent, len(fresh))
+	for i, e := range fresh {
+		tax.BoundIndexedFields(&e)
+		if isMove(e) {
+			e = tax.WithMoveRewardSub(e, 0, false)
+		}
+		e.ID, e.MessageID, e.SubIndex = uint(900+i), m.ID, subs[i]
+		stored[i] = e
+	}
+	return stored
+}
+
+// An anchor names the stored sub_index of the reward row, never its place in
+// the slice: with the first stored row gone, place 1 is the first reward
+// (sub 1), while the move follows the second reward (sub 2). Both rewards
+// pay the same delegator, so the loader's check could not tell them apart.
+func TestWithdrawAddressAnchorNamesStoredSubIndex(t *testing.T) {
+	codec, err := repairCodec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := waMessage{ID: 52, Type: waRedelegateURL}
+	whole := waStoreParse(t, m, waRedelegateLog())
+	class, rows, _ := planWithdrawAddressMessage(codec, m, waRedelegateLog(), whole)
+	if class != waAlreadyAnchor || len(rows) != 1 || rows[0].SubIndex != 3 {
+		t.Fatalf("contiguous: class %s rows %+v", class, rows)
+	}
+	if sub, ok := tax.MoveRewardSub(rows[0]); !ok || sub != 1 || whole[sub].Category != categoryReward || whole[sub].ValidatorAddress != "cosmosvaloper1dest" {
+		t.Fatalf("contiguous anchor %d %v", sub, ok)
+	}
+
+	gapped := waStoreParse(t, m, waRedelegateLog(), 1, 2, 3, 4)
+	fresh, err := parse(mustMsg(t, m, waRedelegateLog()), waRedelegateLog())
+	if err != nil {
+		t.Fatal(err)
+	}
+	base, moves, _ := splitMoves(fresh)
+	storedBase, _, _ := splitMoves(gapped)
+	anchored, ok := anchorOnto(base, storedBase, moves)
+	if !ok || len(anchored) != 1 {
+		t.Fatalf("anchorOnto %v", ok)
+	}
+	if sub, _ := tax.MoveRewardSub(anchored[0]); sub != 2 {
+		t.Fatalf("anchor names sub %d, want the second reward's stored sub 2", sub)
+	}
+	class, rows, _ = planWithdrawAddressMessage(codec, m, waRedelegateLog(), gapped)
+	if class != waAlreadyGap || len(rows) != 0 {
+		var sub int
+		if len(rows) != 0 {
+			sub, _ = tax.MoveRewardSub(rows[0])
+		}
+		t.Fatalf("gapped: class %s rows %d reward_sub %d, want %s and no rows", class, len(rows), sub, waAlreadyGap)
+	}
+}

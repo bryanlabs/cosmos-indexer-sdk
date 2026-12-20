@@ -58,6 +58,11 @@ const (
 	waFailedTx          = "failed_tx"
 	waPrivate           = "private_profile"
 	waGap               = "sub_index_gap"
+	// A message whose stored moves could be anchored, but whose stored
+	// sub_index numbering has a gap. Nothing is anchored: the stored rows are
+	// not the run the parser numbers, and the batch's numbering check refuses
+	// to plan rows for such a message.
+	waAlreadyGap = "already_sub_index_gap"
 )
 
 // waPlanRow is one row the loader inserts, with the stored state it was
@@ -460,6 +465,11 @@ func planWithdrawAddressMessage(codec codectypes.AnyUnpacker, m waMessage, log *
 		case !unanchored(storedMoves) || !sameContent(withoutAnchors(moves), storedMoves):
 			return waAlreadyMismatch, nil, nil
 		}
+		for i, r := range stored {
+			if r.SubIndex != i {
+				return waAlreadyGap, nil, nil
+			}
+		}
 		anchored, ok := anchorOnto(base, storedBase, moves)
 		if !ok {
 			return waAlreadyUnanchored, nil, nil
@@ -528,10 +538,12 @@ func withoutAnchors(moves []tax.TaxableEvent) []tax.TaxableEvent {
 }
 
 // anchorOnto renumbers the reward row each fresh move names onto the stored
-// rows. Where the parser's other rows are the stored ones the numbers stand.
-// Otherwise the k-th reward row of the parse must be the k-th stored reward
-// row (same receiver, validator, amount and denom), or no move is anchored:
-// an anchor is never moved onto a row by guess.
+// rows, naming the stored row's own sub_index, which is what the engine and
+// the loader read. Where the parser's other rows are the stored ones each
+// fresh row is the stored row at the same place. Otherwise the k-th reward
+// row of the parse must be the k-th stored reward row (same receiver,
+// validator, amount and denom), or no move is anchored: an anchor is never
+// moved onto a row by guess.
 func anchorOnto(freshBase, storedBase, moves []tax.TaxableEvent) ([]tax.TaxableEvent, bool) {
 	identity := sameContent(freshBase, storedBase)
 	at := map[int]int{}
@@ -556,7 +568,7 @@ func anchorOnto(freshBase, storedBase, moves []tax.TaxableEvent) ([]tax.TaxableE
 			if x.ToAddr != y.ToAddr || x.ValidatorAddress != y.ValidatorAddress || x.Amount != y.Amount || x.Denom != y.Denom {
 				return nil, false
 			}
-			at[fr[k]] = st[k]
+			at[fr[k]] = storedBase[st[k]].SubIndex
 		}
 	}
 	out := make([]tax.TaxableEvent, len(moves))
@@ -565,10 +577,15 @@ func anchorOnto(freshBase, storedBase, moves []tax.TaxableEvent) ([]tax.TaxableE
 		if !ok {
 			return nil, false
 		}
-		if !identity {
+		switch {
+		case !identity:
 			if sub, ok = at[sub]; !ok {
 				return nil, false
 			}
+		case sub < 0 || sub >= len(storedBase) || storedBase[sub].Category != categoryReward:
+			return nil, false
+		default:
+			sub = storedBase[sub].SubIndex
 		}
 		out[i] = tax.WithMoveRewardSub(m, sub, true)
 	}
