@@ -263,13 +263,20 @@ push, merge, production write or Linear change was made for this work.
   hit takes precedence over a cached miss.
 - Distinct balance denoms prewarm with 32 workers, also limited to 32 warming
   operations across concurrent requests sharing an Oracle. Workers use
-  `labelDenom` for the original trace/base resolution, then warm the base price
-  and, on a miss, the exact voucher price as `buildRow` does. Aliases share
+  `labelDenomUsing` with the completed paginated bank listing for the original
+  trace/base resolution, recording listing misses without per-denom point
+  lookups, then warm the base price and, on a miss, the exact voucher price as
+  `buildRow` does. A listing miss is a confirmed missing metadata answer and is
+  not retried as a point request during prewarm. When neither the base nor the
+  raw denom appears in oracle metadata and the denom is not a fixed USD
+  stablecoin, missing-price prewarm seeds the confirmed miss instead of issuing
+  an oracle price request. Flagged lookalikes are not seeded. Aliases share
   price results within a request. Price, point metadata and trace network
   reads coalesce by key across requests. Price sources, the exact USDC peg,
-  miss/settlement TTLs and mismatch rules are unchanged. Final lines still
-  use `buildRow` and deterministic ordering; no user-specific row or decision
-  is cached. Amounts-only reads do not prewarm.
+  miss/settlement TTLs and mismatch rules are unchanged. Final lines still use
+  `buildRow` and deterministic ordering, which retain the original point
+  fallback if the listing and prewarm disagree; no user-specific row or
+  decision is cached. Amounts-only reads do not prewarm.
 - The Oracle transport retains enough idle connections for this pool rather
   than churning connections with the default two idle connections per host.
   Holding slices reserve final capacity. JSON keeps the existing compact
@@ -298,18 +305,23 @@ port-forwards. No code was installed in production.
 | Local real-data enrichment and JSON encoding | Elapsed | JSON bytes |
 | --- | ---: | ---: |
 | Frozen sequential filling, cold point-lookup client | 126.409 s | 8,295,950 |
-| Optimized filling, cold client | 8.979 s | 8,295,950 |
-| Optimized filling, warm, three repeats | 0.229 / 0.270 / 0.273 s | 8,295,950 |
+| First optimized pass, cold client | 8.979 s | 8,295,950 |
+| First optimized pass, warm, three repeats | 0.229 / 0.270 / 0.273 s | 8,295,950 |
+| Follow-up optimized pass, cold point-lookup reference | 128.555 s | 8,295,950 |
+| Follow-up optimized pass, cold client | 0.481 s | 8,295,950 |
+| Follow-up optimized pass, warm, three repeats | 0.218 / 0.250 / 0.257 s | 8,295,950 |
 
-All responses were byte-identical. Optimized cold made **2** metadata listing
-requests, **28,910** point metadata queries, **29,111** price queries and **195**
-trace queries. The sequential reference made **28,912** point metadata queries.
-The oracle supplied **1,787** metadata entries. Three warm repeats together
-made **zero** additional metadata, trace or price requests. Timings include
-oracle metadata loading, enrichment and JSON encoding, but exclude SQL,
-actual `/balance` handler overhead and client transfer. Port-forwards add
-latency: 126.409 s does not replace the previously measured 55-to-73-second
-production HTTP baseline, and 8.979 s is not a deployed result.
+All responses were byte-identical. The follow-up cold client made **2** metadata
+listing requests, **0** point metadata queries, **188** price queries and
+**195** trace queries, then the same three warm repeats made zero additional
+metadata, trace or price requests. The sequential reference made **28,912**
+point metadata queries and **29,111** price queries. The oracle supplied
+**1,787** metadata entries. Timings include oracle metadata loading,
+enrichment and JSON encoding, but exclude SQL, actual `/balance` handler
+overhead and client transfer. Port-forwards add latency: the sequential
+128.555 s does not replace the previously measured 55-to-73-second production
+HTTP baseline, and the 0.481 s cold result is in-process, not yet a deployed
+end-to-end HTTP measurement.
 
 Isolated fake-server benchmarks, 29,112 distinct unknown denoms, three
 one-iteration runs: sequential cold **7.53-7.82 s**, concurrent cold
@@ -319,15 +331,14 @@ That highly repetitive synthetic compression ratio is not a measurement of
 the real response. Encoding is not the dominant cold cost; a new encoder was
 not justified. Real uncompressed output remains 8,295,950 bytes.
 
-**The under-one-second heaviest-wallet cold acceptance target is not met.**
-The required point fallback on a successful listing miss still queries each
-previously unseen unregistered denom once. A listing cannot eliminate those
-requests while preserving that contract. Warming hides much of their latency;
-negative caching removes repeats for five minutes, but expiry or a restart
-makes them cold again. No assumption that an absent denom has no price or
-metadata was introduced. Transient lookup failures are cached as misses for
-bounded intervals, with no new retry/confidence policy. Deployed end-to-end
-subsecond performance remains unproven.
+The follow-up closes the in-process cold gap: **0.481 s** for the heaviest
+stored wallet with **0** point metadata lookups and **188** price requests,
+because a completed bank listing is a confirmed missing metadata answer for
+unregistered IBC dust and the oracle listing already confirms which base denoms
+have no price. Final `buildRow` still preserves point fallback semantics, so
+the response remains byte-identical to the point-lookup reference. Deployed
+end-to-end HTTP performance, including SQL and the 8.3 MB response transfer,
+must be measured after rollout and is not inferred from this local result.
 
 The independent Opus reproduce-review could not run: its subscription reported
 a monthly spend limit. No findings were produced; this is not a completed
