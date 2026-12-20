@@ -467,7 +467,7 @@ func TestWithdrawAddressPlanNamesRefusedMessages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, counts, refused, err := planWaBatch(db, codec, []uint{95, 96}, nil)
+	_, counts, refused, _, err := planWaBatch(db, codec, []uint{95, 96}, nil)
 	if err != nil || counts[waExact] != 1 || counts[waRefusedSelf] != 1 || len(refused) != 1 {
 		t.Fatalf("%v %v %v", counts, refused, err)
 	}

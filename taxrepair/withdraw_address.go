@@ -3,8 +3,10 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"sort"
@@ -65,6 +67,34 @@ const (
 	waAlreadyGap = "already_sub_index_gap"
 )
 
+// Reason codes the --reasons-out file gives with each message's class. They
+// are fixed words, never parser text, so the file carries no address or
+// amount.
+const (
+	reasonAnchored           = "anchored"
+	reasonUnanchored         = "planned_unanchored"
+	reasonPrivate            = "private_profile"
+	reasonFailedTx           = "failed_tx"
+	reasonNoLog              = "no_stored_log"
+	reasonGap                = "sub_index_gap"
+	reasonAuthzNoBytes       = "authz_no_bytes"
+	reasonDecode             = "body_decode_error"
+	reasonRebuild            = "rebuild_refused"
+	reasonParse              = "parse_failed"
+	reasonIncomplete         = "classification_incomplete"
+	reasonIncompleteICA      = "ica_classification_incomplete"
+	reasonMovesNotLast       = "parser_moves_not_last"
+	reasonStoredMovesNotLast = "stored_moves_not_last"
+	reasonEqual              = "stored_equal_parse"
+	reasonMovesEqual         = "stored_moves_equal_parse"
+	reasonStoredAnchored     = "stored_move_anchored"
+	reasonMovesDiffer        = "stored_moves_differ"
+	reasonRewardsDiffer      = "reward_rows_differ"
+	reasonManyRecipients     = "many_recipients"
+	reasonPaidDelegator      = "paid_delegator"
+	reasonNoMoves            = "no_moves"
+)
+
 // waPlanRow is one row the loader inserts, with the stored state it was
 // planned against. The loader refuses the message when that state changed.
 type waPlanRow struct {
@@ -107,6 +137,7 @@ func runWithdrawAddressPlan(args []string) int {
 	out := fs.String("out", "", "new plan file (TSV), never overwritten")
 	batch := fs.Int("batch", 200, "messages per read batch")
 	refusedFile := fs.String("refused-out", "", "optional new file listing each refused message as message id and reason, with no addresses")
+	reasonsFile := fs.String("reasons-out", "", "optional new file giving message id, class and reason code for each message the plan anchors no move of, with no addresses or amounts")
 	anchorsFile := fs.String("anchors-out", "", "optional new plan file (TSV) for withdraw-anchor-load: the stored moves of already_anchor messages with the reward row each follows; without it those rows are only counted")
 	bodiesFile := fs.String("bodies", "", "optional archive file of message id, message index, tx hash and hex tx bytes (the message-bodies-load plan); a body is used only where no bytes are stored and the tx hashes to the stored hash with a MsgExec at the stored index")
 	_ = fs.Parse(args)
@@ -155,6 +186,13 @@ func runWithdrawAddressPlan(args []string) int {
 		}
 		defer refusedOut.Close()
 	}
+	var reasonsOut *os.File
+	if *reasonsFile != "" {
+		if reasonsOut, err = createWaOutput(*reasonsFile); err != nil {
+			fatal(err.Error())
+		}
+		defer reasonsOut.Close()
+	}
 	var anchorsOut *os.File
 	var aw *bufio.Writer
 	if *anchorsFile != "" {
@@ -166,7 +204,7 @@ func runWithdrawAddressPlan(args []string) int {
 	classes := map[string]int{}
 	for start := 0; start < len(ids); start += *batch {
 		end := min(start+*batch, len(ids))
-		plans, counts, refused, err := planWaBatch(db, codec, ids[start:end], bodies)
+		plans, counts, refused, reasons, err := planWaBatch(db, codec, ids[start:end], bodies)
 		if err != nil {
 			fatal(err.Error())
 		}
@@ -177,6 +215,11 @@ func runWithdrawAddressPlan(args []string) int {
 						fatal(err.Error())
 					}
 				}
+			}
+		}
+		if reasonsOut != nil {
+			if err := writeWaReasons(reasonsOut, ids[start:end], reasons); err != nil {
+				fatal(err.Error())
 			}
 		}
 		for _, p := range plans {
@@ -216,8 +259,31 @@ func runWithdrawAddressPlan(args []string) int {
 			fatal(err.Error())
 		}
 	}
+	if reasonsOut != nil {
+		if err := reasonsOut.Sync(); err != nil {
+			fatal(err.Error())
+		}
+	}
 	fmt.Println(jsonClasses(classes))
 	return 0
+}
+
+// createWaOutput creates a new output file, refusing a path that exists.
+func createWaOutput(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+}
+
+// writeWaReasons writes message id, class and reason code, in id order, for
+// each of ids that has a reason.
+func writeWaReasons(w io.Writer, ids []uint, reasons map[uint]waReason) error {
+	for _, id := range ids {
+		if r, ok := reasons[id]; ok {
+			if _, err := fmt.Fprintf(w, "%d\t%s\t%s\n", id, r.Class, r.Reason); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // readWaBodies reads the archive transactions of a message-bodies-load
@@ -337,24 +403,29 @@ CROSS JOIN LATERAL (SELECT count(*) AS n, coalesce(max(te.sub_index), -1) AS max
 // message with a used body is classed like any other (planned only when the
 // parser reproduces its booked rewards) and also counted as recovered.
 func planWithdrawAddressBatch(db *gorm.DB, codec codectypes.AnyUnpacker, ids []uint, bodies map[uint]mbRow) ([]waPlanRow, map[string]int, error) {
-	rows, counts, _, err := planWaBatch(db, codec, ids, bodies)
+	rows, counts, _, _, err := planWaBatch(db, codec, ids, bodies)
 	return rows, counts, err
 }
 
+// waReason is a message's class and the reason code for it.
+type waReason struct{ Class, Reason string }
+
 // planWaBatch is planWithdrawAddressBatch that also names, per message, why
-// it or one of its delegators was refused.
-func planWaBatch(db *gorm.DB, codec codectypes.AnyUnpacker, ids []uint, bodies map[uint]mbRow) ([]waPlanRow, map[string]int, map[uint]string, error) {
+// it or one of its delegators was refused, and the class and reason code of
+// every message the plan anchors no move of.
+func planWaBatch(db *gorm.DB, codec codectypes.AnyUnpacker, ids []uint, bodies map[uint]mbRow) ([]waPlanRow, map[string]int, map[uint]string, map[uint]waReason, error) {
 	msgs, logs, stored, fingers, err := waLoad(db, ids)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	refusedByID := map[uint]string{}
+	reasons := map[uint]waReason{}
 	counts := map[string]int{}
 	var out []waPlanRow
 	for _, id := range ids {
 		m, ok := msgs[id]
 		if !ok {
-			return nil, nil, nil, fmt.Errorf("message %d not found", id)
+			return nil, nil, nil, nil, fmt.Errorf("message %d not found", id)
 		}
 		recovered := false
 		if b, ok := bodies[id]; ok && len(m.MessageBytes) == 0 {
@@ -364,7 +435,10 @@ func planWaBatch(db *gorm.DB, codec codectypes.AnyUnpacker, ids []uint, bodies m
 				m.MessageBytes, recovered = b.Body, true
 			}
 		}
-		class, rows, refused := planWithdrawAddressMessage(codec, m, logs[id], stored[id])
+		class, reason, rows, refused := planWaMessage(codec, m, logs[id], stored[id])
+		if reason != reasonAnchored {
+			reasons[id] = waReason{class, reason}
+		}
 		counts[class]++
 		if recovered {
 			counts[waRecoveredBody+"_"+class]++
@@ -387,10 +461,10 @@ func planWaBatch(db *gorm.DB, codec codectypes.AnyUnpacker, ids []uint, bodies m
 			out = append(out, waPlanRow{TaxableEvent: r, Class: class, Trigger: waTrigger(r), StoredRows: fingers[id].N, StoredFinger: fingers[id].Finger, MessageTypeID: m.MessageTypeID})
 		}
 		if len(rows) != 0 && fingers[id].MaxSub+1 != fingers[id].N {
-			return nil, nil, nil, fmt.Errorf("message %d fingerprint read disagrees with its rows", id)
+			return nil, nil, nil, nil, fmt.Errorf("message %d fingerprint read disagrees with its rows", id)
 		}
 	}
-	return out, counts, refusedByID, nil
+	return out, counts, refusedByID, reasons, nil
 }
 
 func waTrigger(e tax.TaxableEvent) string {
@@ -403,13 +477,20 @@ func waTrigger(e tax.TaxableEvent) string {
 // message and returns the withdraw_address rows it appends after the rows
 // already stored, numbered from the next free sub_index.
 func planWithdrawAddressMessage(codec codectypes.AnyUnpacker, m waMessage, log *txlog.LogMessage, stored []tax.TaxableEvent) (string, []tax.TaxableEvent, map[string]int) {
+	class, _, rows, refused := planWaMessage(codec, m, log, stored)
+	return class, rows, refused
+}
+
+// planWaMessage is planWithdrawAddressMessage that also says, as one of the
+// fixed reason codes, why the message got the class it did.
+func planWaMessage(codec codectypes.AnyUnpacker, m waMessage, log *txlog.LogMessage, stored []tax.TaxableEvent) (string, string, []tax.TaxableEvent, map[string]int) {
 	switch {
 	case m.ID == privateProfileMessageID:
-		return waPrivate, nil, nil
+		return waPrivate, reasonPrivate, nil, nil
 	case m.Code != 0:
-		return waFailedTx, nil, nil
+		return waFailedTx, reasonFailedTx, nil, nil
 	case log == nil:
-		return waParseError, nil, nil
+		return waParseError, reasonNoLog, nil, nil
 	}
 	already := false
 	for _, r := range stored {
@@ -419,7 +500,7 @@ func planWithdrawAddressMessage(codec codectypes.AnyUnpacker, m waMessage, log *
 	}
 	for i, r := range stored {
 		if r.SubIndex != i && !already {
-			return waGap, nil, nil
+			return waGap, reasonGap, nil, nil
 		}
 	}
 	var msg sdk.Msg
@@ -428,51 +509,57 @@ func planWithdrawAddressMessage(codec codectypes.AnyUnpacker, m waMessage, log *
 	case len(m.MessageBytes) != 0:
 		err = codec.UnpackAny(&codectypes.Any{TypeUrl: m.Type, Value: m.MessageBytes}, &msg)
 	case m.Type == typeURLAuthzExec && already:
-		return waAlready, nil, nil
+		return waAlready, reasonAuthzNoBytes, nil, nil
 	case m.Type == typeURLAuthzExec:
-		return waNoBody, nil, nil
+		return waNoBody, reasonAuthzNoBytes, nil, nil
 	default:
 		msg, err = tax.ReconstructMsg(m.Type, log)
 	}
-	if err != nil && already {
-		return waAlready, nil, nil
-	}
 	if err != nil {
-		return waParseError, nil, nil
+		reason := reasonRebuild
+		if len(m.MessageBytes) != 0 {
+			reason = reasonDecode
+		}
+		if already {
+			return waAlready, reason, nil, nil
+		}
+		return waParseError, reason, nil, nil
 	}
 	fresh, err := parse(msg, log)
 	if err != nil && already {
-		return waAlready, nil, nil
+		return waAlready, parseReason(err), nil, nil
 	}
 	if err != nil {
-		return waParseError, nil, nil
+		return waParseError, parseReason(err), nil, nil
 	}
 	// The parser appends the moves last; anything after them is a parser
 	// change this plan was not written for.
 	base, moves, ok := splitMoves(fresh)
 	if !ok {
-		return waParseError, nil, nil
+		return waParseError, reasonMovesNotLast, nil, nil
 	}
 	if already {
 		storedBase, storedMoves, ok := splitMoves(stored)
 		switch {
 		case !ok:
-			return waAlreadyMismatch, nil, nil
+			return waAlreadyMismatch, reasonStoredMovesNotLast, nil, nil
 		case sameContent(fresh, stored):
-			return waAlreadyExact, nil, nil
+			return waAlreadyExact, reasonEqual, nil, nil
 		case sameContent(moves, storedMoves):
-			return waAlreadyMoves, nil, nil
-		case !unanchored(storedMoves) || !sameContent(withoutAnchors(moves), storedMoves):
-			return waAlreadyMismatch, nil, nil
+			return waAlreadyMoves, reasonMovesEqual, nil, nil
+		case !unanchored(storedMoves):
+			return waAlreadyMismatch, reasonStoredAnchored, nil, nil
+		case !sameContent(withoutAnchors(moves), storedMoves):
+			return waAlreadyMismatch, reasonMovesDiffer, nil, nil
 		}
 		for i, r := range stored {
 			if r.SubIndex != i {
-				return waAlreadyGap, nil, nil
+				return waAlreadyGap, reasonGap, nil, nil
 			}
 		}
 		anchored, ok := anchorOnto(base, storedBase, moves)
 		if !ok {
-			return waAlreadyUnanchored, nil, nil
+			return waAlreadyUnanchored, reasonRewardsDiffer, nil, nil
 		}
 		for i := range anchored {
 			tax.BoundIndexedFields(&anchored[i])
@@ -483,22 +570,22 @@ func planWithdrawAddressMessage(codec codectypes.AnyUnpacker, m waMessage, log *
 			anchored[i].Timestamp = m.Stamp
 			anchored[i].TxHash = m.Hash
 		}
-		return waAlreadyAnchor, anchored, nil
+		return waAlreadyAnchor, reasonAnchored, anchored, nil
 	}
 	refused := tax.WithdrawAddressRefusals(msg, log)
 	if len(moves) == 0 {
 		switch {
 		case refused[tax.WithdrawRefusedManyRecipients] != 0:
-			return waRefusedMany, nil, refused
+			return waRefusedMany, reasonManyRecipients, nil, refused
 		case refused[tax.WithdrawRefusedPaidDelegator] != 0:
-			return waRefusedSelf, nil, refused
+			return waRefusedSelf, reasonPaidDelegator, nil, refused
 		}
-		return waNoMoves, nil, nil
+		return waNoMoves, reasonNoMoves, nil, nil
 	}
 	class := waExact
 	if !sameContent(base, stored) {
 		if !sameRewards(base, stored) {
-			return waRewardsDrift, nil, refused
+			return waRewardsDrift, reasonRewardsDiffer, nil, refused
 		}
 		class = waRewardsEqual
 		if anchored, ok := anchorOnto(base, stored, moves); ok {
@@ -516,7 +603,38 @@ func planWithdrawAddressMessage(codec codectypes.AnyUnpacker, m waMessage, log *
 		moves[i].Timestamp = m.Stamp
 		moves[i].TxHash = m.Hash
 	}
-	return class, moves, refused
+	reason := reasonAnchored
+	if !anchoredAll(moves) {
+		reason = reasonUnanchored
+	}
+	return class, reason, moves, refused
+}
+
+// anchoredAll reports whether every move names its reward row.
+func anchoredAll(moves []tax.TaxableEvent) bool {
+	for _, m := range moves {
+		if _, ok := tax.MoveRewardSub(m); !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// parseReason names why the parser refused a message: a classification it
+// left incomplete (an ICA host packet's apart from the rest) or any other
+// parse failure. The issue text itself is never written out, since it can
+// name addresses.
+func parseReason(err error) string {
+	var incomplete *tax.ClassificationIncompleteError
+	if !errors.As(err, &incomplete) {
+		return reasonParse
+	}
+	for _, issue := range incomplete.Issues {
+		if strings.HasPrefix(issue, "ica ") {
+			return reasonIncompleteICA
+		}
+	}
+	return reasonIncomplete
 }
 
 // unanchored reports whether no move names its reward row.

@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -283,5 +284,112 @@ func TestWithdrawAddressAnchorNamesStoredSubIndex(t *testing.T) {
 			sub, _ = tax.MoveRewardSub(rows[0])
 		}
 		t.Fatalf("gapped: class %s rows %d reward_sub %d, want %s and no rows", class, len(rows), sub, waAlreadyGap)
+	}
+}
+
+// Every class comes with a fixed reason code; only a message the plan
+// anchors a move of has none in the reasons file.
+func TestWithdrawAddressPlanReasons(t *testing.T) {
+	codec, err := repairCodec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := waMessage{ID: 53, Type: waClaimURL}
+	_, planned, _ := planWithdrawAddressMessage(codec, m, waClaimLog(waWithdraw), waStored(53))
+	if len(planned) != 1 {
+		t.Fatal("plan")
+	}
+	moved := append(waStored(53), planned...)
+	movedDrift := append(waStored(53), planned...)
+	movedDrift[0].Detail = `{"old":"1"}`
+	otherAnchor := append(waStored(53), tax.WithMoveRewardSub(planned[0], 5, true))
+	otherMove := tax.WithMoveRewardSub(planned[0], 0, false)
+	otherMove.Amount = "1"
+	otherMoveStored := append(waStored(53), otherMove)
+	unanchoredMove := append(waStored(53), tax.WithMoveRewardSub(planned[0], 0, false))
+	rewardAfterMove := append(append(waStored(53), tax.WithMoveRewardSub(planned[0], 0, false)), waStored(53)[0])
+	rewardAfterMove[2].SubIndex = 2
+	gap := waStored(53)
+	gap[0].SubIndex = 1
+	gappedMove := append(waStored(53), tax.WithMoveRewardSub(planned[0], 0, false))
+	gappedMove[1].SubIndex = 2
+	otherAmount := waStored(53)
+	otherAmount[0].Amount = "600"
+	split := append(waStored(53), waStored(53)[0])
+	split[0].Amount, split[1].Amount, split[1].SubIndex = "300", "327", 1
+	extraReward := waStored(53)[0]
+	extraReward.SubIndex, extraReward.ToAddr, extraReward.Amount = 1, "cosmos1other", "1"
+	moveAfterExtra := tax.WithMoveRewardSub(planned[0], 0, false)
+	moveAfterExtra.SubIndex = 2
+	unanchoredOtherRewards := append(waStored(53), extraReward, moveAfterExtra)
+	noSender := &txlog.LogMessage{Events: waClaimLog(waWithdraw).Events[1:]}
+	for _, c := range []struct {
+		name          string
+		m             waMessage
+		log           *txlog.LogMessage
+		stored        []tax.TaxableEvent
+		class, reason string
+	}{
+		{"planned", m, waClaimLog(waWithdraw), waStored(53), waExact, reasonAnchored},
+		{"rerun, unanchored", m, waClaimLog(waWithdraw), unanchoredMove, waAlreadyAnchor, reasonAnchored},
+		{"split reward", m, waClaimLog(waWithdraw), split, waRewardsEqual, reasonUnanchored},
+		{"private profile", waMessage{ID: privateProfileMessageID, Type: waClaimURL}, waClaimLog(waWithdraw), waStored(privateProfileMessageID), waPrivate, reasonPrivate},
+		{"failed tx", waMessage{ID: 53, Type: waClaimURL, Code: 5}, waClaimLog(waWithdraw), waStored(53), waFailedTx, reasonFailedTx},
+		{"no stored log", m, nil, waStored(53), waParseError, reasonNoLog},
+		{"sub_index gap", m, waClaimLog(waWithdraw), gap, waGap, reasonGap},
+		{"authz without bytes", waMessage{ID: 53, Type: typeURLAuthzExec}, waClaimLog(waWithdraw), waStored(53), waNoBody, reasonAuthzNoBytes},
+		{"rerun, authz without bytes", waMessage{ID: 53, Type: typeURLAuthzExec}, waClaimLog(waWithdraw), moved, waAlready, reasonAuthzNoBytes},
+		{"no sender event", m, noSender, waStored(53), waParseError, reasonRebuild},
+		{"rerun, no sender event", m, noSender, unanchoredMove, waAlready, reasonRebuild},
+		{"bytes that do not decode", waMessage{ID: 53, Type: waClaimURL, MessageBytes: []byte{0xff}}, waClaimLog(waWithdraw), waStored(53), waParseError, reasonDecode},
+		{"rerun", m, waClaimLog(waWithdraw), moved, waAlreadyExact, reasonEqual},
+		{"rerun, other rows predate the parser", m, waClaimLog(waWithdraw), movedDrift, waAlreadyMoves, reasonMovesEqual},
+		{"rerun, stored move names another row", m, waClaimLog(waWithdraw), otherAnchor, waAlreadyMismatch, reasonStoredAnchored},
+		{"rerun, stored move differs", m, waClaimLog(waWithdraw), otherMoveStored, waAlreadyMismatch, reasonMovesDiffer},
+		{"rerun, row after the move", m, waClaimLog(waWithdraw), rewardAfterMove, waAlreadyMismatch, reasonStoredMovesNotLast},
+		{"rerun, gapped", m, waClaimLog(waWithdraw), gappedMove, waAlreadyGap, reasonGap},
+		{"rerun, stored reward rows differ", m, waClaimLog(waWithdraw), unanchoredOtherRewards, waAlreadyUnanchored, reasonRewardsDiffer},
+		{"stored reward differs", m, waClaimLog(waWithdraw), otherAmount, waRewardsDrift, reasonRewardsDiffer},
+		{"unredirected", m, waClaimLog(waDelegator), waStored(53), waNoMoves, reasonNoMoves},
+		{"paid two other accounts", m, waSplitLog(waWithdraw, "cosmos1second"), waStored(53), waRefusedMany, reasonManyRecipients},
+		{"paid the delegator and another", m, waSplitLog(waDelegator, waWithdraw), waStored(53), waRefusedSelf, reasonPaidDelegator},
+	} {
+		class, reason, _, _ := planWaMessage(codec, c.m, c.log, c.stored)
+		if class != c.class || reason != c.reason {
+			t.Errorf("%s: %s %s, want %s %s", c.name, class, reason, c.class, c.reason)
+		}
+	}
+}
+
+// The reasons file gives id, class and reason code for each message with a
+// reason, in id order, and is never written over.
+func TestWithdrawAddressReasonsFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "reasons.tsv")
+	f, err := createWaOutput(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reasons := map[uint]waReason{7: {waAlready, reasonIncompleteICA}, 3: {waAlreadyUnanchored, reasonRewardsDiffer}}
+	if err := writeWaReasons(f, []uint{3, 5, 7}, reasons); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "3\talready_unanchored\treward_rows_differ\n7\talready\tica_classification_incomplete\n"; string(got) != want {
+		t.Fatalf("reasons file %q", got)
+	}
+	if again, err := createWaOutput(path); err == nil || !errors.Is(err, os.ErrExist) {
+		if again != nil {
+			again.Close()
+		}
+		t.Fatalf("existing reasons file opened again: %v", err)
+	}
+	if b, _ := os.ReadFile(path); string(b) != string(got) {
+		t.Fatal("existing reasons file changed")
 	}
 }
