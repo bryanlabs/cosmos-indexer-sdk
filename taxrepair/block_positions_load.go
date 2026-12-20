@@ -291,8 +291,27 @@ func runBlockPositionsLoad(args []string) int {
 	missingOut := fs.String("missing-out", "", "file listing the heights neither the cache nor --rpc gave")
 	rpc := fs.String("rpc", "", "RPC node for heights the cache lacks")
 	rpcRate := fs.Float64("rpc-rate", 10, "RPC calls a second at most")
-	apply := fs.Bool("apply", false, "commit each part")
+	apply := fs.Bool("apply", false, "commit each part (with --plan, also needs --sha)")
+	planOut := fs.String("plan-out", "", "new plan file: read the blocks and the database read only, write nothing to it, and print the plan's sha256")
+	planPath := fs.String("plan", "", "plan file written by --plan-out to load (a dry run unless --apply)")
+	want := fs.String("sha", "", "sha256 of the plan file that --plan-out printed; --apply refuses any other file")
+	check := fs.Bool("check", false, "with --plan, a read-only check of every part on a read-only connection")
 	_ = fs.Parse(args)
+	switch mode := blockPositionsMode(fs); mode {
+	case "plan":
+		if *heightsPath == "" || *cache == "" || *perPart < 1 || *perPart > 5000 || *readers < 1 || *readers > 64 || *rpcRate <= 0 {
+			fatal("block-positions-load --plan-out needs --heights, --cache, 1 to 5000 --part-blocks, 1 to 64 --readers and a positive --rpc-rate")
+		}
+		return runBlockPositionsPlan(*heightsPath, *cache, *chainID, *planOut, *missingOut, *rpc, *perPart, *readers, *rpcRate)
+	case "load":
+		if *perPart < 1 || *perPart > 5000 {
+			fatal("block-positions-load --plan needs 1 to 5000 --part-blocks")
+		}
+		return runBlockPositionsFromPlan(*planPath, *chainID, *want, *perPart, *check, *apply)
+	case "legacy":
+	default:
+		fatal("block-positions-load: " + mode)
+	}
 	if *heightsPath == "" || *cache == "" || *perPart < 1 || *perPart > 5000 || *readers < 1 || *readers > 64 || *rpcRate <= 0 {
 		fatal("block-positions-load needs --heights, --cache, 1 to 5000 --part-blocks, 1 to 64 --readers and a positive --rpc-rate")
 	}
