@@ -110,6 +110,12 @@ func (m *decisionMatch) apply(rows []Row, decisions AssetDecisions) ([]Row, erro
 	seen, used := m.seen, m.used
 	for i := range out {
 		row := &out[i]
+		if row.Category == genesisAllocation {
+			if err := applyGenesisDecision(row, decisions, used); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if row.AssetIdentity == nil {
 			continue
 		}
@@ -301,11 +307,18 @@ func PendingAssetReviews(rows []Row) int {
 
 func (s *Server) reviewedRows(chain string, addresses []string, start, end time.Time, decisions AssetDecisions, allowPending bool) ([]Row, error) {
 	addresses = normalizedWalletScope(addresses)
-	input, err := s.readReportInput(chain, addresses, start, end, false)
+	if err := s.validateGenesisDecisions(chain, addresses, decisions); err != nil {
+		return nil, err
+	}
+	input, err := s.readReportInput(chain, addresses, s.genesisLotHistoryStart(chain, start), end, false)
 	if err != nil {
 		return nil, err
 	}
-	return s.reviewedInputRows(chain, addresses, input, decisions, allowPending)
+	rows, err := s.reviewedInputRows(chain, addresses, input, decisions, allowPending)
+	if err != nil {
+		return nil, err
+	}
+	return rowsInPeriod(rows, start, end), nil
 }
 
 func applyReviewedRows(rows []Row, decisions AssetDecisions, allowPending bool) ([]Row, error) {
@@ -347,6 +360,15 @@ func decisionsFromRequest(r *http.Request) (AssetDecisions, error) {
 		d[DecisionKeySpamPolicy] = AssetDecision{Mode: AssetDecisionExclude}
 	default:
 		return nil, assetReviewInputError{fmt.Errorf("spam_policy must be ask or valueless")}
+	}
+	var addresses []string
+	for _, name := range []string{apiAddresses, apiAddress, apiWallets} {
+		for _, value := range r.URL.Query()[name] {
+			addresses = append(addresses, splitNonEmpty(value, ",")...)
+		}
+	}
+	if err := validateGenesisScope(d, addresses); err != nil {
+		return nil, assetReviewInputError{err}
 	}
 	return d, nil
 }
@@ -485,6 +507,32 @@ func isReadDeadline(err error) bool {
 // read in windows too.
 func (s *Server) assetReviewRows(chain string, addresses []string, start, end time.Time, decisions AssetDecisions) ([]Row, ReportReadiness, []string, error) {
 	addresses = normalizedWalletScope(addresses)
+	if err := s.validateGenesisDecisions(chain, addresses, decisions); err != nil {
+		return nil, ReportReadiness{}, nil, err
+	}
+	// Prior classifications can change the lots sold in this period. Expose
+	// those reviews rather than claiming a later-year form is ready while its
+	// necessary acquisition history is still held for review.
+	rows, ready, unmatched, err := s.assetReviewPeriodRows(chain, addresses, s.genesisLotHistoryStart(chain, start), end, decisions)
+	if err != nil {
+		return nil, ReportReadiness{}, nil, err
+	}
+	rows, err = s.addGenesisReviews(chain, addresses, end, rows, decisions)
+	if err != nil {
+		return nil, ReportReadiness{}, nil, err
+	}
+	used := map[string]bool{}
+	markDecisionKeysUsed(rows, used)
+	idle := unmatched[:0]
+	for _, key := range unmatched {
+		if !used[key] {
+			idle = append(idle, key)
+		}
+	}
+	return rows, ready, idle, nil
+}
+
+func (s *Server) assetReviewPeriodRows(chain string, addresses []string, start, end time.Time, decisions AssetDecisions) ([]Row, ReportReadiness, []string, error) {
 	over, err := s.overReportRowCap(addresses, start, end)
 	if err != nil {
 		return nil, ReportReadiness{}, nil, err
@@ -551,12 +599,16 @@ func assetReviewBody(rows []Row, readiness ReportReadiness, unmatched []string, 
 		ReportJobPending:          pending,
 		apiReadiness:              readiness,
 		"semantic_reviews":        semanticReviews,
+		"genesis_allocations":     genesisReviews(rows),
+		"genesis_groups":          genesisGroups(rows),
+		"genesis_presets":         map[string]AssetDecision{"public_fundraiser": {Mode: AssetDecisionOverride, AcquiredDate: "2017-04-06", UnitValueUSD: "0.10"}},
 		"reviews":                 reviews,
 		"groups":                  ReviewGroups(reviews, decisions),
 		"decisions":               decisions,
 		"unmatched_decision_keys": unmatched,
 		"reason_glossary":         ReviewReasonGlossary(),
 		"decision_keys": map[string]string{
+			"genesis:<address>":   "optional opening-lot basis: mode override, acquired_date no later than 2019-03-13, exactly one of total cost_basis_usd or unit_value_usd per ATOM; zero allowed; public fundraiser 2017-04-06 at 0.10 USD per ATOM; undecided does not block downloads",
 			"record_id":           "one receipt; override carries quantity, value_usd, cost_basis_usd and acquired_date totals",
 			"denom:<raw>":         "every flagged receipt of that token in the report; override carries token and unit_value_usd, each receipt is priced quantity times unit on its own date",
 			DecisionKeySpamPolicy: "every receipt flagged as suspected spam without a more specific decision; exclude only (spam_policy=valueless is the same thing)",

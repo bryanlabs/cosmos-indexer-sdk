@@ -170,14 +170,16 @@ func (s *Server) handleMyStaking(w http.ResponseWriter, r *http.Request) {
 		writeTaxError(w, err)
 		return
 	}
+	// Validate and read the requested set together. A decision for another
+	// requested wallet is not foreign to this multi-wallet report.
+	rows, err := s.rowsForRequest(r, chain, addrs, start, end)
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
 	rowsByAddr := make([][]Row, len(addrs))
 	for i, a := range addrs {
-		rows, err := s.rowsForRequest(r, chain, []string{a}, start, end)
-		if err != nil {
-			writeTaxError(w, err)
-			return
-		}
-		rowsByAddr[i] = rows
+		rowsByAddr[i] = rowsOfWallet(rows, a)
 	}
 	out := buildMyStaking(chain, start, end, rowsByAddr)
 	out.Unavailable = map[string]string{}

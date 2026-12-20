@@ -34,6 +34,7 @@ func legacyTestSchema(t *testing.T, s *Server) string {
 		asset text DEFAULT '', from_addr text DEFAULT '', to_addr text DEFAULT '', validator_address text DEFAULT '', reward_trigger text DEFAULT '', detail text DEFAULT '',
 		"timestamp" timestamptz, tx_hash text DEFAULT '', amount_source text DEFAULT 'message', PRIMARY KEY (chain_id, height, phase, tx_index, msg_index, sub_index))`)
 	q("CREATE TABLE L.tx_inclusions (chain_id text, height bigint, tx_index int, hash text, fee text, fee_payer text, fee_charged boolean, PRIMARY KEY (chain_id, height, tx_index))")
+	q("CREATE TABLE L.genesis_accounts (chain_id text, address text, liquid numeric(40,0), delegated numeric(40,0), unbonding numeric(40,0), kind text DEFAULT 'base', PRIMARY KEY(chain_id,address))")
 	q("CREATE TABLE L.balance_days (chain_id text, address text, day date, height bigint, holdings jsonb, PRIMARY KEY (chain_id, address, day))")
 	q("INSERT INTO L.eras VALUES ('cosmoshub-1',1,1,10,true,false),('cosmoshub-2',2,1,10,true,false),('cosmoshub-3',3,1,10,false,false),('cosmoshub-4',4,5200791,NULL,false,false)")
 	times := map[string][]string{

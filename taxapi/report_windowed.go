@@ -192,7 +192,7 @@ func (r windowedReview) readiness() ReportReadiness {
 
 // keptForReview is whether /asset-review answers with the row.
 func keptForReview(row Row) bool {
-	return row.AssetIdentity != nil || semanticReviewReason(row) != ""
+	return row.Category == genesisAllocation || row.AssetIdentity != nil || semanticReviewReason(row) != ""
 }
 
 // reviewedWindows prices and reviews each window's rows as reviewedInputRows
@@ -206,6 +206,9 @@ func (s *Server) reviewedWindows(reader *Server, chain string, addresses []strin
 	if err := ValidateAssetDecisions(decisions); err != nil {
 		return windowedReview{}, assetReviewInputError{err}
 	}
+	if err := validateGenesisScope(decisions, addresses); err != nil {
+		return windowedReview{}, assetReviewInputError{err}
+	}
 	match := newDecisionMatch()
 	review := windowedReview{Used: map[string]bool{}}
 	keptEvents := make([][]Row, len(addresses))
@@ -213,6 +216,9 @@ func (s *Server) reviewedWindows(reader *Server, chain string, addresses []strin
 	for _, window := range windows {
 		input, err := read(window)
 		if err != nil {
+			return windowedReview{}, err
+		}
+		if err := validateGenesisInput(input, decisions); err != nil {
 			return windowedReview{}, err
 		}
 		if len(input.Wallets) != len(addresses) {

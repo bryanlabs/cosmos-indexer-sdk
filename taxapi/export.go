@@ -334,6 +334,9 @@ var namedPriceSources = map[string]bool{priceSourceOsmosisDEX: true}
 // the user entered), asset_review (an identity decision's own value or
 // exclusion, or a row the user classified exclude), or missing.
 func priceSource(r Row) string {
+	if r.Category == genesisAllocation {
+		return "opening_lot"
+	}
 	switch {
 	case r.AssetDecision != nil, r.SemanticDecision != nil && r.SemanticDecision.Classification == ClassExclude:
 		return "asset_review"
@@ -781,6 +784,9 @@ func userValued(r Row) bool {
 }
 
 func rowPriceText(r Row) string {
+	if r.Category == genesisAllocation {
+		return ""
+	}
 	if userValued(r) {
 		return r.PriceUSD.String()
 	}
@@ -788,6 +794,9 @@ func rowPriceText(r Row) string {
 }
 
 func rowValueText(r Row) string {
+	if r.Category == genesisAllocation {
+		return "0"
+	}
 	if userValued(r) {
 		return r.ValueUSD.String()
 	}

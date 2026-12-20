@@ -51,12 +51,19 @@ func (s *Server) legacyWalletRows(st *legacyEraState, addr string, start, end ti
        e.from_addr, e.to_addr, e.validator_address, e.reward_trigger, e.detail, e."timestamp", e.tx_hash
 FROM `+q("taxable_events")+` e JOIN `+q("eras")+` r ON r.chain_id = e.chain_id
 WHERE e.chain_id IN ? AND (e.from_addr = ? OR e.to_addr = ?) AND e."timestamp" >= ? AND e."timestamp" < ?
-  AND e.height <= r.export_height AND (e.phase <> 0 OR e.chain_id = ?)
+  AND e.height <= r.export_height AND (e.phase <> 0 OR (e.chain_id = ? AND e.chain_id <> 'cosmoshub-1'))
 ORDER BY r.era, e.height, e.phase, e.tx_index, e.msg_index, e.sub_index`,
 		chains, addr, addr, start, end, st.earliest().ChainID).Scan(&rows).Error; err != nil {
 		return nil, nil, fmt.Errorf("read earlier Hub chain rows: %w", err)
 	}
-	events := make([]tax.TaxableEvent, 0, len(rows))
+	events := make([]tax.TaxableEvent, 0, len(rows)+1)
+	allocation, err := s.legacyGenesisAllocation(st, addr)
+	if err != nil {
+		return nil, nil, err
+	}
+	if allocation != nil && !allocation.Timestamp.Before(start) && allocation.Timestamp.Before(end) {
+		events = append(events, *allocation)
+	}
 	for _, r := range rows {
 		events = append(events, tax.TaxableEvent{
 			SubIndex: r.SubIndex, Category: r.Category, Amount: r.Amount, Denom: r.Denom, Asset: r.Asset,

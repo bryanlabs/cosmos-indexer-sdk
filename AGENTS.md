@@ -99,6 +99,27 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   `/validator-statement` also return `index_coverage` in the body, evaluated
   per response so cached jobs pick up backfill progress. No route clamps
   dates to the index start).
+  Genesis allocation decisions (OPS-827, methodology v37):
+  `taxapi/genesisallocations.go` synthesizes one non-module wallet opening lot
+  from Hub 1 `legacy.genesis_accounts` only while Hub 1 is in reports. Amount is
+  liquid + delegated + unbonding, not file_coins or vesting added again.
+  `genesis:<address>` is an optional AssetDecision override: acquired_date and
+  exactly one of total cost_basis_usd or unit_value_usd per ATOM; public
+  fundraiser preset 2017-04-06 at 0.10 USD per ATOM, custom and explicit zero.
+  Scope, existence, dates, fields and bounds are validated (400 for stale or
+  foreign); optional unknown basis/date never blocks a download. The opening
+  is record-only, never income or a disposal, but feeds FIFO and positions;
+  unknown acquired dates stay Various, not assumed launch dates. Launch is an
+  upper bound, so sales after its first anniversary are provably long-term.
+  Gains/forms replay prior history while Hub 1 is in reports, then filter period
+  disposals. Asset review exposes prior basis reviews; preview/event readiness
+  and decision matching share that history while emitting only period rows.
+  Preview/Generic keep the opening with provenance; tax imports omit it.
+  `/asset-review` adds genesis_allocations, genesis_groups/items and presets.
+  Legacy facts enter the evidence digest and bypass the public-only journal's
+  fast cache check. Exact backend/site contract and local test setup:
+  `taxapi/GENESIS-ALLOCATIONS.md`. Site UI/persistence adoption is a separate
+  platform change, not a release or deployment implied by this backend work.
   Earlier Hub chains (cosmoshub-1 to 3, `taxapi/legacyeras.go`): the API
   reads the `legacy` schema (`eras`, `import_ranges`, `reconciliation`,
   `taxable_events`, `tx_inclusions`, `blocks`, `balance_days`) every 5

@@ -165,6 +165,18 @@ func BuildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 		}
 		in := r.Direction == "in"
 		switch {
+		case r.Category == genesisAllocation:
+			memo += " [opening lot, not income]"
+			if r.AssetDecision != nil {
+				memo += " [applied_from=" + r.AssetDecision.AppliedFrom + ", acquired_date=" + r.AssetDecision.AcquiredDate + "]"
+			}
+			if r.ManualBasisUSD == nil {
+				out = append(out, JournalLine{Date: date, EntryID: id, Account: asset, Asset: r.exportSymbol(), Quantity: r.Amount.String(), Category: r.Category, Memo: memo + " [basis unknown]", Methodology: MethodologyVersion})
+			} else {
+				val = *r.ManualBasisUSD
+				price = val.DivRound(r.Amount, 64).String()
+				out = append(out, line(asset, true), line("Opening Equity: Genesis Allocation", false))
+			}
 		case r.UserTag == TagSpam:
 			out = append(out, JournalLine{Date: date, TxHash: r.TxHash, EntryID: id, Account: acctSpam, Asset: r.exportSymbol(), Quantity: r.Amount.String(), Category: r.Category, Memo: memo, Counterparty: counterparty, Methodology: MethodologyVersion})
 			continue

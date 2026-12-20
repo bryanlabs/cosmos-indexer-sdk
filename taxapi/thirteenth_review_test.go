@@ -375,7 +375,7 @@ func bruteText(e *engine8949, p *enginePositions, ties bool) string {
 	lotText := func(q []lot) string {
 		var b strings.Builder
 		for _, l := range q {
-			fmt.Fprintf(&b, "[%s %s %d %t %t %t %d %q %d %q", l.qty, l.cost, l.date.UnixNano(), l.manual, l.basisUnknown, l.userPriced, l.msgID, l.rewardWallet, l.rewardSub, l.denom)
+			fmt.Fprintf(&b, "[%s %s %d %t %t %t %t %t %d %q %d %q", l.qty, l.cost, l.date.UnixNano(), l.manual, l.basisUnknown, l.dateUnknown, l.genesis, l.userPriced, l.msgID, l.rewardWallet, l.rewardSub, l.denom)
 			if ties {
 				fmt.Fprintf(&b, " %d %d", l.tie.unit, rank[l.tie.seq])
 			}

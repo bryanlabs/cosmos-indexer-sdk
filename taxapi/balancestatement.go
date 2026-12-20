@@ -112,6 +112,23 @@ func (s *Server) handleBalanceStatement(w http.ResponseWriter, r *http.Request) 
 		http.Error(w, "address (a valid account address) is required", http.StatusBadRequest)
 		return
 	}
+	decisions, err := decisionsFromRequest(r)
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
+	wallets, err := ownTransferWallets(q, address)
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
+	if wallets == nil {
+		wallets = []string{address}
+	}
+	if err := s.validateGenesisDecisions(chainParam(q.Get(apiChain)), wallets, decisions); err != nil {
+		writeTaxError(w, err)
+		return
+	}
 	days, labels, err := statementDates(q.Get("year"), q.Get("dates"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)

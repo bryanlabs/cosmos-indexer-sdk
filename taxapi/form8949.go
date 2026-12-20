@@ -37,6 +37,31 @@ type Form8949Row struct {
 	ChainID string
 }
 
+// Holding periods are calendar days, not a fixed number of hours. The
+// anniversary itself is short-term, including across a leap year.
+func holdingPeriodLongTerm(sold, acquired time.Time) bool {
+	acquired = acquired.UTC()
+	anniversary := acquired.AddDate(1, 0, 0)
+	// Clamp February 29 to the last day of February in a non-leap year.
+	if anniversary.Month() != acquired.Month() {
+		anniversary = anniversary.AddDate(0, 0, -1)
+	}
+	return sold.UTC().Format(apiDateLayout) > anniversary.Format(apiDateLayout)
+}
+
+func lotLongTerm(sold time.Time, l lot) bool {
+	// For an undecided genesis lot, launch is an upper bound on acquisition,
+	// not the date shown on the form. Beyond its anniversary, every possible
+	// acquisition date is long-term, even though the exact date stays unknown.
+	if l.genesis {
+		return holdingPeriodLongTerm(sold, l.date)
+	}
+	if l.dateUnknown {
+		return false
+	}
+	return sold.Sub(l.date) > 365*24*time.Hour
+}
+
 const basisUnknownNote = " (basis unknown, complete in your aggregator)"
 
 const proceedsUnknownNote = " (no USD price on the sale date, proceeds unknown)"
@@ -55,10 +80,14 @@ const (
 const stargazeBasisNote = " (migrated from Stargaze: enter the Stargaze purchase cost and date)"
 
 type lot struct {
-	qty          decimal.Decimal // display units
-	cost         decimal.Decimal // USD per unit
-	date         time.Time
-	manual       bool
+	qty    decimal.Decimal // display units
+	cost   decimal.Decimal // USD per unit
+	date   time.Time
+	manual bool
+	// An undecided genesis date only orders replay, it is not a tax date.
+	dateUnknown bool
+	// Genesis holding-period semantics stay with a carried lot.
+	genesis      bool
 	basisUnknown bool // true when this lot's cost is a receipt-time price guess, not a known acquisition cost (see INF-205)
 	userPriced   bool // true when this lot's cost is a receipt-time price the user entered
 	msgID        uint // the message a reward lot was booked in, 0 for any other lot
@@ -139,7 +168,7 @@ func moveRewardLots(q []lot, r Row, joint bool) []lot {
 // could be an exchange withdrawal or a wallet we don't track — the FMV at
 // receipt is not necessarily what the user actually paid for it.
 func basisUnknownFor(category string) bool {
-	return category == apiTransfer || category == "ibc_in"
+	return category == apiTransfer || category == "ibc_in" || category == genesisAllocation
 }
 
 // basisUnknownForRow extends basisUnknownFor with the user's tag: a receipt
@@ -266,7 +295,7 @@ func (e *engine8949) step(r Row) {
 	// Record-only rows describe where the user's own assets went; they
 	// are neither acquisitions nor disposals. The same holds for rows the
 	// user tagged as an internal transfer, a protocol deposit or spam.
-	if !r.isTaxable() || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam {
+	if (!r.isTaxable() && r.Category != genesisAllocation) || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam {
 		return
 	}
 	// NFT acquisition via mint: establishes the NFT's cost basis.
@@ -354,7 +383,9 @@ func (e *engine8949) step(r Row) {
 		l := lot{
 			qty: r.Amount, cost: cost, date: acquired,
 			basisUnknown: unknown, manual: r.ManualBasisUSD != nil, denom: r.Denom,
-			userPriced: r.PriceUserSupplied && r.ManualBasisUSD == nil, tie: r.tie,
+			dateUnknown: r.Category == genesisAllocation && r.ManualAcquiredDate == nil,
+			genesis:     r.Category == genesisAllocation,
+			userPriced:  r.PriceUserSupplied && r.ManualBasisUSD == nil, tie: r.tie,
 		}
 		if r.Category == apiReward {
 			l.msgID, l.rewardWallet, l.rewardSub = r.MessageID, rowWalletKey(r), r.SubIndex
@@ -437,14 +468,18 @@ func (e *engine8949) step(r Row) {
 				cost = take.Mul(l.cost)
 				gain = proceeds.Sub(cost)
 			}
+			dateAcquired := l.date.UTC().Format(apiUSDateLayout)
+			if l.dateUnknown {
+				dateAcquired = apiVariousDates
+			}
 			e.out = append(e.out, Form8949Row{
 				Description:     desc + priceNote,
-				DateAcquired:    l.date.UTC().Format(apiUSDateLayout),
+				DateAcquired:    dateAcquired,
 				DateSold:        r.Time.UTC().Format(apiUSDateLayout),
 				Proceeds:        proceeds,
 				CostBasis:       cost,
 				GainLoss:        gain,
-				LongTerm:        r.Time.Sub(l.date) > 365*24*time.Hour,
+				LongTerm:        lotLongTerm(r.Time, l),
 				BasisUnknown:    l.basisUnknown,
 				ProceedsUnknown: proceedsUnknown,
 			})
