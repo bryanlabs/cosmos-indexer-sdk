@@ -2,7 +2,6 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
@@ -21,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DefiantLabs/cosmos-indexer/core/txroot"
 	dbpkg "github.com/DefiantLabs/cosmos-indexer/db"
 	cmttypes "github.com/cometbft/cometbft/types"
 	"gorm.io/gorm"
@@ -125,9 +125,9 @@ func decodeBlockPositions(r io.Reader, height int64) (blockPositions, error) {
 	if h := blk.Result.Block.Header.Height; h != strconv.FormatInt(height, 10) {
 		return out, fmt.Errorf("block %d: response is for height %q", height, h)
 	}
-	version := blk.Result.Block.Header.Version.Block
-	if version != "10" && version != "11" {
-		return out, fmt.Errorf("block %d: block version %q is not one whose transaction root this loader knows; refused", height, version)
+	version, err := strconv.ParseUint(blk.Result.Block.Header.Version.Block, 10, 64)
+	if err != nil {
+		return out, fmt.Errorf("block %d: block version %q: %w; refused", height, blk.Result.Block.Header.Version.Block, err)
 	}
 	txs := make(cmttypes.Txs, len(blk.Result.Block.Data.Txs))
 	for i, raw := range blk.Result.Block.Data.Txs {
@@ -137,19 +137,12 @@ func decodeBlockPositions(r io.Reader, height int64) (blockPositions, error) {
 		}
 		txs[i] = b
 	}
-	header := strings.TrimSpace(blk.Result.Block.Header.DataHash)
-	switch {
-	case header == "" && version == "10" && len(txs) == 0:
-		return out, nil
-	case header == "":
-		return out, fmt.Errorf("block %d: header has no data_hash, so the order of its %d transactions cannot be checked; refused", height, len(txs))
-	}
-	want, err := hex.DecodeString(header)
+	want, err := hex.DecodeString(strings.TrimSpace(blk.Result.Block.Header.DataHash))
 	if err != nil {
-		return out, fmt.Errorf("block %d: data_hash %q: %w", height, header, err)
+		return out, fmt.Errorf("block %d: data_hash %q: %w", height, blk.Result.Block.Header.DataHash, err)
 	}
-	if got := txs.Hash(); !bytes.Equal(got, want) {
-		return out, fmt.Errorf("block %d: the merkle root of its %d listed transactions is %X but the header's data_hash is %X: the list is out of order, incomplete or not this block's; refused", height, len(txs), got, want)
+	if err := txroot.Check(height, version, want, txs); err != nil {
+		return out, err
 	}
 	seen := map[string]bool{}
 	for i, b := range txs {

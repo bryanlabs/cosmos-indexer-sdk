@@ -83,7 +83,7 @@ func (indexer *Indexer) ProcessBlocks(wg *sync.WaitGroup, failedBlockHandler cor
 				config.Log.Debug("Processing TXs from RPC TX Search response")
 				txDBWrappers, _, err = core.ProcessRPCTXs(indexer.Config, indexer.DB, indexer.ChainClient, indexer.MessageTypeFilters, indexer.MessageFilters, blockData.GetTxsResponse, indexer.CustomMessageParserRegistry)
 				if err == nil {
-					err = core.SetBlockIndexes(txDBWrappers, blockData.BlockData.Block.Txs)
+					err = core.SetCheckedBlockIndexes(txDBWrappers, blockData.BlockData.Block)
 				}
 			case blockData.BlockResultsData != nil:
 				config.Log.Debug("Processing TXs from BlockResults search response")
