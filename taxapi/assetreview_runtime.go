@@ -374,6 +374,10 @@ func decisionsFromRequest(r *http.Request) (AssetDecisions, error) {
 }
 
 func (s *Server) rowsForRequest(r *http.Request, chain string, addresses []string, start, end time.Time) ([]Row, error) {
+	labels, err := counterpartyLabelsFromQuery(r.URL.Query())
+	if err != nil {
+		return nil, err
+	}
 	decisions, err := decisionsFromRequest(r)
 	if err != nil {
 		return nil, err
@@ -386,7 +390,14 @@ func (s *Server) rowsForRequest(r *http.Request, chain string, addresses []strin
 	if err != nil {
 		return nil, err
 	}
-	return s.applyTags(rows, tags)
+	rows, err = s.applyTags(rows, tags)
+	if err != nil {
+		return nil, err
+	}
+	for i := range rows {
+		rows[i].ValidatorIncomeKind = validatorIncomeKind(rows[i])
+	}
+	return applyCounterpartyLabels(rows, labels), nil
 }
 
 // applyTags loads the message indexes when a row key needs them, then

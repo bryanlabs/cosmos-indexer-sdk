@@ -18,6 +18,12 @@ import (
 // on disposals are computed on Form 8949, not here, so the asset credit on a
 // disposal is at fair market value and the clearing account absorbs it.
 type JournalLine struct {
+	CounterpartyLabel            string `json:"counterparty_label,omitempty"`
+	CounterpartyType             string `json:"counterparty_type,omitempty"`
+	AccountCode                  string `json:"account_code,omitempty"`
+	AccountName                  string `json:"account_name,omitempty"`
+	reportLabels, reportAccounts bool
+
 	Date     string `json:"date_utc"`
 	TxHash   string `json:"tx_hash"`
 	EntryID  string `json:"entry_id"`
@@ -149,10 +155,14 @@ func BuildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 		if !r.PriceMissing && !r.Excluded {
 			price = r.PriceUSD.String()
 		}
+		labelName, labelType := "", ""
+		if label := rowCounterpartyLabel(r); label != nil {
+			labelName, labelType = label.Name, label.Type
+		}
 		line := func(account string, debit bool) JournalLine {
 			l := JournalLine{
 				Date: date, TxHash: r.TxHash, EntryID: id, Account: account, Asset: r.exportSymbol(), Quantity: r.Amount.String(), Category: r.Category, Memo: memo,
-				PriceUSD: price, Counterparty: counterparty, Validator: validator, ValidatorCountry: validatorCountry, Methodology: MethodologyVersion,
+				PriceUSD: price, Counterparty: counterparty, CounterpartyLabel: labelName, CounterpartyType: labelType, reportLabels: r.reportLabels, Validator: validator, ValidatorCountry: validatorCountry, Methodology: MethodologyVersion,
 			}
 			if !r.PriceMissing {
 				if debit {
@@ -178,7 +188,7 @@ func BuildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 				out = append(out, line(asset, true), line("Opening Equity: Genesis Allocation", false))
 			}
 		case r.UserTag == TagSpam:
-			out = append(out, JournalLine{Date: date, TxHash: r.TxHash, EntryID: id, Account: acctSpam, Asset: r.exportSymbol(), Quantity: r.Amount.String(), Category: r.Category, Memo: memo, Counterparty: counterparty, Methodology: MethodologyVersion})
+			out = append(out, JournalLine{Date: date, TxHash: r.TxHash, EntryID: id, Account: acctSpam, Asset: r.exportSymbol(), Quantity: r.Amount.String(), Category: r.Category, Memo: memo, Counterparty: counterparty, CounterpartyLabel: labelName, CounterpartyType: labelType, reportLabels: r.reportLabels, Methodology: MethodologyVersion})
 			continue
 		case r.Category == apiFee:
 			out = append(out, line(acctFees, true), line(asset, false))
@@ -324,17 +334,44 @@ func shortHash(h string) string {
 
 // WriteJournalCSV writes journal lines with a trial-balance footer.
 func WriteJournalCSV(out io.Writer, lines []JournalLine) error {
+	return writeJournalCSV(out, lines, false, false)
+}
+
+func writeJournalCSV(out io.Writer, lines []JournalLine, withLabels, withAccounts bool) error {
 	w := csv.NewWriter(out)
 	// The chain column is added only while an earlier Hub chain is in
 	// reports, when every line names its chain.
 	withChain := false
 	for _, l := range lines {
 		withChain = withChain || l.ChainID != ""
+		withLabels = withLabels || l.reportLabels || l.CounterpartyLabel != ""
+		withAccounts = withAccounts || l.reportAccounts || l.AccountCode != ""
 	}
+	rowIndex := -1
 	write := func(rec []string, chainID string) {
 		if withChain {
 			rec = append(rec, chainID)
 		}
+		if rowIndex == -1 {
+			if withLabels {
+				rec = append(rec, "counterparty_label", "counterparty_type")
+			}
+			if withAccounts {
+				rec = append(rec, "account_code", "account_name")
+			}
+		} else {
+			var l JournalLine
+			if rowIndex < len(lines) {
+				l = lines[rowIndex]
+			}
+			if withLabels {
+				rec = append(rec, spreadsheetLabel(l.CounterpartyLabel), l.CounterpartyType)
+			}
+			if withAccounts {
+				rec = append(rec, spreadsheetLabel(l.AccountCode), spreadsheetLabel(l.AccountName))
+			}
+		}
+		rowIndex++
 		_ = w.Write(rec)
 	}
 	write([]string{apiDateUTC, apiTxHash, "entry_id", "account", "debit_usd", "credit_usd", apiAsset, "quantity", "price_usd", apiCategory, apiMemo, "counterparty", apiValidator, "validator_country", apiMethodologyVersion}, "chain_id")
@@ -361,6 +398,17 @@ func (s *Server) handleJournal(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, apiAddressRequired, http.StatusBadRequest)
 		return
 	}
+	mapping, err := accountMappingFromQuery(q)
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
+	labels, err := counterpartyLabelsFromQuery(q)
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
 	chain := chainParam(q.Get(apiChain))
 	rows, joint, err := s.walletRowsForRequest(r, chain, addr, dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1)))
 	if err != nil {
@@ -370,14 +418,15 @@ func (s *Server) handleJournal(w http.ResponseWriter, r *http.Request) {
 	if joint {
 		rows = rowsOfWallet(rows, addr)
 	}
-	lines := BuildJournal(rows, s.jurisdictionFunc(chain))
+	lines := applyJournalMappings(BuildJournal(rows, s.jurisdictionFunc(chain)), mapping, len(labels) > 0)
 	if q.Get(apiFormat) == "json" {
+		w.Header().Set(apiContentType, apiJSONContentType)
 		writeJSON(w, map[string]any{apiAddress: addr, apiChain: publicChain(chain), apiMethodologyVersion: MethodologyVersion, "lines": lines})
 		return
 	}
 	w.Header().Set(apiContentType, apiCSVContentType)
 	w.Header().Set(apiContentDisposition, "attachment; filename=gl-journal.csv")
-	_ = WriteJournalCSV(w, lines)
+	_ = writeJournalCSV(w, lines, len(labels) > 0, len(mapping) > 0)
 }
 
 // lotFunded reports a swap leg or fee paid from coins the wallet had already

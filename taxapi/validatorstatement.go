@@ -380,9 +380,10 @@ func (s *Server) readStatementAggregates(ctx context.Context, val string, start,
 
 // statementRead is one statement's aggregates with how they were read.
 type statementRead struct {
-	Agg      statementAggregates
-	Plan     statementReadPlan
-	Estimate int64
+	SelfStake []validatorDayAgg
+	Agg       statementAggregates
+	Plan      statementReadPlan
+	Estimate  int64
 }
 
 // readStatement reads the aggregates in one snapshot: finished months from
@@ -413,8 +414,19 @@ func (s *Server) readStatement(ctx context.Context, val string, start, end time.
 			if limit := s.statementRowLimit(); limit > 0 && out.Estimate > limit {
 				return statementOverLimit(tx, val, out.Plan, out.Estimate, limit, nowUTC())
 			}
+			selfEstimate, err := statementSelfStakeEstimate(tx, val, start, end)
+			if err != nil {
+				return err
+			}
+			if limit := s.statementRowLimit(); limit > 0 && out.Estimate+selfEstimate > limit {
+				return statementTooLarge{Rows: out.Estimate + selfEstimate, Limit: limit}
+			}
 			if !measure {
 				return nil
+			}
+			out.SelfStake, err = readStatementSelfStake(tx, val, start, end)
+			if err != nil {
+				return err
 			}
 			if !out.Plan.Summary {
 				out.Agg, err = scanStatementAggregates(tx, statementAggregateSQL, sql.Named("validator", val), sql.Named("start", start), sql.Named("end", end))
@@ -516,6 +528,11 @@ func (s *Server) statementNote(c statementCoverage) string {
 // away (504).
 func (s *Server) handleValidatorStatement(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	withPack, err := validatorPackFromQuery(q)
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
 	val := strings.TrimSpace(q.Get(apiValidator))
 	if !strings.HasPrefix(val, "cosmosvaloper1") {
 		http.Error(w, "validator (cosmosvaloper address) required", http.StatusBadRequest)
@@ -661,18 +678,28 @@ func (s *Server) handleValidatorStatement(w http.ResponseWriter, r *http.Request
 	}
 	totals := statementTotals(out, period, s.native.Symbol)
 	totals.UniqueDelegators = agg.Delegators
+	pack := s.validatorPack(chain, out, totals, read.SelfStake)
 
 	if q.Get(apiFormat) == apiCSV {
 		w.Header().Set(apiContentType, apiCSVContentType)
 		w.Header().Set(apiContentDisposition, "attachment; filename=validator-statement.csv")
 		cw := csv.NewWriter(w)
-		_ = cw.Write([]string{apiValidator, apiMoniker, "month", apiSymbol, "commission_amount", "commission_usd", "delegator_rewards_amount", "delegator_rewards_usd", "reward_events", "unique_delegators", "price_missing_days", "price_missing_events", "incomplete"})
-		for _, m := range append(out, totals) {
+		header := []string{apiValidator, apiMoniker, "month", apiSymbol, "commission_amount", "commission_usd", "delegator_rewards_amount", "delegator_rewards_usd", "reward_events", "unique_delegators", "price_missing_days", "price_missing_events", "incomplete"}
+		if withPack {
+			header = append(header, validatorPackColumns...)
+		}
+		_ = cw.Write(header)
+		packMonths := append(pack.Months, pack.Total)
+		for i, m := range append(out, totals) {
 			inc := apiFalse
 			if m.Incomplete {
 				inc = apiTrue
 			}
-			_ = cw.Write([]string{val, spreadsheetLabel(moniker), m.Month, m.Symbol, m.CommissionAmount.String(), m.CommissionUSD.StringFixed(2), m.DelegatorRewards.String(), m.DelegatorRewardsUSD.StringFixed(2), decimal.NewFromInt(m.RewardEvents).String(), decimal.NewFromInt(m.UniqueDelegators).String(), itoa(m.PriceMissingDays), decimal.NewFromInt(m.PriceMissingEvents).String(), inc})
+			record := []string{val, spreadsheetLabel(moniker), m.Month, m.Symbol, m.CommissionAmount.String(), m.CommissionUSD.StringFixed(2), m.DelegatorRewards.String(), m.DelegatorRewardsUSD.StringFixed(2), decimal.NewFromInt(m.RewardEvents).String(), decimal.NewFromInt(m.UniqueDelegators).String(), itoa(m.PriceMissingDays), decimal.NewFromInt(m.PriceMissingEvents).String(), inc}
+			if withPack {
+				record = append(record, packMonths[i].csvCells()...)
+			}
+			_ = cw.Write(record)
 		}
 		cw.Flush()
 		return
@@ -688,7 +715,8 @@ func (s *Server) handleValidatorStatement(w http.ResponseWriter, r *http.Request
 		"recognition_policy":  RecognitionPolicyDefault,
 		"coverage":            cov,
 		"index_coverage":      period,
-		apiNote:               "Commission is the operator's own withdrawn commission. Delegator rewards are rewards actually withdrawn by delegators through this validator (claims and auto-withdrawals), not rewards accrued. Unique delegators counts distinct withdrawing addresses. USD figures are rounded to cents, each month and the total from unrounded row values; rows with no reference price are counted at zero, and price_missing_days and price_missing_events say how many.",
+		apiNote:               "Commission is the operator's own withdrawn commission. Delegator rewards are rewards actually withdrawn by delegators through this validator (claims and auto-withdrawals), not rewards accrued. Unique delegators counts distinct withdrawing addresses, including the operator. validator_pack separates rewards whose delegator is the operator account (self stake), not a matching moniker or withdraw address. Legacy delegator rewards still include self stake. Operator income is commission plus self-stake rewards. External counts exclude the operator. Amount columns are native-only and USD includes every denom. USD figures are rounded to cents, each month and the total from unrounded row values; rows with no reference price are counted at zero, and price_missing_days and price_missing_events say how many.",
+		"validator_pack":      pack,
 		"months":              monthsJSON,
 		apiTotal:              totals.centsUSD(),
 	})

@@ -167,6 +167,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /coverage-statement", s.handleCoverageStatement)
 	mux.HandleFunc("GET /balance", s.handleBalance)
 	mux.HandleFunc("GET /balance-statement", s.handleBalanceStatement)
+	mux.HandleFunc("GET /reconciliation-statement", s.withPeriodCoverage(s.handleReconciliation))
 	mux.HandleFunc("GET /price-series", s.handlePriceSeries)
 	mux.HandleFunc("GET /methodology", s.handleMethodology)
 	mux.HandleFunc("GET /recognition-policy", s.handleRecognitionPolicy)
@@ -202,6 +203,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	q := r.URL.Query()
 	addr := q.Get(apiAddress)
 	if addr == "" {
@@ -304,6 +306,11 @@ func (s *Server) handleIncome(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, apiAddressRequired, http.StatusBadRequest)
 		return
 	}
+	withPack, err := validatorPackFromQuery(q)
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
 	// Recognition policy is a documented, explicit parameter (INF-206), not a
 	// hardcode: "at-claim" is the only implemented policy today. A future
 	// "at-sale" needs no reindex (every reward's claim date/amount is already
@@ -323,9 +330,29 @@ func (s *Server) handleIncome(w http.ResponseWriter, r *http.Request) {
 	if joint {
 		rows = rowsOfWallet(rows, addr)
 	}
+	w.Header().Set("Cache-Control", "private, no-store")
+	if q.Get(apiFormat) == "json" {
+		income := make([]Row, 0)
+		for _, row := range rows {
+			if !row.Excluded && isIncomeRow(row) {
+				income = append(income, row)
+			}
+		}
+		w.Header().Set(apiContentType, apiJSONContentType)
+		writeJSON(w, map[string]any{apiAddress: addr, apiChain: publicChain(chain), "recognition_policy": recognition, apiMethodologyVersion: MethodologyVersion, "rows": income, "validator_income": validatorIncomeSummaries(income)})
+		return
+	}
+	csvText := buildIncomeCSV(rows, addr, recognition, s.jurisdictionFunc(chain))
+	if withPack || hasReportLabels(rows) {
+		csvText, err = incomeCSVAnnotations(csvText, rows, withPack)
+		if err != nil {
+			writeTaxError(w, err)
+			return
+		}
+	}
 	w.Header().Set(apiContentType, apiCSVContentType)
 	w.Header().Set(apiContentDisposition, "attachment; filename=income-schedule1-990t.csv")
-	_, _ = w.Write([]byte(buildIncomeCSV(rows, addr, recognition, s.jurisdictionFunc(chain))))
+	_, _ = w.Write([]byte(csvText))
 }
 
 // buildIncomeCSV renders the reward/commission rows as the income-report CSV:

@@ -72,6 +72,26 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   `|own:auto` only when it is on for two or more wallets. The preview adds
   an `Own Transfer` column only when a row is paired. The site turns it on
   for an entity report of two or more wallets),
+  OPS-827 backend contracts: `taxapi/OPS-827-BACKEND.md` is the site integration
+  contract. `reportmappings.go` validates stateless `counterparty_labels` for
+  row/preview/income/journal responses and `account_mapping` for journal posting
+  classes (stable existing account names or documented category aliases).
+  The site owns persistence and forwards these on every request; report-job
+  labels overlay only the response CSV, never cached financial data. No new API
+  tables, migrations or writes. Optional CSV columns do not alter defaults.
+  `validatorpack.go` adds `validator_pack` monthly commission, self-stake and
+  external reward breakdowns to validator-statement JSON, with
+  `validator_pack=1` for appended statement/income CSV columns. Self stake is
+  the reward delegator matching the operator account, never the withdrawal
+  address. `/income?format=json` adds priced income rows and per-denom monthly
+  validator-income summaries. `reconciliation.go` serves
+  `GET /reconciliation-statement?address=...&start=...&end=...` (or `addresses`,
+  up to 10 wallets): native liquid bank balances and flows, integer base units,
+  computed closing, chain-state reconstructed closing and residual, with
+  exact/approximate/unavailable status. It uses existing historical balance-day,
+  legacy, event and fee readers in a read-only snapshot; unavailable amounts are
+  null, never zero. This is bank activity, not bonded net worth. Cross-era
+  periods are unavailable and legacy classified flows are always approximate.
   `taxapi/validatorstatement.go` (monthly commission and delegator rewards over
   the `idx_tax_validator` partial index; `coverage` reports the index bounds
   and the replay cursor, which skips LSM reward rows the replay never
