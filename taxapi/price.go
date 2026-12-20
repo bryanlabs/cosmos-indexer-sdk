@@ -371,6 +371,48 @@ func (o *Oracle) BankMetaFallback(denom string) (DenomMeta, bool) {
 	return result.meta, result.found
 }
 
+// BankMetaListingOnly resolves bank metadata from the completed bulk listing
+// (or permanent point cache). When a successful listing exists, a missing
+// denom is recorded as a short negative miss instead of issuing the original
+// per-denom point request. Used by balance warming, where a wallet may hold
+// tens of thousands of unregistered IBC dust denoms and point lookups would
+// dominate the response time; reports keep BankMetaFallback's point lookup.
+func (o *Oracle) BankMetaListingOnly(denom string) (DenomMeta, bool) {
+	if o.nodeREST == "" {
+		return DenomMeta{}, false
+	}
+	o.loadBankMetadata()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if m, ok := o.bank[denom]; ok {
+		return m, true
+	}
+	if m, ok := o.bankBulk[denom]; ok {
+		return m, true
+	}
+	if len(o.bankBulk) > 0 {
+		o.bankMiss[denom] = nowUTC()
+	}
+	return DenomMeta{}, false
+}
+
+// seedMissingPrice records a confirmed oracle miss for a denom that has no
+// oracle metadata, avoiding a network price request for every unknown IBC dust
+// denom in a large stored balance. Callers must only use it when the chain's
+// completed denom listing proves the denom has no asset entry that /price could
+// join to a price.
+func (o *Oracle) seedMissingPrice(chain, denom, date string) {
+	if chain == "" || denom == "" || date == "" {
+		return
+	}
+	key := chain + "|" + denom + "|" + date
+	o.mu.Lock()
+	if _, ok := o.prices[key]; !ok {
+		o.prices[key] = priceCacheEntry{found: false, cached: nowUTC()}
+	}
+	o.mu.Unlock()
+}
+
 // DenomTrace resolves an "ibc/<HASH>" voucher denom to its full trace path
 // (e.g. "transfer/channel-141/uosmo") via the chain's own IBC transfer
 // module, for vouchers the oracle hasn't already resolved — most useful for

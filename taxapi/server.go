@@ -798,6 +798,13 @@ type denomLabel struct {
 func (l denomLabel) flagged() bool { return l.atomMismatch || l.lookalike != "" || l.knownSuspect }
 
 func (s *Server) labelDenom(chain string, meta map[string]DenomMeta, denom string) denomLabel {
+	return s.labelDenomUsing(chain, meta, denom, s.oracle.BankMetaFallback)
+}
+
+// labelDenomUsing is labelDenom with a caller-chosen bank metadata fallback.
+// Balance warming uses the completed bank listing without a point request for
+// every unregistered IBC dust denom, while report rows keep the point fallback.
+func (s *Server) labelDenomUsing(chain string, meta map[string]DenomMeta, denom string, bankMeta func(string) (DenomMeta, bool)) denomLabel {
 	// IBC voucher denoms arrive as trace paths (e.g. "transfer/channel-0/uatom").
 	// Resolve to the underlying base asset so symbol, decimals and price match the
 	// native token (uatom that round-trips is still ATOM); keep the raw path.
@@ -809,7 +816,7 @@ func (s *Server) labelDenom(chain string, meta map[string]DenomMeta, denom strin
 	// corrupting the amount (INF-200).
 	if m, ok := meta[l.base]; ok {
 		l.decimals, l.symbol = m.Decimals, m.Symbol
-	} else if m, ok := s.oracle.BankMetaFallback(l.base); ok {
+	} else if m, ok := bankMeta(l.base); ok {
 		l.decimals, l.symbol = m.Decimals, m.Symbol
 	} else {
 		l.decimals, l.symbol, l.assumed = 6, l.base, true

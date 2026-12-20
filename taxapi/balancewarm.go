@@ -15,6 +15,7 @@ const balancePriceWarmConcurrency = 32
 // identity flags, quantities, missing values and source selection are unchanged.
 func (s *Server) prewarmBalancePrices(chain string, meta map[string]DenomMeta, denoms []string, day time.Time) {
 	date := day.UTC().Format(apiDateLayout)
+	s.oracle.loadBankMetadata()
 	type result struct {
 		once  sync.Once
 		found bool
@@ -34,7 +35,26 @@ func (s *Server) prewarmBalancePrices(chain string, meta map[string]DenomMeta, d
 			defer wg.Done()
 			for denom := range jobs {
 				s.oracle.balanceWarm <- struct{}{}
-				label := s.labelDenom(chain, meta, denom)
+				label := s.labelDenomUsing(chain, meta, denom, s.oracle.BankMetaListingOnly)
+				known := false
+				for _, d := range []string{label.base, denom} {
+					if _, ok := meta[d]; ok {
+						known = true
+						break
+					}
+					if _, ok := fixedUSDStablecoinPrice(chain, d); ok {
+						known = true
+						break
+					}
+				}
+				if !known || label.flagged() {
+					s.oracle.seedMissingPrice(chain, label.base, date)
+					if label.base != denom {
+						s.oracle.seedMissingPrice(chain, denom, date)
+					}
+					<-s.oracle.balanceWarm
+					continue
+				}
 				if !price(label.base) && label.base != denom {
 					price(denom)
 				}

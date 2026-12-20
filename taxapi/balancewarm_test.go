@@ -105,6 +105,46 @@ func TestBalanceWarmEquivalentToSequential(t *testing.T) {
 	}
 }
 
+func TestBalanceWarmSkipsUnknownTraceDustPointLookups(t *testing.T) {
+	var bulk, point, price atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == bankListingPath:
+			bulk.Add(1)
+			fmt.Fprint(w, `{"metadatas":[{"base":"uatom","symbol":"ATOM","denom_units":[{"exponent":6}]}],"pagination":{}}`)
+		case strings.HasPrefix(r.URL.Path, bankListingPath+"/"):
+			point.Add(1)
+			http.NotFound(w, r)
+		case r.URL.Path == "/price":
+			price.Add(1)
+			fmt.Fprint(w, `{"found":true,"usd":2.5,"date":"2025-01-01","source":"fixture"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	meta := map[string]DenomMeta{apiUatom: {Symbol: "ATOM", Decimals: 6, Verified: true}}
+	h := ledgerHoldings{Liquid: map[string]*big.Int{apiUatom: big.NewInt(1000000)}}
+	for i := 0; i < 50; i++ {
+		h.Liquid[fmt.Sprintf("transfer/channel-%d/unknown%02d", i, i)] = big.NewInt(1)
+	}
+	s := &Server{oracle: NewOracle(srv.URL, srv.URL), native: DefaultNativeAsset}
+	var hb HistoricalBalance
+	s.fillBalanceLinesWith(apiMainnet, meta, &hb, h, time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC), false)
+	require.Len(t, hb.Lines, 51)
+	require.EqualValues(t, 1, bulk.Load(), "one completed bank metadata listing")
+	require.Zero(t, point.Load(), "no per-denom bank metadata request for unknown trace dust")
+	require.EqualValues(t, 1, price.Load(), "only the known native denom asks the oracle price endpoint")
+	for _, line := range hb.Lines {
+		if line.Denom == apiUatom {
+			require.False(t, line.PriceMissing)
+			continue
+		}
+		require.True(t, line.PriceMissing)
+		require.True(t, line.DecimalsAssumed)
+	}
+}
+
 func TestBalanceWarmBoundedAcrossRequestsAndDeduplicated(t *testing.T) {
 	var active, peak, hits atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
