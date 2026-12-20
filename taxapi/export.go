@@ -16,6 +16,11 @@ import (
 // Row is a normalized, priced taxable event from the queried address's point of
 // view (Direction = in|out). Platform exporters map this to their columns.
 type Row struct {
+	ValidatorIncomeKind string             `json:"validator_income_kind,omitempty"`
+	FromLabel           *CounterpartyLabel `json:"from_label,omitempty"`
+	ToLabel             *CounterpartyLabel `json:"to_label,omitempty"`
+	reportLabels        bool
+
 	Time      time.Time
 	Category  string // transfer | reward | commission | ibc_in | ibc_out | fee
 	Direction string // in | out
@@ -287,6 +292,14 @@ func (r Row) description() string {
 	if r.UserTag != "" {
 		d += " | user_tag=" + r.UserTag
 	}
+	if r.FromLabel != nil {
+		label, _ := json.Marshal(r.FromLabel)
+		d += " | from_label=" + string(label)
+	}
+	if r.ToLabel != nil {
+		label, _ := json.Marshal(r.ToLabel)
+		d += " | to_label=" + string(label)
+	}
 	if r.SemanticDecision != nil {
 		d += " | user_classification=" + r.SemanticDecision.Classification + " parser_category=" + r.ClassifiedFrom
 	}
@@ -448,6 +461,10 @@ func writePreviewCSV(out io.Writer, format string, rows []Row, withOwn, withOrde
 	if withUnpaired {
 		records[0] = append(records[0], "Own Transfer Unpaired")
 	}
+	withLabels := hasReportLabels(rows)
+	if withLabels {
+		records[0] = append(records[0], "From Label", "From Type", "To Label", "To Type")
+	}
 	for i, row := range rows {
 		records[i+1] = append(records[i+1], assetIdentityJSON(row.reviewIdentity()), stakingMetadataJSON(row), row.Category, previewTaxableText(row), row.Detail, boolStr(row.PriceImplied), row.UserTag, row.RewardTrigger, boolStr(row.FeeOutcomeUnknown), row.DeclaredFee, row.Denom, row.rowKey(), priceSource(row), row.UserPriceKey)
 		if withChain {
@@ -462,12 +479,26 @@ func writePreviewCSV(out io.Writer, format string, rows []Row, withOwn, withOrde
 		if withUnpaired {
 			records[i+1] = append(records[i+1], row.OwnTransferUnpaired)
 		}
+		if withLabels {
+			records[i+1] = append(records[i+1], labelCells(row.FromLabel, row.ToLabel)...)
+		}
 	}
 	return csv.NewWriter(out).WriteAll(records)
 }
 
 func writeCSV(out io.Writer, format string, rows []Row) error {
 	w := csv.NewWriter(out)
+	withLabels := hasReportLabels(rows)
+	writeGeneric := func(rec []string, from, to *CounterpartyLabel, header bool) {
+		if withLabels {
+			if header {
+				rec = append(rec, "from_label", "from_type", "to_label", "to_type")
+			} else {
+				rec = append(rec, labelCells(from, to)...)
+			}
+		}
+		_ = w.Write(rec)
+	}
 
 	switch format {
 	case apiKoinly:
@@ -558,16 +589,16 @@ func writeCSV(out io.Writer, format string, rows []Row) error {
 	case apiGeneric:
 		// Universal, fully-typed enterprise CSV: every field, USD basis. Any tool
 		// or accountant can map it; also the recommended import for Trace Finance.
-		_ = w.Write([]string{apiDateUTC, apiTxHash, apiCategory, "direction", apiAsset, apiDenom, apiAmount, apiUnitPriceUSD, apiValueUSD, "from", "to", "nft_asset", apiChain, "decimals_assumed", apiPriceMissing, apiValidatorAddress, apiValidatorMoniker, apiRewardTrigger, "asset_identity", "user_treatment", "manual_value_usd", "manual_cost_basis_usd", "manual_acquired_date", "taxable", "price_implied", "user_tag", apiDetail, apiFeeOutcomeUnknown, "declared_fee", "price_source", "user_price_key", "row_key"}) //nolint:lll
+		writeGeneric([]string{apiDateUTC, apiTxHash, apiCategory, "direction", apiAsset, apiDenom, apiAmount, apiUnitPriceUSD, apiValueUSD, "from", "to", "nft_asset", apiChain, "decimals_assumed", apiPriceMissing, apiValidatorAddress, apiValidatorMoniker, apiRewardTrigger, "asset_identity", "user_treatment", "manual_value_usd", "manual_cost_basis_usd", "manual_acquired_date", "taxable", "price_implied", "user_tag", apiDetail, apiFeeOutcomeUnknown, "declared_fee", "price_source", "user_price_key", "row_key"}, nil, nil, true) //nolint:lll
 		for _, r := range rows {
-			_ = w.Write([]string{
+			writeGeneric([]string{
 				r.Time.UTC().Format(time.RFC3339), r.TxHash, r.Category, r.Direction,
 				genericAssetDisplay(r), r.Denom, r.Amount.String(), rowPriceText(r), rowValueText(r),
 				r.From, r.To, r.Asset, rowCSVChain(r), boolStr(r.DecimalsAssumed), boolStr(r.PriceMissing),
 				r.ValidatorAddress, spreadsheetLabel(r.ValidatorMoniker), r.RewardTrigger, assetIdentityJSON(r.reviewIdentity()), reviewMode(r), manualField(r, apiValue), manualField(r, apiBasis), manualField(r, apiDate),
 				boolStr(r.isTaxable()), boolStr(r.PriceImplied), r.UserTag, r.Detail,
 				boolStr(r.FeeOutcomeUnknown), r.DeclaredFee, priceSource(r), r.UserPriceKey, r.rowKey(),
-			})
+			}, r.FromLabel, r.ToLabel, false)
 		}
 
 	default: // fall through to koinly for unknown formats

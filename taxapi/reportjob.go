@@ -328,6 +328,12 @@ func (s *Server) failReportJob(key string, err error) {
 // polls a report: GET /report-job?chain=&addresses=a,b,c&start=&end=&format=&resync=
 func (s *Server) handleReportJob(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	labels, err := counterpartyLabelsFromQuery(q)
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, no-store")
 	addrParam := q.Get(apiAddresses)
 	if addrParam == "" {
 		addrParam = q.Get(apiAddress)
@@ -372,6 +378,11 @@ func (s *Server) handleReportJob(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(apiContentType, apiJSONContentType)
 	switch job.Status {
 	case ReportJobReady:
+		previewCSV, err := labelPreviewCSV(job.CSV, labels)
+		if err != nil {
+			writeTaxError(w, err)
+			return
+		}
 		var readiness ReportReadiness
 		if err := json.Unmarshal([]byte(job.ReadinessJSON), &readiness); err != nil {
 			writeTaxError(w, fmt.Errorf("cached report readiness unavailable: %w", err))
@@ -381,7 +392,7 @@ func (s *Server) handleReportJob(w http.ResponseWriter, r *http.Request) {
 			"preview_only": true,
 			apiReadiness:   readiness,
 			apiStatus:      ReportJobReady,
-			apiCSV:         job.CSV,
+			apiCSV:         previewCSV,
 			"rowCount":     job.RowCount,
 			"computedAt":   job.ComputedThrough,
 			// Coverage is evaluated per response, not cached with the job,
