@@ -123,7 +123,7 @@ func planBlockPositions(stored []bpStoredRow, blocks map[int64]blockPositions, h
 		for _, r := range txs {
 			hash := ""
 			if r.Hash != nil {
-				hash = *r.Hash
+				hash = strings.ToUpper(*r.Hash)
 			}
 			idx, ok := at[hash]
 			switch {
@@ -251,7 +251,7 @@ func readBlockPositionsPlan(path string, perPart int) (sum, chainID string, part
 const bpPlanCheckSQL = `WITH p AS MATERIALIZED (
   SELECT * FROM unnest(CAST(@heights AS bigint[]), CAST(@ids AS bigint[]), CAST(@hashes AS text[]), CAST(@idx AS int[])) AS p(height, tx_id, hash, block_index)),
 cur AS MATERIALIZED (
-  SELECT p.*, t.hash AS t_hash, b.height AS b_height, b.chain_id, q.block_index AS stored_index
+  SELECT p.*, upper(t.hash) AS t_hash, t.block_id AS t_block, b.height AS b_height, b.chain_id, q.block_index AS stored_index
     FROM p
     LEFT JOIN LATERAL (SELECT id, hash, block_id FROM txes WHERE id = p.tx_id OFFSET 0) t ON true
     LEFT JOIN LATERAL (SELECT height, chain_id FROM blocks WHERE id = t.block_id OFFSET 0) b ON true
@@ -266,17 +266,64 @@ SELECT
   (SELECT count(*) FROM cur WHERE stored_index <> block_index) AS differ,
   (SELECT count(*) FROM blk CROSS JOIN LATERAL (SELECT id FROM txes WHERE block_id = blk.id OFFSET 0) t
     WHERE NOT EXISTS (SELECT 1 FROM tx_block_positions q WHERE q.tx_id = t.id)
-      AND NOT EXISTS (SELECT 1 FROM p WHERE p.tx_id = t.id)) AS unplanned`
+      AND NOT EXISTS (SELECT 1 FROM p WHERE p.tx_id = t.id)) AS unplanned,
+  (SELECT count(*) FROM cur WHERE EXISTS (
+    SELECT 1 FROM (SELECT id FROM txes WHERE block_id = cur.t_block AND id <> cur.tx_id OFFSET 0) o
+      JOIN tx_block_positions q ON q.tx_id = o.id
+     WHERE q.block_index = cur.block_index)) AS occupied,
+  (SELECT count(*) FROM (
+    SELECT 1 FROM blk CROSS JOIN LATERAL (SELECT id FROM txes WHERE block_id = blk.id OFFSET 0) t
+      JOIN tx_block_positions q ON q.tx_id = t.id
+     GROUP BY blk.id, q.block_index HAVING count(*) > 1) d) AS shared`
 
 const bpPlanInsertSQL = `INSERT INTO tx_block_positions (tx_id, block_index)
 SELECT tx_id, block_index FROM unnest(CAST(@ids AS bigint[]), CAST(@idx AS int[])) AS p(tx_id, block_index)
 ON CONFLICT (tx_id) DO NOTHING`
 
+// Occupied counts planned rows whose index another transaction of the same
+// block already holds; Shared counts (block, index) pairs held by two
+// transactions. tx_block_positions is keyed by tx_id alone and has no
+// block column, so nothing in the schema refuses either.
 type bpPlanVerdict struct {
-	Rows, Moved, Placed, Differ, Unplanned int
+	Rows, Moved, Placed, Differ, Unplanned, Occupied, Shared int
 }
 
-func (v bpPlanVerdict) failures() int { return v.Moved + v.Differ + v.Unplanned }
+func (v bpPlanVerdict) failures() int {
+	return v.Moved + v.Differ + v.Unplanned + v.Occupied + v.Shared
+}
+
+// The rows a part reads are locked until commit, in id order, before the
+// check. Blocks take FOR KEY SHARE: a delete, or a change of id, height or
+// chain_id (the chainheight unique index), waits. Transactions and their
+// existing positions take FOR SHARE, so any update or delete of them waits,
+// including a move to another block (block_id is not a key column, which
+// FOR KEY SHARE would let through). The live indexer inserts new blocks,
+// transactions and positions, and its foreign key checks take FOR KEY SHARE
+// on new parents; none of that conflicts with these locks. Only a writer
+// changing rows of the part's own blocks waits.
+const (
+	bpPlanLockBlocksSQL = `SELECT b.id FROM blocks b
+ WHERE b.id IN (SELECT x.id FROM (SELECT DISTINCT unnest(CAST(@heights AS bigint[])) AS height) h
+   CROSS JOIN LATERAL (SELECT id FROM blocks WHERE height = h.height AND chain_id = @chain OFFSET 0) x)
+ ORDER BY b.id FOR KEY SHARE OF b`
+	bpPlanPartTxesSQL = `SELECT unnest(CAST(@ids AS bigint[]))
+ UNION SELECT o.id FROM (SELECT DISTINCT unnest(CAST(@heights AS bigint[])) AS height) h
+   CROSS JOIN LATERAL (SELECT id FROM blocks WHERE height = h.height AND chain_id = @chain OFFSET 0) b
+   CROSS JOIN LATERAL (SELECT id FROM txes WHERE block_id = b.id OFFSET 0) o`
+	bpPlanLockTxesSQL     = `SELECT t.id FROM txes t WHERE t.id IN (` + bpPlanPartTxesSQL + `) ORDER BY t.id FOR SHARE OF t`
+	bpPlanLockPositionSQL = `SELECT q.tx_id FROM tx_block_positions q WHERE q.tx_id IN (` + bpPlanPartTxesSQL + `) ORDER BY q.tx_id FOR SHARE OF q`
+)
+
+func lockBlockPositionsPlanPart(tx *gorm.DB, chain uint, p bpPlanPart) error {
+	params := bpPlanParams(chain, p.Rows)
+	for _, q := range []string{bpPlanLockBlocksSQL, bpPlanLockTxesSQL, bpPlanLockPositionSQL} {
+		var ids []int64
+		if err := tx.Raw(q, params).Scan(&ids).Error; err != nil {
+			return fmt.Errorf("part %d lock: %w", p.N, err)
+		}
+	}
+	return nil
+}
 
 func bpPlanParams(chain uint, rows []bpPlanRow) map[string]any {
 	heights := make([]int64, len(rows))
@@ -303,17 +350,24 @@ func loadBlockPositionsPlanPart(db *gorm.DB, chain uint, p bpPlanPart, apply boo
 		if err := tx.Exec("SELECT pg_advisory_xact_lock(hashtext(?))", bpPlanLockKey).Error; err != nil {
 			return err
 		}
+		if err := lockBlockPositionsPlanPart(tx, chain, p); err != nil {
+			return err
+		}
 		if v, err = checkBlockPositionsPlanPart(tx, chain, p); err != nil {
 			return err
 		}
 		if v.failures() != 0 {
 			return fmt.Errorf("part %d heights %d..%d refused: %+v", p.N, p.First, p.Last, v)
 		}
-		res := tx.Exec(bpPlanInsertSQL, bpPlanParams(chain, p.Rows))
-		if res.Error != nil {
-			return res.Error
+		// With every row placed there is nothing to insert, and skipping the
+		// statement keeps a rerun from firing the evidence journal trigger.
+		if v.Placed != v.Rows {
+			res := tx.Exec(bpPlanInsertSQL, bpPlanParams(chain, p.Rows))
+			if res.Error != nil {
+				return res.Error
+			}
+			written = int(res.RowsAffected)
 		}
-		written = int(res.RowsAffected)
 		after, err := checkBlockPositionsPlanPart(tx, chain, p)
 		if err != nil {
 			return err
@@ -533,8 +587,8 @@ func runBlockPositionsFromPlan(planPath, chainID, want string, perPart int, chec
 			fatal(err.Error())
 		}
 		total += n
-		fmt.Printf("part %d heights %d..%d: %d rows, %d already placed, %d written, refused moved %d differ %d unplanned %d, %.1fs elapsed\n",
-			p.N, p.First, p.Last, v.Rows, v.Placed, n, v.Moved, v.Differ, v.Unplanned, time.Since(start).Seconds())
+		fmt.Printf("part %d heights %d..%d: %d rows, %d already placed, %d written, refused moved %d differ %d unplanned %d occupied %d shared %d, %.1fs elapsed\n",
+			p.N, p.First, p.Last, v.Rows, v.Placed, n, v.Moved, v.Differ, v.Unplanned, v.Occupied, v.Shared, time.Since(start).Seconds())
 	}
 	switch {
 	case check && failed != 0:
