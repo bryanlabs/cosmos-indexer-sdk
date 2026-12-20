@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // DenomMeta is the symbol + decimals for a base denom, from the oracle's
@@ -31,13 +33,19 @@ type Oracle struct {
 	nodeREST string // chain REST API host for the denoms_metadata fallback; "" disables it
 	http     *http.Client
 
-	mu          sync.Mutex
-	denoms      map[string]map[string]DenomMeta // chain -> denom -> meta (cached)
-	at          map[string]time.Time
-	bank        map[string]DenomMeta            // denom -> meta from the chain's bank module (cached, no TTL)
-	prices      map[string]priceCacheEntry      // "chain|denom|date" -> price (cached; see PriceAt)
-	denomTraces map[string]denomTraceCacheEntry // ibc hash -> trace (cached; see DenomTrace)
-	official    map[string]officialIndexEntry   // chain -> listed symbols of the cached denoms map
+	mu           sync.Mutex
+	denoms       map[string]map[string]DenomMeta // chain -> denom -> meta (cached)
+	at           map[string]time.Time
+	bank         map[string]DenomMeta // successful point lookups (cached, no TTL)
+	bankMiss     map[string]time.Time
+	bankBulk     map[string]DenomMeta
+	bankBulkNext time.Time
+	bankBulkMu   sync.Mutex
+	lookups      singleflight.Group
+	balanceWarm  chan struct{}
+	prices       map[string]priceCacheEntry      // "chain|denom|date" -> price (cached; see PriceAt)
+	denomTraces  map[string]denomTraceCacheEntry // ibc hash -> trace (cached; see DenomTrace)
+	official     map[string]officialIndexEntry   // chain -> listed symbols of the cached denoms map
 
 	validatorMu     sync.Mutex
 	validators      map[string]string
@@ -119,13 +127,21 @@ type denomTraceCacheEntry struct {
 // points at), used as a fallback for denom metadata the oracle hasn't indexed;
 // pass "" to disable the fallback (decimals then go straight to "unknown").
 func NewOracle(base, nodeREST string) *Oracle {
+	transport := http.DefaultTransport
+	if t, ok := transport.(*http.Transport); ok {
+		pool := t.Clone()
+		pool.MaxIdleConnsPerHost = max(pool.MaxIdleConnsPerHost, balancePriceWarmConcurrency)
+		transport = pool
+	}
 	return &Oracle{
 		base:        base,
 		nodeREST:    nodeREST,
-		http:        &http.Client{Timeout: 8 * time.Second},
+		http:        &http.Client{Timeout: 8 * time.Second, Transport: transport},
 		denoms:      map[string]map[string]DenomMeta{},
 		at:          map[string]time.Time{},
 		bank:        map[string]DenomMeta{},
+		bankMiss:    map[string]time.Time{},
+		balanceWarm: make(chan struct{}, balancePriceWarmConcurrency),
 		prices:      map[string]priceCacheEntry{},
 		denomTraces: map[string]denomTraceCacheEntry{},
 		official:    map[string]officialIndexEntry{},
@@ -262,6 +278,20 @@ func (o *Oracle) PriceAtSource(chain, denom, date string) (float64, string, bool
 	}
 	o.mu.Unlock()
 
+	v, _, _ := o.lookups.Do("price:"+key, func() (any, error) {
+		o.mu.Lock()
+		if e, ok := o.prices[key]; ok && e.fresh(nowUTC()) {
+			o.mu.Unlock()
+			return e, nil
+		}
+		o.mu.Unlock()
+		return o.fetchPrice(chain, denom, date, key), nil
+	})
+	e := v.(priceCacheEntry)
+	return e.usd, e.source, e.found
+}
+
+func (o *Oracle) fetchPrice(chain, denom, date, key string) priceCacheEntry {
 	var body struct {
 		USD    float64 `json:"usd"`
 		Found  bool    `json:"found"`
@@ -280,18 +310,17 @@ func (o *Oracle) PriceAtSource(chain, denom, date string) (float64, string, bool
 		usd, found = fixedUSDStablecoinPrice(chain, denom)
 	}
 
+	e := priceCacheEntry{usd: usd, source: source, found: found, settled: settled, cached: nowUTC()}
 	o.mu.Lock()
-	o.prices[key] = priceCacheEntry{usd: usd, source: source, found: found, settled: settled, cached: nowUTC()}
+	o.prices[key] = e
 	o.mu.Unlock()
-	return usd, source, found
+	return e
 }
 
-// BankMetaFallback resolves a denom's symbol+decimals directly from the chain's
-// bank module when the oracle has no entry for it (nonstandard IBC assets, new
-// factory denoms the wasm-indexer hasn't scraped yet). Cached indefinitely per
-// denom: once a chain registers a denom's metadata it doesn't change. ok=false
-// when the fallback is disabled, the node is unreachable, or the chain itself
-// has no metadata for this denom (a genuinely unregistered/unknown asset).
+// BankMetaFallback uses an hourly bank metadata listing before the original
+// per-denom fallback. Successful point lookups remain permanent; misses and
+// failures retry after bankMetaMissTTL. A listing miss still gets a point lookup:
+// metadata may have been registered since the listing was cached.
 func (o *Oracle) BankMetaFallback(denom string) (DenomMeta, bool) {
 	if o.nodeREST == "" {
 		return DenomMeta{}, false
@@ -304,38 +333,42 @@ func (o *Oracle) BankMetaFallback(denom string) (DenomMeta, bool) {
 	}
 	o.mu.Unlock()
 
-	var body struct {
-		Metadata struct {
-			Symbol     string `json:"symbol"`
-			DenomUnits []struct {
-				Denom    string `json:"denom"`
-				Exponent int    `json:"exponent"`
-			} `json:"denom_units"`
-		} `json:"metadata"`
-	}
-	if err := o.get(o.nodeREST, "/cosmos/bank/v1beta1/denoms_metadata/"+denom, nil, &body); err != nil {
-		return DenomMeta{}, false
-	}
-	decimals := 0
-	for _, u := range body.Metadata.DenomUnits {
-		if u.Exponent > decimals {
-			decimals = u.Exponent
+	o.loadBankMetadata()
+	v, _, _ := o.lookups.Do("bank:"+denom, func() (any, error) {
+		o.mu.Lock()
+		if m, ok := o.bank[denom]; ok {
+			o.mu.Unlock()
+			return bankMetaResult{m, true}, nil
 		}
-	}
-	if decimals == 0 {
-		// Metadata present but no display unit exponent found; treat as unknown
-		// rather than caching a guess.
-		return DenomMeta{}, false
-	}
-	m := DenomMeta{Symbol: body.Metadata.Symbol, Decimals: decimals}
-	if m.Symbol == "" {
-		m.Symbol = denom
-	}
+		if m, ok := o.bankBulk[denom]; ok {
+			o.mu.Unlock()
+			return bankMetaResult{m, true}, nil
+		}
+		if at, ok := o.bankMiss[denom]; ok && time.Since(at) < bankMetaMissTTL {
+			o.mu.Unlock()
+			return bankMetaResult{}, nil
+		}
+		o.mu.Unlock()
 
-	o.mu.Lock()
-	o.bank[denom] = m
-	o.mu.Unlock()
-	return m, true
+		var body struct {
+			Metadata bankMetadata `json:"metadata"`
+		}
+		var result bankMetaResult
+		if o.get(o.nodeREST, "/cosmos/bank/v1beta1/denoms_metadata/"+denom, nil, &body) == nil {
+			result.meta, result.found = body.Metadata.label(denom)
+		}
+		o.mu.Lock()
+		if result.found {
+			o.bank[denom] = result.meta
+			delete(o.bankMiss, denom)
+		} else {
+			o.bankMiss[denom] = nowUTC()
+		}
+		o.mu.Unlock()
+		return result, nil
+	})
+	result := v.(bankMetaResult)
+	return result.meta, result.found
 }
 
 // DenomTrace resolves an "ibc/<HASH>" voucher denom to its full trace path
@@ -361,6 +394,20 @@ func (o *Oracle) DenomTrace(hash string) (string, bool) {
 	}
 	o.mu.Unlock()
 
+	v, _, _ := o.lookups.Do("trace:"+hash, func() (any, error) {
+		o.mu.Lock()
+		if e, ok := o.denomTraces[hash]; ok && (e.found || time.Since(e.cached) < denomTraceMissTTL) {
+			o.mu.Unlock()
+			return e, nil
+		}
+		o.mu.Unlock()
+		return o.fetchDenomTrace(hash), nil
+	})
+	e := v.(denomTraceCacheEntry)
+	return e.path, e.found
+}
+
+func (o *Oracle) fetchDenomTrace(hash string) denomTraceCacheEntry {
 	var body struct {
 		DenomTrace struct {
 			Path      string `json:"path"`
@@ -372,10 +419,11 @@ func (o *Oracle) DenomTrace(hash string) (string, bool) {
 		path, found = body.DenomTrace.Path+"/"+body.DenomTrace.BaseDenom, true
 	}
 
+	e := denomTraceCacheEntry{path: path, found: found, cached: nowUTC()}
 	o.mu.Lock()
-	o.denomTraces[hash] = denomTraceCacheEntry{path: path, found: found, cached: nowUTC()}
+	o.denomTraces[hash] = e
 	o.mu.Unlock()
-	return path, found
+	return e
 }
 
 func (o *Oracle) get(origin, path string, query url.Values, out any) error {

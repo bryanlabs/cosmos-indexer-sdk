@@ -15,7 +15,11 @@ func TestBankMetaFallbackResolvesAndCaches(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
 		w.Header().Set(apiContentType, apiJSONContentType)
-		_, _ = w.Write([]byte(`{"metadata":{"symbol":"STARS","denom_units":[{"denom":"ustars","exponent":0},{"denom":"stars","exponent":6}]}}`))
+		if r.URL.Path == "/cosmos/bank/v1beta1/denoms_metadata" {
+			_, _ = w.Write([]byte(`{"metadatas":[{"base":"ustars","symbol":"STARS","denom_units":[{"denom":"ustars","exponent":0},{"denom":"stars","exponent":6}]}],"pagination":{}}`))
+			return
+		}
+		t.Error("bulk hit must not make a point lookup")
 	}))
 	defer srv.Close()
 

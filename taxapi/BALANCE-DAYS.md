@@ -242,3 +242,94 @@ balancecheck -no-migrate -heights="$HEIGHTS" \
 These compare the live walk with archive state, not necessarily the stored row.
 Retain the day-replay stored-row comparison alongside them. Do not infer supply
 closure, all-month coverage or a heaviest-wallet speed result from this sample.
+
+## Stored response enrichment speed (ops809-balance-speed)
+
+This branch optimizes enrichment after the stored holdings lookup. Selection,
+persisted holdings, reconstruction, identity rules, user choices, pricing
+policy, response fields and holding counts are unchanged. No deployment,
+push, merge, production write or Linear change was made for this work.
+
+### Implementation
+
+- Bank metadata uses the configured node's paginated
+  `/cosmos/bank/v1beta1/denoms_metadata` listing (`pagination.limit=1000`,
+  `pagination.key=next_key`). Only complete listings are published, refreshed
+  hourly with concurrent loads coalesced. Failed or looping pagination retains
+  the previous map and retries in five minutes. Both endpoints share the
+  original symbol fallback and maximum-exponent rules, including treating
+  exponent-zero-only metadata as unknown. Successful point lookups remain
+  permanent. Point misses/failures retry after five minutes; a refreshed bulk
+  hit takes precedence over a cached miss.
+- Distinct balance denoms prewarm with 32 workers, also limited to 32 warming
+  operations across concurrent requests sharing an Oracle. Workers use
+  `labelDenom` for the original trace/base resolution, then warm the base price
+  and, on a miss, the exact voucher price as `buildRow` does. Aliases share
+  price results within a request. Price, point metadata and trace network
+  reads coalesce by key across requests. Price sources, the exact USDC peg,
+  miss/settlement TTLs and mismatch rules are unchanged. Final lines still
+  use `buildRow` and deterministic ordering; no user-specific row or decision
+  is cached. Amounts-only reads do not prewarm.
+- The Oracle transport retains enough idle connections for this pool rather
+  than churning connections with the default two idle connections per host.
+  Holding slices reserve final capacity. JSON keeps the existing compact
+  standard encoder, without omission, truncation or new compression behavior.
+
+### Verification and performance evidence
+
+`go test ./taxapi -run 'Balance|Price|Meta|Label' -count=1`, using a new
+loopback-only Postgres 16 scratch instance: **110 tests/subtests passed**, no
+failures, one intentional skip for the opt-in live proof. The live proof passed
+separately. Focused `-race` tests, `go vet ./taxapi`, `gofmt` and
+`git diff --check` passed. Tests cover pagination, refresh/retry, negative
+caching, coalescing, aggregate concurrency bounds and amounts-only bypass.
+A frozen sequential filling loop from `55e61e6` pins mixed priced, unknown,
+metadata-only, traced, alias, pegged and flagged assets, staking bounds,
+provenance and downstream user overrides to identical enriched output.
+
+One read-only production SQL statement (`default_transaction_read_only=on`,
+`statement_timeout=60000`) privately saved the largest stored holdings object
+on 2026-12-19: **29,112 holdings**, **2,167,140 textual JSON bytes** (the roughly
+337 KB stored blob is compressed). No wallet identifier or holding value was
+printed. Local `TestBalanceStoredLiveReadOnlySpeed` used this input and only
+GET requests to real oracle/node endpoints through bounded loopback
+port-forwards. No code was installed in production.
+
+| Local real-data enrichment and JSON encoding | Elapsed | JSON bytes |
+| --- | ---: | ---: |
+| Frozen sequential filling, cold point-lookup client | 126.409 s | 8,295,950 |
+| Optimized filling, cold client | 8.979 s | 8,295,950 |
+| Optimized filling, warm, three repeats | 0.229 / 0.270 / 0.273 s | 8,295,950 |
+
+All responses were byte-identical. Optimized cold made **2** metadata listing
+requests, **28,910** point metadata queries, **29,111** price queries and **195**
+trace queries. The sequential reference made **28,912** point metadata queries.
+The oracle supplied **1,787** metadata entries. Three warm repeats together
+made **zero** additional metadata, trace or price requests. Timings include
+oracle metadata loading, enrichment and JSON encoding, but exclude SQL,
+actual `/balance` handler overhead and client transfer. Port-forwards add
+latency: 126.409 s does not replace the previously measured 55-to-73-second
+production HTTP baseline, and 8.979 s is not a deployed result.
+
+Isolated fake-server benchmarks, 29,112 distinct unknown denoms, three
+one-iteration runs: sequential cold **7.53-7.82 s**, concurrent cold
+**0.695-0.716 s**, concurrent warm **0.221-0.264 s**, including compact JSON.
+Encoder-only: **24.5-32.1 ms**, **4,687,602 JSON bytes**, **164,905 gzip bytes**.
+That highly repetitive synthetic compression ratio is not a measurement of
+the real response. Encoding is not the dominant cold cost; a new encoder was
+not justified. Real uncompressed output remains 8,295,950 bytes.
+
+**The under-one-second heaviest-wallet cold acceptance target is not met.**
+The required point fallback on a successful listing miss still queries each
+previously unseen unregistered denom once. A listing cannot eliminate those
+requests while preserving that contract. Warming hides much of their latency;
+negative caching removes repeats for five minutes, but expiry or a restart
+makes them cold again. No assumption that an absent denom has no price or
+metadata was introduced. Transient lookup failures are cached as misses for
+bounded intervals, with no new retry/confidence policy. Deployed end-to-end
+subsecond performance remains unproven.
+
+The independent Opus reproduce-review could not run: its subscription reported
+a monthly spend limit. No findings were produced; this is not a completed
+review. Private logs/input are under `/tmp/ops809-speed-*` on worker-1. The
+scratch database and port-forwards were stopped after verification.

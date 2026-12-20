@@ -2489,6 +2489,19 @@ func (s *Server) fillBalanceLinesWith(chain string, meta map[string]DenomMeta, h
 		}
 	}
 	hb.Status = balanceExact
+	liquidDenoms := sortedKeys(h.Liquid)
+	if !amountsOnly {
+		denoms := liquidDenoms
+		if (len(h.Delegations) > 0 || len(h.Unbonding) > 0) && h.Liquid[s.native.Denom] == nil {
+			denoms = append(append([]string(nil), denoms...), s.native.Denom)
+		}
+		if len(denoms) > 1 {
+			s.prewarmBalancePrices(chain, meta, denoms, day)
+		}
+	}
+	if len(hb.Lines) == 0 {
+		hb.Lines = make([]BalanceLine, 0, len(h.Liquid)+len(h.Delegations)+len(h.Unbonding))
+	}
 	add := func(bucket, validator, denom string, amt, bound *big.Int) {
 		approx := bound != nil && bound.Sign() > 0
 		if amountsOnly {
@@ -2534,7 +2547,7 @@ func (s *Server) fillBalanceLinesWith(chain string, meta map[string]DenomMeta, h
 		}
 		hb.Lines = append(hb.Lines, line)
 	}
-	for _, d := range sortedKeys(h.Liquid) {
+	for _, d := range liquidDenoms {
 		add("liquid", "", d, h.Liquid[d], nil)
 	}
 	for _, v := range sortedKeys(h.Delegations) {
