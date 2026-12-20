@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"bytes"
 	"encoding/csv"
 	"fmt"
 	"net/http"
@@ -173,6 +174,13 @@ func (e *enginePositions) step(r Row) {
 // positions is the open lots of wallet (every lot without perWallet), one
 // position per asset, priced by priceAt.
 func (e *enginePositions) positions(wallet string, priceAt func(denom string) (decimal.Decimal, bool)) []Position {
+	out, _ := e.positionsExact(wallet, priceAt)
+	return out
+}
+
+// positionsExact returns unrounded companion values without changing the
+// public Position shape or its existing USD presentation.
+func (e *enginePositions) positionsExact(wallet string, priceAt func(denom string) (decimal.Decimal, bool)) ([]Position, []map[string]decimal.Decimal) {
 	lots, denoms := e.lots, e.denoms
 	prefix := ""
 	if e.perWallet {
@@ -186,10 +194,13 @@ func (e *enginePositions) positions(wallet string, priceAt func(denom string) (d
 	}
 	sort.Strings(assets)
 	out := make([]Position, 0, len(assets))
+	exacts := make([]map[string]decimal.Decimal, 0, len(assets))
 	for _, k := range assets {
-		out = append(out, positionOf(strings.TrimPrefix(k, prefix), denoms[k], lots[k], priceAt))
+		p, exact := positionOfExact(strings.TrimPrefix(k, prefix), denoms[k], lots[k], priceAt)
+		out = append(out, p)
+		exacts = append(exacts, exact)
 	}
-	return out
+	return out, exacts
 }
 
 // positionOf is the position of one queue of open lots of asset, priced in
@@ -197,6 +208,10 @@ func (e *enginePositions) positions(wallet string, priceAt func(denom string) (d
 // their quantity, the quantity of unknown basis, the exact basis of the
 // rest and the first lot's date (positionText).
 func positionOf(asset, denom string, q []lot, priceAt func(denom string) (decimal.Decimal, bool)) Position {
+	p, _ := positionOfExact(asset, denom, q, priceAt)
+	return p
+}
+func positionOfExact(asset, denom string, q []lot, priceAt func(denom string) (decimal.Decimal, bool)) (Position, map[string]decimal.Decimal) {
 	p := Position{Asset: asset, Denom: denom, Lots: len(q)}
 	for i, l := range q {
 		p.Quantity = p.Quantity.Add(l.qty)
@@ -212,19 +227,27 @@ func positionOf(asset, denom string, q []lot, priceAt func(denom string) (decima
 			p.OldestLot = ""
 		}
 	}
+	exact := map[string]decimal.Decimal{"cost_basis_usd": p.CostBasisUSD}
 	if price, ok := priceAt(denom); ok {
+		exact["market_price_usd"] = price
+		exact["market_value_usd"] = p.Quantity.Mul(price)
+		exact["unrealized_gain_usd"] = p.Quantity.Sub(p.BasisUnknownQty).Mul(price).Sub(p.CostBasisUSD)
 		p.MarketPriceUSD = price.Round(8)
-		p.MarketValueUSD = p.Quantity.Mul(price).Round(2)
-		p.UnrealizedGainUSD = p.Quantity.Sub(p.BasisUnknownQty).Mul(price).Sub(p.CostBasisUSD).Round(2)
+		p.MarketValueUSD = exact["market_value_usd"].Round(2)
+		p.UnrealizedGainUSD = exact["unrealized_gain_usd"].Round(2)
 	} else {
 		p.PriceMissing = true
 	}
 	p.CostBasisUSD = p.CostBasisUSD.Round(2)
-	return p
+	return p, exact
 }
 
 // GET /positions?address=&chain=&date=YYYY-MM-DD&format=csv|json
 func (s *Server) handlePositions(w http.ResponseWriter, r *http.Request) {
+	fx, ok := s.reportingFX(w, r)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	addr := strings.TrimSpace(q.Get(apiAddress))
 	if addr == "" {
@@ -245,16 +268,38 @@ func (s *Server) handlePositions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	day := asOf.UTC().Format(apiDateLayout)
-	positions := buildPositions(rows, asOf.AddDate(0, 0, 1), s.positionPrice(chain, day), wallets != nil, addr)
+	positions, exactUSD := positionsAsOf(rows, asOf.AddDate(0, 0, 1), wallets != nil).positionsExact(addr, s.positionPrice(chain, day))
 	if q.Get(apiFormat) == apiCSV {
-		w.Header().Set(apiContentType, apiCSVContentType)
-		w.Header().Set(apiContentDisposition, "attachment; filename=positions.csv")
-		cw := csv.NewWriter(w)
+		var buf bytes.Buffer
+		cw := csv.NewWriter(&buf)
 		_ = cw.Write([]string{apiAddress, "as_of", apiAsset, apiDenom, "quantity", "cost_basis_usd", "basis_unknown_quantity", "market_price_usd", "market_value_usd", "unrealized_gain_usd", apiPriceMissing, "lots", "oldest_lot"})
 		for _, p := range positions {
 			_ = cw.Write([]string{addr, day, spreadsheetLabel(p.Asset), p.Denom, p.Quantity.String(), p.CostBasisUSD.StringFixed(2), p.BasisUnknownQty.String(), p.MarketPriceUSD.String(), p.MarketValueUSD.StringFixed(2), p.UnrealizedGainUSD.StringFixed(2), boolStr(p.PriceMissing), itoa(p.Lots), p.OldestLot})
 		}
 		cw.Flush()
+		data := buf.String()
+		if fx.enabled() {
+			recs, err := fxReadCSV(data)
+			if err != nil {
+				writeFXError(w, err)
+				return
+			}
+			specs := make([]fxCSVRow, len(positions))
+			for i := range positions {
+				specs[i] = fxCSVRow{day: day, exact: exactUSD[i]}
+			}
+			recs, err = fx.csv(recs, specs)
+			if err != nil {
+				writeFXError(w, err)
+				return
+			}
+			buf.Reset()
+			_ = writeCSVRecords(&buf, recs)
+			data = buf.String()
+		}
+		w.Header().Set(apiContentType, apiCSVContentType)
+		w.Header().Set(apiContentDisposition, "attachment; filename=positions.csv")
+		_, _ = w.Write([]byte(data))
 		return
 	}
 	note := "Open lots from acquisitions seen in the indexed history, FIFO, per wallet. Coins acquired in blocks not yet indexed (see index_coverage and GET /index-coverage) or before cosmoshub-4 genesis are not represented."
@@ -264,12 +309,27 @@ func (s *Server) handlePositions(w http.ResponseWriter, r *http.Request) {
 			note += " Hub 1 genesis holdings are opening lots, not income. Without a genesis decision their basis and acquisition date are unknown; oldest_lot is empty if any remaining lot has an unknown date."
 		}
 	}
-	writeJSON(w, map[string]any{
+	body := map[string]any{
 		apiAddress: addr, apiChain: publicChain(chain), "as_of": day, apiMethodologyVersion: MethodologyVersion,
 		apiNote:          note + " Quantity with basis_unknown arrived from outside our view (a plain transfer or IBC receipt) and is valued but has no cost basis here. Staked, unbonding and protocol-held coins stay in quantity because delegating is not a disposal; the liquid, staked and unbonding split is on /balances.",
 		"positions":      positions,
 		"index_coverage": s.periodCoverage(time.Time{}, asOf.AddDate(0, 0, 1)),
-	})
+	}
+	if fx.enabled() {
+		w.Header().Set(apiContentType, apiJSONContentType)
+		out := make([]map[string]any, 0, len(positions))
+		for i, p := range positions {
+			m := jsonObject(p)
+			if err := fx.jsonUSDExact(m, day, exactUSD[i]); err != nil {
+				writeFXError(w, err)
+				return
+			}
+			out = append(out, m)
+		}
+		body["positions"] = out
+		fx.metadata(body)
+	}
+	writeJSON(w, body)
 }
 
 func itoa(n int) string { return decimal.NewFromInt(int64(n)).String() }

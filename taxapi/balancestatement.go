@@ -1,8 +1,10 @@
 package taxapi
 
 import (
+	"bytes"
 	"encoding/csv"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -47,6 +49,10 @@ func (s *Server) balanceCoverageHeaders(w http.ResponseWriter, earliest time.Tim
 // end of that UTC day, rebuilt from the index. A date the index cannot rebuild
 // exactly is refused with 409 and the reason, never a partial number.
 func (s *Server) handleHistoricalBalance(w http.ResponseWriter, r *http.Request, address string, day time.Time) {
+	fx, ok := s.reportingFX(w, r)
+	if !ok {
+		return
+	}
 	if _, err := AccountOperator(address); err != nil {
 		http.Error(w, "address is not a valid account address", http.StatusBadRequest)
 		return
@@ -62,8 +68,14 @@ func (s *Server) handleHistoricalBalance(w http.ResponseWriter, r *http.Request,
 		http.Error(w, "the balance on "+b.Date+" cannot be rebuilt exactly: "+b.Reason, http.StatusConflict)
 		return
 	}
+	body := s.historicalBalanceJSON(b)
+	if err := fx.balanceJSON(body, b); err != nil {
+		writeFXError(w, err)
+		return
+	}
+	fx.metadata(body)
 	w.Header().Set(apiContentType, apiJSONContentType)
-	writeJSON(w, s.historicalBalanceJSON(b))
+	writeJSON(w, body)
 }
 
 // statementDates is the quarter ends and year end of year, or the listed
@@ -106,6 +118,10 @@ func statementDates(year, dates string) ([]time.Time, []string, error) {
 //	GET /balance-statement?address=cosmos1...&year=2026[&format=csv]
 //	GET /balance-statement?address=cosmos1...&dates=2026-03-31,2026-06-30
 func (s *Server) handleBalanceStatement(w http.ResponseWriter, r *http.Request) {
+	fx, ok := s.reportingFX(w, r)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	address := strings.TrimSpace(q.Get(apiAddress))
 	if _, err := AccountOperator(address); err != nil {
@@ -151,9 +167,38 @@ func (s *Server) handleBalanceStatement(w http.ResponseWriter, r *http.Request) 
 		out[i].Label = labels[i]
 	}
 	if q.Get(apiFormat) == apiCSV {
+		var buf bytes.Buffer
+		writeBalanceStatementCSV(&buf, out)
+		recs, err := fxReadCSV(buf.String())
+		if err != nil {
+			writeFXError(w, err)
+			return
+		}
+		specs := make([]fxCSVRow, len(recs)-1)
+		n := 0
+		for _, b := range out {
+			if b.Status != balanceExact && b.Status != balanceApproximate {
+				n++
+				continue
+			}
+			for _, l := range b.Lines {
+				specs[n] = fxCSVRow{day: b.Date, exact: map[string]decimal.Decimal{}}
+				if v := balanceLineUSDExact(l); v != nil {
+					specs[n].exact["value_usd"] = *v
+				}
+				n++
+			}
+			specs[n] = fxCSVRow{day: b.Date, exact: map[string]decimal.Decimal{"value_usd": balanceUSDExact(b)}}
+			n++
+		}
+		recs, err = fx.csv(recs, specs)
+		if err != nil {
+			writeFXError(w, err)
+			return
+		}
 		w.Header().Set(apiContentType, apiCSVContentType)
 		w.Header().Set(apiContentDisposition, "attachment; filename=balance-statement.csv")
-		writeBalanceStatementCSV(w, out)
+		_ = writeCSVRecords(w, recs)
 		return
 	}
 	dates := make([]map[string]any, 0, len(out))
@@ -169,20 +214,26 @@ func (s *Server) handleBalanceStatement(w http.ResponseWriter, r *http.Request) 
 				m[k] = nil
 			}
 		}
+		if err := fx.balanceJSON(m, b); err != nil {
+			writeFXError(w, err)
+			return
+		}
 		dates = append(dates, m)
 	}
 	w.Header().Set(apiContentType, apiJSONContentType)
-	writeJSON(w, map[string]any{
+	body := map[string]any{
 		apiAddress: address, apiChain: publicChain(chain), apiSymbol: s.native.Symbol,
 		apiMethodologyVersion: MethodologyVersion,
 		apiNote:               balanceStatementNote,
 		"balances":            dates,
-	})
+	}
+	fx.metadata(body)
+	writeJSON(w, body)
 }
 
 const balanceStatementNote = "Each balance is the wallet's holdings at the end of the UTC day, rebuilt from the indexed chain events between that day and a recent block whose state the node reports. exact means every movement was replayed; approximate means a staked amount depends on a validator's tokens per share between the recorded points (each day's last block and either side of each slash), or on chain rounding of an undelegation or redelegation, and each such line gives max_error_base, the most it can be off by in base units (a date whose bound would exceed 100 base units is marked incomplete instead). A date marked incomplete or not_reached has no amounts and says why. " + rewardsNote
 
-func writeBalanceStatementCSV(w http.ResponseWriter, out []HistoricalBalance) {
+func writeBalanceStatementCSV(w io.Writer, out []HistoricalBalance) {
 	cw := csv.NewWriter(w)
 	// The chain column is added only while an earlier Hub chain is in
 	// reports, when every date names its chain.

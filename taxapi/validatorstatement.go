@@ -40,6 +40,8 @@ type ValidatorStatementMonth struct {
 	PriceMissingDays    int             `json:"price_missing_days"`
 	PriceMissingEvents  int64           `json:"price_missing_events"`
 	Incomplete          bool            `json:"incomplete"`
+	commissionFX        decimal.Decimal
+	rewardsFX           decimal.Decimal
 }
 
 type validatorDayAgg struct {
@@ -527,6 +529,10 @@ func (s *Server) statementNote(c statementCoverage) string {
 // database work is cancelled when the time limit passes or the caller goes
 // away (504).
 func (s *Server) handleValidatorStatement(w http.ResponseWriter, r *http.Request) {
+	fx, ok := s.reportingFX(w, r)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	withPack, err := validatorPackFromQuery(q)
 	if err != nil {
@@ -639,6 +645,19 @@ func (s *Server) handleValidatorStatement(w http.ResponseWriter, r *http.Request
 			missingDays[month] = map[string]bool{}
 		}
 		row := s.buildRow(chain, meta, a.Day, "", a.Category, "in", a.Denom, a.Amount, "", "")
+		if fx.enabled() {
+			p, err := fx.at(a.Day.UTC().Format(apiDateLayout))
+			if err != nil {
+				writeFXError(w, err)
+				return
+			}
+			value := p.value(row.ValueUSD)
+			if a.Category == apiCommission {
+				m.commissionFX = m.commissionFX.Add(value)
+			} else {
+				m.rewardsFX = m.rewardsFX.Add(value)
+			}
+		}
 		if row.Symbol != "" && a.Denom == s.native.Denom {
 			m.Symbol = row.Symbol
 		}
@@ -685,6 +704,11 @@ func (s *Server) handleValidatorStatement(w http.ResponseWriter, r *http.Request
 		w.Header().Set(apiContentDisposition, "attachment; filename=validator-statement.csv")
 		cw := csv.NewWriter(w)
 		header := []string{apiValidator, apiMoniker, "month", apiSymbol, "commission_amount", "commission_usd", "delegator_rewards_amount", "delegator_rewards_usd", "reward_events", "unique_delegators", "price_missing_days", "price_missing_events", "incomplete"}
+		if fx.enabled() {
+			header = append(header[:6], append([]string{"commission_" + fx.suffix()}, header[6:]...)...)
+			header = append(header[:9], append([]string{"delegator_rewards_" + fx.suffix()}, header[9:]...)...)
+			header = append(header, "reporting_currency", "fx_convention")
+		}
 		if withPack {
 			header = append(header, validatorPackColumns...)
 		}
@@ -696,6 +720,11 @@ func (s *Server) handleValidatorStatement(w http.ResponseWriter, r *http.Request
 				inc = apiTrue
 			}
 			record := []string{val, spreadsheetLabel(moniker), m.Month, m.Symbol, m.CommissionAmount.String(), m.CommissionUSD.StringFixed(2), m.DelegatorRewards.String(), m.DelegatorRewardsUSD.StringFixed(2), decimal.NewFromInt(m.RewardEvents).String(), decimal.NewFromInt(m.UniqueDelegators).String(), itoa(m.PriceMissingDays), decimal.NewFromInt(m.PriceMissingEvents).String(), inc}
+			if fx.enabled() {
+				record = append(record[:6], append([]string{m.commissionFX.StringFixed(2)}, record[6:]...)...)
+				record = append(record[:9], append([]string{m.rewardsFX.StringFixed(2)}, record[9:]...)...)
+				record = append(record, fx.currency, fxConvention)
+			}
 			if withPack {
 				record = append(record, packMonths[i].csvCells()...)
 			}
@@ -704,11 +733,11 @@ func (s *Server) handleValidatorStatement(w http.ResponseWriter, r *http.Request
 		cw.Flush()
 		return
 	}
-	monthsJSON := make([]statementMonthJSON, 0, len(out))
+	monthsJSON := make([]map[string]any, 0, len(out))
 	for _, m := range out {
-		monthsJSON = append(monthsJSON, m.centsUSD())
+		monthsJSON = append(monthsJSON, m.reportingJSON(fx))
 	}
-	writeJSON(w, map[string]any{
+	body := map[string]any{
 		apiValidator: val, apiMoniker: moniker, apiChain: publicChain(chain),
 		"jurisdiction":        s.jurisdictionLabel(chain, val),
 		apiMethodologyVersion: MethodologyVersion,
@@ -718,8 +747,13 @@ func (s *Server) handleValidatorStatement(w http.ResponseWriter, r *http.Request
 		apiNote:               "Commission is the operator's own withdrawn commission. Delegator rewards are rewards actually withdrawn by delegators through this validator (claims and auto-withdrawals), not rewards accrued. Unique delegators counts distinct withdrawing addresses, including the operator. validator_pack separates rewards whose delegator is the operator account (self stake), not a matching moniker or withdraw address. Legacy delegator rewards still include self stake. Operator income is commission plus self-stake rewards. External counts exclude the operator. Amount columns are native-only and USD includes every denom. USD figures are rounded to cents, each month and the total from unrounded row values; rows with no reference price are counted at zero, and price_missing_days and price_missing_events say how many.",
 		"validator_pack":      pack,
 		"months":              monthsJSON,
-		apiTotal:              totals.centsUSD(),
-	})
+		apiTotal:              totals.reportingJSON(fx),
+	}
+	if fx.enabled() {
+		w.Header().Set(apiContentType, apiJSONContentType)
+	}
+	fx.metadata(body)
+	writeJSON(w, body)
 }
 
 // writeStatementError answers a failed statement read: 503 with Retry-After
@@ -761,6 +795,15 @@ func (m ValidatorStatementMonth) centsUSD() statementMonthJSON {
 	return statementMonthJSON{ValidatorStatementMonth: m, CommissionUSD: m.CommissionUSD.StringFixed(2), DelegatorRewardsUSD: m.DelegatorRewardsUSD.StringFixed(2)}
 }
 
+func (m ValidatorStatementMonth) reportingJSON(fx *reportingFX) map[string]any {
+	out := jsonObject(m.centsUSD())
+	if fx.enabled() {
+		out["commission_"+fx.suffix()] = m.commissionFX.StringFixed(2)
+		out["delegator_rewards_"+fx.suffix()] = m.rewardsFX.StringFixed(2)
+	}
+	return out
+}
+
 // statementTotals sums the month rows. A month entirely inside an index gap
 // has no rows to flag, so the total is also incomplete whenever the period
 // itself is not complete.
@@ -769,6 +812,8 @@ func statementTotals(months []ValidatorStatementMonth, period PeriodCoverage, sy
 	for _, m := range months {
 		totals.CommissionAmount = totals.CommissionAmount.Add(m.CommissionAmount)
 		totals.CommissionUSD = totals.CommissionUSD.Add(m.CommissionUSD)
+		totals.commissionFX = totals.commissionFX.Add(m.commissionFX)
+		totals.rewardsFX = totals.rewardsFX.Add(m.rewardsFX)
 		totals.DelegatorRewards = totals.DelegatorRewards.Add(m.DelegatorRewards)
 		totals.DelegatorRewardsUSD = totals.DelegatorRewardsUSD.Add(m.DelegatorRewardsUSD)
 		totals.RewardEvents += m.RewardEvents

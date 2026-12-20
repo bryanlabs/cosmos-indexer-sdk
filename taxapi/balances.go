@@ -136,6 +136,9 @@ func getNativeHoldings(host, address string, native NativeAsset) (nativeHoldings
 //
 // Node REST endpoint for live reads comes from NODE_REST_API.
 func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.reportingFX(w, r); !ok {
+		return
+	}
 	q := r.URL.Query()
 	address := strings.TrimSpace(q.Get(apiAddress))
 	if address == "" {
