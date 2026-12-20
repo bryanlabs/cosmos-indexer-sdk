@@ -275,6 +275,8 @@ verify their counts before claiming completeness.
 `taxledger -days-append` (CronJob `balance-append` in bare-metal
 `cosmos-tax-sdk-backfill/`) extends `tax_balance_days` past the built span.
 Code: `taxapi/balanceappend.go`, dry run in `balanceappenddry.go`.
+Canonical selection details, reindex procedure, prepared commands and dated
+acceptance evidence: `taxapi/BALANCE-DAYS.md`.
 
 - Which wallets: a day is appended only once its blocks are indexed and the
   ledger scan and validator rates cover it. Rebuilt are the wallets an event
@@ -289,6 +291,17 @@ Code: `taxapi/balanceappend.go`, dry run in `balanceappenddry.go`.
   wallet keeps its last row. A window it cannot bound (a hole with unknown
   addresses, a slash of an unknown validator, a double sign) falls back to a
   full build of the window.
+- Exact stake narrowing: use the walk's `rateBook.shown` / `chainTokens`
+  rounding for shares times the rate at the preceding and every new day end,
+  never a rate tolerance. A one-uatom movement selects the wallet. Skip only
+  when the prior stored row is exact and unbounded, matches every checked
+  delegation and has no row already in the window. Keep unreadable shares or
+  holdings, 32-byte accounts, named later holes and mismatched rows. Slashes
+  in the window keep every delegator and unbonding wallet; later slashes keep
+  their affected holdings too. An incomplete later index, unknown later hole
+  or unattributable slash prevents narrowing. Missing tip validators, unit
+  tip rates, absent/missing day-end rates or zero shares keep all of that
+  validator's stakers rather than guessing.
 - Node behind: every rebuild path (append, full build, `-days-deferred`,
   `-days-rebuild`) refuses a walk anchored below the last day end it builds
   (`reachedEnds`, `belowEnd`, retried as a transient read), and finishing an
@@ -315,6 +328,33 @@ Code: `taxapi/balanceappend.go`, dry run in `balanceappenddry.go`.
   `-absent-proofs` and `-absent-proofs-sha256` as the CronJob does, and run
   it against a read-only role with a memory watch (about 1.4 GiB peak for
   a mainnet day).
+
+## Balance days after a range reindex (OPS-809)
+
+Before reindexing, `taxledger -days-rebuild=<reviewed touched-wallet file>
+-days-rebuild-sha256=<digest> -days-invalidate-from=YYYY-MM-DD` previews an
+invalidation; `-days-rebuild-write` applies it. It requires a new
+`-days-rebuild-out` directory and uses a 60s per-statement limit (adjustable
+with `-days-rebuild-statement-timeout`). The list must include old and new
+recipients, operators, fee/grant payers and slash-affected wallets, not only
+addresses left in the corrected index. A raw new account need not have stored
+rows yet. No automatic complete touched-wallet detector exists.
+
+The invalidation atomically replaces each suffix with a `reindex_pending`
+row and removes its append markers and deferred-queue entry. Earlier rows
+and other wallets/chains stay untouched. Updated APIs return `incomplete`
+with no balances on fenced and later unbuilt days, never a live fallback
+through half-reindexed history. Ordinary balance writers refuse while a fence
+exists. Deploy the updated API and writers together before using this command.
+
+After the range, ledger scan and rates are verified, use the same file with
+`-days-rebuild-from=YYYY-MM-DD` instead of `-days-invalidate-from`. Preview,
+review the private evidence, then apply with the checked before/after digests.
+The complete suffix commits atomically, including heavy wallets via segmented
+walks, preserving exact carry-forward from the prefix. A later correction
+cannot move an earlier fence forward. Failed or obsolete walks leave the
+fence intact, so retry the explicit rebuild rather than resuming the append.
+See `taxapi/BALANCE-DAYS.md` for the full operational order and open proofs.
 
 ## Gotchas
 - Token names and suffixes are not asset identity. The Juno tokenfactory `uatom`

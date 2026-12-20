@@ -167,6 +167,9 @@ type appendSpan struct {
 // nextAppend finds the days an append through through covers. It is nil,
 // with the reason logged, when there is nothing to append yet.
 func (s *Server) nextAppend(chain string, through time.Time, logf func(string, ...any)) (*appendSpan, error) {
+	if err := refusePendingReindex(s.db, chain); err != nil {
+		return nil, err
+	}
 	var build BalanceBuild
 	if err := buildFields(s.db).Where("chain = ?", chain).Limit(1).Find(&build).Error; err != nil {
 		return nil, err

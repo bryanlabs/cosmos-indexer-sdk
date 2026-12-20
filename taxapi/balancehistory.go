@@ -1919,6 +1919,14 @@ func (s *Server) historicalBalances(chain, addr string, days []time.Time, amount
 		if legacyDone[i] {
 			continue
 		}
+		row, ok, err := s.storedBalanceDay(build, addr, d)
+		if err != nil {
+			return nil, err
+		}
+		if ok && row.Status == balanceReindexPending {
+			out[i].Status, out[i].Reason = balanceIncompleteS, balanceReindexReason
+			continue
+		}
 		ht, err := s.dayEndBlock(ids, d)
 		if err != nil {
 			out[i].Status, out[i].Reason = balanceStatusFor(err)
@@ -1929,10 +1937,6 @@ func (s *Server) historicalBalances(chain, addr string, days []time.Time, amount
 		}
 		// A day the stored build rebuilt is served from it; any other day,
 		// or one the build could not rebuild, is walked back live.
-		row, ok, err := s.storedBalanceDay(build, addr, d)
-		if err != nil {
-			return nil, err
-		}
 		if ok && storedDayServed(chain, addr, row) {
 			h, err := decodeHoldings(ht.Height, row.Holdings)
 			if err != nil {

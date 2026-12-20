@@ -68,6 +68,13 @@ type balanceDayLine struct {
 // written. When expect names digests, rows that differ from them are not
 // stored: the files are still written and the transaction rolls back.
 func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, addressIDs []int64, listed []string, workers int, write bool, before, after, rollback io.Writer, expect RebuildExpect, logf func(string, ...any)) (BalanceRebuild, error) {
+	return s.RebuildBalanceDaysFrom(chain, prefix, node, addressIDs, listed, time.Time{}, workers, write, before, after, rollback, expect, logf)
+}
+
+// RebuildBalanceDaysFrom walks every day of a corrected suffix, compressing
+// equal rows against the preserved prefix as usual. A pending correction is
+// removed only with the complete replacement, never by a partial walk.
+func (s *Server) RebuildBalanceDaysFrom(chain, prefix string, node *ledgerNode, addressIDs []int64, listed []string, fromDay time.Time, workers int, write bool, before, after, rollback io.Writer, expect RebuildExpect, logf func(string, ...any)) (BalanceRebuild, error) {
 	var out BalanceRebuild
 	if node == nil {
 		return out, errors.New("a balance rebuild reads the node, and none is configured")
@@ -88,7 +95,14 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 	if err := rebuildableBuild(*build); err != nil && (write || build.AppendingTo == nil) {
 		return out, err
 	}
-	from, to := *build.FromDay, *build.ToDay
+	from, err := balanceRebuildStart(*build, fromDay)
+	if err != nil {
+		return out, err
+	}
+	if err := checkPendingBefore(s.db, chain, addrs, from); err != nil {
+		return out, err
+	}
+	to := *build.ToDay
 	out.From, out.To, out.Addresses = from, to, len(addrs)
 	ids, err := s.chainRowIDs(chain)
 	if err != nil {
@@ -134,19 +148,15 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 				}
 				a := addrs[i]
 				walk := func() ([]BalanceDay, error) {
-					n, err := reader.heavyRows(chain, a)
-					if err != nil {
-						return nil, err
-					}
-					if n > ledgerHeavyRows {
-						return nil, fmt.Errorf("names %d event attribute rows, too many to rebuild", n)
-					}
 					// A walk that went on past a read the node failed to
 					// serve may have left a day unknown that a clean walk
 					// answers, so it counts as failed in transport.
 					wn := *node
 					wn.transient = new(atomic.Int64)
-					r, err := reader.walletDayRows(chain, ids, &wn, a, days, ends)
+					r, deferred, err := reader.walletDayChange(chain, ids, &wn, a, days, ends)
+					if err == nil && deferred > 0 {
+						return nil, errors.New("heavy wallet could not be rebuilt completely; pending correction retained")
+					}
 					if err == nil && wn.transient.Load() > 0 {
 						return nil, walkInterrupted{wn.transient.Load()}
 					}
@@ -159,7 +169,7 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 				})
 				mu.Lock()
 				if err != nil && firstErr == nil {
-					firstErr = fmt.Errorf("%s: %w", a, err)
+					firstErr = fmt.Errorf("wallet %d: %w", i+1, err)
 					close(stop)
 				}
 				rows[i] = r
@@ -222,10 +232,10 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 		}
 		for i, a := range addrs {
 			if err := replaceWalletDays(tx, chain, a, days, rows[i]); err != nil {
-				return fmt.Errorf("%s: %w", a, err)
+				return fmt.Errorf("wallet %d: %w", i+1, err)
 			}
 		}
-		return nil
+		return tx.Where("chain = ? AND address IN ?", chain, addrs).Delete(&BalanceAppended{}).Error
 	}
 	if !write {
 		return out, replace(s.db)
@@ -238,10 +248,16 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 		if err := rebuildableBuild(b); err != nil {
 			return err
 		}
-		if !b.FromDay.Equal(from) || !b.ToDay.Equal(to) {
-			return fmt.Errorf("the built span moved to %s to %s during the walk-back", b.FromDay.Format(apiDateLayout), b.ToDay.Format(apiDateLayout))
+		if !b.FromDay.Equal(*build.FromDay) || !b.ToDay.Equal(to) || !b.UpdatedAt.Equal(build.UpdatedAt) {
+			return errors.New("the balance build or correction fence changed during the walk-back")
 		}
-		return replace(tx)
+		if err := checkPendingBefore(tx, chain, addrs, from); err != nil {
+			return err
+		}
+		if err := replace(tx); err != nil {
+			return err
+		}
+		return tx.Model(&BalanceBuild{}).Where("chain = ?", chain).Update("updated_at", time.Now().UTC()).Error
 	})
 	if err != nil {
 		return out, err
@@ -306,6 +322,10 @@ func rebuildableBuild(b BalanceBuild) error {
 // contract that never signed) has no id, so it is listed by address; its
 // stored days show it is a wallet of the build.
 func (s *Server) rebuildAddresses(chain, prefix string, ids []int64, listed []string) ([]string, error) {
+	return s.resolveBalanceAddresses(chain, prefix, ids, listed, true)
+}
+
+func (s *Server) resolveBalanceAddresses(chain, prefix string, ids []int64, listed []string, requireStored bool) ([]string, error) {
 	if len(ids) == 0 && len(listed) == 0 {
 		return nil, errors.New("no address ids or addresses")
 	}
@@ -347,7 +367,7 @@ func (s *Server) rebuildAddresses(chain, prefix string, ids []int64, listed []st
 		seen[a] = true
 		addrs = append(addrs, a)
 	}
-	if len(listed) > 0 {
+	if requireStored && len(listed) > 0 {
 		var stored []string
 		if err := s.db.Model(&BalanceDay{}).Distinct("address").Where("chain = ? AND address IN ?", chain, listed).Pluck("address", &stored).Error; err != nil {
 			return nil, err

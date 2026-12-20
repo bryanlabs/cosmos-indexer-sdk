@@ -468,9 +468,11 @@ func (s *Server) BuildDeferredBalanceDays(chain string, node *ledgerNode, segmen
 		want[a] = true
 	}
 	var addrs []string
+	original := map[string]BalanceDeferred{}
 	for _, d := range deferred {
 		if len(want) == 0 || want[d.Address] {
 			addrs = append(addrs, d.Address)
+			original[d.Address] = d
 		}
 	}
 	if len(addrs) == 0 {
@@ -545,6 +547,18 @@ func (s *Server) BuildDeferredBalanceDays(chain string, node *ledgerNode, segmen
 			stored, written = 0, 0
 			for _, addr := range addrs {
 				if failed[addr] != nil {
+					continue
+				}
+				// An explicit reindex fence takes the wallet out of this
+				// queue. Even if its rebuild finished while we walked, the
+				// older prepared rows must not overwrite the corrected ones.
+				var current BalanceDeferred
+				res := tx.Where("chain = ? AND address = ?", chain, addr).Limit(1).Find(&current)
+				if res.Error != nil {
+					return res.Error
+				}
+				old := original[addr]
+				if res.RowsAffected == 0 || !current.CreatedAt.Equal(old.CreatedAt) || current.Rows != old.Rows {
 					continue
 				}
 				rows, err := dayRows(tx, chain, addr, days, ends, anchors, rebuilt[addr])
@@ -786,6 +800,9 @@ func (s *Server) lockBalanceBuild(chain string, change func(tx *gorm.DB, b *Bala
 		if err := buildFields(tx).Clauses(clause.Locking{Strength: "UPDATE"}).Where("chain = ?", chain).First(&b).Error; err != nil {
 			return err
 		}
+		if err := refusePendingReindex(tx, chain); err != nil {
+			return err
+		}
 		return change(tx, &b)
 	})
 }
@@ -806,16 +823,20 @@ func (s *Server) balanceBuild(chain string) (*BalanceBuild, error) {
 }
 
 // storedBalanceDay is addr's stored row in force at the end of day: its
-// latest row on or before day, when day is in the built span.
+// latest row on or before day, when day is in the built span. A pending
+// reindex also fences later unbuilt days so they cannot walk partial history.
 func (s *Server) storedBalanceDay(build *BalanceBuild, addr string, day time.Time) (BalanceDay, bool, error) {
 	day = day.UTC().Truncate(24 * time.Hour)
-	if build == nil || day.Before(*build.FromDay) || day.After(*build.ToDay) {
+	if build == nil || day.Before(*build.FromDay) {
 		return BalanceDay{}, false, nil
 	}
 	var row BalanceDay
 	res := s.db.Where("chain = ? AND address = ? AND day BETWEEN ? AND ?", build.Chain, addr, build.FromDay.Format(apiDateLayout), day.Format(apiDateLayout)).Order("day DESC").Limit(1).Find(&row)
 	if res.Error != nil || res.RowsAffected == 0 {
 		return BalanceDay{}, false, res.Error
+	}
+	if day.After(*build.ToDay) && row.Status != balanceReindexPending {
+		return BalanceDay{}, false, nil
 	}
 	return row, true, nil
 }

@@ -129,6 +129,9 @@ func main() {
 	daysAppendTip := flag.Int64("days-append-dry-run-tip-blocks", 600, "blocks past the end of -days-append-dry-run-day the replayed plan takes as the tip")
 	daysAppendTimeout := flag.Duration("days-append-dry-run-statement-timeout", time.Minute, "read only: per-statement limit of -days-append-dry-run")
 	daysRebuild := flag.String("days-rebuild", "", "file of address ids, account addresses or module:<name> lines for filtered module accounts, one per line, whose stored balance days are rebuilt over the built span")
+	daysRebuildTimeout := flag.Duration("days-rebuild-statement-timeout", time.Minute, "per-statement database limit for -days-rebuild and -days-invalidate-from")
+	daysRebuildFrom := flag.String("days-rebuild-from", "", "first corrected UTC day for -days-rebuild; preserves all earlier rows")
+	daysInvalidateFrom := flag.String("days-invalidate-from", "", "with -days-rebuild: fence these touched wallets from this UTC day before reindexing, rather than rebuilding; -days-rebuild-write applies it")
 	daysRebuildSHA := flag.String("days-rebuild-sha256", "", "exact digest of -days-rebuild")
 	daysRebuildOut := flag.String("days-rebuild-out", "", "new directory for the rebuild's before.jsonl, after.jsonl and rollback.sql")
 	daysRebuildWrite := flag.Bool("days-rebuild-write", false, "replace the rows; without it the rebuild only writes its files")
@@ -221,6 +224,9 @@ func main() {
 		log.Fatal("commission wallet prefetch requires private versioned commission collection")
 	}
 	otherOp := *flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *feeFix != ""
+	if err := validateBalanceRebuildFlags(*daysRebuild, *daysRebuildFrom, *daysInvalidateFrom, otherOp || *recheck || *repeated || *daysDeferred || *daysAppendDry != "" || *apply || *backup != "", *daysRebuildBefore, *daysRebuildAfter); err != nil {
+		log.Fatal(err)
+	}
 	if *feeFix != "" && (*flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *daysRebuild != "" || *daysDeferred) {
 		log.Fatal("-failed-fees-correct cannot be combined with another ledger operation")
 	}
@@ -282,8 +288,14 @@ func main() {
 	if *deriveLabels != "" {
 		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", deriveTimeout.Milliseconds()), "plan_cache_mode=force_custom_plan")
 	}
-	if *daysRebuild != "" && !*daysRebuildWrite {
-		runtime = append(runtime, "default_transaction_read_only=on")
+	if *daysRebuild != "" {
+		if *daysRebuildTimeout < time.Millisecond {
+			log.Fatal("-days-rebuild-statement-timeout must be at least 1ms")
+		}
+		runtime = append(runtime, fmt.Sprintf("statement_timeout=%d", daysRebuildTimeout.Milliseconds()))
+		if !*daysRebuildWrite {
+			runtime = append(runtime, "default_transaction_read_only=on")
+		}
 	}
 	if *feeFix != "" && !*feeFixWrite {
 		runtime = append(runtime, "default_transaction_read_only=on")
@@ -400,7 +412,7 @@ func main() {
 		return
 	}
 	if *daysRebuild != "" {
-		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysWorkers, *daysRebuildWrite, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter})
+		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysRebuildFrom, *daysInvalidateFrom, *daysWorkers, *daysRebuildWrite, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter})
 		return
 	}
 	if *daysDeferred {
@@ -513,7 +525,7 @@ func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int) 
 	}
 }
 
-func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers int, write bool, expect taxapi.RebuildExpect) {
+func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalidateText string, workers int, write bool, expect taxapi.RebuildExpect) {
 	raw, err := os.ReadFile(idsPath)
 	if err != nil {
 		log.Fatal(err)
@@ -556,13 +568,23 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir string, workers in
 		return f
 	}
 	before, after, rollback := create("before.jsonl"), create("after.jsonl"), create("rollback.sql")
-	node, err := taxapi.NewLedgerNode()
-	if err != nil {
-		log.Fatal(err)
-	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
-	r, err := srv.RebuildBalanceDaysFor(chain, "cosmos", node, ids, listed, workers, write, before, after, rollback, expect, log.Printf)
+	var r taxapi.BalanceRebuild
+	if invalidateText != "" {
+		from, _ := time.Parse(time.DateOnly, invalidateText)
+		r, err = srv.InvalidateBalanceDaysFor(chain, "cosmos", ids, listed, from, write, before, after, rollback)
+	} else {
+		var from time.Time
+		if fromText != "" {
+			from, _ = time.Parse(time.DateOnly, fromText)
+		}
+		node, nerr := taxapi.NewLedgerNode()
+		if nerr != nil {
+			log.Fatal(nerr)
+		}
+		r, err = srv.RebuildBalanceDaysFrom(chain, "cosmos", node, ids, listed, from, workers, write, before, after, rollback, expect, log.Printf)
+	}
 	for _, f := range []*os.File{before, after, rollback} {
 		if cerr := f.Close(); cerr != nil && err == nil {
 			err = cerr
