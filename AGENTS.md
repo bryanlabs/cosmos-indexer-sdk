@@ -36,6 +36,23 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   the second with seqscan and hashjoin off) against the node's proposal
   list, commission changes from create and edit validator messages.
   Slashing stays null until the ledger records it. Private: no cache.
+- Reporting currencies (OPS-761, methodology v37, 2026-12-20): `taxapi/fx.go`
+  reads the public ECB EUR-base archive, caches a cross-rate per currency and
+  UTC day in memory, and serves `GET /fx-series`. `reporting_currency` defaults
+  to USD on events, journal, positions, income, delegator-report,
+  validator-statement, balance-statement and past-date balance. USD remains
+  authoritative; a non-USD request adds adjacent reporting columns and FX
+  provenance without changing USD cells. Flow totals convert unrounded daily
+  values before rounding; positions and balance snapshots translate unrounded
+  USD source values at the snapshot date, not a local-jurisdiction cost basis.
+  Weekend/holiday carry is limited to seven calendar days so a retired or
+  suspended currency cannot silently reuse a years-old fixing. The journal allocates reporting cents cumulatively per account and
+  side, then balances entries with explicit reporting-only rounding lines,
+  never hidden USD changes. Missing FX is
+  unavailable, not zero. No DB table, migration, credential or background job
+  is needed. Exact site contract, currencies, CSV ordering, JSON fields,
+  fallback and test commands: `taxapi/REPORTING-CURRENCY.md`. Keep that contract
+  and the platform tax route documentation aligned when wiring the site.
 - Methodology v8 surfaces (2026-10-15): `tax/catalog.go` (everything the
   indexer watches, served as `GET /catalog`; the website renders it as
   `/tax/coverage`, so a new category, contract or tag belongs here first),

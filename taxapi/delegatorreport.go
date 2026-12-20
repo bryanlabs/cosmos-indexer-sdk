@@ -140,6 +140,10 @@ type DelegatorReport struct {
 // uses, scoped to one delegator and branded for an embeddable widget
 // (INF-210).
 func (s *Server) handleDelegatorReport(w http.ResponseWriter, r *http.Request) {
+	fx, ok := s.reportingFX(w, r)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	addr := strings.TrimSpace(q.Get(apiAddress))
 	if addr == "" {
@@ -196,6 +200,12 @@ func (s *Server) handleDelegatorReport(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	converted, err := fx.rewardIncome(rows)
+	if err != nil {
+		writeFXError(w, err)
+		return
+	}
+
 	s.db.Create(&ValidatorReportUsage{ValidatorKeyID: vk.ID, Address: addr})
 
 	report := DelegatorReport{
@@ -217,6 +227,14 @@ func (s *Server) handleDelegatorReport(w http.ResponseWriter, r *http.Request) {
 		report.PeriodEnd = q.Get(apiEnd)
 	}
 
+	if fx.enabled() {
+		w.Header().Set(apiContentType, apiJSONContentType)
+		body := jsonObject(report)
+		body["rewards_"+fx.suffix()] = converted.StringFixed(2)
+		fx.metadata(body)
+		writeJSON(w, body)
+		return
+	}
 	w.Header().Set(apiContentType, apiJSONContentType)
 	_ = json.NewEncoder(w).Encode(report)
 }

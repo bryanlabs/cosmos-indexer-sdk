@@ -35,6 +35,7 @@ var DefaultNativeAsset = NativeAsset{Denom: apiUatom, Decimals: 6, Symbol: apiSy
 type Server struct {
 	db     *gorm.DB
 	oracle *Oracle
+	fx     *FXOracle
 	native NativeAsset
 	// Private trace readers may derive fee outcomes but never persist ledger data.
 	readOnlyLedger bool
@@ -168,6 +169,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /balance", s.handleBalance)
 	mux.HandleFunc("GET /balance-statement", s.handleBalanceStatement)
 	mux.HandleFunc("GET /price-series", s.handlePriceSeries)
+	mux.HandleFunc("GET /fx-series", s.handleFXSeries)
 	mux.HandleFunc("GET /methodology", s.handleMethodology)
 	mux.HandleFunc("GET /recognition-policy", s.handleRecognitionPolicy)
 	mux.HandleFunc("GET /catalog", s.handleCatalog)
@@ -202,6 +204,10 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	fx, ok := s.reportingFX(w, r)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	addr := q.Get(apiAddress)
 	if addr == "" {
@@ -227,6 +233,17 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			writeTaxError(w, err)
 			return
 		}
+	}
+	if fx.enabled() {
+		records, err := fx.eventsCSV(format, rows, preview, ownColumn, orderColumn, unpairedColumn)
+		if err != nil {
+			writeFXError(w, err)
+			return
+		}
+		w.Header().Set(apiContentType, apiCSVContentType)
+		w.Header().Set(apiContentDisposition, "attachment; filename=cosmos-tax-"+format+".csv")
+		_ = writeCSVRecords(w, records)
+		return
 	}
 	w.Header().Set(apiContentType, apiCSVContentType)
 	w.Header().Set(apiContentDisposition, "attachment; filename=cosmos-tax-"+format+".csv")
@@ -296,6 +313,10 @@ func (s *Server) handleScheduleD(w http.ResponseWriter, r *http.Request) {
 // commission, valued in USD at receipt) for Schedule 1 / Form 990-T. These are
 // income at the time received, distinct from the 8949's capital dispositions.
 func (s *Server) handleIncome(w http.ResponseWriter, r *http.Request) {
+	fx, ok := s.reportingFX(w, r)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	addr := q.Get(apiAddress)
 	if addr == "" {
@@ -320,6 +341,17 @@ func (s *Server) handleIncome(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set(apiContentType, apiCSVContentType)
 	w.Header().Set(apiContentDisposition, "attachment; filename=income-schedule1-990t.csv")
+	if fx.enabled() {
+		records, err := fx.incomeCSV(rows, addr, recognition, s.jurisdictionFunc(chain))
+		if err != nil {
+			w.Header().Del(apiContentDisposition)
+			w.Header().Del(apiContentType)
+			writeFXError(w, err)
+			return
+		}
+		_ = writeCSVRecords(w, records)
+		return
+	}
 	_, _ = w.Write([]byte(buildIncomeCSV(rows, addr, recognition, s.jurisdictionFunc(chain))))
 }
 

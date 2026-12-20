@@ -1812,9 +1812,10 @@ type BalanceLine struct {
 	Quantity        decimal.Decimal  `json:"quantity"`
 	PriceUSD        *decimal.Decimal `json:"price_usd"`
 	ValueUSD        *decimal.Decimal `json:"value_usd"`
-	PriceMissing    bool             `json:"price_missing"`
-	DecimalsAssumed bool             `json:"decimals_assumed,omitempty"`
-	Approximate     bool             `json:"approximate,omitempty"`
+	valueExact      *decimal.Decimal
+	PriceMissing    bool `json:"price_missing"`
+	DecimalsAssumed bool `json:"decimals_assumed,omitempty"`
+	Approximate     bool `json:"approximate,omitempty"`
 	// MaxErrorBase bounds, in base units, how far an approximate amount can
 	// be from the chain's.
 	MaxErrorBase string `json:"max_error_base,omitempty"`
@@ -2507,6 +2508,8 @@ func (s *Server) fillBalanceLinesWith(chain string, meta map[string]DenomMeta, h
 		if !row.PriceMissing {
 			p, v := row.PriceUSD, row.ValueUSD.Round(2)
 			line.PriceUSD, line.ValueUSD = &p, &v
+			exact := row.ValueUSD
+			line.valueExact = &exact
 			hb.TotalUSD = hb.TotalUSD.Add(v)
 		} else {
 			hb.UnpricedLines++

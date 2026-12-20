@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"bytes"
 	"encoding/csv"
 	"fmt"
 	"io"
@@ -44,7 +45,9 @@ type JournalLine struct {
 	Methodology string `json:"methodology_version"`
 	// ChainID is the Hub chain of the entry, set only while an earlier Hub
 	// chain is in reports.
-	ChainID string `json:"chain_id,omitempty"`
+	ChainID     string `json:"chain_id,omitempty"`
+	debitExact  decimal.Decimal
+	creditExact decimal.Decimal
 }
 
 // Chart of accounts used by the journal. Names are stable so a controller can
@@ -157,8 +160,10 @@ func BuildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 			if !r.PriceMissing {
 				if debit {
 					l.Debit = val.StringFixed(2)
+					l.debitExact = val
 				} else {
 					l.Credit = val.StringFixed(2)
+					l.creditExact = val
 				}
 			}
 			return l
@@ -199,9 +204,11 @@ func BuildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 				if !lr.PriceMissing {
 					if lr.Direction == "in" {
 						legLine.Debit = lr.ValueUSD.StringFixed(2)
+						legLine.debitExact = lr.ValueUSD
 						debits = debits.Add(lr.ValueUSD)
 					} else {
 						legLine.Credit = lr.ValueUSD.StringFixed(2)
+						legLine.creditExact = lr.ValueUSD
 						credits = credits.Add(lr.ValueUSD)
 					}
 				}
@@ -211,8 +218,10 @@ func BuildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 				plug := JournalLine{Date: date, TxHash: r.TxHash, EntryID: id, Account: acctSwapDifference, Category: apiSwap, Memo: memo + " (legs priced independently)"}
 				if diff.IsPositive() {
 					plug.Credit = diff.StringFixed(2)
+					plug.creditExact = diff
 				} else {
 					plug.Debit = diff.Abs().StringFixed(2)
+					plug.debitExact = diff.Abs()
 				}
 				out = append(out, plug)
 			}
@@ -343,6 +352,10 @@ func WriteJournalCSV(out io.Writer, lines []JournalLine) error {
 
 // GET /journal?address=&chain=&start=&end=&format=csv|json
 func (s *Server) handleJournal(w http.ResponseWriter, r *http.Request) {
+	fx, ok := s.reportingFX(w, r)
+	if !ok {
+		return
+	}
 	q := r.URL.Query()
 	addr := strings.TrimSpace(q.Get(apiAddress))
 	if addr == "" {
@@ -359,6 +372,63 @@ func (s *Server) handleJournal(w http.ResponseWriter, r *http.Request) {
 		rows = rowsOfWallet(rows, addr)
 	}
 	lines := BuildJournal(rows, s.jurisdictionFunc(chain))
+	if fx.enabled() {
+		var buf bytes.Buffer
+		_ = WriteJournalCSV(&buf, lines)
+		records, err := fxReadCSV(buf.String())
+		if err != nil {
+			writeFXError(w, err)
+			return
+		}
+		specs := make([]fxCSVRow, len(lines)+1)
+		indices := []int{}
+		for i, l := range lines {
+			specs[i] = fxCSVRow{day: l.Date, exact: map[string]decimal.Decimal{"debit_usd": l.debitExact, "credit_usd": l.creditExact}}
+			indices = append(indices, i)
+		}
+		specs[len(lines)].sum = indices
+		records, err = fx.csv(records, specs)
+		if err != nil {
+			writeFXError(w, err)
+			return
+		}
+		if err := fx.allocateJournal(records, lines); err != nil {
+			writeFXError(w, err)
+			return
+		}
+		records = balanceFXJournal(records, fx.suffix())
+		if q.Get(apiFormat) == "json" {
+			w.Header().Set(apiContentType, apiJSONContentType)
+			body := map[string]any{apiAddress: addr, apiChain: publicChain(chain), apiMethodologyVersion: MethodologyVersion}
+			out := make([]map[string]any, 0, len(records)-2)
+			for _, rec := range records[1 : len(records)-1] {
+				m := map[string]any{}
+				for j, k := range records[0] {
+					m[k] = rec[j]
+				}
+				if v, ok := m["fx_fallback"].(string); ok {
+					m["fx_fallback"] = v == "true"
+				}
+				out = append(out, m)
+			}
+			body["lines"] = out
+			footer := map[string]any{}
+			last := records[len(records)-1]
+			for j, k := range records[0] {
+				if strings.HasPrefix(k, "debit_") || strings.HasPrefix(k, "credit_") {
+					footer[k] = last[j]
+				}
+			}
+			body["trial_balance"] = footer
+			fx.metadata(body)
+			writeJSON(w, body)
+			return
+		}
+		w.Header().Set(apiContentType, apiCSVContentType)
+		w.Header().Set(apiContentDisposition, "attachment; filename=gl-journal.csv")
+		_ = writeCSVRecords(w, records)
+		return
+	}
 	if q.Get(apiFormat) == "json" {
 		writeJSON(w, map[string]any{apiAddress: addr, apiChain: publicChain(chain), apiMethodologyVersion: MethodologyVersion, "lines": lines})
 		return
