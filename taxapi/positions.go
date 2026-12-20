@@ -130,7 +130,7 @@ func (e *enginePositions) step(r Row) {
 		e.carry.apply(lots, r, k, receiverKey)
 		return
 	}
-	if !r.isTaxable() || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam {
+	if (!r.isTaxable() && r.Category != genesisAllocation) || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam {
 		return
 	}
 	if r.Category == apiNFTSale || r.Category == apiNFTMint {
@@ -146,7 +146,8 @@ func (e *enginePositions) step(r Row) {
 		if r.ManualBasisUSD != nil && r.ManualAcquiredDate != nil && r.Amount.IsPositive() {
 			cost, acquired, unknown = r.ManualBasisUSD.DivRound(r.Amount, 64), *r.ManualAcquiredDate, false
 		}
-		l := lot{qty: r.Amount, cost: cost, date: acquired, basisUnknown: unknown, denom: r.Denom, tie: r.tie}
+		l := lot{qty: r.Amount, cost: cost, date: acquired, basisUnknown: unknown, denom: r.Denom, tie: r.tie,
+			dateUnknown: r.Category == genesisAllocation && r.ManualAcquiredDate == nil, genesis: r.Category == genesisAllocation}
 		if r.Category == apiReward {
 			l.msgID, l.rewardWallet, l.rewardSub = r.MessageID, rowWalletKey(r), r.SubIndex
 		}
@@ -207,6 +208,9 @@ func positionOf(asset, denom string, q []lot, priceAt func(denom string) (decima
 		if i == 0 {
 			p.OldestLot = l.date.UTC().Format(apiDateLayout)
 		}
+		if l.dateUnknown {
+			p.OldestLot = ""
+		}
 	}
 	if price, ok := priceAt(denom); ok {
 		p.MarketPriceUSD = price.Round(8)
@@ -256,6 +260,9 @@ func (s *Server) handlePositions(w http.ResponseWriter, r *http.Request) {
 	note := "Open lots from acquisitions seen in the indexed history, FIFO, per wallet. Coins acquired in blocks not yet indexed (see index_coverage and GET /index-coverage) or before cosmoshub-4 genesis are not represented."
 	if eras := s.legacyEras(chain); eras.active() {
 		note = fmt.Sprintf("Open lots from acquisitions seen in the indexed history, FIFO, per wallet, across the Cosmos Hub restarts from %s (%s) on. Coins acquired in blocks not yet indexed (see index_coverage and GET /index-coverage) or before %s are not represented.", eras.earliest().ChainID, dayString(eras.earliest().Start), eras.earliest().ChainID)
+		if eras.inReports(hub1ChainID) {
+			note += " Hub 1 genesis holdings are opening lots, not income. Without a genesis decision their basis and acquisition date are unknown; oldest_lot is empty if any remaining lot has an unknown date."
+		}
 	}
 	writeJSON(w, map[string]any{
 		apiAddress: addr, apiChain: publicChain(chain), "as_of": day, apiMethodologyVersion: MethodologyVersion,

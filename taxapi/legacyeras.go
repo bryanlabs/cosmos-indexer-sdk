@@ -133,7 +133,11 @@ func (st *legacyEraState) key() string {
 	for _, e := range st.effective {
 		parts = append(parts, e.ChainID+"@"+e.Stamp)
 	}
-	return strings.Join(parts, ",")
+	key := strings.Join(parts, ",")
+	if st.inReports(hub1ChainID) {
+		key += ";genesis-allocation-v1"
+	}
+	return key
 }
 
 // eraRank orders chain ids: cosmoshub-1 to 3 by era, everything else

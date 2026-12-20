@@ -75,6 +75,34 @@ non-price decisions, 25,000 `price:` keys and 4 MiB of decision JSON are
 accepted, plus 10,000 semantic classification keys; narrow the report range
 when necessary. No excess rows or decisions are silently discarded.
 
+## Optional Hub 1 opening basis
+
+When cosmoshub-1 is in reports, `/asset-review` exposes optional
+`genesis_allocations`, `genesis_groups` with allocation `items`, and
+`genesis_presets.public_fundraiser`. A `genesis:<address>` key accepts an
+AssetDecision with `mode:"override"`, `acquired_date` no later than 2019-03-13,
+and exactly one of total `cost_basis_usd` or `unit_value_usd` per ATOM. The
+public fundraiser preset is 2017-04-06 at 0.10 USD per ATOM; custom and explicit
+zero cost are supported. The applied response materializes total basis and
+server-only `applied_from`. The wallet must be requested and have a positive,
+non-module Hub 1 allocation; invalid, unavailable or stale instructions return
+400. The existing 500 identity-key / 4 MiB / decimal bounds apply.
+
+This is an opening lot, not income or a disposal. Quantity is liquid + delegated
++ unbonding from `legacy.genesis_accounts`; vesting and later-era restatements
+are not additional coins. The optional review does not contribute to top-level
+pending/readiness counts and never holds downloads. Undecided basis and date
+stay unknown (`Various`), not launch-day FMV or an assumed acquisition date.
+A sale after launch's first calendar anniversary is nevertheless provably
+long-term, because the coins were already held at launch. Earlier sales keep a
+provisional short-term classification. Earlier basis-affecting reviews are
+included too, so the review endpoint exposes every review that the period's
+forms need resolved; preview/export rows themselves remain period-local. Generic CSV and preview retain the record;
+tax-software imports omit it. The journal, FIFO, positions and gains use explicit
+basis/date consistently. Physical balance statements remain market-valued chain
+holdings. See [GENESIS-ALLOCATIONS.md](GENESIS-ALLOCATIONS.md) for the exact
+request, response, row, evidence-cache and site integration contract.
+
 ## User-entered prices for missing-price rows
 
 A row the oracle, the exact USDC peg and the other swap leg could not price is

@@ -204,7 +204,7 @@ func ApplyTags(rows []Row, tags UserTags) []Row {
 
 // tagFor is the tag ApplyTags gives the row and the key it came from.
 func tagFor(r Row, tags UserTags) (tag, key string, ok bool) {
-	if r.Category == apiFee || r.isRewardMove() {
+	if r.Category == apiFee || r.Category == genesisAllocation || r.isRewardMove() {
 		return "", "", false
 	}
 	hash := strings.ToUpper(r.TxHash)
@@ -476,7 +476,7 @@ func coinTrackerTag(r Row) string {
 // rewards and commission, protocol income, and receipts the user tagged as
 // income, payment or airdrop.
 func isIncomeRow(r Row) bool {
-	if r.UserTag == TagSpam || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit {
+	if r.Category == genesisAllocation || r.UserTag == TagSpam || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit {
 		return false
 	}
 	switch r.Category {

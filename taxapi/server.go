@@ -248,7 +248,8 @@ func (s *Server) handle8949(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chain := chainParam(q.Get(apiChain))
-	rows, joint, err := s.walletRowsForRequest(r, chain, addr, dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1)))
+	start, end := dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1))
+	rows, joint, err := s.walletRowsForRequest(r, chain, addr, s.genesisLotHistoryStart(chain, start), end)
 	if err != nil {
 		writeTaxError(w, err)
 		return
@@ -257,7 +258,7 @@ func (s *Server) handle8949(w http.ResponseWriter, r *http.Request) {
 	// per-wallet. Stamp which one for multi-address reports, which
 	// concatenate several of these responses (INF-204). With own transfers
 	// the other wallets are read only to carry lots across.
-	form := form8949ForWallet(rows, addr, joint)
+	form := disposalsInPeriod(form8949ForWallet(rows, addr, joint), start, end)
 	// A nonzero count means this wallet isn't "pure on-chain" (INF-205): some
 	// lots arrived from outside our view, so the 8949 alone understates true
 	// completeness. Exposed as a header (the body is a CSV) so the web UI can
@@ -277,12 +278,13 @@ func (s *Server) handleScheduleD(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chain := chainParam(q.Get(apiChain))
-	rows, joint, err := s.walletRowsForRequest(r, chain, addr, dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1)))
+	start, end := dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1))
+	rows, joint, err := s.walletRowsForRequest(r, chain, addr, s.genesisLotHistoryStart(chain, start), end)
 	if err != nil {
 		writeTaxError(w, err)
 		return
 	}
-	form := form8949ForWallet(rows, addr, joint)
+	form := disposalsInPeriod(form8949ForWallet(rows, addr, joint), start, end)
 	sched := BuildScheduleD(form)
 	sched.Address = addr
 	sched.WalletByWallet = true
@@ -313,10 +315,13 @@ func (s *Server) handleIncome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chain := chainParam(q.Get(apiChain))
-	rows, err := s.rowsForRequest(r, chain, []string{addr}, dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1)))
+	rows, joint, err := s.walletRowsForRequest(r, chain, addr, dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1)))
 	if err != nil {
 		writeTaxError(w, err)
 		return
+	}
+	if joint {
+		rows = rowsOfWallet(rows, addr)
 	}
 	w.Header().Set(apiContentType, apiCSVContentType)
 	w.Header().Set(apiContentDisposition, "attachment; filename=income-schedule1-990t.csv")
@@ -598,7 +603,13 @@ func (s *Server) priceWalletRows(chain, addr string, input walletRows) []Row {
 		if isShare {
 			denom, amount = bonded, bondedAmount
 		}
-		row := s.buildRow(chain, meta, e.Timestamp, e.TxHash, e.Category, dir, denom, amount, e.FromAddr, e.ToAddr)
+		var row Row
+		if e.Category == genesisAllocation {
+			row = Row{Time: e.Timestamp, Category: genesisAllocation, Direction: "in", Symbol: apiSymbolATOM,
+				Denom: apiUatom, Amount: decimal.RequireFromString(e.Amount).Shift(-6), To: e.ToAddr}
+		} else {
+			row = s.buildRow(chain, meta, e.Timestamp, e.TxHash, e.Category, dir, denom, amount, e.FromAddr, e.ToAddr)
+		}
 		row.Asset = e.Asset
 		if isShare {
 			row.Asset = e.Denom
@@ -607,6 +618,7 @@ func (s *Server) priceWalletRows(chain, addr string, input walletRows) []Row {
 		row.ValidatorMoniker = validatorNames[e.ValidatorAddress]
 		row.RewardTrigger = e.RewardTrigger
 		row.Detail = e.Detail
+		markGenesisRow(&row)
 		row.MessageID = e.MessageID
 		row.SubIndex = e.SubIndex
 		if e.ChainID == "" {
@@ -651,6 +663,9 @@ func (s *Server) prewarmPrices(chain string, events []tax.TaxableEvent, fees []f
 		seen[dateKey{base, ts.UTC().Format(apiDateLayout)}] = struct{}{}
 	}
 	for _, e := range events {
+		if e.Category == genesisAllocation {
+			continue
+		}
 		if bonded, _, ok := lsmUnderlying(e.Category, e.Denom, e.Detail); ok {
 			add(bonded, e.Timestamp)
 			continue

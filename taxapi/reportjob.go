@@ -136,6 +136,10 @@ const ownTransfersMatchVersion = "5"
 
 func (s *Server) getOrStartReportJobWith(chain string, addresses []string, start, end time.Time, startStr, endStr, format string, resync bool, decisions AssetDecisions, tags UserTags, opts reportJobOptions) (*ReportJob, error) {
 	addresses = normalizedWalletScope(addresses)
+	if err := s.validateGenesisDecisions(chain, addresses, decisions); err != nil {
+		return nil, err
+	}
+	historyStart := s.genesisLotHistoryStart(chain, start)
 	stages := newStageTimer()
 	defer stages.logSlow(len(addresses))
 	key, err := reportJobKey(chain, addresses, startStr, endStr, format, decisions, tags)
@@ -176,7 +180,7 @@ func (s *Server) getOrStartReportJobWith(chain string, addresses []string, start
 	// Cache rows, gates and their complete evidence digest are accepted from a
 	// single snapshot, not a gate-before-fingerprint race on the live pool.
 	err = s.withReadSnapshotTimeout(reportJobReadSnapshotTimeout, func(reader *Server) error {
-		if err := reader.requireReportReady(chain, addresses, start, end); err != nil {
+		if err := reader.requireReportReady(chain, addresses, historyStart, end); err != nil {
 			return err
 		}
 		err := reader.db.Where(apiKey, key).First(&job).Error
@@ -216,7 +220,7 @@ func (s *Server) getOrStartReportJobWith(chain string, addresses []string, start
 
 	// A wallet too large to build on request is refused before its history
 	// is read. A cached report that is still valid was served above.
-	err = s.checkReportRowCap(addresses, start, end)
+	err = s.checkReportRowCap(addresses, historyStart, end)
 	stages.mark("row_cap")
 	if err != nil {
 		return nil, err
@@ -252,7 +256,8 @@ func (s *Server) computeReportJob(key, chain string, addresses []string, start, 
 func (s *Server) computeReportJobWith(key, chain string, addresses []string, start, end time.Time, format string, decisions AssetDecisions, tags UserTags, opts reportJobOptions) {
 	defer inFlight.Delete(key)
 	computedThrough := nowUTC()
-	input, err := s.readReportJobInput(chain, addresses, start, end)
+	historyStart := s.genesisLotHistoryStart(chain, start)
+	input, err := s.readReportJobInput(chain, addresses, historyStart, end)
 	if err != nil {
 		s.failReportJob(key, err)
 		return
@@ -277,6 +282,8 @@ func (s *Server) computeReportJobWith(key, chain string, addresses []string, sta
 			return
 		}
 	}
+	readiness := readinessForRows(all)
+	all = rowsInPeriod(all, start, end)
 	var buf strings.Builder
 	if err := WritePreviewCSV(&buf, format, all); err != nil {
 		s.db.Model(&ReportJob{}).Where(apiKey, key).
@@ -287,7 +294,7 @@ func (s *Server) computeReportJobWith(key, chain string, addresses []string, sta
 	var after string
 	var record *evidenceRecord
 	err = s.withReadSnapshotTimeout(reportJobReadSnapshotTimeout, func(reader *Server) error {
-		if err := reader.requireReportReady(chain, addresses, start, end); err != nil {
+		if err := reader.requireReportReady(chain, addresses, historyStart, end); err != nil {
 			return err
 		}
 		var err error
@@ -302,7 +309,7 @@ func (s *Server) computeReportJobWith(key, chain string, addresses []string, sta
 		s.failReportJob(key, fmt.Errorf("financial history changed while computing report; retry with resync=true"))
 		return
 	}
-	readinessJSON, _ := json.Marshal(readinessForRows(all))
+	readinessJSON, _ := json.Marshal(readiness)
 	evidenceCheck, evidenceSnapshot := "", ""
 	if record != nil {
 		evidenceCheck, evidenceSnapshot = record.check, record.snapshot

@@ -133,6 +133,9 @@ func (s *Server) reviewEvidenceInSnapshot(chain string, addresses []string, ev *
 	if err := s.writeClassificationFingerprint(h, chain, addresses, ev); err != nil {
 		return "", err
 	}
+	if err := s.writeLegacyFingerprint(h, chain, addresses); err != nil {
+		return "", err
+	}
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
 }
 

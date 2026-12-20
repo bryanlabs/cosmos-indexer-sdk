@@ -3,6 +3,7 @@ package taxapi
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
 
 	"github.com/DefiantLabs/cosmos-indexer/tax"
@@ -39,6 +40,9 @@ type walletRows struct {
 type reportInput struct {
 	Wallets     []walletRows
 	Fingerprint string
+	// GenesisAllocations binds decision existence to the same snapshot as the
+	// financial rows, including in a period that contains no opening row.
+	GenesisAllocations map[string]bool
 }
 
 // withReadSnapshot creates a DB-only facade, NOT a copy of Server (which owns
@@ -80,7 +84,7 @@ func (s *Server) withReadSnapshotTimeout(timeout time.Duration, fn func(*Server)
 		if err := tx.Exec("SET LOCAL plan_cache_mode = force_custom_plan").Error; err != nil {
 			return err
 		}
-		reader := &Server{db: tx, readOnlyLedger: s.readOnlyLedger, privateReadSnapshotTimeout: s.privateReadSnapshotTimeout, readSnapshotStarted: started, commissionPrivateProfile: s.commissionPrivateProfile, privateProjectionReceipts: pending, commissionSourceCorrections: s.commissionSourceCorrections, sourceCorrectionReceipts: pendingCorrections, covRollup: s.covRollup, ledgerCovShared: s.ledgerCoverageMemory(), ledgerCovSince: started}
+		reader := &Server{db: tx, legacy: &legacyEraCache{state: s.legacyEras(apiMainnet)}, readOnlyLedger: s.readOnlyLedger, privateReadSnapshotTimeout: s.privateReadSnapshotTimeout, readSnapshotStarted: started, commissionPrivateProfile: s.commissionPrivateProfile, privateProjectionReceipts: pending, commissionSourceCorrections: s.commissionSourceCorrections, sourceCorrectionReceipts: pendingCorrections, covRollup: s.covRollup, ledgerCovShared: s.ledgerCoverageMemory(), ledgerCovSince: started}
 		if err := reader.validatePrivateProjection(); err != nil {
 			return err
 		}
@@ -154,6 +158,18 @@ func (s *Server) walletInputInSnapshot(chain string, addresses []string, start, 
 	if err != nil {
 		return input, err
 	}
+	if eras.inReports(hub1ChainID) {
+		input.GenesisAllocations = map[string]bool{}
+		for _, addr := range addresses {
+			allocation, err := s.legacyGenesisAllocation(eras, addr)
+			if err != nil {
+				return input, err
+			}
+			if allocation != nil {
+				input.GenesisAllocations[DecisionKeyGenesisPrefix+strings.ToLower(addr)] = true
+			}
+		}
+	}
 	for _, addr := range addresses {
 		phases.next("wallet_rows")
 		rows, err := s.loadWalletRows(chain, addr, start, end, refundPairs)
@@ -201,6 +217,12 @@ func (s *Server) walletInputInSnapshot(chain string, addresses []string, start, 
 }
 
 func (s *Server) reviewedInputRows(chain string, addresses []string, input reportInput, decisions AssetDecisions, allowPending bool) ([]Row, error) {
+	if err := validateGenesisInput(input, decisions); err != nil {
+		return nil, err
+	}
+	if err := validateGenesisScope(decisions, addresses); err != nil {
+		return nil, assetReviewInputError{err}
+	}
 	var rows []Row
 	for i, addr := range addresses {
 		priced := s.priceWalletRows(chain, addr, input.Wallets[i])

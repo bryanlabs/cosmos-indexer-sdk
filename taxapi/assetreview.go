@@ -36,7 +36,7 @@ const (
 // AssetDecision is an explicit treatment for a flagged receipt. An omitted
 // map entry is unreviewed, never an implicit exclusion or override.
 //
-// A decision is keyed one of three ways, most specific wins:
+// A decision uses one of these key families; identity rules use most specific first:
 //
 //	<record_id>          one receipt (quantity, value_usd, cost_basis_usd and
 //	                     acquired_date are totals for that receipt)
@@ -52,6 +52,8 @@ const (
 //	                     on that UTC day
 //	price:<HASH>#<m>#<s> an override with value_usd: the user's total USD value
 //	                     for one unpriced row, keyed like a row tag
+//	genesis:<address>   optional Hub 1 opening basis: acquired_date and exactly
+//	                     one of total cost_basis_usd or unit_value_usd per ATOM
 //	<semantic_record_id> one row waiting on classification review
 //	                     (semantic_decision.go); it carries classification and
 //	                     no mode
@@ -83,7 +85,7 @@ type AssetDecision struct {
 }
 
 // AssetDecisions is keyed by record ID, denom:<raw_denom>, policy:spam,
-// price:<raw_denom>@<day> and price:<row key>, or a semantic record ID.
+// price:<raw_denom>@<day> and price:<row key>, genesis:<address>, or a semantic record ID.
 // This package deliberately does not infer record IDs or asset values.
 type AssetDecisions map[string]AssetDecision
 
@@ -95,9 +97,11 @@ const (
 )
 
 // decisionKeyKind classifies a decision key: "record", "denom", "policy",
-// "price" or "semantic".
+// "price", "genesis" or "semantic".
 func decisionKeyKind(key string) string {
 	switch {
+	case strings.HasPrefix(key, DecisionKeyGenesisPrefix):
+		return decisionKindGenesis
 	case key == DecisionKeySpamPolicy:
 		return "policy"
 	case strings.HasPrefix(key, DecisionKeyPricePrefix):
@@ -161,6 +165,15 @@ func ParseAssetDecisions(input string) (AssetDecisions, error) {
 		normalized, err := NormalizeKeyedDecision(recordID, decision)
 		if err != nil {
 			return nil, fmt.Errorf(apiAssetDecisionErrorFormat, recordID, err)
+		}
+		if decisionKeyKind(recordID) == decisionKindGenesis {
+			recordID, err = genesisDecisionKey(recordID)
+			if err != nil {
+				return nil, err
+			}
+			if _, exists := out[recordID]; exists {
+				return nil, fmt.Errorf("duplicate normalized genesis key")
+			}
 		}
 		out[recordID] = normalized
 	}
@@ -275,6 +288,8 @@ func normalizeUserPrice(key string, decision AssetDecision) (AssetDecision, erro
 func NormalizeKeyedDecision(key string, decision AssetDecision) (AssetDecision, error) {
 	kind := decisionKeyKind(key)
 	switch kind {
+	case decisionKindGenesis:
+		return normalizeGenesisDecision(key, decision)
 	case decisionKindPrice:
 		return normalizeUserPrice(key, decision)
 	case decisionKindSemantic:
@@ -379,6 +394,15 @@ func ValidateAssetDecisions(decisions AssetDecisions) error {
 		if err := validateRecordID(recordID); err != nil {
 			return err
 		}
+		if decisionKeyKind(recordID) == decisionKindGenesis {
+			canonical, err := genesisDecisionKey(recordID)
+			if err != nil {
+				return err
+			}
+			if canonical != recordID {
+				return fmt.Errorf("in-memory genesis key must be canonical; use ParseAssetDecisions to normalize input")
+			}
+		}
 		if _, err := NormalizeKeyedDecision(recordID, decision); err != nil {
 			return fmt.Errorf(apiAssetDecisionErrorFormat, recordID, err)
 		}
@@ -404,7 +428,11 @@ func CanonicalAssetDecisionsJSON(decisions AssetDecisions) (string, error) {
 		if i != 0 {
 			out.WriteByte(',')
 		}
-		keyJSON, _ := json.Marshal(key)
+		canonicalKey := key
+		if decisionKeyKind(key) == decisionKindGenesis {
+			canonicalKey, _ = genesisDecisionKey(key)
+		}
+		keyJSON, _ := json.Marshal(canonicalKey)
 		normalized, _ := NormalizeKeyedDecision(key, decisions[key])
 		decisionJSON, _ := json.Marshal(normalized)
 		out.Write(keyJSON)

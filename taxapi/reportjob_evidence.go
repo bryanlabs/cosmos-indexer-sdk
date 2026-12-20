@@ -178,7 +178,7 @@ func (s *Server) evidenceJournalOn(addresses []string) bool {
 // check that goes with it. A nil record means the next view runs the full
 // check.
 func (s *Server) reportEvidenceInSnapshot(chain string, addresses []string, end time.Time) (string, *evidenceRecord, error) {
-	if !s.evidenceJournalOn(addresses) {
+	if s.legacyEras(chain).active() || !s.evidenceJournalOn(addresses) {
 		fp, err := s.reviewFingerprintInSnapshot(chain, addresses)
 		return fp, nil, err
 	}
@@ -233,7 +233,7 @@ var errEvidenceFallback = errors.New("full check needed")
 // reportJobFastPath serves a ready job from its evidence check, or returns
 // false for the full check.
 func (s *Server) reportJobFastPath(key, chain string, addresses []string, end time.Time) (*ReportJob, bool) {
-	if !s.evidenceJournalOn(addresses) {
+	if s.legacyEras(chain).active() || !s.evidenceJournalOn(addresses) {
 		return nil, false
 	}
 	verifier := evidenceVerifier(chain, addresses)

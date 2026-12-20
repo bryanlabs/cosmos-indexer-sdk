@@ -901,7 +901,7 @@ func lotInert(r Row) bool {
 	case r.Category == apiNFTTransfer || r.Category == apiNFTSale || r.Category == apiNFTMint:
 		return true
 	}
-	return !r.isTaxable() || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam
+	return (!r.isTaxable() && r.Category != genesisAllocation) || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam
 }
 
 // lineText is one row's Form 8949 lines as the report writes them: every
@@ -1313,7 +1313,7 @@ func queueText(e *engine8949, p *enginePositions) string {
 			var b strings.Builder
 			b.WriteString(name + " " + k)
 			for _, l := range q {
-				fmt.Fprintf(&b, " [%s %s %d %t %t %t %d %q %d %q]", l.qty, l.cost, l.date.UnixNano(), l.manual, l.basisUnknown, l.userPriced, l.msgID, l.rewardWallet, l.rewardSub, l.denom)
+				fmt.Fprintf(&b, " [%s %s %d %t %t %t %t %t %d %q %d %q]", l.qty, l.cost, l.date.UnixNano(), l.manual, l.basisUnknown, l.dateUnknown, l.genesis, l.userPriced, l.msgID, l.rewardWallet, l.rewardSub, l.denom)
 			}
 			out = append(out, b.String())
 		}
