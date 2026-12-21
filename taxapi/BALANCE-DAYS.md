@@ -344,3 +344,33 @@ The independent Opus reproduce-review could not run: its subscription reported
 a monthly spend limit. No findings were produced; this is not a completed
 review. Private logs/input are under `/tmp/ops809-speed-*` on worker-1. The
 scratch database and port-forwards were stopped after verification.
+
+## First nonempty production append, 2026-12-20
+
+The 00:25 UTC CronJob on 2026-12-21 planned the first nonempty daily append
+after the deploy. The CronJob manifest now runs `--days-workers=48` (bare-metal
+commit `a6cca3fc`) because the original 12-worker run saturated only 50 milliwatts
+of pod CPU while the production Postgres pod reached 32 CPU cores. The first
+12-worker attempt rebuilt 3,627 addresses in 27 minutes, then I deleted that Job
+after the worker increase as a maintenance step. The resumed Job rebuilt 10,000
+of 11,752 remaining addresses in 31 minutes 22 seconds, about 319 addresses a
+minute, before the overlapping 01:25 scheduled Job and manual Job competed and
+one duplicate-key failure occurred. The scheduled Job completed at 01:38:05 UTC
+with `appended 2026-12-20 to 2026-12-20, 15436 addresses rebuilt, 213 rows
+stored`; its plan selected 15,436 addresses and skipped 530,201 unchanged
+stakers. The overlapping manual retry was deleted when the scheduled Job
+completed. The duplicate key was the expected primary-key conflict from two
+append processes writing the same wallet-day concurrently, not a corrupted row.
+
+The final state is `tax_balance_builds.to_day = 2026-12-20`, `appending_to`
+null, `tax_balance_appended` empty, `tax_balance_days` **19,275,231** rows,
+**3,606,316** distinct addresses, **19 GB**, and **4,641** rows for 2026-12-20
+with no incomplete row on that day. The wall time across the first attempt and
+the overlap was 73 minutes, so this run does not establish the under-one-hour
+acceptance. The clean 48-worker rate projects about 50 minutes for a similar
+15,400-wallet day; the next normal 00:25 UTC append will measure it with no
+manual overlap.
+
+The duplicate-key race also shows that `replaceWalletDays` should tolerate two
+append processes if concurrencyPolicy is bypassed by a manual Job. This run was
+completed by the scheduled Job; no data repair was needed.
