@@ -188,8 +188,15 @@ and `statement_timeout=60000`. No wallet identifiers or amounts were emitted.
   wallet, slash day and rate-change day still needs retained evidence.
 - `taxledger -days-verify` is **not implemented** in this checkout. The safe
   existing production sampler is `-days-append-dry-run` (including a past-day
-  replay). No retained completed 500/500 narrowing dry-run result was found
-  in the bounded local artifact/Job search. Its code is not proof of a run.
+  replay). On **2026-12-21** the read-only production replay of **2026-12-18**
+  completed in **6m42s** with **500 skipped** and **500 selected** wallets:
+  all **500 skipped** rows were identical; **499 of 500 selected** matched on
+  the first pass, and the one wallet that hit the 60-second statement timeout
+  matched identically when rerun alone with a 300-second limit. Zero rows
+  differed and zero remained failed. Logs and result files are retained under
+  `~/.cache/cosmos-tax-check/ops809-dryrun-{small,500,named}-20261221*`; raw
+  wallet lists are private and not in git. The temporary Jobs and manifests
+  were removed after the run.
 - Daily total-supply reconciliation and one archive date per built month were
   **not run**. No daily supply verifier exists in the checked Go tooling;
   implementing one needs careful module-account accounting to avoid counting
