@@ -185,7 +185,12 @@ and `statement_timeout=60000`. No wallet identifiers or amounts were emitted.
   ordinary and heavy corrected suffix to a fresh full walk, preserving every
   prefix row, and check fences, rollback, generation changes and no live
   fallback. A real test-copy matrix for the heaviest ordinary wallet, ordinary
-  wallet, slash day and rate-change day still needs retained evidence.
+  wallet, slash day and rate-change day still needs retained evidence. A
+  2026-12-21 attempt to replay the 2026-12-02 slash and rate-change day against
+  the pruned fullnode stopped at `validator set: service HTTP status 500`
+  before any wallet walk, because that day is below the node's retained state
+  and the archive is unavailable. The held slash/rate fixtures and scratch
+  Postgres tests cover the code path, but production copy evidence remains open.
 - `taxledger -days-verify` is **not implemented** in this checkout. The safe
   existing production sampler is `-days-append-dry-run` (including a past-day
   replay). On **2026-12-21** the read-only production replay of **2026-12-18**
