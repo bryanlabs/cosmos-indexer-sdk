@@ -41,6 +41,55 @@ type AppendDryRun struct {
 	Skipped  int
 	Summary  string
 	Groups   map[string]*AppendDryRunGroup
+	Preview  *AppendDryRunPreview `json:",omitempty"`
+}
+
+// AppendDryRunPreview counts jobs, not unique wallets across groups. All
+// slashed unbonders are jobs even when the per-group sample is zero.
+type AppendDryRunPreview struct {
+	Selected          int `json:"selected"`
+	Skipped           int `json:"skipped"`
+	SlashedUnbonding  int `json:"slashed_unbonding"`
+	SlashedDelegating int `json:"slashed_delegating"`
+	MissingSelected   int `json:"missing_selected"`
+	WouldRunSkipped   int `json:"would_run_skipped"`
+	WouldRunSelected  int `json:"would_run_selected"`
+	WouldRunNamed     int `json:"would_run_named"`
+	WouldRunSlashed   int `json:"would_run_slashed"`
+	WouldRunTotal     int `json:"would_run_total"`
+}
+
+// previewAppendPlan is the terminal preview path. Its only reader enumerates
+// the slash cohort; it has no wallet walker, scheduler or address-file writer.
+func previewAppendPlan(res AppendDryRun, selected []string, sample, named int, dir string, cohort func(map[string]bool) ([]string, []string, int, error), logf func(string, ...any)) (AppendDryRun, error) {
+	set := make(map[string]bool, len(selected))
+	for _, a := range selected {
+		set[a] = true
+	}
+	unb, dels, missing, err := cohort(set)
+	if err != nil {
+		return res, err
+	}
+	p := &AppendDryRunPreview{
+		Selected: res.Selected, Skipped: res.Skipped,
+		SlashedUnbonding: len(unb), SlashedDelegating: len(dels), MissingSelected: missing,
+		WouldRunSkipped: min(sample, res.Skipped), WouldRunSelected: min(sample, res.Selected),
+		WouldRunNamed: named, WouldRunSlashed: len(unb) + min(sample, len(dels)),
+	}
+	p.WouldRunTotal = p.WouldRunSkipped + p.WouldRunSelected + p.WouldRunNamed + p.WouldRunSlashed
+	res.Preview = p
+	if missing > 0 {
+		return res, fmt.Errorf("%d stakers of a slashed validator are not selected", missing)
+	}
+	b, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return res, err
+	}
+	if err := writePrivate(filepath.Join(dir, "preview.json"), string(b)+"\n"); err != nil {
+		return res, err
+	}
+	logf("balance days plan preview (no wallet work; archive planning is not capped): %s", b)
+	return res, nil
 }
 
 // appendDryResult is one checked wallet, as written to results.jsonl.
@@ -70,7 +119,21 @@ type appendDryResult struct {
 // delegating ones are rebuilt (group slashed). A skipped staker whose
 // rebuild differs from the rows stored for the day is an error then too.
 func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, through time.Time, past *AppendDryRunPast, sample, workers int, seed int64, named []string, dir string, logf func(string, ...any)) (AppendDryRun, error) {
+	return s.dryRunBalanceAppend(chain, prefix, node, through, past, sample, workers, seed, named, dir, logf, false)
+}
+
+// PreviewBalanceAppend plans a pinned past-day diagnostic, verifies slash
+// selection, and writes aggregate counts only. It never schedules wallet walks.
+// This does not bound archive pagination or the work needed to plan the day.
+func (s *Server) PreviewBalanceAppend(chain, prefix string, node *ledgerNode, past *AppendDryRunPast, sample int, named []string, dir string, logf func(string, ...any)) (AppendDryRun, error) {
+	return s.dryRunBalanceAppend(chain, prefix, node, time.Time{}, past, sample, 0, 0, named, dir, logf, true)
+}
+
+func (s *Server) dryRunBalanceAppend(chain, prefix string, node *ledgerNode, through time.Time, past *AppendDryRunPast, sample, workers int, seed int64, named []string, dir string, logf func(string, ...any), preview bool) (AppendDryRun, error) {
 	var res AppendDryRun
+	if preview && (past == nil || past.Day.IsZero() || !past.Day.Before(time.Now().UTC().Truncate(24*time.Hour)) || past.TipBlocks <= 0) {
+		return res, fmt.Errorf("plan preview requires a past day and positive tip blocks")
+	}
 	if sample < 0 {
 		return res, fmt.Errorf("sample size %d is negative", sample)
 	}
@@ -93,7 +156,11 @@ func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, thr
 		if err := s.pinTip(sp, node); err != nil {
 			return res, err
 		}
-		logf("balance days dry run: every rebuild walks back from block %d", s.pinnedTip.Height)
+		if preview {
+			logf("balance days plan preview: pinned at block %d", s.pinnedTip.Height)
+		} else {
+			logf("balance days dry run: every rebuild walks back from block %d", s.pinnedTip.Height)
+		}
 	}
 	if sp.finish {
 		logf("balance days dry run: a build is unfinished, the next run finishes it")
@@ -105,12 +172,20 @@ func (s *Server) DryRunBalanceAppend(chain, prefix string, node *ledgerNode, thr
 	if err != nil {
 		return res, err
 	}
+	if why != "" && preview {
+		return res, fmt.Errorf("plan preview cannot verify full-build fallback: %s", why)
+	}
 	if why != "" {
 		logf("balance days dry run: %s, so the append builds every address", why)
 		return res, nil
 	}
 	res.Selected, res.Skipped, res.Summary = len(plan.wallets), len(plan.skipped), plan.summary()
 	logf("balance days dry run: %s to %s rebuilds %d addresses: %s (planned in %s)", days[0].Format(apiDateLayout), days[len(days)-1].Format(apiDateLayout), len(plan.wallets), plan.summary(), time.Since(started).Round(time.Second))
+	if preview {
+		return previewAppendPlan(res, plan.wallets, sample, len(named), dir, func(selected map[string]bool) ([]string, []string, int, error) {
+			return s.slashedStakers(prefix, sp, node, selected)
+		}, logf)
+	}
 	for name, list := range map[string][]string{"selected.txt": plan.wallets, "skipped.txt": plan.skipped} {
 		if err := writePrivate(filepath.Join(dir, name), strings.Join(list, "\n")+"\n"); err != nil {
 			return res, err

@@ -377,6 +377,13 @@ acceptance evidence: `taxapi/BALANCE-DAYS.md`.
   `-days-append-dry-run-wallets`) against the stored rows. A skipped staker
   whose rebuild would store a row is an error. Per-statement limit:
   `-days-append-dry-run-statement-timeout`.
+- Diagnostic plan preview: add `-days-append-dry-run-plan-only` with a
+  pinned past day. It verifies slash cohort selection and writes only
+  aggregate `preview.json`, no wallet address files, schedule or wallet walks.
+  Counts include every slash unbonder even with sample zero and named jobs;
+  groups may overlap. Missing slash selection or full-build fallback fails.
+  This does not cap archive planning, validator pagination or node requests.
+  Without this opt-in the diagnostic behavior is unchanged.
 - Replay a past day: add `-days-append-dry-run-day=YYYY-MM-DD` (a built
   day) and `-days-append-dry-run-tip-blocks=N` (default 600). The replay
   pins the ledger scan and resolves its tip once, N blocks past that day's

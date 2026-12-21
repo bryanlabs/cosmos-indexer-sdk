@@ -222,7 +222,31 @@ and `statement_timeout=60000`. No wallet identifiers or amounts were emitted.
 
 ### Prepared read-only narrowing replay
 
-This command uses an existing built day and one sampled wallet per group;
+Before wallet diagnostics, opt in to `-days-append-dry-run-plan-only` with
+`-days-append-dry-run=<new directory>` and a past
+`-days-append-dry-run-day=YYYY-MM-DD` plus positive tip blocks. This terminal
+preview pins the day as the replay does, plans the full append and verifies
+that every mapped slash-affected staker is selected. It writes only aggregate
+`preview.json` (0600 in the new 0700 directory), never selected/skipped address
+files or wallet results, and never schedules or walks wallets. It requires a
+day within the finished historical span. A concurrent extension does not make
+that finished span ineligible. Failed cohort reads, missing mapped stakers,
+and full-build fallback are errors and produce no preview file.
+
+The counts include selected/skipped sizes, distinct slash unbonding/delegating
+cohorts (unbonding takes precedence), missing selected stakers, and would-run
+jobs per group and in total. Total is min(sample, skipped) +
+min(sample, selected) + named entries + all slash unbonders +
+min(sample, slash delegators). Cross-group duplicates remain separate jobs.
+**Sample zero still includes every slash unbonder and every named entry.**
+The preview does not sample or cap archive planning itself: full validator and
+staker pagination still runs, so an independently bounded archive gateway and
+an approved isolated input copy remain necessary. It proves planning only,
+not wallet rebuild correctness or archive wallet-route compatibility. Without
+the opt-in flag existing diagnostic execution and files are unchanged.
+
+The following non-preview command uses an existing built day and one sampled
+wallet per group, plus every slash unbonder and named entry;
 it still enumerates validators/stakers to plan and is not a trivial node read.
 Run only in an approved bounded maintenance Job with private output and memory
 monitoring, not beside a busy collection job. Increase to 500 only after the
