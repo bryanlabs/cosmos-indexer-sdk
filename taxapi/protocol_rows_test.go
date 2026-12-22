@@ -154,7 +154,7 @@ func TestJournalBalancesAndPositionsTrackOpenLots(t *testing.T) {
 	for i := range rows {
 		rows[i].Time = rows[0].Time.Add(time.Duration(i) * time.Hour)
 	}
-	lines := BuildJournal(rows, undisclosedAlways)
+	lines := mustBuildJournal(t, rows, undisclosedAlways)
 	var debit, credit decimal.Decimal
 	for _, l := range lines {
 		if l.Debit != "" {
@@ -235,7 +235,7 @@ func TestBlockSwapLegsGroupBySwapGroup(t *testing.T) {
 		t.Fatalf("swap keys %q %q %q", swapKey(rows[0]), swapKey(rows[1]), swapKey(rows[2]))
 	}
 	entries := map[string]bool{}
-	for _, l := range BuildJournal(rows, nil) {
+	for _, l := range mustBuildJournal(t, rows, nil) {
 		if l.Category == apiSwap {
 			entries[l.EntryID] = true
 		}

@@ -95,7 +95,7 @@ func renderEverything(t *testing.T, row Row) string {
 	if err := WritePreviewCSV(&all, apiSumm, []Row{row}); err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteJournalCSV(&all, BuildJournal([]Row{row}, func(string) string { return "" })); err != nil {
+	if err := WriteJournalCSV(&all, mustBuildJournal(t, []Row{row}, func(string) string { return "" })); err != nil {
 		t.Fatal(err)
 	}
 	positions, _ := json.Marshal(BuildPositions([]Row{row}, lookalikeAt.AddDate(0, 0, 1), func(string) (decimal.Decimal, bool) { return decimal.Zero, false }))
@@ -360,7 +360,7 @@ func TestLookalikeExportLabelInEveryFormat(t *testing.T) {
 		}
 		// Pending: the journal and positions leave the receipt out entirely.
 		var journal bytes.Buffer
-		if err := WriteJournalCSV(&journal, BuildJournal([]Row{row}, func(string) string { return "" })); err != nil {
+		if err := WriteJournalCSV(&journal, mustBuildJournal(t, []Row{row}, func(string) string { return "" })); err != nil {
 			t.Fatal(err)
 		}
 		if n := len(csvFields(t, journal.String())); n != 2 {
@@ -376,7 +376,7 @@ func TestLookalikeExportLabelInEveryFormat(t *testing.T) {
 			t.Fatal(err)
 		}
 		journal.Reset()
-		if err := WriteJournalCSV(&journal, BuildJournal(decided, func(string) string { return "" })); err != nil {
+		if err := WriteJournalCSV(&journal, mustBuildJournal(t, decided, func(string) string { return "" })); err != nil {
 			t.Fatal(err)
 		}
 		booked := 0

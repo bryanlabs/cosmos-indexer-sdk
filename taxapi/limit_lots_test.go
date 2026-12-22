@@ -159,7 +159,7 @@ func TestJournalLimitMakerFillPaysFromProtocol(t *testing.T) {
 		rows[i].Time = rows[0].Time.Add(time.Duration(i) * time.Hour)
 	}
 	bal := map[string]decimal.Decimal{}
-	for _, l := range BuildJournal(rows, undisclosedAlways) {
+	for _, l := range mustBuildJournal(t, rows, undisclosedAlways) {
 		d, _ := decimal.NewFromString(firstNonEmptyStr(l.Debit, "0"))
 		c, _ := decimal.NewFromString(firstNonEmptyStr(l.Credit, "0"))
 		bal[l.Account] = bal[l.Account].Add(d).Sub(c)

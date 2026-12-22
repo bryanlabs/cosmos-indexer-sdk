@@ -90,7 +90,7 @@ func TestWithdrawAddressMoveExports(t *testing.T) {
 	noJurisdiction := func(string) string { return "" }
 	accounts := func(rows ...Row) []string {
 		var out []string
-		for _, l := range BuildJournal(rows, noJurisdiction) {
+		for _, l := range mustBuildJournal(t, rows, noJurisdiction) {
 			side := "Cr"
 			if l.Debit != "" {
 				side = "Dr"
@@ -109,7 +109,7 @@ func TestWithdrawAddressMoveExports(t *testing.T) {
 	require.Equal(t, wantDelegator, accounts(moveOut, reward))
 	require.Equal(t, []string{"Dr " + assets + " 500.00", "Cr " + acctInternal + " 500.00"}, accounts(moveIn))
 	require.Equal(t, []string{"Dr " + assets + " 500.00", "Cr " + acctInternal + " 500.00"}, accounts(tagged(moveIn)))
-	memo := BuildJournal([]Row{moveOut}, noJurisdiction)[0].Memo
+	memo := mustBuildJournal(t, []Row{moveOut}, noJurisdiction)[0].Memo
 	require.True(t, strings.HasPrefix(memo, "transfer "+tax.TriggerWithdrawAddress+" (distribution)"), memo)
 }
 

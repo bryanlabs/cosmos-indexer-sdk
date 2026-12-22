@@ -50,7 +50,7 @@ func TestLSMShareRowsValuedInBondedToken(t *testing.T) {
 		t.Fatalf("redeem without detail: denom=%s missing=%v, want share denom with no price", r.Denom, r.PriceMissing)
 	}
 	accounts := map[string]bool{}
-	for _, l := range BuildJournal(rows[:1], nil) {
+	for _, l := range mustBuildJournal(t, rows[:1], nil) {
 		accounts[l.Account] = true
 	}
 	if !accounts[acctLiquidShares+": ATOM"] || !accounts[acctStakedAssets+": ATOM"] {

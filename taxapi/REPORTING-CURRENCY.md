@@ -87,7 +87,11 @@ identity. An individual cell can differ by a cent from rounding it in isolation.
 Journal footers sum displayed cells. Entries can have a presentation discrepancy;
 an explicit `Reporting Currency Rounding` line balances the reporting currency
 only, with memo `Presentation rounding only; no USD movement` and empty USD
-cells. Existing USD rounding is not rewritten.
+cells. Existing USD rounding is not rewritten. USD entries balance in whole
+cents by construction (a swap's `Swap Valuation Difference` line closes its
+rounded leg cells). An entry that does not balance in either currency is a
+500, never a file, and the footer memo says debits equal credits only when
+both currencies' totals do.
 
 ## Report CSV contract
 

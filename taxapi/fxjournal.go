@@ -1,6 +1,10 @@
 package taxapi
 
-import "github.com/shopspring/decimal"
+import (
+	"fmt"
+
+	"github.com/shopspring/decimal"
+)
 
 // allocateFXJournal allocates cents cumulatively per account and side. Each
 // account's displayed reporting total then equals its unrounded conversions
@@ -39,8 +43,10 @@ func (f *reportingFX) allocateJournal(records [][]string, lines []JournalLine) e
 
 // balanceFXJournal adds an explicitly labelled reporting-only rounding line
 // when an entry's cent-allocated cells leave a reporting discrepancy. It
-// changes no USD cell. The footer sums displayed journal cells in both units.
-func balanceFXJournal(records [][]string, ccy string) [][]string {
+// changes no USD cell. The footer sums displayed journal cells in both units
+// and says they balance only when both do. An entry whose USD cells do not
+// balance, which BuildJournal already refuses, is an error here too.
+func balanceFXJournal(records [][]string, ccy string) ([][]string, error) {
 	header := records[0]
 	index := map[string]int{}
 	for i, k := range header {
@@ -49,9 +55,13 @@ func balanceFXJournal(records [][]string, ccy string) [][]string {
 	debit, credit := index["debit_"+ccy], index["credit_"+ccy]
 	totals := map[int]decimal.Decimal{index["debit_usd"]: decimal.Zero, index["credit_usd"]: decimal.Zero, debit: decimal.Zero, credit: decimal.Zero}
 	result := [][]string{header}
-	balance := decimal.Zero
+	balance, usdBalance := decimal.Zero, decimal.Zero
 	var previous []string
+	var unbalanced error
 	flush := func() {
+		if !usdBalance.IsZero() && previous != nil && unbalanced == nil {
+			unbalanced = fmt.Errorf("%w: entry %s is out by %s USD", errJournalUnbalanced, previous[index["entry_id"]], usdBalance.Abs().StringFixed(2))
+		}
 		if balance.IsZero() || previous == nil {
 			return
 		}
@@ -75,25 +85,31 @@ func balanceFXJournal(records [][]string, ccy string) [][]string {
 	for _, rec := range records[1 : len(records)-1] {
 		if previous != nil && previous[index["entry_id"]] != rec[index["entry_id"]] {
 			flush()
-			balance = decimal.Zero
+			balance, usdBalance = decimal.Zero, decimal.Zero
 		}
+		cells := map[string]decimal.Decimal{}
 		for _, k := range []string{"debit_usd", "credit_usd", "debit_" + ccy, "credit_" + ccy} {
 			j := index[k]
-			v, err := decimal.NewFromString(rec[j])
-			if err == nil {
-				totals[j] = totals[j].Add(v)
+			v, err := journalCents(rec[j])
+			if err != nil {
+				return nil, fmt.Errorf("entry %s: %w", rec[index["entry_id"]], err)
 			}
+			totals[j] = totals[j].Add(v)
+			cells[k] = v
 		}
-		d, _ := decimal.NewFromString(rec[debit])
-		c, _ := decimal.NewFromString(rec[credit])
-		balance = balance.Add(d).Sub(c)
+		balance = balance.Add(cells["debit_"+ccy]).Sub(cells["credit_"+ccy])
+		usdBalance = usdBalance.Add(cells["debit_usd"]).Sub(cells["credit_usd"])
 		previous = rec
 		result = append(result, rec)
 	}
 	flush()
+	if unbalanced != nil {
+		return nil, unbalanced
+	}
 	footer := records[len(records)-1]
 	for j, v := range totals {
 		footer[j] = v.StringFixed(2)
 	}
-	return append(result, footer)
+	footer[index["memo"]] = journalTrialBalance(totals[index["debit_usd"]].Equal(totals[index["credit_usd"]]) && totals[debit].Equal(totals[credit]))
+	return append(result, footer), nil
 }

@@ -157,8 +157,8 @@ func TestReportFeesSkipUnchargedFailedTxsPostgres(t *testing.T) {
 	require.Equal(t, Build8949(known), Build8949(rows))
 	price := func(string) (decimal.Decimal, bool) { return decimal.NewFromInt(2), true }
 	require.Equal(t, BuildPositions(known, end, price), BuildPositions(rows, end, price))
-	journal := BuildJournal(rows, nil)
-	require.Len(t, journal, len(BuildJournal(known, nil)))
+	journal := mustBuildJournal(t, rows, nil)
+	require.Len(t, journal, len(mustBuildJournal(t, known, nil)))
 	for _, l := range journal {
 		require.NotEqual(t, "UNRECORDEDTX", l.TxHash)
 	}

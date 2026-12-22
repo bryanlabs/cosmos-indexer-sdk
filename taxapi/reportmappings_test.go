@@ -62,7 +62,7 @@ func TestReportLabelsAreResponseLocalAndCSVSafe(t *testing.T) {
 	require.Nil(t, rows[0].ToLabel)
 	require.Equal(t, labels[to].Name, annotated[0].ToLabel.Name)
 	require.Nil(t, applyCounterpartyLabels(rows, nil)[0].ToLabel)
-	lines := applyJournalMappings(BuildJournal(annotated, undisclosedAlways), nil, true)
+	lines := applyJournalMappings(mustBuildJournal(t, annotated, undisclosedAlways), nil, true)
 	require.Len(t, lines, 2)
 	for _, l := range lines {
 		require.Equal(t, labels[to].Name, l.CounterpartyLabel)
@@ -97,7 +97,7 @@ func TestReportLabelsAreResponseLocalAndCSVSafe(t *testing.T) {
 	require.NotContains(t, other, "HYPERLINK")
 	require.NotContains(t, other, "vendor")
 	// Labels never change balances or posting accounts.
-	plainLines := BuildJournal(rows, undisclosedAlways)
+	plainLines := mustBuildJournal(t, rows, undisclosedAlways)
 	for i, l := range lines {
 		require.Equal(t, plainLines[i].Account, l.Account)
 		require.Equal(t, plainLines[i].Debit, l.Debit)
@@ -107,7 +107,7 @@ func TestReportLabelsAreResponseLocalAndCSVSafe(t *testing.T) {
 
 func TestJournalAccountMappingPreservesDefaults(t *testing.T) {
 	rows := []Row{{Time: time.Now(), Category: apiReward, Direction: "in", Symbol: "ATOM", Amount: d(2), ValueUSD: d(20)}}
-	base := BuildJournal(rows, undisclosedAlways)
+	base := mustBuildJournal(t, rows, undisclosedAlways)
 	var before, after bytes.Buffer
 	require.NoError(t, WriteJournalCSV(&before, base))
 	require.NoError(t, WriteJournalCSV(&after, applyJournalMappings(base, nil, false)))

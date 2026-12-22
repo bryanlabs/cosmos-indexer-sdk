@@ -75,7 +75,9 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   `taxapi/tags.go` (the `tags` query parameter on every export and report,
   vocabulary in `tax/catalog.go`), `taxapi/journal.go` (double-entry USD ledger
   in date order with `price_usd`, `counterparty`, `validator`,
-  `validator_country` and `methodology_version` per line),
+  `validator_country` and `methodology_version` per line; every entry
+  balances in whole cents, a swap's difference line closing its rounded
+  legs, and `BuildJournal` refuses an entry that does not, answered 500),
   `taxapi/positions.go` (open lots, USD rounded to cents, loads the whole
   history so out-of-window `asset_decisions` are accepted),
   `taxapi/owntransfers.go` (OPS-827 own transfers: `own_transfers=auto` on

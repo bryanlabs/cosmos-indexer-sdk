@@ -212,7 +212,7 @@ func TestGenesisFIFOPositionsJournalAndExports(t *testing.T) {
 				require.True(t, p[0].BasisUnknownQty.IsZero())
 				require.NotEmpty(t, p[0].OldestLot)
 			}
-			journal := BuildJournal(rows[:1], nil)
+			journal := mustBuildJournal(t, rows[:1], nil)
 			if tc.unknown {
 				require.Len(t, journal, 1)
 				require.Empty(t, journal[0].Debit)

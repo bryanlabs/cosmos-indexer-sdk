@@ -3,6 +3,7 @@ package taxapi
 import (
 	"bytes"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -83,8 +84,66 @@ const (
 	acctSpam            = "Spam Receipts (memo only)"
 )
 
-// BuildJournal turns priced rows into balanced journal entries.
-func BuildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
+// BuildJournal turns priced rows into journal entries that balance in whole
+// cents. It returns an error, and no lines, if any entry does not, so no
+// journal output can carry an unbalanced entry.
+func BuildJournal(input []Row, jurisdiction JurisdictionFunc) ([]JournalLine, error) {
+	lines := buildJournal(input, jurisdiction)
+	if err := checkJournalBalance(lines); err != nil {
+		return nil, err
+	}
+	return lines, nil
+}
+
+// errJournalUnbalanced marks a journal entry whose debit and credit cells do
+// not sum to the same cents. Every entry balances by construction, so this
+// is a fault in the builder, answered as a 500, never a file.
+var errJournalUnbalanced = errors.New("journal entry does not balance")
+
+// journalCents reads a journal amount cell. An empty cell is no amount; any
+// other cell must be a decimal in whole cents.
+func journalCents(cell string) (decimal.Decimal, error) {
+	if cell == "" {
+		return decimal.Zero, nil
+	}
+	d, err := decimal.NewFromString(cell)
+	if err != nil || !d.Equal(d.Round(2)) {
+		return decimal.Zero, fmt.Errorf("%w: amount %q is not whole cents", errJournalUnbalanced, cell)
+	}
+	return d, nil
+}
+
+// checkJournalBalance checks that each entry's debit cells sum to its credit
+// cells, entry by entry in the order they appear.
+func checkJournalBalance(lines []JournalLine) error {
+	var order []string
+	sums := map[string]*[2]decimal.Decimal{}
+	for _, l := range lines {
+		d, err := journalCents(l.Debit)
+		if err != nil {
+			return fmt.Errorf("entry %s: %w", l.EntryID, err)
+		}
+		c, err := journalCents(l.Credit)
+		if err != nil {
+			return fmt.Errorf("entry %s: %w", l.EntryID, err)
+		}
+		s := sums[l.EntryID]
+		if s == nil {
+			s = &[2]decimal.Decimal{}
+			sums[l.EntryID] = s
+			order = append(order, l.EntryID)
+		}
+		s[0], s[1] = s[0].Add(d), s[1].Add(c)
+	}
+	for _, id := range order {
+		if s := sums[id]; !s[0].Equal(s[1]) {
+			return fmt.Errorf("%w: entry %s is out by %s USD", errJournalUnbalanced, id, s[0].Sub(s[1]).Abs().StringFixed(2))
+		}
+	}
+	return nil
+}
+
+func buildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 	// The ledger lists rows in the order the chain ran them in.
 	rows := append([]Row(nil), input...)
 	sortExecution(rows)
@@ -216,7 +275,9 @@ func BuildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 			}
 			swapDone[key] = true
 			legs := swapsByTx[key]
-			var debits, credits decimal.Decimal
+			// debits and credits sum the legs as their cells show them, in
+			// cents; exactDiff is the same difference before rounding.
+			var debits, credits, exactDiff decimal.Decimal
 			for _, leg := range legs {
 				lr := leg
 				legLine := JournalLine{Date: date, TxHash: lr.TxHash, EntryID: id, Account: acctDigitalAssets + ": " + lr.exportSymbol(), Asset: lr.exportSymbol(), Quantity: lr.Amount.String(), Category: apiSwap, Memo: memo}
@@ -224,26 +285,36 @@ func BuildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 					legLine.Account = acctInProtocol + ": " + lr.exportSymbol()
 				}
 				if !lr.PriceMissing {
+					// StringFixed rounds exactly as Round(2) does.
 					if lr.Direction == "in" {
 						legLine.Debit = lr.ValueUSD.StringFixed(2)
 						legLine.debitExact = lr.ValueUSD
-						debits = debits.Add(lr.ValueUSD)
+						debits = debits.Add(lr.ValueUSD.Round(2))
+						exactDiff = exactDiff.Add(lr.ValueUSD)
 					} else {
 						legLine.Credit = lr.ValueUSD.StringFixed(2)
 						legLine.creditExact = lr.ValueUSD
-						credits = credits.Add(lr.ValueUSD)
+						credits = credits.Add(lr.ValueUSD.Round(2))
+						exactDiff = exactDiff.Sub(lr.ValueUSD)
 					}
 				}
 				out = append(out, legLine)
 			}
+			// The difference line closes the entry's rounded leg cells, so the
+			// entry balances in whole cents. Taking it from the unrounded legs
+			// instead left a cent over whenever the legs' rounding did not
+			// cancel. Its exact value, which only reporting-currency conversion
+			// reads, stays the unrounded difference moved by the cents the
+			// rounded legs add, so it is unchanged wherever the two agree.
 			if diff := debits.Sub(credits); !diff.IsZero() {
+				exact := exactDiff.Add(diff.Sub(exactDiff.Round(2)))
 				plug := JournalLine{Date: date, TxHash: r.TxHash, EntryID: id, Account: acctSwapDifference, Category: apiSwap, Memo: memo + " (legs priced independently)"}
 				if diff.IsPositive() {
 					plug.Credit = diff.StringFixed(2)
-					plug.creditExact = diff
+					plug.creditExact = exact
 				} else {
 					plug.Debit = diff.Abs().StringFixed(2)
-					plug.debitExact = diff.Abs()
+					plug.debitExact = exact.Abs()
 				}
 				out = append(out, plug)
 			}
@@ -341,12 +412,25 @@ func shortHash(h string) string {
 	return h
 }
 
-// WriteJournalCSV writes journal lines with a trial-balance footer.
+// WriteJournalCSV writes journal lines with a trial-balance footer. It
+// writes nothing and returns an error if any entry does not balance.
 func WriteJournalCSV(out io.Writer, lines []JournalLine) error {
 	return writeJournalCSV(out, lines, false, false)
 }
 
+// journalTrialBalance is the footer memo: it says the debits equal the
+// credits only when the summed cents do.
+func journalTrialBalance(balanced bool) string {
+	if balanced {
+		return "trial balance: debits equal credits"
+	}
+	return "trial balance: debits do not equal credits"
+}
+
 func writeJournalCSV(out io.Writer, lines []JournalLine, withLabels, withAccounts bool) error {
+	if err := checkJournalBalance(lines); err != nil {
+		return err
+	}
 	w := csv.NewWriter(out)
 	// The chain column is added only while an earlier Hub chain is in
 	// reports, when every line names its chain.
@@ -387,14 +471,12 @@ func writeJournalCSV(out io.Writer, lines []JournalLine, withLabels, withAccount
 	var debits, credits decimal.Decimal
 	for _, l := range lines {
 		write([]string{l.Date, l.TxHash, l.EntryID, l.Account, l.Debit, l.Credit, spreadsheetLabel(l.Asset), l.Quantity, l.PriceUSD, l.Category, l.Memo, l.Counterparty, l.Validator, l.ValidatorCountry, l.Methodology}, l.ChainID)
-		if d, err := decimal.NewFromString(l.Debit); err == nil {
-			debits = debits.Add(d)
-		}
-		if c, err := decimal.NewFromString(l.Credit); err == nil {
-			credits = credits.Add(c)
-		}
+		// checkJournalBalance has read every cell as whole cents.
+		d, _ := journalCents(l.Debit)
+		c, _ := journalCents(l.Credit)
+		debits, credits = debits.Add(d), credits.Add(c)
 	}
-	write([]string{"", "", apiTotalLabel, "", debits.StringFixed(2), credits.StringFixed(2), "", "", "", "", "trial balance: debits equal credits", "", "", "", MethodologyVersion}, "")
+	write([]string{"", "", apiTotalLabel, "", debits.StringFixed(2), credits.StringFixed(2), "", "", "", "", journalTrialBalance(debits.Equal(credits)), "", "", "", MethodologyVersion}, "")
 	w.Flush()
 	return w.Error()
 }
@@ -431,11 +513,16 @@ func (s *Server) handleJournal(w http.ResponseWriter, r *http.Request) {
 	if joint {
 		rows = rowsOfWallet(rows, addr)
 	}
-	lines := applyJournalMappings(BuildJournal(rows, s.jurisdictionFunc(chain)), mapping, len(labels) > 0)
+	built, err := BuildJournal(rows, s.jurisdictionFunc(chain))
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
+	lines := applyJournalMappings(built, mapping, len(labels) > 0)
 	if fx.enabled() {
 		var buf bytes.Buffer
 		if err := writeJournalCSV(&buf, lines, len(labels) > 0, len(mapping) > 0); err != nil {
-			writeFXError(w, err)
+			writeTaxError(w, err)
 			return
 		}
 		records, err := fxReadCSV(buf.String())
@@ -459,7 +546,11 @@ func (s *Server) handleJournal(w http.ResponseWriter, r *http.Request) {
 			writeFXError(w, err)
 			return
 		}
-		records = balanceFXJournal(records, fx.suffix())
+		records, err = balanceFXJournal(records, fx.suffix())
+		if err != nil {
+			writeTaxError(w, err)
+			return
+		}
 		if q.Get(apiFormat) == "json" {
 			w.Header().Set(apiContentType, apiJSONContentType)
 			body := map[string]any{apiAddress: addr, apiChain: publicChain(chain), apiMethodologyVersion: MethodologyVersion}
@@ -497,9 +588,14 @@ func (s *Server) handleJournal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{apiAddress: addr, apiChain: publicChain(chain), apiMethodologyVersion: MethodologyVersion, "lines": lines})
 		return
 	}
+	var buf bytes.Buffer
+	if err := writeJournalCSV(&buf, lines, len(labels) > 0, len(mapping) > 0); err != nil {
+		writeTaxError(w, err)
+		return
+	}
 	w.Header().Set(apiContentType, apiCSVContentType)
 	w.Header().Set(apiContentDisposition, "attachment; filename=gl-journal.csv")
-	_ = writeJournalCSV(w, lines, len(labels) > 0, len(mapping) > 0)
+	_, _ = w.Write(buf.Bytes())
 }
 
 // lotFunded reports a swap leg or fee paid from coins the wallet had already

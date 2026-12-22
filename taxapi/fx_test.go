@@ -247,7 +247,7 @@ func TestFXJournalRoundingAndFooter(t *testing.T) {
 		{Time: time.Date(2026, 5, 20, 0, 0, 0, 0, time.UTC), Category: apiSwap, Direction: "in", TxHash: "fixture", Symbol: "B", ValueUSD: decimal.RequireFromString("0.03")},
 		{Time: time.Date(2026, 5, 20, 0, 0, 0, 0, time.UTC), Category: apiSwap, Direction: "out", TxHash: "fixture", Symbol: "C", ValueUSD: decimal.RequireFromString("0.06")},
 	}
-	lines := BuildJournal(rows, func(string) string { return "undisclosed" })
+	lines := mustBuildJournal(t, rows, func(string) string { return "undisclosed" })
 	var buf strings.Builder
 	require.NoError(t, WriteJournalCSV(&buf, lines))
 	recs, err := fxReadCSV(buf.String())
@@ -260,7 +260,7 @@ func TestFXJournalRoundingAndFooter(t *testing.T) {
 	recs, err = f.csv(recs, specs)
 	require.NoError(t, err)
 	require.NoError(t, f.allocateJournal(recs, lines))
-	recs = balanceFXJournal(recs, "chf")
+	recs = mustBalanceFXJournal(t, recs, "chf")
 	idx := fxIndex(recs[0])
 	require.Equal(t, idx["debit_usd"]+1, idx["debit_chf"])
 	require.Equal(t, idx["credit_usd"]+1, idx["credit_chf"])
@@ -318,7 +318,7 @@ func TestFXEmptyReportTotals(t *testing.T) {
 	require.NoError(t, err)
 	recs, err = f.csv(recs, []fxCSVRow{{sum: []int{}}})
 	require.NoError(t, err)
-	recs = balanceFXJournal(recs, "chf")
+	recs = mustBalanceFXJournal(t, recs, "chf")
 	idx = fxIndex(recs[0])
 	require.Equal(t, "0.00", recs[1][idx["debit_chf"]])
 	require.Equal(t, "0.00", recs[1][idx["credit_chf"]])
