@@ -866,4 +866,3 @@ func writeResults(dir, label string, res walletResult) {
 		}
 	}
 }
-

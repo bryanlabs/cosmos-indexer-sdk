@@ -202,7 +202,9 @@ func TestRewardPriceDay(t *testing.T) {
 	if c := rewardPriceDay([]eventRow{r}, oracle); c.Status != statusPass {
 		t.Fatalf("same day price: %s %v", c.Status, c.Reasons)
 	}
-	other := func(_, _ string) (oracleAnswer, error) { return oracleAnswer{USD: 2.1, Date: "2026-03-01", Found: true}, nil }
+	other := func(_, _ string) (oracleAnswer, error) {
+		return oracleAnswer{USD: 2.1, Date: "2026-03-01", Found: true}, nil
+	}
 	if c := rewardPriceDay([]eventRow{r}, other); c.Status != statusFail || !hasReason(c, "REWARD_PRICE_NOT_DAY_PRICE") {
 		t.Fatalf("differs: %s %v", c.Status, c.Reasons)
 	}
