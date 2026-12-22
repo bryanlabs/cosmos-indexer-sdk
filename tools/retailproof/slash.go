@@ -109,29 +109,82 @@ func (r *runner) slashAttribution(c *checkResult, addr string, close holdings, r
 		c.reason("SLASH_LOOKUP_FAILED")
 		return nil
 	}
-	var recs []slashRecord
 	names := make([]string, 0, len(vals))
 	for v := range vals {
 		names = append(names, v)
 	}
 	sort.Strings(names)
+	// Slashes are searched from the chain's start: a delegation can predate
+	// the wallet's first indexed event. Slashed principal shows as lots
+	// held at one token per share against shares worth tokens/share on
+	// chain, so the expected excess is the closing delegation times
+	// (1/rate - 1) for each slashed validator.
+	var recs []slashRecord
+	before := 0
+	expected := decimal.Zero
 	for _, v := range names {
-		s, err := r.validatorSlashes(v, first, closeH)
+		s, err := r.validatorSlashes(v, 1, closeH)
 		if err != nil {
 			c.reason("SLASH_LOOKUP_FAILED")
 			return nil
 		}
+		for _, x := range s {
+			if x.Height < first {
+				before++
+			}
+		}
 		recs = append(recs, s...)
+		if len(s) == 0 || close.Delegations[v] == nil {
+			continue
+		}
+		rate, err := r.validatorRate(v, closeH)
+		if err != nil || !rate.IsPositive() {
+			c.reason("SLASH_LOOKUP_FAILED")
+			return nil
+		}
+		d := decimal.NewFromBigInt(close.Delegations[v], 0)
+		expected = expected.Add(d.Div(rate).Sub(d))
 	}
 	lots, chain := decimal.NewFromBigInt(nat[0], 0), decimal.NewFromBigInt(nat[1], 0)
+	excessQ := lots.Sub(chain)
 	pct := "chain zero"
 	if chain.IsPositive() {
-		pct = lots.Sub(chain).Div(chain).Mul(decimal.NewFromInt(100)).StringFixed(6)
+		pct = excessQ.Div(chain).Mul(decimal.NewFromInt(100)).StringFixed(6)
 	}
-	c.count("slashes_after_first_activity", len(recs))
-	if len(recs) > 0 {
+	c.count("slashes", len(recs))
+	c.count("slashes_before_first_indexed_event", before)
+	explained := len(recs) > 0 && expected.IsPositive() &&
+		excessQ.Sub(expected).Abs().LessThanOrEqual(expected.Mul(decimal.RequireFromString("0.01")).Add(decimal.NewFromInt(int64(2*len(names)))))
+	switch {
+	case explained:
 		c.reason("F3_SLASHED_PRINCIPAL_NOT_IN_LOTS")
 		c.count("f3", 1)
+	case len(recs) > 0:
+		c.reason("SLASH_EXCESS_UNEXPLAINED")
 	}
-	return map[string]any{"slashes": recs, "lot_excess_percent_of_chain": pct, "first_activity_height": first, "close_height": closeH}
+	ratio := "no expected excess"
+	if expected.IsPositive() {
+		ratio = excessQ.Div(expected).StringFixed(6)
+	}
+	return map[string]any{"slashes": recs, "lot_excess_percent_of_chain": pct, "excess_over_expected": ratio, "first_activity_height": first, "close_height": closeH}
+}
+
+// validatorRate is tokens per share of val at height.
+func (r *runner) validatorRate(val string, height int64) (decimal.Decimal, error) {
+	var body struct {
+		Validator struct {
+			Tokens string `json:"tokens"`
+			Shares string `json:"delegator_shares"`
+		} `json:"validator"`
+	}
+	r.req.Node++
+	if err := r.getJSON(r.node, "/cosmos/staking/v1beta1/validators/"+val, height, &body); err != nil {
+		return decimal.Zero, err
+	}
+	t, err1 := decimal.NewFromString(body.Validator.Tokens)
+	sh, err2 := decimal.NewFromString(body.Validator.Shares)
+	if err1 != nil || err2 != nil || !sh.IsPositive() {
+		return decimal.Zero, fmt.Errorf("validator unreadable")
+	}
+	return t.Div(sh), nil
 }
