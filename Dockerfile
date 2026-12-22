@@ -1,5 +1,5 @@
-# Keep the wasmvm static build on Alpine 3.18 with the Go 1.26 toolchain copied in.
-FROM golang:1.26-alpine AS go
+# Keep the wasmvm static build on Alpine 3.18 with the Go 1.26.12 toolchain copied in.
+FROM golang:1.26.12-alpine AS go
 
 FROM golang:1.22-alpine3.18 AS build-env
 RUN rm -rf /usr/local/go
