@@ -62,6 +62,7 @@ type runner struct {
 	decimals          map[string]int
 	oracleCache       map[string]oracleAnswer
 	maxOracle         int
+	hifo              bool
 }
 
 func main() {
@@ -77,6 +78,7 @@ func main() {
 		eventCap    = flag.Int("event-cap", 5000, "largest lifetime taxable_events count per wallet")
 		maxOracle   = flag.Int("max-oracle", 2000, "largest number of oracle price lookups")
 		native      = flag.String("native", "uatom", "native denom")
+		hifo        = flag.Bool("hifo", false, "also compare HIFO from 2026-01-01 against FIFO (two more 8949 fetches)")
 		ignoreClock = flag.Bool("ignore-clock", false, "run inside minutes 20 to 40 (the hourly balance top-up)")
 	)
 	flag.Parse()
@@ -107,11 +109,12 @@ func main() {
 		log.Fatalf("db: %v", err)
 	}
 	r := &runner{api: strings.TrimRight(*api, "/"), node: strings.TrimRight(*node, "/"), oracle: strings.TrimRight(*oracle, "/"),
-		db: db, client: &http.Client{Timeout: 5 * time.Minute}, native: *native, oracleCache: map[string]oracleAnswer{}, maxOracle: *maxOracle}
+		db: db, client: &http.Client{Timeout: 5 * time.Minute}, native: *native, oracleCache: map[string]oracleAnswer{}, maxOracle: *maxOracle, hifo: *hifo}
 	started := time.Now()
 	res := r.run(set, *label, *year, *asOf, *eventCap)
 	res.Millis = time.Since(started).Milliseconds()
 	res.Requests = r.req
+	res.Outcome = classify(res)
 	writeResults(*outDir, *label, res)
 	pub, _ := json.MarshalIndent(res.public(), "", "  ")
 	fmt.Println(string(pub))
@@ -153,6 +156,7 @@ type walletResult struct {
 	Checks   []checkResult `json:"checks"`
 	Millis   int64         `json:"millis"`
 	Requests requestLog    `json:"requests"`
+	Outcome  Outcome       `json:"outcome"`
 	private  map[string]any
 }
 
@@ -428,6 +432,22 @@ func (r *runner) checkWallet(res *walletResult, tag, addr, joint string, start, 
 		c := formTies(lines, sd, rows, addr)
 		c.Source = "sum of the 8949 lines as printed; disposal rows of the exported events"
 		res.add(c, 0, tag)
+		res.add(transfersOutAsSales(lines, rows), 0, tag)
+		if r.hifo {
+			th := time.Now()
+			hq := "/8949?" + q + "&lot_method=hifo&lot_method_since=" + start.Format("2006-01-02")
+			b1, s1, e1 := r.getAPI(hq)
+			b2, s2, e2 := r.getAPI(hq)
+			h1, p1 := parse8949(b1)
+			h2, p2 := parse8949(b2)
+			if e1 != nil || e2 != nil || s1 != http.StatusOK || s2 != http.StatusOK || p1 != nil || p2 != nil {
+				hc := checkResult{Name: "hifo_vs_fifo", Status: statusFail}
+				hc.reason(fmt.Sprintf("HIFO_FETCH_%d_%d", s1, s2))
+				res.add(hc, time.Since(th).Milliseconds(), tag)
+			} else {
+				res.add(hifoCheck(lines, h1, h2, b1, b2), time.Since(th).Milliseconds(), tag)
+			}
+		}
 		iso := checkResult{Name: "lots_isolated", Status: statusPass, Source: "8949 Address column and acquired dates"}
 		for _, l := range lines {
 			if !strings.EqualFold(l.Address, addr) {

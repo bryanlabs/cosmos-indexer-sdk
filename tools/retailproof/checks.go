@@ -398,7 +398,11 @@ func conservation(open, close holdings, rows []eventRow, native string, decimals
 		detail = append(detail, dr)
 	}
 	if lsm {
-		c.reason("LSM_ROWS_PRESENT")
+		// Share movements (tokenize, redeem, share records) and the basis
+		// they carry are not modelled independently, so the wallet cannot
+		// pass on units alone.
+		c.Status = worst(c.Status, statusIncomplete)
+		c.reason("LSM_NOT_MODELLED")
 	}
 	c.Detail = detail
 	return c

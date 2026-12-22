@@ -452,3 +452,59 @@ func TestDisposalCategoryTransfersOut(t *testing.T) {
 		}
 	}
 }
+
+func TestClassifyTiesAndFullBasis(t *testing.T) {
+	w := walletResult{Status: statusIncomplete, Checks: []checkResult{
+		{Name: "unit_conservation", Status: statusPass},
+		{Name: "form_8949_schedule_d", Status: statusIncomplete, Reasons: []string{"BASIS_OR_PROCEEDS_UNKNOWN"}, Counts: map[string]int{"lines": 3, "basis_unknown_lines": 2}},
+		{Name: "lots_vs_chain", Status: statusIncomplete, Reasons: []string{"OPEN_LOTS_BASIS_UNKNOWN"}},
+	}}
+	if o := classify(w); !o.Ties || o.FullBasis || o.BasisUnknownLines != 2 {
+		t.Fatalf("basis-only incomplete must tie without full basis: %+v", o)
+	}
+	w.Checks = append(w.Checks, checkResult{Name: "unit_conservation", Status: statusIncomplete, Reasons: []string{"LSM_NOT_MODELLED"}})
+	if o := classify(w); o.Ties {
+		t.Fatalf("an unmodelled share movement must not tie: %+v", o)
+	}
+	w.Checks = []checkResult{{Name: "form_8949_schedule_d", Status: statusPass, Counts: map[string]int{"lines": 3}}}
+	if o := classify(w); !o.Ties || !o.FullBasis {
+		t.Fatalf("all pass is full basis: %+v", o)
+	}
+	w.Checks = append(w.Checks, checkResult{Name: "income_total", Status: statusFail, Reasons: []string{"INCOME_ROUNDING_DRIFT"}})
+	if o := classify(w); o.Ties {
+		t.Fatalf("a failure never ties: %+v", o)
+	}
+}
+
+func TestTransfersOutAsSales(t *testing.T) {
+	day := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	rows := []eventRow{
+		{Time: day, Category: "transfer", Direction: "out", Taxable: true, Asset: "ATOM", Amount: decimal.RequireFromString("3"), Value: "30.00"},
+		{Time: day, Category: "fee", Direction: "out", Taxable: true, Asset: "ATOM", Amount: decimal.RequireFromString("0.01"), Value: "0.10"},
+		{Time: day, Category: "transfer", Direction: "out", Taxable: true, Asset: "ATOM", Amount: decimal.RequireFromString("1"), RewardTrigger: "withdraw_address", Value: "10.00"},
+	}
+	lines := []form8949Line{
+		{Sold: "03/01/2026", Asset: "ATOM", Quantity: decimal.RequireFromString("2")},
+		{Sold: "03/01/2026", Asset: "ATOM", Quantity: decimal.RequireFromString("0.01")},
+		{Sold: "03/01/2026", Asset: "ATOM", Quantity: decimal.RequireFromString("1")},
+	}
+	c := transfersOutAsSales(lines, rows)
+	if c.Counts["rows"] != 1 || c.Counts["lines"] != 2 || c.Counts["proceeds_share_bp"] != 9967 {
+		t.Fatalf("counts %+v", c.Counts)
+	}
+}
+
+func TestHIFOCheck(t *testing.T) {
+	l := func(q, p, b string, unknown bool) form8949Line {
+		return form8949Line{Asset: "ATOM", Quantity: decimal.RequireFromString(q), Proceeds: decimal.RequireFromString(p), Basis: decimal.RequireFromString(b), BasisUnknown: unknown}
+	}
+	fifo := []form8949Line{l("1", "10.00", "0", true), l("1", "10.00", "4.00", false)}
+	hifo := []form8949Line{l("1", "10.00", "8.00", false), l("1", "10.00", "4.00", false)}
+	if c := hifoCheck(fifo, hifo, hifo, []byte("{}"), []byte("{}")); c.Status != statusPass {
+		t.Fatalf("hifo pass expected: %+v", c)
+	}
+	low := []form8949Line{l("1", "10.00", "1.00", false), l("1", "10.00", "0", true)}
+	if c := hifoCheck(fifo, low, low, []byte("{}"), []byte("{}")); c.Status != statusFail {
+		t.Fatalf("lower known basis must fail: %+v", c)
+	}
+}
