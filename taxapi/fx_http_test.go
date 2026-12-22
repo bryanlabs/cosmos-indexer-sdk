@@ -100,7 +100,7 @@ func TestFXReportEndpointsPostgres(t *testing.T) {
 		t.Run(ccy, func(t *testing.T) {
 			q := url.Values{apiAddress: {wallet}, apiStart: {"2026-05-20"}, apiEnd: {"2026-05-22"}, "reporting_currency": {ccy}, apiFormat: {apiGeneric}, apiDate: {"2026-05-21"}, "api_key": {"fx-fixture-only"}}
 			suffix := strings.ToLower(ccy)
-			expected := map[string]string{"USD": "7.41", "CHF": "6.17", "EUR": "5.93", "GBP": "5.43"}[ccy]
+			expected := map[string]string{"USD": "7.41", "CHF": "6.18", "EUR": "5.94", "GBP": "5.43"}[ccy]
 			// Events use raw USD values before conversion even when USD cells have
 			// already been rounded for presentation.
 			rr := fxHTTPCall(t, s, "/events", q)
@@ -115,12 +115,17 @@ func TestFXReportEndpointsPostgres(t *testing.T) {
 				require.Equal(t, ccy, records[1][idx["reporting_currency"]])
 				require.Equal(t, map[string]string{"CHF": "0.8", "EUR": "0.8", "GBP": "0.6"}[ccy], records[1][idx["fx_rate"]])
 			}
-			// Income and the compact delegator report have identical totals from
-			// unrounded quantity * price_usd * daily fx_rate, rounded once.
+			// Income and the compact delegator report total the printed row
+			// cells (OPS-894): a filer adding the rows gets the total.
 			rr = fxHTTPCall(t, s, "/income", q)
 			records, err = fxReadCSV(rr.Body.String())
 			require.NoError(t, err)
 			idx = fxIndex(records[0])
+			printed := decimal.Zero
+			for _, rec := range records[1:4] {
+				printed = printed.Add(decimal.RequireFromString(rec[idx["value_"+suffix]]))
+			}
+			require.Equal(t, expected, printed.StringFixed(2))
 			require.Equal(t, expected, decimal.RequireFromString(records[4][idx["value_"+suffix]]).StringFixed(2))
 			rr = fxHTTPCall(t, s, "/delegator-report", q)
 			body := fxHTTPJSON(t, rr)
@@ -140,7 +145,7 @@ func TestFXReportEndpointsPostgres(t *testing.T) {
 					journalIncome = journalIncome.Add(decimal.RequireFromString(m["credit_"+suffix].(string)))
 				}
 			}
-			require.Equal(t, expected, journalIncome.StringFixed(2), "journal income must reconcile to exact daily conversions")
+			require.Equal(t, expected, journalIncome.StringFixed(2), "journal staking income must tie to the income report total")
 			if ccy != "USD" {
 				totals := body["trial_balance"].(map[string]any)
 				require.Equal(t, totals["debit_"+suffix], totals["credit_"+suffix])

@@ -571,21 +571,32 @@ type ScheduleD struct {
 }
 
 // BuildScheduleD rolls up 8949 lines into the Schedule D short/long-term totals.
+// Each total adds the line cells as Write8949CSV prints them, so the printed
+// 8949 lines add up to Schedule D.
 func BuildScheduleD(rows []Form8949Row) ScheduleD {
 	var d ScheduleD
 	for _, r := range rows {
+		proceeds, basis, gain := r.printed()
 		if r.LongTerm {
-			d.LongTermProceeds = d.LongTermProceeds.Add(r.Proceeds)
-			d.LongTermCostBasis = d.LongTermCostBasis.Add(r.CostBasis)
-			d.LongTermGainLoss = d.LongTermGainLoss.Add(r.GainLoss)
+			d.LongTermProceeds = d.LongTermProceeds.Add(proceeds)
+			d.LongTermCostBasis = d.LongTermCostBasis.Add(basis)
+			d.LongTermGainLoss = d.LongTermGainLoss.Add(gain)
 		} else {
-			d.ShortTermProceeds = d.ShortTermProceeds.Add(r.Proceeds)
-			d.ShortTermCostBasis = d.ShortTermCostBasis.Add(r.CostBasis)
-			d.ShortTermGainLoss = d.ShortTermGainLoss.Add(r.GainLoss)
+			d.ShortTermProceeds = d.ShortTermProceeds.Add(proceeds)
+			d.ShortTermCostBasis = d.ShortTermCostBasis.Add(basis)
+			d.ShortTermGainLoss = d.ShortTermGainLoss.Add(gain)
 		}
 	}
 	d.NetGainLoss = d.ShortTermGainLoss.Add(d.LongTermGainLoss)
 	return d
+}
+
+// printed is a line's proceeds, cost basis and gain in cents as the form
+// prints them. The gain is printed proceeds less printed basis, column (h)
+// = (d) - (e), so every printed line subtracts exactly.
+func (r Form8949Row) printed() (proceeds, basis, gain decimal.Decimal) {
+	proceeds, basis = r.Proceeds.Round(2), r.CostBasis.Round(2)
+	return proceeds, basis, proceeds.Sub(basis)
 }
 
 // Write8949CSV writes the 8949 rows, short-term first then long-term, matching
@@ -618,7 +629,8 @@ func Write8949CSV(out io.Writer, rows []Form8949Row) error {
 			if r.LongTerm != longTerm {
 				continue
 			}
-			rec := []string{r.Address, part, r.Description, r.DateAcquired, r.DateSold, r.Proceeds.StringFixed(2), r.CostBasis.StringFixed(2), r.GainLoss.StringFixed(2), boolStr(r.BasisUnknown), boolStr(r.ProceedsUnknown)}
+			proceeds, basis, gain := r.printed()
+			rec := []string{r.Address, part, r.Description, r.DateAcquired, r.DateSold, proceeds.StringFixed(2), basis.StringFixed(2), gain.StringFixed(2), boolStr(r.BasisUnknown), boolStr(r.ProceedsUnknown)}
 			if withChain {
 				rec = append(rec, r.ChainID)
 			}

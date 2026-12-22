@@ -408,6 +408,8 @@ func (s *Server) handleIncome(w http.ResponseWriter, r *http.Request) {
 // (several of these concatenated) reads as per-wallet subtotals, never a
 // pooled figure (Rev. Proc. 2024-28, see INF-204). recognition is printed on
 // the report so the policy behind these numbers is never implicit (INF-206).
+// TOTAL and each SUBTOTAL add the value_usd cells as printed, so a filer
+// adding the rows gets the printed total, as Form 8949 lines tie to Schedule D.
 func buildIncomeCSV(rows []Row, address, recognition string, jurisdiction JurisdictionFunc) string {
 	var buf strings.Builder
 	cw := csv.NewWriter(&buf)
@@ -422,14 +424,14 @@ func buildIncomeCSV(rows []Row, address, recognition string, jurisdiction Jurisd
 		if !isIncomeRow(row) {
 			continue
 		}
-		total = total.Add(row.ValueUSD)
+		total = total.Add(printedUSD(row))
 		if row.PriceMissing {
 			missingDenoms[row.exportSymbol()] = true
 		}
 		jur := ""
 		if row.Category == apiReward || row.Category == apiCommission {
 			jur = jurisdiction(row.ValidatorAddress)
-			byJurisdiction[jur] = byJurisdiction[jur].Add(row.ValueUSD)
+			byJurisdiction[jur] = byJurisdiction[jur].Add(printedUSD(row))
 		}
 		typ := row.Category
 		if row.Category == TagIncome || row.UserTag != "" {
@@ -496,7 +498,18 @@ func (s *Server) handle990T(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(compute990T(ubti, priceMissingRows, recognition))
 }
 
-// sumUBTI totals reward/commission ValueUSD across one address's rows for the
+// printedUSD is a row's USD value as its report row prints it: cents for a
+// priced row, the user's own exact figure for a user-valued row, zero for an
+// unpriced row. Report totals add these, never the unrounded values.
+func printedUSD(r Row) decimal.Decimal {
+	d, err := decimal.NewFromString(rowValueText(r))
+	if err != nil {
+		return decimal.Zero
+	}
+	return d
+}
+
+// sumUBTI totals the printed reward/commission values across one address's rows for the
 // 990-T, and counts how many of those rows had no known price (INF-201) — that
 // count feeds compute990T's note, since the total below excludes their value.
 func sumUBTI(rows []Row) (ubti decimal.Decimal, priceMissingRows int) {
@@ -508,7 +521,7 @@ func sumUBTI(rows []Row) (ubti decimal.Decimal, priceMissingRows int) {
 		if row.Category != apiReward && row.Category != apiCommission {
 			continue
 		}
-		ubti = ubti.Add(row.ValueUSD)
+		ubti = ubti.Add(printedUSD(row))
 		if row.PriceMissing {
 			priceMissingRows++
 		}

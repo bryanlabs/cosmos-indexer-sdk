@@ -85,13 +85,16 @@ func (s *Server) validatorPack(chain string, months []ValidatorStatementMonth, t
 		if n > 0 {
 			external--
 		}
-		return ValidatorPackMonth{Month: m.Month, CommissionAmount: m.CommissionAmount, CommissionUSD: m.CommissionUSD.StringFixed(2), SelfStakeRewardsAmount: a, SelfStakeRewardsUSD: u.StringFixed(2), OperatorIncomeAmount: m.CommissionAmount.Add(a), OperatorIncomeUSD: m.CommissionUSD.Add(u).StringFixed(2), ExternalRewardsAmount: m.DelegatorRewards.Sub(a), ExternalRewardsUSD: m.DelegatorRewardsUSD.Sub(u).StringFixed(2), SelfStakeRewardEvents: n, ExternalUniqueDelegators: external}
+		// Derived dollar cells come from the printed cents of their parts, so
+		// each month's cells, and the months against the total, add up.
+		c, u, d := m.CommissionUSD.Round(2), u.Round(2), m.DelegatorRewardsUSD.Round(2)
+		return ValidatorPackMonth{Month: m.Month, CommissionAmount: m.CommissionAmount, CommissionUSD: c.StringFixed(2), SelfStakeRewardsAmount: a, SelfStakeRewardsUSD: u.StringFixed(2), OperatorIncomeAmount: m.CommissionAmount.Add(a), OperatorIncomeUSD: c.Add(u).StringFixed(2), ExternalRewardsAmount: m.DelegatorRewards.Sub(a), ExternalRewardsUSD: d.Sub(u).StringFixed(2), SelfStakeRewardEvents: n, ExternalUniqueDelegators: external}
 	}
 	pack := ValidatorPack{Months: make([]ValidatorPackMonth, 0, len(months))}
 	for _, m := range months {
 		a, u, n := amounts[m.Month], dollars[m.Month], counts[m.Month]
 		pack.Months = append(pack.Months, makeMonth(m, a, u, n))
-		amount, usd, events = amount.Add(a), usd.Add(u), events+n
+		amount, usd, events = amount.Add(a), usd.Add(u.Round(2)), events+n
 	}
 	pack.Total = makeMonth(total, amount, usd, events)
 	return pack

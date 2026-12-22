@@ -181,14 +181,19 @@ func (s *Server) handleBalanceStatement(w http.ResponseWriter, r *http.Request) 
 				n++
 				continue
 			}
+			lines := []int{}
 			for _, l := range b.Lines {
 				specs[n] = fxCSVRow{day: b.Date, exact: map[string]decimal.Decimal{}}
 				if v := balanceLineUSDExact(l); v != nil {
 					specs[n].exact["value_usd"] = *v
 				}
+				lines = append(lines, n)
 				n++
 			}
 			specs[n] = fxCSVRow{day: b.Date, exact: map[string]decimal.Decimal{"value_usd": balanceUSDExact(b)}}
+			if len(lines) > 0 {
+				specs[n].sum = lines
+			}
 			n++
 		}
 		recs, err = fx.csv(recs, specs)

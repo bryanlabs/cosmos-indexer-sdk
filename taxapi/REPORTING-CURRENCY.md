@@ -71,19 +71,19 @@ interval. No database writes or migrations.
 Rates and money use decimal arithmetic, with the cross-rate rounded to 32
 fractional decimal places. Monetary reporting fields are decimal strings with
 two fractional digits; unit prices remain decimal strings without forced cents.
-Income and validator/delegator flow totals sum unrounded daily conversions and
-round once. They do not convert a rounded monthly USD total. Positions and
+Each income and validator/delegator flow row converts its unrounded value at
+its day's rate, and the totals add the rows as printed in cents (OPS-894), as
+Form 8949 lines add to Schedule D. They do not convert a rounded monthly USD
+total. Positions and
 historical balances translate their unrounded USD source values at the
 snapshot's UTC date, including USD basis. Existing USD cells retain their
 original presentation rounding, so converting only their displayed cents can
 differ from the reporting column. This is not a reconstruction
 of foreign-regime cost basis, historical acquisition FX basis, or capital gains.
 
-Journal cents are allocated cumulatively per account and debit/credit side:
-each cell is the rounded running exact account total less the preceding rounded
-total. Each account's displayed total therefore equals its unrounded conversions
-rounded once, including reward income's quantity * price_usd * fx_rate cent
-identity. An individual cell can differ by a cent from rounding it in isolation.
+Each journal cell converts its unrounded USD value at its day's rate and
+rounds to cents on its own, so an account's displayed total adds its printed
+cells and staking income ties to the income report's total.
 Journal footers sum displayed cells. Entries can have a presentation discrepancy;
 an explicit `Reporting Currency Rounding` line balances the reporting currency
 only, with memo `Presentation rounding only; no USD movement` and empty USD

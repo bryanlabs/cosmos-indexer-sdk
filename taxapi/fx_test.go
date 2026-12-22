@@ -211,21 +211,20 @@ func TestFXSeriesAndValidation(t *testing.T) {
 	require.Equal(t, 503, rr.Code)
 }
 
-func TestFXIncomeCentIdentity(t *testing.T) {
+// TestFXIncomeTotalsAddPrintedCells: each row converts its exact USD value
+// and prints cents; TOTAL and SUBTOTAL add the printed cells in both columns,
+// and the delegator report's reporting figure is the same sum.
+func TestFXIncomeTotalsAddPrintedCells(t *testing.T) {
 	var rows []Row
-	expected := decimal.Zero
 	f := fxFixture(t, "CHF")
 	for i := 0; i < 30; i++ {
 		day := "2026-05-20"
-		rate := decimal.RequireFromString("0.8")
 		if i%2 == 1 {
 			day = "2026-05-21"
-			rate = decimal.RequireFromString("0.9")
 		}
 		ts, _ := time.Parse(apiDateLayout, day)
 		amount, price := decimal.RequireFromString("0.006"), decimal.NewFromInt(2)
 		rows = append(rows, Row{Time: ts, Category: apiReward, Direction: "in", Amount: amount, PriceUSD: price, ValueUSD: amount.Mul(price), Symbol: "ATOM"})
-		expected = expected.Add(amount.Mul(price).Mul(rate))
 	}
 	// Exclusions and non-income movements never enter totals.
 	rows = append(rows, Row{Time: rows[0].Time, Category: apiReward, Excluded: true, ValueUSD: decimal.NewFromInt(999)}, Row{Time: rows[0].Time, Category: apiDelegate, ValueUSD: decimal.NewFromInt(999)})
@@ -233,11 +232,22 @@ func TestFXIncomeCentIdentity(t *testing.T) {
 	require.NoError(t, err)
 	idx := fxIndex(records[0])
 	require.Equal(t, idx["value_usd"]+1, idx["value_chf"])
-	require.Equal(t, expected.StringFixed(2), records[31][idx["value_chf"]])
-	require.Equal(t, expected.StringFixed(2), records[32][idx["value_chf"]])
+	printedUSD, printedCHF := decimal.Zero, decimal.Zero
+	for _, rec := range records[1:31] {
+		printedUSD = printedUSD.Add(decimal.RequireFromString(rec[idx["value_usd"]]))
+		printedCHF = printedCHF.Add(decimal.RequireFromString(rec[idx["value_chf"]]))
+	}
+	// 30 rows of 0.012 USD print 0.01 USD and 0.01 CHF each: the unrounded
+	// sums (0.36 USD, 0.306 CHF) are not what a filer adding the rows gets.
+	require.Equal(t, "0.30", printedUSD.StringFixed(2))
+	require.Equal(t, "0.30", printedCHF.StringFixed(2))
+	require.Equal(t, apiTotalLabel, records[31][idx["type"]])
+	require.True(t, printedUSD.Equal(decimal.RequireFromString(records[31][idx["value_usd"]])))
+	require.Equal(t, printedCHF.StringFixed(2), records[31][idx["value_chf"]])
+	require.Equal(t, printedCHF.StringFixed(2), records[32][idx["value_chf"]])
 	sum, err := f.rewardIncome(rows)
 	require.NoError(t, err)
-	require.Equal(t, expected.StringFixed(2), sum.StringFixed(2))
+	require.Equal(t, printedCHF.StringFixed(2), sum.StringFixed(2))
 }
 
 func TestFXJournalRoundingAndFooter(t *testing.T) {

@@ -46,8 +46,8 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   values before rounding; positions and balance snapshots translate unrounded
   USD source values at the snapshot date, not a local-jurisdiction cost basis.
   Weekend/holiday carry is limited to seven calendar days so a retired or
-  suspended currency cannot silently reuse a years-old fixing. The journal allocates reporting cents cumulatively per account and
-  side, then balances entries with explicit reporting-only rounding lines,
+  suspended currency cannot silently reuse a years-old fixing. The journal rounds each reporting cell on its own, as the income
+  report's printed rows (OPS-894), then balances entries with explicit reporting-only rounding lines,
   never hidden USD changes. Missing FX is
   unavailable, not zero. No DB table, migration, credential or background job
   is needed. Exact site contract, currencies, CSV ordering, JSON fields,

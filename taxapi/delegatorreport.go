@@ -191,7 +191,7 @@ func (s *Server) handleDelegatorReport(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		rewards = rewards.Add(row.Amount)
-		usd = usd.Add(row.ValueUSD)
+		usd = usd.Add(printedUSD(row))
 		if row.PriceMissing {
 			priceMissing++
 		}
