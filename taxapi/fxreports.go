@@ -51,7 +51,9 @@ func fxAmount(v decimal.Decimal, name string) string {
 
 // csv inserts one reporting column immediately after each explicitly USD
 // column. Original fields and their positions relative to each other survive.
-// Summaries sum exact converted rows, never the rounded cells.
+// Each row converts its exact USD value and prints it rounded to cents; a
+// summary row adds those printed cells, so the printed rows add up to it. A
+// summary row with a day also prints that day's rate fields.
 func (f *reportingFX) csv(records [][]string, specs []fxCSVRow) ([][]string, error) {
 	if !f.enabled() {
 		return records, nil
@@ -84,7 +86,23 @@ func (f *reportingFX) csv(records [][]string, specs []fxCSVRow) ([][]string, err
 		}
 		converted[i] = map[int]decimal.Decimal{}
 		present[i] = map[int]bool{}
-		if spec.day != "" {
+		if spec.sum != nil {
+			for _, j := range usdCols {
+				// Unit prices are not additive, and an empty source cell stays empty.
+				if rec[j] == "" || strings.Contains(header[j], "price") {
+					continue
+				}
+				if _, err := decimal.NewFromString(rec[j]); err != nil {
+					continue
+				}
+				present[i][j] = true
+				for _, n := range spec.sum {
+					if present[n][j] {
+						converted[i][j] = converted[i][j].Add(converted[n][j].Round(2))
+					}
+				}
+			}
+		} else if spec.day != "" {
 			p, err := f.at(spec.day)
 			if err != nil {
 				return nil, err
@@ -99,23 +117,6 @@ func (f *reportingFX) csv(records [][]string, specs []fxCSVRow) ([][]string, err
 				}
 				converted[i][j] = p.value(v)
 				present[i][j] = true
-			}
-		} else if spec.sum != nil {
-			for _, j := range usdCols {
-				// Unit prices are not additive, and an empty source cell stays empty.
-				if rec[j] == "" || strings.Contains(header[j], "price") {
-					continue
-				}
-				if _, err := decimal.NewFromString(rec[j]); err != nil {
-					continue
-				}
-				present[i][j] = true
-				for _, n := range spec.sum {
-					if present[n][j] {
-						converted[i][j] = converted[i][j].Add(converted[n][j])
-						present[i][j] = true
-					}
-				}
 			}
 		}
 		dst := []string{}
@@ -157,6 +158,21 @@ func balanceUSDExact(b HistoricalBalance) decimal.Decimal {
 	return total
 }
 
+// balanceReportingTotal adds each holding's reporting value as its line
+// prints it, rounded to cents, so the lines add up to the printed total.
+func balanceReportingTotal(p FXPoint, b HistoricalBalance) decimal.Decimal {
+	if len(b.Lines) == 0 {
+		return p.value(b.TotalUSD).Round(2)
+	}
+	total := decimal.Zero
+	for _, l := range b.Lines {
+		if v := balanceLineUSDExact(l); v != nil {
+			total = total.Add(p.value(*v).Round(2))
+		}
+	}
+	return total
+}
+
 func (f *reportingFX) balanceJSON(m map[string]any, b HistoricalBalance) error {
 	if !f.enabled() {
 		return nil
@@ -172,7 +188,7 @@ func (f *reportingFX) balanceJSON(m map[string]any, b HistoricalBalance) error {
 	if err := f.jsonUSD(m, b.Date); err != nil {
 		return err
 	}
-	m["total_"+f.suffix()] = p.value(balanceUSDExact(b)).StringFixed(2)
+	m["total_"+f.suffix()] = balanceReportingTotal(p, b).StringFixed(2)
 	lines := make([]map[string]any, 0, len(b.Lines))
 	for _, l := range b.Lines {
 		line := jsonObject(l)
@@ -290,8 +306,9 @@ func (f *reportingFX) eventsCSV(format string, rows []Row, preview, own, order, 
 	return recs, nil
 }
 
-// rewardIncome translates each included withdrawal before summing, using
-// unrounded USD amounts, exactly as the income report and validator statement.
+// rewardIncome translates each included withdrawal from its unrounded USD
+// value, rounds it to cents as the income report prints the row, and adds
+// those cents, so it equals the income report's reporting-currency TOTAL.
 func (f *reportingFX) rewardIncome(rows []Row) (decimal.Decimal, error) {
 	total := decimal.Zero
 	if !f.enabled() {
@@ -306,7 +323,7 @@ func (f *reportingFX) rewardIncome(rows []Row) (decimal.Decimal, error) {
 			return decimal.Zero, err
 		}
 		if !r.PriceMissing {
-			total = total.Add(p.value(r.ValueUSD))
+			total = total.Add(p.value(r.ValueUSD).Round(2))
 		}
 	}
 	return total, nil
