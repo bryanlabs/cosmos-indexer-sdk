@@ -20,6 +20,18 @@ const (
 	hubStakingDelegatorFrom = 19639600
 )
 
+// shareRecordsNamedFrom is the first height on chain from which every message
+// that moves a share record's delegation names the record's account (on
+// cosmoshub-4 the redemption's reward withdrawal names it from SDK 0.47 on),
+// or 0 where that holds throughout. Below it a share record's walk is refused
+// (ledgerWalker.undo), and the balance append keeps every 32-byte staker.
+func shareRecordsNamedFrom(chain string) int64 {
+	if chainParam(chain) == apiMainnet {
+		return hubStakingDelegatorFrom
+	}
+	return 0
+}
+
 // stakingCategories are the taxable rows that record a wallet's own staking
 // principal, written from the message, so they name the delegator on every
 // SDK.
