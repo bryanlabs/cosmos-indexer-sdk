@@ -428,3 +428,27 @@ func TestNormalizeVolatileGeneratedTimes(t *testing.T) {
 		t.Fatal("an indexed-through time is content and must still compare")
 	}
 }
+
+func TestDisposalCategoryTransfersOut(t *testing.T) {
+	base := eventRow{Direction: "out", Taxable: true}
+	for _, c := range []struct {
+		r    eventRow
+		want bool
+	}{
+		{eventRow{Category: "transfer"}, true},
+		{eventRow{Category: "ibc_out"}, true},
+		{eventRow{Category: "transfer", RewardTrigger: "withdraw_address"}, false},
+		{eventRow{Category: "transfer", UserTag: "internal_transfer"}, false},
+		{eventRow{Category: "fee", UserTag: "spam"}, false},
+		{eventRow{Category: "delegate"}, true},
+	} {
+		r := base
+		r.Category, r.RewardTrigger, r.UserTag = c.r.Category, c.r.RewardTrigger, c.r.UserTag
+		if c.r.Category == "delegate" {
+			r.Taxable, c.want = false, false
+		}
+		if got := disposalCategory(r); got != c.want {
+			t.Errorf("%+v: got %v want %v", c.r, got, c.want)
+		}
+	}
+}

@@ -44,6 +44,7 @@ type eventRow struct {
 	Validator         string
 	RewardTrigger     string
 	UserTreatment     string
+	UserTag           string
 	Taxable           bool
 	PriceMissing      bool
 	PriceImplied      bool
@@ -70,7 +71,7 @@ func parseGenericCSV(body []byte) ([]eventRow, error) {
 		col[h] = i
 	}
 	need := []string{"date_utc", "tx_hash", "category", "direction", "asset", "denom", "amount", "unit_price_usd", "value_usd",
-		"from", "to", "validator_address", "reward_trigger", "user_treatment", "taxable", "price_missing", "price_implied",
+		"from", "to", "validator_address", "reward_trigger", "user_treatment", "user_tag", "taxable", "price_missing", "price_implied",
 		"decimals_assumed", "fee_outcome_unknown", "declared_fee", "price_source", "row_key"}
 	for _, n := range need {
 		if _, ok := col[n]; !ok {
@@ -104,7 +105,7 @@ func parseGenericCSV(body []byte) ([]eventRow, error) {
 			Time: t.UTC(), TxHash: strings.ToUpper(get("tx_hash")), Category: get("category"), Direction: get("direction"),
 			Asset: get("asset"), Denom: get("denom"), Amount: amt, UnitPrice: get("unit_price_usd"), Value: get("value_usd"),
 			From: get("from"), To: get("to"), Validator: get("validator_address"), RewardTrigger: get("reward_trigger"),
-			UserTreatment: get("user_treatment"), Taxable: get("taxable") == "true", PriceMissing: get("price_missing") == "true",
+			UserTreatment: get("user_treatment"), UserTag: get("user_tag"), Taxable: get("taxable") == "true", PriceMissing: get("price_missing") == "true",
 			PriceImplied: get("price_implied") == "true", DecimalsAssumed: get("decimals_assumed") == "true",
 			FeeOutcomeUnknown: get("fee_outcome_unknown") == "true", DeclaredFee: get("declared_fee"),
 			PriceSource: get("price_source"), RowKey: get("row_key"),
@@ -700,14 +701,22 @@ func dec(s string) decimal.Decimal {
 }
 
 // disposalCategory reports whether an outgoing row is a disposal that
-// Form 8949 must carry.
+// Form 8949 must carry. A plain transfer or IBC send out is a disposal at
+// its value unless it moves a reward to the withdraw address or the user
+// tagged it internal_transfer, protocol_deposit or spam (the API's rule).
 func disposalCategory(r eventRow) bool {
 	if r.Direction != "out" || !r.Taxable || r.excluded() || r.FeeOutcomeUnknown {
 		return false
 	}
+	switch r.UserTag {
+	case "internal_transfer", "protocol_deposit", "spam":
+		return false
+	}
 	switch r.Category {
-	case "fee", "swap", "expense", "nft_mint", "nft_sale", "gov_deposit_burn":
+	case "fee", "swap", "expense", "nft_mint", "nft_sale", "gov_deposit_burn", "ibc_out":
 		return true
+	case "transfer":
+		return r.RewardTrigger != "withdraw_address"
 	}
 	return false
 }
