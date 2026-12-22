@@ -130,7 +130,7 @@ func sixteenthOffMismatch(rows []Row, wallets []string) int {
 	for i := range marked {
 		marked[i].oracleID = i
 	}
-	report := rowLines(lotOrder(marked, true), true)
+	report := rowLines(lotOrder(marked, true), true, lotSelection{})
 	firstCarry := map[string]time.Time{}
 	for _, r := range marked {
 		if r.carryPair() == 0 {
@@ -153,7 +153,7 @@ func sixteenthOffMismatch(rows []Row, wallets []string) int {
 				own = append(own, r)
 			}
 		}
-		off := rowLines(lotOrder(own, false), false)
+		off := rowLines(lotOrder(own, false), false, lotSelection{})
 		cut, carried := firstCarry[strings.ToLower(w)]
 		for _, r := range own {
 			k := marked[r.oracleID]

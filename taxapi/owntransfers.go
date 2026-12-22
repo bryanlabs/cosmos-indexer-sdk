@@ -84,13 +84,19 @@ func ownTransferWallets(q url.Values, addr string) ([]string, error) {
 // own_transfers=auto and a wallets set it reads every wallet in the set and
 // marks the own transfers between them, and joint is true: rows then holds
 // the whole set, which the lot engines need to carry lots across, and
-// rowsOfWallet picks the address's own rows.
+// rowsOfWallet picks the address's own rows. The carry rule runs under the
+// request's lot method (lot_method, lotselection.go), so every endpoint of
+// one report pairs the same own transfers.
 func (s *Server) walletRowsForRequest(r *http.Request, chain, addr string, start, end time.Time) (rows []Row, joint bool, err error) {
+	sel, err := lotSelectionFromQuery(r.URL.Query())
+	if err != nil {
+		return nil, false, err
+	}
 	rows, wallets, err := s.reportWalletRows(r, chain, addr, start, end)
 	if err != nil || wallets == nil {
 		return rows, false, err
 	}
-	return MarkOwnTransfers(rows, wallets), true, nil
+	return MarkOwnTransfersWith(rows, wallets, sel), true, nil
 }
 
 // reportWalletRows is walletRowsForRequest without the marking: the rows of
@@ -127,15 +133,20 @@ func rowsOfWallet(rows []Row, addr string) []Row {
 // form8949ForWallet is addr's Form 8949. Joint rows run one engine over the
 // whole wallet set, so own transfers carry their lots, and keep addr's lines.
 func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
+	return form8949ForWalletWith(rows, addr, joint, lotSelection{})
+}
+
+// form8949ForWalletWith is form8949ForWallet with the report's lot selection.
+func form8949ForWalletWith(rows []Row, addr string, joint bool, sel lotSelection) []Form8949Row {
 	if !joint {
-		form := Build8949(rows)
+		form := build8949With(rows, false, sel)
 		for i := range form {
 			form[i].Address = addr
 		}
 		return form
 	}
 	var form []Form8949Row
-	for _, line := range build8949(rows, true) {
+	for _, line := range build8949With(rows, true, sel) {
 		if strings.EqualFold(line.Address, strings.TrimSpace(addr)) {
 			line.Address = addr
 			form = append(form, line)
@@ -206,6 +217,17 @@ func form8949ForWallet(rows []Row, addr string, joint bool) []Form8949Row {
 // changed in place and returned.
 func MarkOwnTransfers(rows []Row, wallets []string) []Row {
 	return markOwnTransfers(rows, wallets, checkCarries)
+}
+
+// MarkOwnTransfersWith is MarkOwnTransfers for a report identified by sel.
+// The carry rule runs the lot engines, and under HIFO the lot a disposal
+// takes can depend on an order FIFO does not, so the rule runs them as the
+// report does. FIFO is MarkOwnTransfers itself.
+func MarkOwnTransfersWith(rows []Row, wallets []string, sel lotSelection) []Row {
+	if sel.fifo() {
+		return MarkOwnTransfers(rows, wallets)
+	}
+	return markOwnTransfers(rows, wallets, func(rows []Row) { keepCarriesWith(rows, true, sel) })
 }
 
 // markOwnTransfers is MarkOwnTransfers with check as its carry rule, so a

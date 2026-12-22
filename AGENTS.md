@@ -91,6 +91,14 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   `|own:auto` only when it is on for two or more wallets. The preview adds
   an `Own Transfer` column only when a row is paired. The site turns it on
   for an entity report of two or more wallets),
+  `taxapi/lotselection.go` (OPS-893 lot method, `taxapi/LOT-SELECTION.md`:
+  `lot_method=hifo` with `lot_method_since=YYYY-MM-DD` on `/8949`,
+  `/schedule-d`, `/positions`, `/report-job` and every own-transfer route
+  takes the highest cost lot in the wallet for disposals from that date;
+  earlier disposals stay FIFO, unknown-basis lots go last and stay flagged,
+  own transfers still carry FIFO. FIFO, the default, is byte-identical and
+  its cache key, columns and fields are unchanged; `TestLotMethodFIFOGolden`
+  holds it),
   OPS-827 backend contracts: `taxapi/OPS-827-BACKEND.md` is the site integration
   contract. `reportmappings.go` validates stateless `counterparty_labels` for
   row/preview/income/journal responses and `account_mapping` for journal posting
@@ -366,7 +374,12 @@ acceptance evidence: `taxapi/BALANCE-DAYS.md`.
   never a rate tolerance. A one-uatom movement selects the wallet. Skip only
   when the prior stored row is exact and unbounded, matches every checked
   delegation and has no row already in the window. Keep unreadable shares or
-  holdings, 32-byte accounts, named later holes and mismatched rows. Slashes
+  holdings, named later holes and mismatched rows. A 32-byte account (share
+  record, interchain account, contract) is checked like any other staker
+  unless the window reaches below `shareRecordsNamedFrom` (block 19639600 on
+  cosmoshub-4, where redemptions began naming the record); the plan line
+  counts the 32-byte stakers skipped and the dry run lists them in
+  `skipped-32byte.txt`. Slashes
   in the window keep every delegator and unbonding wallet; later slashes keep
   their affected holdings too. An incomplete later index, unknown later hole
   or unattributable slash prevents narrowing. Missing tip validators, unit

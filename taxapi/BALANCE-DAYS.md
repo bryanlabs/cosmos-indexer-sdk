@@ -21,8 +21,14 @@ precision and integer truncation. It does not use a relative-rate tolerance:
 a one-uatom difference selects the wallet. An unchanged amount skips the wallet
 only if its prior stored row exists, has no status or error bound, agrees with
 every checked stake (including zero/no delegation), and has no row already in
-the new window. A 32-byte account, unreadable shares/holdings, a later named
-index hole or a disagreement keeps the wallet selected.
+the new window. Unreadable shares/holdings, a later named index hole or a
+disagreement keeps the wallet selected. A 32-byte account (share record,
+interchain account, contract) is kept only when the window reaches below
+`shareRecordsNamedFrom` (19639600 on cosmoshub-4): above it every message that
+moves a share record names the record, so its rebuild reads only events the
+planner's named query already reads, as a 20-byte wallet's does
+(`stakerKeptWhy`). The plan line adds the 32-byte count to the skipped
+stakers, and the dry run writes them to `skipped-32byte.txt`.
 
 Every delegating and unbonding wallet of a validator slashed in the window is
 selected. Slashes after the window also disable stake narrowing for that

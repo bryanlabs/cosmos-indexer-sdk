@@ -33,7 +33,7 @@ func (s *Server) handleCatalog(w http.ResponseWriter, _ *http.Request) {
 		},
 		"reports": []map[string]string{
 			{apiPath: apiIncome, apiPurpose: "Income report: staking rewards, commission, protocol income and tagged receipts, with validator jurisdiction subtotals."},
-			{apiPath: api8949Path, apiPurpose: "IRS Form 8949 disposals, FIFO per asset, per wallet."},
+			{apiPath: api8949Path, apiPurpose: "IRS Form 8949 disposals per asset, per wallet: FIFO, or highest cost first with lot_method=hifo from lot_method_since."},
 			{apiPath: apiScheduleD, apiPurpose: "Schedule D short and long term totals."},
 			{apiPath: api990TPath, apiPurpose: "Form 990-T unrelated business taxable income estimate for retirement account wallets."},
 			{apiPath: "/journal", apiPurpose: "Double-entry general ledger journal in USD for a controller's books."},

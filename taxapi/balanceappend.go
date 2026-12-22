@@ -391,8 +391,20 @@ func (p appendPlan) summary() string {
 	for _, c := range p.counts {
 		parts = append(parts, fmt.Sprintf("%s %d", c.rule, c.n))
 	}
-	parts = append(parts, fmt.Sprintf("stakers skipped with an unchanged stake %d", len(p.skipped)))
+	parts = append(parts, fmt.Sprintf("stakers skipped with an unchanged stake %d (32-byte accounts %d)", len(p.skipped), len(p.skippedLong())))
 	return strings.Join(parts, ", ")
+}
+
+// skippedLong is the skipped stakers that are 32-byte accounts, sorted as
+// skipped is.
+func (p appendPlan) skippedLong() []string {
+	var out []string
+	for _, a := range p.skipped {
+		if moduleLengthAccount(a) {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // accountOf is the account an attribute value names: an account address
@@ -611,9 +623,10 @@ const (
 // attributed, unindexed blocks or an index hole of unknown addresses after
 // the window (every validator with a rate recorded at a day end); a rate
 // missing at a day end or proved absent; a validator at one token per share at the tip, which the walk
-// takes as one throughout. A 32-byte account (a share record or an
-// interchain account) and a staker an index hole after the window names are
-// always rebuilt.
+// takes as one throughout. A staker an index hole after the window names is
+// always rebuilt, and a 32-byte account (a share record, an interchain
+// account or a contract) is when the window reaches below
+// shareRecordsNamedFrom (stakerKeptWhy).
 func (s *Server) appendStakes(chain, prefix string, ids []int64, node *ledgerNode, tip heightTime, heights []int64, days []time.Time, changed, affected map[string]bool, out map[string]bool, count func(string)) ([]string, error) {
 	hi := heights[len(heights)-1]
 	whole := map[string]string{}
@@ -771,13 +784,10 @@ func (s *Server) appendStakes(chain, prefix string, ids []int64, node *ledgerNod
 	}
 	var check []string
 	for a, c := range cand {
-		switch {
-		case c.why != "":
-		case moduleLengthAccount(a):
-			c.why = "32-byte account"
-		case holeAfter[a]:
-			c.why = "named by an index hole after the window"
-		default:
+		if c.why == "" {
+			c.why = stakerKeptWhy(chain, heights[0], a, holeAfter)
+		}
+		if c.why == "" {
 			check = append(check, a)
 		}
 	}
@@ -819,6 +829,33 @@ func (s *Server) appendStakes(chain, prefix string, ids []int64, node *ledgerNod
 		}
 	}
 	return skipped, nil
+}
+
+// stakeRecordUnnamed is why a 32-byte staker is rebuilt in a window that
+// reaches below shareRecordsNamedFrom.
+const stakeRecordUnnamed = "32-byte account in a window before redemptions name share records"
+
+// stakerKeptWhy says why staker a, whose stake on the checked validators is
+// unchanged, is rebuilt anyway rather than checked against its stored row, or
+// "" to check it. lo is the end of the last built day.
+//
+// A 32-byte account (a share record, an interchain account or a contract)
+// is checked like any other once the window, from two blocks below lo, lies
+// where every message that moves a share record's delegation names the
+// record: there its rebuild reads only events whose attribute is its address
+// (ledgerStakeEvents, and shareRecordEventsFor only from messages that name
+// it), which the planner's named query reads for every address, and the
+// walk's one other 32-byte branch, the refusal below
+// shareRecordsNamedFrom, is not reached. Below it a redemption can move a
+// record without naming it, so it is rebuilt.
+func stakerKeptWhy(chain string, lo int64, a string, holeAfter map[string]bool) string {
+	switch {
+	case moduleLengthAccount(a) && lo-2 < shareRecordsNamedFrom(chain):
+		return stakeRecordUnnamed
+	case holeAfter[a]:
+		return "named by an index hole after the window"
+	}
+	return ""
 }
 
 // moduleLengthAccount says addr holds 32 bytes, as share record and
