@@ -176,6 +176,9 @@ type windowedReview struct {
 	// OrderUnconfirmed counts every row of the report whose replay order is
 	// unconfirmed, kept or not.
 	OrderUnconfirmed int
+	// SlashLossIncomplete counts every row of the report whose slash loss is
+	// not settled, kept or not.
+	SlashLossIncomplete int
 	// Used holds every decision key a row of the report was decided by.
 	Used map[string]bool
 }
@@ -187,6 +190,7 @@ func (r windowedReview) readiness() ReportReadiness {
 	readiness := readinessForRows(r.Rows)
 	readiness.FeeOutcomeUnknown = r.FeeOutcomeUnknown
 	readiness.OrderUnconfirmed = r.OrderUnconfirmed
+	readiness.SlashLossIncomplete = r.SlashLossIncomplete
 	return readiness
 }
 
@@ -254,6 +258,9 @@ func (s *Server) reviewedWindows(reader *Server, chain string, addresses []strin
 				}
 				if row.OrderUnconfirmed {
 					review.OrderUnconfirmed++
+				}
+				if row.SlashIncomplete {
+					review.SlashLossIncomplete++
 				}
 				if !keptForReview(row) {
 					continue

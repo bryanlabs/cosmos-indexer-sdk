@@ -36,6 +36,14 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   the second with seqscan and hashjoin off) against the node's proposal
   list, commission changes from create and edit validator messages.
   Slashing stays null until the ledger records it. Private: no cache.
+- Slash losses (OPS-897, methodology v39, 2026-12-22): `taxapi/slashloss.go`
+  computes each delegator's exact loss from a slash with the SDK's Keeper.Slash
+  arithmetic on the state before the slash block, `slashscan.go` stores it in
+  `tax_slash_scans` and `tax_slash_losses` (`taxledger -slash-scan`, and after
+  every `-days-append`), and `slashrows.go` reads it into reports as
+  `slash_loss` rows, a zero-proceeds disposal by the lot method. A slash the
+  scan cannot settle gives an incomplete row with no amount, never a guess.
+  Older slashes need the scan run against an archive node (REST and RPC).
 - Reporting currencies (OPS-761, methodology v37, 2026-12-20): `taxapi/fx.go`
   reads the public ECB EUR-base archive, caches a cross-rate per currency and
   UTC day in memory, and serves `GET /fx-series`. `reporting_currency` defaults

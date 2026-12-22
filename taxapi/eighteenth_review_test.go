@@ -386,7 +386,8 @@ func TestEighteenthPositionBackfillChangesTheFingerprint(t *testing.T) {
 				classification = q
 			}
 		})
-		for j := 0; j < 6; j++ {
+		// The slash table check is the seventh query.
+		for j := 0; j < 7; j++ {
 			m.ExpectQuery(".*").WillReturnRows(sqlmock.NewRows([]string{"exact", "timestamp"}))
 		}
 		m.ExpectQuery("wallet_t").WillReturnRows(sqlmock.NewRows([]string{"kind", "exact"}).
