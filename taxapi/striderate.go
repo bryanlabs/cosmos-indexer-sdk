@@ -216,13 +216,19 @@ const (
 	strideMarketKept
 	// strideDerived: no market price; priced at the redemption value.
 	strideDerived
-	// strideMarketRejectedDerived: the market price is outside the band and
-	// the day's rate is evidenced, so the row takes the redemption value.
+	// strideMarketRejectedDerived: the market price is a feed error (see
+	// strideFeedError) and the day's rate is evidenced, so the row takes the
+	// redemption value.
 	strideMarketRejectedDerived
-	// strideMarketRejectedMissing: the market price is outside the band the
-	// bracketing rates allow and the day's rate is not evidenced, so the row
-	// stays unpriced: a wrong price is worse than a missing one.
+	// strideMarketRejectedMissing: the market price is a feed error and the
+	// day's rate is not evidenced, so the row stays unpriced: a wrong price is
+	// worse than a missing one.
 	strideMarketRejectedMissing
+	// strideMarketFlagged: the market price is outside the band but is not a
+	// feed error, so it may be a real discount or premium (stOSMO after the
+	// rates froze traded near 0.70 of redemption value on DefiLlama too). The
+	// row keeps the market price and is flagged.
+	strideMarketFlagged
 	// strideNoRate: no market price and no evidenced rate; unpriced.
 	strideNoRate
 )
@@ -233,6 +239,7 @@ var strideOutcomeNames = map[strideOutcome]string{
 	strideDerived:               "derived",
 	strideMarketRejectedDerived: "market_rejected_derived",
 	strideMarketRejectedMissing: "market_rejected_missing",
+	strideMarketFlagged:         "market_flagged",
 	strideNoRate:                "no_rate",
 }
 
@@ -247,13 +254,35 @@ type strideDecision struct {
 }
 
 // rejected reports whether the oracle's market price was set aside.
-func (d strideDecision) rejected() bool {
-	return d.outcome == strideMarketRejectedDerived || d.outcome == strideMarketRejectedMissing
+func (o strideOutcome) rejected() bool {
+	return o == strideMarketRejectedDerived || o == strideMarketRejectedMissing
+}
+
+// strideFeedErrorBand is how close to the underlying's own price a Stride
+// market price must be to count as the feed serving the underlying's price:
+// every set-aside 2026 stATOM, stOSMO and stINJ day but 12 sat within 2% of it.
+const (
+	strideFeedErrorLow  = 0.98
+	strideFeedErrorHigh = 1.02
+	strideFeedErrorJump = 10.0
+)
+
+// strideFeedError reports whether a market price outside the band is a feed
+// error rather than a possible real dislocation: it equals the underlying's
+// price (ratio to the underlying 0.98 to 1.02), or it is more than 10 times
+// above or below the reference value lo to hi.
+func strideFeedError(market, underlying, lo, hi float64) bool {
+	toUnderlying := market / underlying
+	if toUnderlying >= strideFeedErrorLow && toUnderlying <= strideFeedErrorHigh {
+		return true
+	}
+	return market > strideFeedErrorJump*hi || market < lo/strideFeedErrorJump
 }
 
 // decideStridePrice applies the Stride rule to one voucher day: the market
-// price when it is inside the band around the redemption value, otherwise the
-// redemption value where the day's rate is evidenced, otherwise no price.
+// price when it is inside the band around the redemption value, or outside it
+// but not a feed error (flagged); for a feed error, the redemption value where
+// the day's rate is evidenced, otherwise no price.
 func decideStridePrice(t strideRateTable, zone, day string, market float64, marketSource string, marketFound bool, underlying float64, underlyingFound bool) strideDecision {
 	keep := strideDecision{usd: market, found: marketFound, source: marketSource, outcome: strideUnchecked}
 	if !underlyingFound || underlying <= 0 {
@@ -271,6 +300,10 @@ func decideStridePrice(t strideRateTable, zone, day string, market float64, mark
 			keep.outcome, keep.ratio = strideMarketKept, ratio
 			return keep
 		}
+		if !strideFeedError(market, underlying, value, value) {
+			keep.outcome, keep.ratio = strideMarketFlagged, ratio
+			return keep
+		}
 		derived.outcome, derived.ratio = strideMarketRejectedDerived, ratio
 		return derived
 	}
@@ -284,6 +317,10 @@ func decideStridePrice(t strideRateTable, zone, day string, market float64, mark
 	ratio := market / underlying
 	if ratio >= strideBandLow*lo && ratio <= strideBandHigh*hi {
 		keep.outcome, keep.ratio = strideMarketKept, ratio
+		return keep
+	}
+	if !strideFeedError(market, underlying, lo*underlying, hi*underlying) {
+		keep.outcome, keep.ratio = strideMarketFlagged, ratio
 		return keep
 	}
 	return strideDecision{outcome: strideMarketRejectedMissing, ratio: ratio}
@@ -330,22 +367,22 @@ func (c strideConfig) applies(zone, day string) bool {
 
 // stridePrice applies the Stride check to a voucher's oracle answer. Other
 // denoms, and days the check does not apply to, pass through unchanged.
-func (o *Oracle) stridePrice(chain, denom, date string, usd float64, source string, found bool) (float64, string, bool, bool) {
+func (o *Oracle) stridePrice(chain, denom, date string, usd float64, source string, found bool) (float64, string, bool, strideOutcome) {
 	zone, ok := strideVoucherZone(chain, denom)
 	if !ok || !o.stride.applies(zone.name, date) {
-		return usd, source, found, false
+		return usd, source, found, strideUnchecked
 	}
 	under, _, underFound := o.PriceAtSource(chain, zone.underlying, date)
 	d := decideStridePrice(o.stride.rates, zone.name, date, usd, source, found, under, underFound)
 	noteStrideOutcome(zone.name, date, usd, d)
-	return d.usd, d.source, d.found, d.rejected()
+	return d.usd, d.source, d.found, d.outcome
 }
 
 // ReferencePrice is the reference price of a denom on a day as reports use
 // it: the oracle's price for the trace base, then for the exact voucher, then
-// the Stride check for a listed Stride voucher. rejected reports a market
-// price the Stride check set aside.
-func (o *Oracle) ReferencePrice(chain, base, denom, date string) (usd float64, source string, found, rejected bool) {
+// the Stride check for a listed Stride voucher, with what that check made of
+// the day.
+func (o *Oracle) ReferencePrice(chain, base, denom, date string) (usd float64, source string, found bool, stride strideOutcome) {
 	usd, source, found = o.PriceAtSource(chain, base, date)
 	if !found && base != denom {
 		usd, source, found = o.PriceAtSource(chain, denom, date)
@@ -379,13 +416,15 @@ func noteStrideOutcome(zone, day string, market float64, d strideDecision) {
 		log.Printf("stride price: %s %s market %g is %.3f times the redemption value; priced at the redemption value %g", zone, day, market, d.ratio, d.usd)
 	case strideMarketRejectedMissing:
 		log.Printf("stride price: %s %s market %g is %.3f times the underlying, outside the rates around a day with no evidenced rate; left unpriced", zone, day, market, d.ratio)
+	case strideMarketFlagged:
+		log.Printf("stride price: %s %s market %g is outside the redemption band (ratio %.3f) but not a feed error; kept and flagged", zone, day, market, d.ratio)
 	}
 }
 
 // writeStrideMetrics writes the distinct zone days the Stride check has seen
 // since start, by outcome.
 func writeStrideMetrics(w http.ResponseWriter) {
-	fmt.Fprintln(w, "# HELP tax_stride_price_days_total Stride voucher days priced since start, by zone and outcome (market_rejected_* are market prices set aside).")
+	fmt.Fprintln(w, "# HELP tax_stride_price_days_total Stride voucher days priced since start, by zone and outcome (market_rejected_* are market prices set aside, market_flagged are kept outside the band).")
 	fmt.Fprintln(w, "# TYPE tax_stride_price_days_total counter")
 	strideCountsMu.Lock()
 	keys := make([]string, 0, len(strideCounts))

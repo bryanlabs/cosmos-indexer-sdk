@@ -68,6 +68,9 @@ type Row struct {
 	// value (striderate.go): the row then carries the redemption value, or no
 	// price when that day's redemption rate is not evidenced.
 	PriceMarketRejected bool `json:",omitempty"`
+	// PriceMarketFlagged marks a Stride token row that keeps a market price
+	// outside the Stride redemption band because it is not a feed error.
+	PriceMarketFlagged bool `json:",omitempty"`
 	// FeeOutcomeUnknown marks a fee row of a failed transaction whose charge
 	// the index has not recorded: the chain charged either DeclaredFee or
 	// nothing. Amount and ValueUSD are 0 and the row is left out of totals,
@@ -327,6 +330,9 @@ func (r Row) description() string {
 	if priceSource(r) == priceSourceStrideRedemption {
 		d += " (" + strideRedemptionNote + ")"
 	}
+	if r.PriceMarketFlagged {
+		d += strideFlaggedNote
+	}
 	if r.PriceMarketRejected {
 		d += strideRejectedNote
 	}
@@ -338,6 +344,10 @@ func (r Row) description() string {
 
 // strideRejectedNote marks a Stride token row whose market price was set aside.
 const strideRejectedNote = " (market price set aside: outside the Stride redemption band)"
+
+// strideFlaggedNote marks a Stride token row that keeps its market price
+// outside the band.
+const strideFlaggedNote = " (market price outside the Stride redemption band, kept)"
 
 // userPriceNote marks a row valued at a price the user entered.
 const userPriceNote = " (user-supplied price, not an oracle price)"

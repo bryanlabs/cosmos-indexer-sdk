@@ -907,7 +907,7 @@ func (s *Server) buildRow(chain string, meta map[string]DenomMeta, ts time.Time,
 	// changed the lookup key: the oracle may know a price or pinned stablecoin
 	// policy for that on-chain denom even when it has no entry for the trace's
 	// base denom. A listed Stride voucher then gets the Stride check.
-	usdF, source, found, marketRejected := s.oracle.ReferencePrice(chain, base, denom, date)
+	usdF, source, found, stride := s.oracle.ReferencePrice(chain, base, denom, date)
 	if found && !mismatch {
 		price = decimal.NewFromFloat(usdF)
 		oracleSource = source
@@ -922,7 +922,8 @@ func (s *Server) buildRow(chain string, meta map[string]DenomMeta, ts time.Time,
 		DecimalsAssumed:     assumed,
 		PriceMissing:        priceMissing,
 		PriceOracleSource:   oracleSource,
-		PriceMarketRejected: marketRejected && !mismatch,
+		PriceMarketRejected: stride.rejected() && !mismatch,
+		PriceMarketFlagged:  stride == strideMarketFlagged && !mismatch,
 		AssetIdentity:       identity,
 	}
 }
