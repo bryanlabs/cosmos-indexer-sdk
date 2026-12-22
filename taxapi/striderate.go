@@ -226,8 +226,9 @@ const (
 	strideMarketRejectedMissing
 	// strideMarketFlagged: the market price is outside the band but is not a
 	// feed error, so it may be a real discount or premium (stOSMO after the
-	// rates froze traded near 0.70 of redemption value on DefiLlama too). The
-	// row keeps the market price and is flagged.
+	// rates froze traded near 0.70 of redemption value on DefiLlama too), or the
+	// day is after the freeze and before redemption was proven. The row keeps
+	// the market price and is flagged.
 	strideMarketFlagged
 	// strideNoRate: no market price and no evidenced rate; unpriced.
 	strideNoRate
@@ -279,10 +280,38 @@ func strideFeedError(market, underlying, lo, hi float64) bool {
 	return market > strideFeedErrorJump*hi || market < lo/strideFeedErrorJump
 }
 
+// strideFrozen is the day Stride froze its redemption rates. After it a
+// token could leave at the rate only through a funded redemption pool on
+// Osmosis, so until that is proven the market was the only exit and its price
+// is the token's value, however far from the rate.
+const strideFrozen = "2026-10-12"
+
+// strideRedemptionProvenFrom is the first day each zone's redemption pool is
+// proven to pay out: stATOM pool 3634 was empty until it was funded on
+// 2026-11-10 17:40 UTC; stOSMO pool 3647 already held 2.5M OSMO at the oldest
+// queryable state, 2026-11-05 08:00 UTC (its funding date is not
+// recoverable), and is taken from 2026-11-08. Other zones have no proven date.
+var strideRedemptionProvenFrom = map[string]string{
+	"stATOM": "2026-11-11",
+	"stOSMO": "2026-11-08",
+}
+
+// strideRedemptionUnproven reports whether the day falls after the freeze and
+// before the zone's redemption is proven, when a stored market price is never
+// set aside.
+func strideRedemptionUnproven(zone, day string) bool {
+	if day <= strideFrozen {
+		return false
+	}
+	from, ok := strideRedemptionProvenFrom[zone]
+	return !ok || day < from
+}
+
 // decideStridePrice applies the Stride rule to one voucher day: the market
 // price when it is inside the band around the redemption value, or outside it
-// but not a feed error (flagged); for a feed error, the redemption value where
-// the day's rate is evidenced, otherwise no price.
+// but not a feed error, or on a day whose redemption is unproven (flagged); for
+// a feed error, the redemption value where the day's rate is evidenced,
+// otherwise no price.
 func decideStridePrice(t strideRateTable, zone, day string, market float64, marketSource string, marketFound bool, underlying float64, underlyingFound bool) strideDecision {
 	keep := strideDecision{usd: market, found: marketFound, source: marketSource, outcome: strideUnchecked}
 	if !underlyingFound || underlying <= 0 {
@@ -300,7 +329,7 @@ func decideStridePrice(t strideRateTable, zone, day string, market float64, mark
 			keep.outcome, keep.ratio = strideMarketKept, ratio
 			return keep
 		}
-		if !strideFeedError(market, underlying, value, value) {
+		if !strideFeedError(market, underlying, value, value) || strideRedemptionUnproven(zone, day) {
 			keep.outcome, keep.ratio = strideMarketFlagged, ratio
 			return keep
 		}
@@ -319,7 +348,7 @@ func decideStridePrice(t strideRateTable, zone, day string, market float64, mark
 		keep.outcome, keep.ratio = strideMarketKept, ratio
 		return keep
 	}
-	if !strideFeedError(market, underlying, lo*underlying, hi*underlying) {
+	if !strideFeedError(market, underlying, lo*underlying, hi*underlying) || strideRedemptionUnproven(zone, day) {
 		keep.outcome, keep.ratio = strideMarketFlagged, ratio
 		return keep
 	}

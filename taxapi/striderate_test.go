@@ -86,6 +86,7 @@ func TestDecideStridePrice(t *testing.T) {
 	junoRate := mustRate(t, "stJUNO", "2026-01-10")
 	osmoRate := mustRate(t, "stOSMO", "2026-11-02")
 	atomRate := mustRate(t, "stATOM", "2026-05-05")
+	frozenAtom := mustRate(t, "stATOM", "2026-10-20")
 	before := mustRate(t, "stATOM", "2026-01-15")
 	after := mustRate(t, "stATOM", "2026-01-21")
 	cases := []struct {
@@ -102,7 +103,15 @@ func TestDecideStridePrice(t *testing.T) {
 		wantRejectedLog bool
 	}{
 		{"stJUNO January priced as JUNO", "stJUNO", "2026-01-10", 0.05, true, 0.05, true, strideMarketRejectedDerived, junoRate * 0.05, true, priceSourceStrideRedemption, true},
-		{"stOSMO November priced as OSMO", "stOSMO", "2026-11-02", 0.12, true, 0.12, true, strideMarketRejectedDerived, osmoRate * 0.12, true, priceSourceStrideRedemption, true},
+		{"stOSMO priced as OSMO once redemption is proven", "stOSMO", "2026-11-09", 0.12, true, 0.12, true, strideMarketRejectedDerived, osmoRate * 0.12, true, priceSourceStrideRedemption, true},
+		{"stOSMO priced as OSMO before redemption is proven stays market", "stOSMO", "2026-11-02", 0.12, true, 0.12, true, strideMarketFlagged, 0.12, true, "coingecko", false},
+		{"stOSMO on the freeze day is checked as before", "stOSMO", "2026-10-12", 0.12, true, 0.12, true, strideMarketRejectedDerived, mustRate(t, "stOSMO", "2026-10-12") * 0.12, true, priceSourceStrideRedemption, true},
+		{"stATOM after the freeze stays market at any ratio", "stATOM", "2026-10-20", 2000 * frozenAtom * 4, true, 4, true, strideMarketFlagged, 2000 * frozenAtom * 4, true, "coingecko", false},
+		{"stATOM after the freeze inside the band", "stATOM", "2026-10-20", 0.97 * frozenAtom * 4, true, 4, true, strideMarketKept, 0.97 * frozenAtom * 4, true, "coingecko", false},
+		{"stATOM priced as ATOM the day before redemption is proven", "stATOM", "2026-11-10", 4, true, 4, true, strideMarketFlagged, 4, true, "coingecko", false},
+		{"stATOM priced as ATOM from the proven day", "stATOM", "2026-11-11", 4, true, 4, true, strideMarketRejectedDerived, frozenAtom * 4, true, priceSourceStrideRedemption, true},
+		{"a zone with no proven date stays market after the freeze", "stINJ", "2026-11-20", 20, true, 20, true, strideMarketFlagged, 20, true, "coingecko", false},
+		{"no market after the freeze is derived", "stOSMO", "2026-11-02", 0, false, 0.12, true, strideDerived, osmoRate * 0.12, true, priceSourceStrideRedemption, false},
 		{"2,000 times the value", "stATOM", "2026-05-05", 2000 * atomRate * 4, true, 4, true, strideMarketRejectedDerived, atomRate * 4, true, priceSourceStrideRedemption, true},
 		{"usual discount kept", "stATOM", "2026-05-05", 0.98 * atomRate * 4, true, 4, true, strideMarketKept, 0.98 * atomRate * 4, true, "coingecko", false},
 		{"band bottom kept", "stATOM", "2026-05-05", strideBandLow * atomRate * 4, true, 4, true, strideMarketKept, strideBandLow * atomRate * 4, true, "coingecko", false},
@@ -260,9 +269,9 @@ func TestStrideRowsUseRedemptionValue(t *testing.T) {
 	juno := strideVouchers[testStJUNO].underlying
 	prices := map[string]map[string]float64{
 		apiUatom:   {"2026-01-10": 2, "2026-01-17": 2, "2026-01-18": 2, "2026-05-05": 2, "2026-11-05": 2, "2026-12-01": 2, "2025-06-01": 2},
-		osmo:       {"2026-11-02": 0.12},
+		osmo:       {"2026-11-09": 0.12},
 		juno:       {"2026-01-10": 0.05},
-		testStOSMO: {"2026-11-02": 0.12},
+		testStOSMO: {"2026-11-09": 0.12},
 		testStJUNO: {"2026-01-10": 0.05},
 		testStATOM: {
 			"2026-01-10": 2,
@@ -278,7 +287,7 @@ func TestStrideRowsUseRedemptionValue(t *testing.T) {
 		{testStATOM, "stATOM", "2026-01-10"},
 		{testStATOM, "stATOM", "2026-11-05"},
 		{testStATOM, "stATOM", "2026-12-01"},
-		{testStOSMO, "stOSMO", "2026-11-02"},
+		{testStOSMO, "stOSMO", "2026-11-09"},
 		{testStJUNO, "stJUNO", "2026-01-10"},
 	}
 	for _, c := range derived {
@@ -411,45 +420,65 @@ func TestStoredStrideRedemptionRowsAreLabelled(t *testing.T) {
 	}
 }
 
-// A market price outside the band that is not a feed error keeps its value
-// and is flagged in the row, its description, the journal and the metric; an
-// in-band DefiLlama archive price is served as a market price.
-func TestStrideFlaggedAndDefiLlamaRows(t *testing.T) {
+// A market price outside the band that is not a feed error, or on a day
+// whose redemption is unproven, keeps its value and is flagged in the row,
+// its description, the journal and the metric; stored DefiLlama and Osmosis
+// DEX prices in the band are served as market prices, and a stored
+// stride-redemption-rate row keeps that label.
+func TestStrideFlaggedAndStoredSourceRows(t *testing.T) {
 	osmo := strideVouchers[testStOSMO].underlying
 	discount := 0.661 * mustRate(t, "stOSMO", "2026-11-13") * 0.12
-	archive := 0.987 * mustRate(t, "stATOM", "2026-01-10") * 2.59
+	dex := 0.97 * mustRate(t, "stATOM", "2026-01-10") * 2.59
+	archive := 0.987 * mustRate(t, "stATOM", "2026-01-12") * 2.6
+	redemption := mustRate(t, "stOSMO", "2026-11-12") * 0.12
 	prices := map[string]map[string]float64{
-		apiUatom:   {"2026-01-10": 2.59},
-		osmo:       {"2026-11-13": 0.12},
-		testStOSMO: {"2026-11-13": discount},
-		testStATOM: {"2026-01-10": archive},
+		apiUatom:   {"2026-01-10": 2.59, "2026-01-12": 2.6},
+		osmo:       {"2026-11-02": 0.12, "2026-11-12": 0.12, "2026-11-13": 0.12},
+		testStOSMO: {"2026-11-02": 0.12, "2026-11-12": redemption, "2026-11-13": discount},
+		testStATOM: {"2026-01-10": dex, "2026-01-12": archive},
 	}
-	sources := map[string]map[string]string{testStATOM: {"2026-01-10": "defillama-coingecko-daily"}}
+	sources := map[string]map[string]string{
+		testStATOM: {"2026-01-10": "osmosis-dex-daily-open", "2026-01-12": "defillama-coingecko-daily"},
+		testStOSMO: {"2026-11-12": priceSourceStrideRedemption},
+	}
 	s := NewServer(nil, NewOracle(strideTestOracle(t, prices, sources).URL, strideTestNode(t).URL), DefaultNativeAsset)
 
-	flagged := strideRow(t, s, testStOSMO, "2026-11-13")
-	if flagged.PriceMissing || !flagged.PriceUSD.Equal(decimal.NewFromFloat(discount)) || !flagged.PriceMarketFlagged || flagged.PriceMarketRejected {
-		t.Fatalf("flagged market price not kept: %+v", flagged)
-	}
-	if priceSource(flagged) != priceSourceReference || !strings.Contains(flagged.description(), strideFlaggedNote) {
-		t.Fatalf("flagged row: %s %s", priceSource(flagged), flagged.description())
-	}
-	lines := mustBuildJournal(t, []Row{flagged}, nil)
-	if len(lines) == 0 || !strings.Contains(lines[0].Memo, "[market price outside the Stride redemption band, kept]") {
-		t.Fatalf("flagged journal memo: %+v", lines)
+	for _, c := range []struct {
+		name, denom, day string
+		usd              float64
+		oracleSource     string
+		source           string
+		flagged          bool
+		note             string
+	}{
+		{"post-freeze discount", testStOSMO, "2026-11-13", discount, "coingecko", priceSourceReference, true, strideFlaggedNote},
+		{"stOSMO at the OSMO price before redemption is proven", testStOSMO, "2026-11-02", 0.12, "coingecko", priceSourceReference, true, strideFlaggedNote},
+		{"stored redemption row", testStOSMO, "2026-11-12", redemption, priceSourceStrideRedemption, priceSourceStrideRedemption, false, strideRedemptionNote},
+		{"stored Osmosis DEX open", testStATOM, "2026-01-10", dex, "osmosis-dex-daily-open", priceSourceOsmosisDEX, false, ""},
+		{"stored DefiLlama archive", testStATOM, "2026-01-12", archive, "defillama-coingecko-daily", priceSourceReference, false, ""},
+	} {
+		row := strideRow(t, s, c.denom, c.day)
+		if row.PriceMissing || !row.PriceUSD.Equal(decimal.NewFromFloat(c.usd)) || row.PriceOracleSource != c.oracleSource ||
+			priceSource(row) != c.source || row.PriceMarketFlagged != c.flagged || row.PriceMarketRejected {
+			t.Fatalf("%s: %s %s %+v", c.name, priceSource(row), row.PriceUSD, row)
+		}
+		desc := row.description()
+		if c.note != "" && !strings.Contains(desc, c.note) {
+			t.Fatalf("%s: description %q lacks %q", c.name, desc, c.note)
+		}
+		if c.note == "" && (strings.Contains(desc, strideRedemptionNote) || strings.Contains(desc, strideFlaggedNote)) {
+			t.Fatalf("%s: market row described as %q", c.name, desc)
+		}
+		if c.flagged {
+			lines := mustBuildJournal(t, []Row{row}, nil)
+			if len(lines) == 0 || !strings.Contains(lines[0].Memo, "[market price outside the Stride redemption band, kept]") {
+				t.Fatalf("%s journal memo: %+v", c.name, lines)
+			}
+		}
 	}
 	rec := httptest.NewRecorder()
 	writeStrideMetrics(rec)
 	if want := `tax_stride_price_days_total{zone="stOSMO",outcome="market_flagged"}`; !strings.Contains(rec.Body.String(), want) {
 		t.Fatalf("metrics lack %s:\n%s", want, rec.Body.String())
-	}
-
-	market := strideRow(t, s, testStATOM, "2026-01-10")
-	if !market.PriceUSD.Equal(decimal.NewFromFloat(archive)) || market.PriceOracleSource != "defillama-coingecko-daily" ||
-		priceSource(market) != priceSourceReference || market.PriceMarketFlagged || market.PriceMarketRejected {
-		t.Fatalf("in-band DefiLlama price not served as market: %+v", market)
-	}
-	if strings.Contains(market.description(), strideRedemptionNote) {
-		t.Fatalf("DefiLlama row labelled as derived: %s", market.description())
 	}
 }
