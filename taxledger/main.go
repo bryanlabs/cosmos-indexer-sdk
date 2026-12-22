@@ -121,6 +121,8 @@ func main() {
 	daysBatch := flag.Int("days-batch", 2000, "addresses read per batch of the build")
 	daysWorkers := flag.Int("days-workers", 8, "addresses built in parallel")
 	daysAppend := flag.Bool("days-append", false, "append the finished days after the stored balance build")
+	daysWalkDry := flag.String("days-walkback-dry-run", "", "read only: with -days-from and -days-to (the first day of the built span), walk the wallets of -days-walkback-wallets back over those days without storing anything, and compare the last day with its stored rows; writes counts to this new directory")
+	daysWalkWallets := flag.String("days-walkback-wallets", "", "file of account addresses, one per line, -days-walkback-dry-run walks")
 	daysAppendDry := flag.String("days-append-dry-run", "", "read only: plan the next append into this new directory and run the full rebuild, without storing it, for a sample of the stakers it skips and the wallets it rebuilds")
 	daysAppendPreview := flag.Bool("days-append-dry-run-plan-only", false, "with a pinned past-day dry run: verify slash selection and write aggregate preview.json only, no wallet walks; does not cap archive planning")
 	daysAppendSample := flag.Int("days-append-dry-run-sample", 500, "wallets of each kind -days-append-dry-run rebuilds")
@@ -307,6 +309,15 @@ func main() {
 	if *daysAppendDry != "" {
 		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", daysAppendTimeout.Milliseconds()))
 	}
+	if *daysWalkDry != "" {
+		if *daysFrom == "" || *daysTo == "" || *daysWalkWallets == "" {
+			log.Fatal("-days-walkback-dry-run needs -days-from, -days-to and -days-walkback-wallets")
+		}
+		if *daysAppendDry != "" || *daysAppend || *daysRebuild != "" || *daysDeferred || *flows || *apply {
+			log.Fatal("-days-walkback-dry-run cannot be combined with another ledger operation")
+		}
+		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", daysAppendTimeout.Milliseconds()))
+	}
 	db, err := indexerDB.PostgresDbConnect(
 		env("DB_HOST", "localhost"),
 		env("DB_PORT", "5432"),
@@ -423,6 +434,10 @@ func main() {
 		deferredDays(db, *chain, *daysSegment, *daysReaders, *daysOnly, *daysWriteWait)
 		return
 	}
+	if *daysWalkDry != "" {
+		walkBackDryRun(db, *chain, *daysFrom, *daysTo, *daysWalkWallets, *daysWalkDry, *daysWorkers)
+		return
+	}
 	if *daysFrom != "" {
 		buildDays(db, *chain, *daysFrom, *daysTo, *daysBatch, *daysWorkers)
 		return
@@ -526,6 +541,31 @@ func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int) 
 	useAbsent(srv)
 	if err := srv.BuildBalanceDays(chain, "cosmos", node, from, to, batch, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
+	}
+}
+
+func walkBackDryRun(db *gorm.DB, chain, fromText, toText, walletsPath, dir string, workers int) {
+	from, err := time.Parse(time.DateOnly, fromText)
+	if err != nil {
+		log.Fatalf("-days-from: %v", err)
+	}
+	to, err := time.Parse(time.DateOnly, toText)
+	if err != nil {
+		log.Fatalf("-days-to: %v", err)
+	}
+	raw, err := os.ReadFile(walletsPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	named := strings.Fields(string(raw))
+	node, err := taxapi.NewLedgerNode()
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
+	if _, err := srv.DryRunWalkBack(chain, node, from, to, named, workers, dir, log.Printf); err != nil {
+		log.Fatalf("balance days walk-back dry run: %v", err)
 	}
 }
 
