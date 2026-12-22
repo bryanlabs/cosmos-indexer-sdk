@@ -268,6 +268,11 @@ func (s *Server) handle8949(w http.ResponseWriter, r *http.Request) {
 	}
 	chain := chainParam(q.Get(apiChain))
 	start, end := dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1))
+	sel, err := lotSelectionFromQuery(q)
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
 	rows, joint, err := s.walletRowsForRequest(r, chain, addr, s.genesisLotHistoryStart(chain, start), end)
 	if err != nil {
 		writeTaxError(w, err)
@@ -277,13 +282,14 @@ func (s *Server) handle8949(w http.ResponseWriter, r *http.Request) {
 	// per-wallet. Stamp which one for multi-address reports, which
 	// concatenate several of these responses (INF-204). With own transfers
 	// the other wallets are read only to carry lots across.
-	form := disposalsInPeriod(form8949ForWallet(rows, addr, joint), start, end)
+	form := disposalsInPeriod(form8949ForWalletWith(rows, addr, joint, sel), start, end)
 	// A nonzero count means this wallet isn't "pure on-chain" (INF-205): some
 	// lots arrived from outside our view, so the 8949 alone understates true
 	// completeness. Exposed as a header (the body is a CSV) so the web UI can
 	// gate the confident-download path without re-parsing the CSV.
 	w.Header().Set("X-Basis-Unknown-Count", strconv.Itoa(CountUnknownBasis(form)))
 	w.Header().Set("X-Proceeds-Unknown-Count", strconv.Itoa(CountUnknownProceeds(form)))
+	setLotMethodHeaders(w, sel)
 	w.Header().Set(apiContentType, apiCSVContentType)
 	w.Header().Set(apiContentDisposition, "attachment; filename=form-8949.csv")
 	_ = Write8949CSV(w, form)
@@ -298,17 +304,24 @@ func (s *Server) handleScheduleD(w http.ResponseWriter, r *http.Request) {
 	}
 	chain := chainParam(q.Get(apiChain))
 	start, end := dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1))
+	sel, err := lotSelectionFromQuery(q)
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
 	rows, joint, err := s.walletRowsForRequest(r, chain, addr, s.genesisLotHistoryStart(chain, start), end)
 	if err != nil {
 		writeTaxError(w, err)
 		return
 	}
-	form := disposalsInPeriod(form8949ForWallet(rows, addr, joint), start, end)
+	form := disposalsInPeriod(form8949ForWalletWith(rows, addr, joint, sel), start, end)
 	sched := BuildScheduleD(form)
+	sched.LotMethod, sched.LotMethodSince = sel.fields()[apiLotMethod], sel.fields()[apiLotMethodSince]
 	sched.Address = addr
 	sched.WalletByWallet = true
 	sched.UnknownBasisLines = CountUnknownBasis(form)
 	sched.UnknownProceedsLines = CountUnknownProceeds(form)
+	setLotMethodHeaders(w, sel)
 	w.Header().Set(apiContentType, apiJSONContentType)
 	_ = json.NewEncoder(w).Encode(sched)
 }

@@ -594,7 +594,7 @@ func checkRefused(read, marked []Row, wallets []string) (map[string]bool, string
 	if len(order) == 0 {
 		return refused, ""
 	}
-	component, unordered := unorderedComponents(without)
+	component, unordered := unorderedComponents(without, lotSelection{})
 	for _, i := range order {
 		if !unordered[component(without[i])] {
 			return nil, "the rule refused for its order a carry of a component whose order is fixed and run as the chain runs it"

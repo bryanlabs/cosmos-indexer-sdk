@@ -457,7 +457,7 @@ func singleWalletDigest() string {
 		g := newHistoryGen(seed, []string{"cosmos1genone"})
 		g.unpriced, g.manual = seed%3 == 0, seed%4 == 0
 		rows := g.history(25)["cosmos1genone"]
-		fmt.Fprintf(h, "%d|%+v\n", seed, Build8949(rows))
+		fmt.Fprintf(h, "%d|%s\n", seed, linesPrintedBeforeLotMethods(Build8949(rows)))
 		if !g.unpriced && !g.manual {
 			fmt.Fprintf(h, "%+v\n", BuildPositions(rows, g.at.AddDate(0, 0, 1), price))
 		}

@@ -111,20 +111,24 @@ func (s *Server) getOrStartReportJob(chain string, addresses []string, start, en
 
 // reportJobOptions are the report choices beyond scope, period, format,
 // decisions and tags. ownTransfers pairs the transfers between the report's
-// wallets (own_transfers=auto, owntransfers.go).
+// wallets (own_transfers=auto, owntransfers.go), and lots is the report's
+// lot method (lot_method, lotselection.go), which the carry rule runs under.
 type reportJobOptions struct {
 	ownTransfers bool
+	lots         lotSelection
 }
 
 // keySuffix is the options' part of the cache key. A report with every
 // option at its default keeps the key it had before the option existed, and
 // own transfers change nothing for a single wallet. A report over several
 // wallets with own transfers on is keyed by ownTransfersMatchVersion too.
+// A lot method other than FIFO is keyed with its effective date.
 func (o reportJobOptions) keySuffix(addresses []string) string {
+	suffix := ""
 	if o.ownTransfers && len(addresses) > 1 {
-		return "|own:" + ownTransfersAuto + "|match:" + ownTransfersMatchVersion
+		suffix = "|own:" + ownTransfersAuto + "|match:" + ownTransfersMatchVersion
 	}
-	return ""
+	return suffix + o.lots.keySuffix()
 }
 
 // ownTransfersMatchVersion is the version of how a report over several
@@ -273,7 +277,7 @@ func (s *Server) computeReportJobWith(key, chain string, addresses []string, sta
 		return
 	}
 	if opts.ownTransfers {
-		all = MarkOwnTransfers(all, addresses)
+		all = MarkOwnTransfersWith(all, addresses, opts.lots)
 	}
 	// The preview's Row Key column lets a person price or tag one row.
 	if !messageIndexesLoaded(all) {
@@ -371,12 +375,17 @@ func (s *Server) handleReportJob(w http.ResponseWriter, r *http.Request) {
 		writeTaxError(w, err)
 		return
 	}
+	lots, err := lotSelectionFromQuery(q)
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
 	startStr, endStr := q.Get(apiStart), q.Get(apiEnd)
 	start := dateParam(startStr, time.Time{})
 	end := dateParam(endStr, nowUTC().AddDate(0, 0, 1))
 	resync := q.Get("resync") == apiTrue
 
-	job, err := s.getOrStartReportJobWith(chain, addresses, start, end, startStr, endStr, format, resync, decisions, tags, reportJobOptions{ownTransfers: ownTransfers})
+	job, err := s.getOrStartReportJobWith(chain, addresses, start, end, startStr, endStr, format, resync, decisions, tags, reportJobOptions{ownTransfers: ownTransfers, lots: lots})
 	if err != nil {
 		writeTaxError(w, err)
 		return
@@ -395,7 +404,7 @@ func (s *Server) handleReportJob(w http.ResponseWriter, r *http.Request) {
 			writeTaxError(w, fmt.Errorf("cached report readiness unavailable: %w", err))
 			return
 		}
-		writeJSON(w, map[string]any{
+		body := map[string]any{
 			"preview_only": true,
 			apiReadiness:   readiness,
 			apiStatus:      ReportJobReady,
@@ -408,7 +417,11 @@ func (s *Server) handleReportJob(w http.ResponseWriter, r *http.Request) {
 			// The sanctions screen is read the same way, so a daily list
 			// refresh reaches reports that are already cached.
 			"sanctions_screen": s.sanctionsScreen(r.Context(), chain, addresses),
-		})
+		}
+		for k, v := range lots.fields() {
+			body[k] = v
+		}
+		writeJSON(w, body)
 	case ReportJobFailed:
 		writeJSON(w, map[string]any{apiStatus: ReportJobFailed, apiError: job.Error})
 	default:

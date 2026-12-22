@@ -917,6 +917,10 @@ func lineText(lines []Form8949Row) string {
 			b = append(b, f...)
 			b = append(b, 0)
 		}
+		if l.LotMethod != "" {
+			b = append(b, l.LotMethod...)
+			b = append(b, 0)
+		}
 		b = append(b, '\n')
 	}
 	return string(b)
@@ -957,8 +961,9 @@ func positionText(asset, denom string, q []lot) string {
 // oracleActual runs the lot engines over rows as a report does: each row's
 // Form 8949 lines by oracleID, each queue's position, and the carries the
 // engines could not carry whole.
-func oracleActual(rows []Row) (lines map[int]string, pos map[string]string, failed map[int]string) {
+func oracleActual(rows []Row, sel lotSelection) (lines map[int]string, pos map[string]string, failed map[int]string) {
 	e, p := newEngine8949(true), newEnginePositions(true)
+	e.sel, p.sel = sel, sel
 	lines = map[int]string{}
 	for _, r := range lotOrder(rows, true) {
 		e.step(r)
@@ -1001,16 +1006,20 @@ var checkCarries = func(rows []Row) { keepCarries(rows, true) }
 // carries MarkOwnTransfers paired and unpairs, in place, every carry it does
 // not keep. With guard, it last runs the check against own transfers off
 // (offMismatchWallets) and starts again if that unpairs anything.
-func keepCarries(rows []Row, guard bool) {
+func keepCarries(rows []Row, guard bool) { keepCarriesWith(rows, guard, lotSelection{}) }
+
+// keepCarriesWith is keepCarries for a report identified by sel: every run
+// of the lot engines the rule compares takes the lots the report takes.
+func keepCarriesWith(rows []Row, guard bool, sel lotSelection) {
 	for {
 		for {
-			unordered := refuseUnorderedComponents(rows)
-			uncarried := refuseUncarried(rows)
+			unordered := refuseUnorderedComponents(rows, sel)
+			uncarried := refuseUncarried(rows, sel)
 			if !unordered && !uncarried {
 				break
 			}
 		}
-		if !guard || !refuseOffMismatch(rows) {
+		if !guard || !refuseOffMismatch(rows, sel) {
 			return
 		}
 	}
@@ -1062,8 +1071,8 @@ func carryComponents(rows []Row) (func(Row) string, bool) {
 // refuseUnorderedComponents unpairs, with order_unconfirmed, every carry of
 // a component unorderedComponents names, and reports whether it unpaired
 // any.
-func refuseUnorderedComponents(rows []Row) bool {
-	component, refused := unorderedComponents(rows)
+func refuseUnorderedComponents(rows []Row, sel lotSelection) bool {
+	component, refused := unorderedComponents(rows, sel)
 	changed := false
 	for i := range rows {
 		if rows[i].carryPair() != 0 && refused[component(rows[i])] {
@@ -1080,7 +1089,7 @@ func refuseUnorderedComponents(rows []Row) bool {
 // whose order the chain data does not fix (componentOrders); and those whose
 // rows the report runs to other figures than the chain's one order gives
 // (sameAsChain).
-func unorderedComponents(rows []Row) (func(Row) string, map[string]bool) {
+func unorderedComponents(rows []Row, sel lotSelection) (func(Row) string, map[string]bool) {
 	component, some := carryComponents(rows)
 	if !some {
 		return component, nil
@@ -1101,7 +1110,7 @@ func unorderedComponents(rows []Row) (func(Row) string, map[string]bool) {
 		}
 	}
 	for c := range refused {
-		refused[c] = refused[c] || unfixed[c] || !sameAsChain(report[c], orders[c])
+		refused[c] = refused[c] || unfixed[c] || !sameAsChain(report[c], orders[c], sel)
 	}
 	return component, refused
 }
@@ -1249,7 +1258,7 @@ func singleOrder(n *orderNode) (order []int, ok bool) {
 // the report's rows (with their reward spans), matched by oracleID. Lots of one
 // date go by tie, and the report's ties are its joint calculation's, so
 // they need not follow the chain's order across wallets.
-func sameAsChain(report, chain []Row) bool {
+func sameAsChain(report, chain []Row, sel lotSelection) bool {
 	if len(report) != len(chain) {
 		return false
 	}
@@ -1266,8 +1275,8 @@ func sameAsChain(report, chain []Row) bool {
 		r.tie = lotTie{seq: k}
 		ordered[k] = r
 	}
-	lines, end := runFigures(report)
-	chainLines, chainEnd := runFigures(ordered)
+	lines, end := runFigures(report, sel)
+	chainLines, chainEnd := runFigures(ordered, sel)
 	if end != chainEnd || len(lines) != len(chainLines) {
 		return false
 	}
@@ -1282,8 +1291,9 @@ func sameAsChain(report, chain []Row) bool {
 // runFigures runs fresh lot engines over order and gives each row's Form
 // 8949 lines by oracleID and the lots the engines hold at the end
 // (queueText).
-func runFigures(order []Row) (map[int]string, string) {
+func runFigures(order []Row, sel lotSelection) (map[int]string, string) {
 	e, p := newEngine8949(true), newEnginePositions(true)
+	e.sel, p.sel = sel, sel
 	lines := map[int]string{}
 	for _, r := range order {
 		n := len(e.out)
@@ -1342,11 +1352,11 @@ func queueText(e *engine8949, p *enginePositions) string {
 // refuseUncarried runs the lot engines over rows as the report does and
 // unpairs, with its reason, every carry they could not carry whole. It
 // reports whether it unpaired any.
-func refuseUncarried(rows []Row) bool {
+func refuseUncarried(rows []Row, sel lotSelection) bool {
 	if !hasCarry(rows) {
 		return false
 	}
-	_, _, failed := oracleActual(rows)
+	_, _, failed := oracleActual(rows, sel)
 	changed := false
 	for i := range rows {
 		if reason, ok := failed[rows[i].carryPair()]; ok && rows[i].carryPair() != 0 {
@@ -1370,8 +1380,8 @@ func hasCarry(rows []Row) bool {
 // refuseOffMismatch unpairs, with order_unconfirmed, every carry with a leg
 // in a wallet offMismatchWallets names, or every carry when no carry has a
 // leg there, and reports whether it unpaired any.
-func refuseOffMismatch(rows []Row) bool {
-	bad := offMismatchWallets(rows)
+func refuseOffMismatch(rows []Row, sel lotSelection) bool {
+	bad := offMismatchWallets(rows, sel)
 	if len(bad) == 0 {
 		return false
 	}
@@ -1398,7 +1408,7 @@ func refuseOffMismatch(rows []Row) bool {
 // lies: it must have exactly the figures of own transfers off. Both are the
 // lot engines over lotOrder: the report's joint replay, and each wallet's
 // rows alone with every carry unpaired.
-func offMismatchWallets(rows []Row) map[string]bool {
+func offMismatchWallets(rows []Row, sel lotSelection) map[string]bool {
 	if !hasCarry(rows) {
 		return nil
 	}
@@ -1426,11 +1436,11 @@ func offMismatchWallets(rows []Row) map[string]bool {
 		}
 		byWallet[w] = append(byWallet[w], off)
 	}
-	report := rowLines(lotOrder(marked, true), true)
+	report := rowLines(lotOrder(marked, true), true, sel)
 	bad := map[string]bool{}
 	for _, w := range wallets {
 		own := byWallet[w]
-		off := rowLines(lotOrder(own, false), false)
+		off := rowLines(lotOrder(own, false), false, sel)
 		cut, carried := firstCarry[w]
 		for _, r := range own {
 			k := marked[r.oracleID]
@@ -1449,8 +1459,9 @@ func offMismatchWallets(rows []Row) map[string]bool {
 
 // rowLines is each row's Form 8949 lines, by oracleID, from one lot engine
 // over order, with the address left out.
-func rowLines(order []Row, perWallet bool) map[int]string {
+func rowLines(order []Row, perWallet bool, sel lotSelection) map[int]string {
 	e := newEngine8949(perWallet)
+	e.sel = sel
 	lines := map[int]string{}
 	for _, r := range order {
 		n := len(e.out)

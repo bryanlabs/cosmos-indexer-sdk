@@ -1062,7 +1062,7 @@ func unfixedOrderRefusal(read []Row, wallets []string) bool {
 	rows := append([]Row(nil), read...)
 	markOrderUnconfirmed(rows)
 	early := markOwnTransfers(rows, wallets, func([]Row) {})
-	component, refused := unorderedComponents(early)
+	component, refused := unorderedComponents(early, lotSelection{})
 	_, unfixed := componentOrders(early, component)
 	for c := range unfixed {
 		if refused[c] {

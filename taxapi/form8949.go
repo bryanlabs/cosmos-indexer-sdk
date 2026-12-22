@@ -35,6 +35,10 @@ type Form8949Row struct {
 	// ChainID is the Hub chain of the disposal, set only while an earlier Hub
 	// chain is in reports.
 	ChainID string
+	// LotMethod is the method that identified the line's lot (fifo or hifo),
+	// set only on a report run with a lot method other than FIFO, so the
+	// identification is recorded with every line (lotselection.go).
+	LotMethod string
 }
 
 // Holding periods are calendar days, not a fixed number of hours. The
@@ -205,7 +209,13 @@ func Build8949(rows []Row) []Form8949Row {
 // the receiving one (owntransfers.go). One wallet's rows give the lines
 // Build8949 gives them.
 func build8949(rows []Row, perWallet bool) []Form8949Row {
+	return build8949With(rows, perWallet, lotSelection{})
+}
+
+// build8949With is build8949 with the report's lot selection.
+func build8949With(rows []Row, perWallet bool, sel lotSelection) []Form8949Row {
 	e := newEngine8949(perWallet)
+	e.sel = sel
 	for _, r := range lotOrder(rows, perWallet) {
 		e.step(r)
 	}
@@ -216,15 +226,18 @@ func build8949(rows []Row, perWallet bool) []Form8949Row {
 // order (step) and ended by close.
 type engine8949 struct {
 	perWallet bool
+	// sel picks the lot each fungible disposal takes (lotselection.go).
+	sel lotSelection
 	// lots holds each fungible asset's FIFO lots and nftLots each
 	// "<collection>/<token>"'s, of quantity 1 and cost in total USD.
 	lots, nftLots map[string][]lot
 	carry         *ownTransferCarry
 	out           []Form8949Row
-	// Each disposal line carries the chain of the row that sold; stamped
-	// counts the lines done.
+	// Each disposal line carries the chain, wallet and lot method of the row
+	// that sold; stamped counts the lines done.
 	stamped             int
 	rowChain, rowWallet string
+	rowSold             time.Time
 }
 
 func newEngine8949(perWallet bool) *engine8949 {
@@ -243,6 +256,7 @@ func (e *engine8949) receiverKey(in Row) string { return e.key(in, lotAsset(in))
 func (e *engine8949) stamp() {
 	for ; e.stamped < len(e.out); e.stamped++ {
 		e.out[e.stamped].ChainID = e.rowChain
+		e.out[e.stamped].LotMethod = e.sel.methodAt(e.rowSold)
 		if e.perWallet {
 			e.out[e.stamped].Address = e.rowWallet
 		}
@@ -260,7 +274,7 @@ func (e *engine8949) close() []Form8949Row {
 func (e *engine8949) step(r Row) {
 	lots, nftLots, perWallet, key, receiverKey := e.lots, e.nftLots, e.perWallet, e.key, e.receiverKey
 	e.stamp()
-	e.rowChain, e.rowWallet = r.ChainID, r.wallet
+	e.rowChain, e.rowWallet, e.rowSold = r.ChainID, r.wallet, r.Time
 	e.carry.before(lots, r, receiverKey)
 	if engineSkips(r) {
 		return
@@ -398,12 +412,13 @@ func (e *engine8949) step(r Row) {
 			remaining := r.Amount
 			for remaining.IsPositive() && len(lots[k]) > 0 {
 				q := lots[k]
-				take := decimal.Min(remaining, q[0].qty)
+				i := e.sel.pick(q, r.Time)
+				take := decimal.Min(remaining, q[i].qty)
 				remaining = remaining.Sub(take)
-				if take.Equal(q[0].qty) {
-					lots[k] = q[1:]
+				if take.Equal(q[i].qty) {
+					lots[k] = takeLot(q, i)
 				} else {
-					q[0].qty = q[0].qty.Sub(take)
+					q[i].qty = q[i].qty.Sub(take)
 				}
 			}
 			desc := r.Amount.String() + " " + asset + " (user-supplied basis/value)"
@@ -413,7 +428,8 @@ func (e *engine8949) step(r Row) {
 			e.out = append(e.out, Form8949Row{Description: desc, DateAcquired: r.ManualAcquiredDate.UTC().Format(apiUSDateLayout), DateSold: r.Time.UTC().Format(apiUSDateLayout), Proceeds: r.ValueUSD, CostBasis: *r.ManualBasisUSD, GainLoss: r.ValueUSD.Sub(*r.ManualBasisUSD), LongTerm: r.Time.Sub(*r.ManualAcquiredDate) > 365*24*time.Hour, ProceedsUnknown: r.PriceMissing})
 			break
 		}
-		// disposal (incl. fee spends): consume FIFO
+		// disposal (incl. fee spends): consume the lots the report's method
+		// picks, FIFO by default
 		remaining := r.Amount
 		disposalPrice := r.PriceUSD
 		proceedsUnknown := r.PriceMissing
@@ -446,7 +462,8 @@ func (e *engine8949) step(r Row) {
 				})
 				break
 			}
-			l := q[0]
+			i := e.sel.pick(q, r.Time)
+			l := q[i]
 			take := decimal.Min(remaining, l.qty)
 			proceeds := take.Mul(disposalPrice)
 			desc := take.String() + " " + asset
@@ -485,9 +502,9 @@ func (e *engine8949) step(r Row) {
 			})
 			remaining = remaining.Sub(take)
 			if l.qty.Equal(take) {
-				lots[k] = q[1:]
+				lots[k] = takeLot(q, i)
 			} else {
-				q[0].qty = l.qty.Sub(take)
+				q[i].qty = l.qty.Sub(take)
 			}
 		}
 	}
@@ -547,6 +564,10 @@ type ScheduleD struct {
 	LongTermCostBasis    decimal.Decimal `json:"long_term_cost_basis"`
 	LongTermGainLoss     decimal.Decimal `json:"long_term_gain_loss"` // Schedule D line 15
 	NetGainLoss          decimal.Decimal `json:"net_gain_loss"`       // Schedule D line 16
+	// LotMethod and LotMethodSince name the report's lot method when it is
+	// not FIFO, so a FIFO answer keeps its shape (lotselection.go).
+	LotMethod      string `json:"lot_method,omitempty"`
+	LotMethodSince string `json:"lot_method_since,omitempty"`
 }
 
 // BuildScheduleD rolls up 8949 lines into the Schedule D short/long-term totals.
@@ -576,14 +597,20 @@ func Write8949CSV(out io.Writer, rows []Form8949Row) error {
 	w := csv.NewWriter(out)
 	defer w.Flush()
 	// The chain column is added only while an earlier Hub chain is in
-	// reports, when every line names its chain.
-	withChain := false
+	// reports, when every line names its chain, and the lot method column
+	// only on a report run with a lot method other than FIFO, when every
+	// line names the method that identified its lot.
+	withChain, withMethod := false, false
 	for _, r := range rows {
 		withChain = withChain || r.ChainID != ""
+		withMethod = withMethod || r.LotMethod != ""
 	}
 	header := []string{"Address", "Part", "Description of property", "Date acquired", "Date sold", "Proceeds (USD)", "Cost basis (USD)", "Gain or loss (USD)", "Basis unknown", "Proceeds unknown"}
 	if withChain {
 		header = append(header, "Chain ID")
+	}
+	if withMethod {
+		header = append(header, "Lot method")
 	}
 	_ = w.Write(header)
 	write := func(part string, longTerm bool) {
@@ -594,6 +621,9 @@ func Write8949CSV(out io.Writer, rows []Form8949Row) error {
 			rec := []string{r.Address, part, r.Description, r.DateAcquired, r.DateSold, r.Proceeds.StringFixed(2), r.CostBasis.StringFixed(2), r.GainLoss.StringFixed(2), boolStr(r.BasisUnknown), boolStr(r.ProceedsUnknown)}
 			if withChain {
 				rec = append(rec, r.ChainID)
+			}
+			if withMethod {
+				rec = append(rec, r.LotMethod)
 			}
 			_ = w.Write(rec)
 		}

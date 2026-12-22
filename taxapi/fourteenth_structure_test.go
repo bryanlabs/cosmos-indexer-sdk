@@ -93,12 +93,18 @@ func keyEngines() (*engine8949, *enginePositions) {
 
 // bruteStateFields is every field of the lot engines' state, each with a
 // change bruteState must see, or nil for one it leaves out: the lines
-// written, which the comparison reads row by row, the chain and wallet of
-// the row just run, which the next row sets again, and perWallet, one value
-// in every run. A waiting leg's row is named by its oracleID and tie: every
-// other field of it is fixed by its oracleID in one run.
+// written, which the comparison reads row by row, the chain, wallet and
+// time of the row just run, which the next row sets again, and perWallet
+// and the lot selection, one value in every run. A waiting leg's row is
+// named by its oracleID and tie: every other field of it is fixed by its
+// oracleID in one run.
 var bruteStateFields = map[string]func(e *engine8949, p *enginePositions){
 	"engine8949.perWallet":         nil,
+	"engine8949.sel":               nil,
+	"engine8949.rowSold":           nil,
+	"lotSelection.method":          nil,
+	"lotSelection.since":           nil,
+	"enginePositions.sel":          nil,
 	"engine8949.lots":              func(e *engine8949, p *enginePositions) { delete(e.lots, "a|ATOM") },
 	"engine8949.nftLots":           func(e *engine8949, p *enginePositions) { delete(e.nftLots, "a|nft") },
 	"engine8949.carry":             func(e *engine8949, p *enginePositions) { e.carry = newOwnTransferCarry() },
@@ -197,6 +203,7 @@ var oracleLineFields = map[string]func(l *Form8949Row){
 	"Form8949Row.BasisUnknown":    func(l *Form8949Row) { l.BasisUnknown = !l.BasisUnknown },
 	"Form8949Row.ProceedsUnknown": func(l *Form8949Row) { l.ProceedsUnknown = !l.ProceedsUnknown },
 	"Form8949Row.ChainID":         func(l *Form8949Row) { l.ChainID = "cosmoshub-3" },
+	"Form8949Row.LotMethod":       func(l *Form8949Row) { l.LotMethod = lotMethodHIFO },
 }
 
 // Every field of a line is in lineText, and so are the number of lines and

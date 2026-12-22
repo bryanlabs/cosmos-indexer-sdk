@@ -56,6 +56,12 @@ func buildPositions(rows []Row, asOf time.Time, priceAt func(denom string) (deci
 // positionsAsOf is the positions engine buildPositions reads, with every
 // row up to asOf replayed, so one engine gives each wallet's positions.
 func positionsAsOf(rows []Row, asOf time.Time, perWallet bool) *enginePositions {
+	return positionsAsOfWith(rows, asOf, perWallet, lotSelection{})
+}
+
+// positionsAsOfWith is positionsAsOf with the report's lot selection, which
+// both pairs the own transfers and picks the lots each disposal takes.
+func positionsAsOfWith(rows []Row, asOf time.Time, perWallet bool, sel lotSelection) *enginePositions {
 	cut := make([]Row, 0, len(rows))
 	for _, r := range rows {
 		if !r.Time.After(asOf) {
@@ -71,9 +77,10 @@ func positionsAsOf(rows []Row, asOf time.Time, perWallet bool) *enginePositions 
 				wallets = append(wallets, w)
 			}
 		}
-		cut = MarkOwnTransfers(cut, wallets)
+		cut = MarkOwnTransfersWith(cut, wallets, sel)
 	}
 	e := newEnginePositions(perWallet)
+	e.sel = sel
 	for _, r := range lotOrder(cut, perWallet) {
 		e.step(r)
 	}
@@ -85,6 +92,7 @@ func positionsAsOf(rows []Row, asOf time.Time, perWallet bool) *enginePositions 
 // replay order (step) and ended by close, as engine8949 is.
 type enginePositions struct {
 	perWallet bool
+	sel       lotSelection
 	lots      map[string][]lot
 	denoms    map[string]string
 	carry     *ownTransferCarry
@@ -160,12 +168,13 @@ func (e *enginePositions) step(r Row) {
 		remaining := r.Amount
 		for remaining.IsPositive() && len(lots[k]) > 0 {
 			q := lots[k]
-			take := decimal.Min(remaining, q[0].qty)
+			i := e.sel.pick(q, r.Time)
+			take := decimal.Min(remaining, q[i].qty)
 			remaining = remaining.Sub(take)
-			if take.Equal(q[0].qty) {
-				lots[k] = q[1:]
+			if take.Equal(q[i].qty) {
+				lots[k] = takeLot(q, i)
 			} else {
-				q[0].qty = q[0].qty.Sub(take)
+				q[i].qty = q[i].qty.Sub(take)
 			}
 		}
 	}
@@ -256,6 +265,11 @@ func (s *Server) handlePositions(w http.ResponseWriter, r *http.Request) {
 	}
 	chain := chainParam(q.Get(apiChain))
 	asOf := dateParam(q.Get(apiDate), nowUTC())
+	sel, err := lotSelectionFromQuery(q)
+	if err != nil {
+		writeTaxError(w, err)
+		return
+	}
 	// Load the wallet's whole history, not just up to the as-of date, so the
 	// caller can pass the same asset_decisions a full report carries even when
 	// some flagged receipts fall after the as-of date. BuildPositions applies
@@ -268,7 +282,8 @@ func (s *Server) handlePositions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	day := asOf.UTC().Format(apiDateLayout)
-	positions, exactUSD := positionsAsOf(rows, asOf.AddDate(0, 0, 1), wallets != nil).positionsExact(addr, s.positionPrice(chain, day))
+	positions, exactUSD := positionsAsOfWith(rows, asOf.AddDate(0, 0, 1), wallets != nil, sel).positionsExact(addr, s.positionPrice(chain, day))
+	setLotMethodHeaders(w, sel)
 	if q.Get(apiFormat) == apiCSV {
 		var buf bytes.Buffer
 		cw := csv.NewWriter(&buf)
@@ -302,9 +317,13 @@ func (s *Server) handlePositions(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(data))
 		return
 	}
-	note := "Open lots from acquisitions seen in the indexed history, FIFO, per wallet. Coins acquired in blocks not yet indexed (see index_coverage and GET /index-coverage) or before cosmoshub-4 genesis are not represented."
+	method := "FIFO"
+	if !sel.fifo() {
+		method = "HIFO from " + sel.since.Format(apiDateLayout) + " and FIFO before it"
+	}
+	note := "Open lots from acquisitions seen in the indexed history, " + method + ", per wallet. Coins acquired in blocks not yet indexed (see index_coverage and GET /index-coverage) or before cosmoshub-4 genesis are not represented."
 	if eras := s.legacyEras(chain); eras.active() {
-		note = fmt.Sprintf("Open lots from acquisitions seen in the indexed history, FIFO, per wallet, across the Cosmos Hub restarts from %s (%s) on. Coins acquired in blocks not yet indexed (see index_coverage and GET /index-coverage) or before %s are not represented.", eras.earliest().ChainID, dayString(eras.earliest().Start), eras.earliest().ChainID)
+		note = fmt.Sprintf("Open lots from acquisitions seen in the indexed history, %s, per wallet, across the Cosmos Hub restarts from %s (%s) on. Coins acquired in blocks not yet indexed (see index_coverage and GET /index-coverage) or before %s are not represented.", method, eras.earliest().ChainID, dayString(eras.earliest().Start), eras.earliest().ChainID)
 		if eras.inReports(hub1ChainID) {
 			note += " Hub 1 genesis holdings are opening lots, not income. Without a genesis decision their basis and acquisition date are unknown; oldest_lot is empty if any remaining lot has an unknown date."
 		}
@@ -314,6 +333,9 @@ func (s *Server) handlePositions(w http.ResponseWriter, r *http.Request) {
 		apiNote:          note + " Quantity with basis_unknown arrived from outside our view (a plain transfer or IBC receipt) and is valued but has no cost basis here. Staked, unbonding and protocol-held coins stay in quantity because delegating is not a disposal; the liquid, staked and unbonding split is on /balances.",
 		"positions":      positions,
 		"index_coverage": s.periodCoverage(time.Time{}, asOf.AddDate(0, 0, 1)),
+	}
+	for k, v := range sel.fields() {
+		body[k] = v
 	}
 	if fx.enabled() {
 		w.Header().Set(apiContentType, apiJSONContentType)
