@@ -6,17 +6,16 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-// allocateFXJournal allocates cents cumulatively per account and side. Each
-// account's displayed reporting total then equals its unrounded conversions
-// rounded once, including staking income's quantity * USD price * daily FX.
-// Individual cells can differ by a cent from isolated rounding. The explicit
-// reporting-only lines below balance any resulting multi-account entry.
+// allocateJournal converts each journal cell on its own and rounds it to
+// cents, the way the income report prints its rows, so each account's
+// displayed reporting total adds its printed cells and staking income ties
+// to the income report's total (OPS-894). The explicit reporting-only lines
+// below balance any entry the separate rounding leaves out by a cent.
 func (f *reportingFX) allocateJournal(records [][]string, lines []JournalLine) error {
 	index := map[string]int{}
 	for i, k := range records[0] {
 		index[k] = i
 	}
-	cumulative := map[string]decimal.Decimal{}
 	for i, line := range lines {
 		p, err := f.at(line.Date)
 		if err != nil {
@@ -31,11 +30,7 @@ func (f *reportingFX) allocateJournal(records [][]string, lines []JournalLine) e
 			if side.text == "" {
 				continue
 			}
-			key := line.Account + "|" + side.name
-			before := cumulative[key]
-			after := before.Add(p.value(side.exact))
-			records[i+1][index[side.name+"_"+f.suffix()]] = after.Round(2).Sub(before.Round(2)).StringFixed(2)
-			cumulative[key] = after
+			records[i+1][index[side.name+"_"+f.suffix()]] = p.value(side.exact).Round(2).StringFixed(2)
 		}
 	}
 	return nil

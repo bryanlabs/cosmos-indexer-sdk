@@ -804,18 +804,19 @@ func (m ValidatorStatementMonth) reportingJSON(fx *reportingFX) map[string]any {
 	return out
 }
 
-// statementTotals sums the month rows. A month entirely inside an index gap
+// statementTotals sums the month rows as they print, in cents, so the printed
+// months add up to the printed total. A month entirely inside an index gap
 // has no rows to flag, so the total is also incomplete whenever the period
 // itself is not complete.
 func statementTotals(months []ValidatorStatementMonth, period PeriodCoverage, symbol string) ValidatorStatementMonth {
 	totals := ValidatorStatementMonth{Month: apiTotalLabel, Symbol: symbol, Incomplete: !period.Complete}
 	for _, m := range months {
 		totals.CommissionAmount = totals.CommissionAmount.Add(m.CommissionAmount)
-		totals.CommissionUSD = totals.CommissionUSD.Add(m.CommissionUSD)
-		totals.commissionFX = totals.commissionFX.Add(m.commissionFX)
-		totals.rewardsFX = totals.rewardsFX.Add(m.rewardsFX)
+		totals.CommissionUSD = totals.CommissionUSD.Add(m.CommissionUSD.Round(2))
+		totals.commissionFX = totals.commissionFX.Add(m.commissionFX.Round(2))
+		totals.rewardsFX = totals.rewardsFX.Add(m.rewardsFX.Round(2))
 		totals.DelegatorRewards = totals.DelegatorRewards.Add(m.DelegatorRewards)
-		totals.DelegatorRewardsUSD = totals.DelegatorRewardsUSD.Add(m.DelegatorRewardsUSD)
+		totals.DelegatorRewardsUSD = totals.DelegatorRewardsUSD.Add(m.DelegatorRewardsUSD.Round(2))
 		totals.RewardEvents += m.RewardEvents
 		totals.PriceMissingDays += m.PriceMissingDays
 		totals.PriceMissingEvents += m.PriceMissingEvents
