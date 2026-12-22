@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"sync"
 	"testing"
@@ -164,4 +165,71 @@ func readClosingsAt(l *dbFlowLoader, order []*flowWallet, day time.Time) []closi
 		out = append(out, closingAnswer{Err: err.Error()})
 	}
 	return out
+}
+
+// The live closing check's selection and comparison, run on Postgres
+// against stored versions made here, so its own code runs before it reads
+// production.
+func TestClosingLiveComparisonPostgres(t *testing.T) {
+	database := balanceDaysTestDB(t)
+	for _, sql := range []string{
+		"CREATE TEMP TABLE chains (id bigint, chain_id text)",
+		"CREATE TEMP TABLE blocks (id bigint, chain_id bigint, height bigint, time_stamp timestamptz)",
+		"INSERT INTO chains VALUES (1, 'cosmoshub-4')",
+		"INSERT INTO blocks SELECT h, 1, h, timestamptz '2026-12-14 00:30:00+00' + (h - 100) * interval '1 hour' FROM generate_series(100, 219) h",
+		`CREATE TEMP TABLE tax_commission_flow_versions (version text, chain text, validator text, build text NOT NULL,
+			private_profile_sha256 text, computed_at timestamptz, run_json jsonb NOT NULL, rows_json jsonb NOT NULL,
+			evidence_json jsonb NOT NULL, PRIMARY KEY (version, chain, validator))`,
+	} {
+		require.NoError(t, database.Exec(sql).Error, sql)
+	}
+	t.Setenv("NODE_REST_API", "http://127.0.0.1:9")
+	s := &Server{db: database, native: DefaultNativeAsset}
+	chain := apiMainnet
+	closing := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+	from := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, database.Save(&BalanceBuild{Chain: chain, FromDay: &from, ToDay: &closing}).Error)
+	staked, zero, none, other := testAddress(t, 1), testAddress(t, 2), testAddress(t, 3), testAddress(t, 4)
+	require.NoError(t, database.Create([]BalanceDay{
+		{Chain: chain, Address: staked, Day: closing, Height: 1, AnchorHeight: 7, Holdings: `{"liquid":{"uatom":"5"},"delegations":{"cosmosvaloper1a":"100"},"unbonding":{"cosmosvaloper1a":"3"}}`},
+		{Chain: chain, Address: zero, Day: from, Height: 1, AnchorHeight: 7, Holdings: "{}"},
+		{Chain: chain, Address: other, Day: from, Height: 1, AnchorHeight: 7, Holdings: `{"liquid":{"uatom":"2"}}`},
+	}).Error)
+
+	wallet := func(addr, kind string, height int64, liquid string, staked, unbonding map[string]string) CommissionFlowWalletEvidence {
+		return CommissionFlowWalletEvidence{Address: addr, ClosingDay: closing, ClosingSource: CommissionFlowHoldingSource{Kind: kind, Height: height},
+			ActualLiquidBase: liquid, ActualStakedBase: staked, ActualUnbondingBase: unbonding}
+	}
+	version := func(validator string, wallets int, ev ...CommissionFlowWalletEvidence) {
+		b, err := json.Marshal(CommissionFlowEvidence{Wallets: ev})
+		require.NoError(t, err)
+		require.NoError(t, database.Exec("INSERT INTO tax_commission_flow_versions VALUES ('v1', ?, ?, 'b', '', now(), ?, '[]', ?)",
+			chain, validator, fmt.Sprintf(`{"Wallets":%d}`, wallets), string(b)).Error)
+	}
+	version("val-small", 1, wallet(other, "ledger_exact", 171, "2", map[string]string{}, map[string]string{}))
+	version("val-in-range", 3,
+		wallet(staked, "ledger_exact", 171, "5", map[string]string{"cosmosvaloper1a": "100"}, map[string]string{"cosmosvaloper1a": "3"}),
+		// Stored before a later row changed it: counted as differing.
+		wallet(zero, "ledger_exact", 171, "7", map[string]string{}, map[string]string{}),
+		wallet(none, "archive_exact", 171, "1", map[string]string{}, map[string]string{}))
+	version("val-large", 50)
+
+	picked, err := closingLiveValidators(s, "v1", chain, 2, 10, 5)
+	require.NoError(t, err)
+	require.Equal(t, []string{"val-in-range"}, picked)
+	again, err := closingLiveValidators(s, "v1", chain, 1, 100, 5)
+	require.NoError(t, err)
+	require.Len(t, again, 3)
+
+	out, err := runClosingLive(s, "v1", chain, []string{"val-in-range", "val-small"})
+	require.NoError(t, err)
+	r := out["validator_1"]
+	require.Equal(t, closingLiveResult{Wallets: 3, Served: 2, Declined: map[string]int{closingNoRow: 1}, StoredEqual: 1, StoredDiffers: 1,
+		BulkSeconds: r.BulkSeconds, PerWalletSeconds: r.PerWalletSeconds}, *r)
+	r = out["validator_2"]
+	require.Equal(t, 1, r.StoredEqual)
+	require.Zero(t, r.PerWalletMismatch+r.StoredDiffers)
+
+	_, err = runClosingLive(s, "v1", chain, []string{"val-missing"})
+	require.Error(t, err)
 }
