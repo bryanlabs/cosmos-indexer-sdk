@@ -141,6 +141,7 @@ func main() {
 	daysBatch := flag.Int("days-batch", 2000, "addresses read per batch of the build")
 	daysWorkers := flag.Int("days-workers", 8, "addresses built in parallel")
 	daysAppend := flag.Bool("days-append", false, "append the finished days after the stored balance build")
+	daysAppendSlash := flag.Bool("days-append-slash-scan", false, "with -days-append: then settle the slashes whose earlier state the ledger node still holds")
 	daysWalkDry := flag.String("days-walkback-dry-run", "", "read only: with -days-from and -days-to (the first day of the built span), walk the wallets of -days-walkback-wallets back over those days without storing anything, and compare the last day with its stored rows; writes counts to this new directory")
 	daysWalkWallets := flag.String("days-walkback-wallets", "", "file of account addresses, one per line, -days-walkback-dry-run walks")
 	daysWalletLimit := flag.Duration("days-wallet-limit", 0, "a backward build's main pass (and -days-walkback-dry-run) cancels a wallet's walk past this and leaves the wallet to the tail queue; 0 walks every wallet to the end")
@@ -368,7 +369,7 @@ func main() {
 		log.Fatal("-days-stale-held belongs to -days-append or -days-stale-dry-run")
 	}
 	if err := validateStaleFlags(*daysStaleDry, *daysStaleBaseline, *daysStaleLong, *daysHold, *daysHoldRelease, *daysHoldReason, *daysHoldBy,
-		otherOp || *daysRebuild != "" || *daysDeferred || *daysAppendDry != "" || *daysUnseeded != "" || *daysSupplyBackfill || *recheck || *repeated || *apply || *backup != ""); err != nil {
+		otherOp || *slashScan || *daysBackTail || *daysRebuild != "" || *daysDeferred || *daysAppendDry != "" || *daysUnseeded != "" || *daysSupplyBackfill || *recheck || *repeated || *apply || *backup != ""); err != nil {
 		log.Fatal(err)
 	}
 	if *daysStaleDry {
@@ -536,7 +537,7 @@ func main() {
 		return
 	}
 	if *daysAppend {
-		appendDays(db, *chain, *daysWorkers, *daysSupply, taxapi.StaleOptions{Budget: *daysStaleBudget, Rows: *daysStaleRows, Held: *daysStaleHeld})
+		appendDays(db, *chain, *daysWorkers, appendDaysOptions{Supply: *daysSupply, SlashScan: *daysAppendSlash, Stale: taxapi.StaleOptions{Budget: *daysStaleBudget, Rows: *daysStaleRows, Held: *daysStaleHeld}})
 		return
 	}
 	if *daysStaleLong {
@@ -885,7 +886,13 @@ func useAbsent(srv *taxapi.Server) {
 	log.Printf("absent proofs: %d validator heights", len(absent))
 }
 
-func appendDays(db *gorm.DB, chain string, workers int, supply bool, stale taxapi.StaleOptions) {
+type appendDaysOptions struct {
+	Supply    bool
+	SlashScan bool
+	Stale     taxapi.StaleOptions
+}
+
+func appendDays(db *gorm.DB, chain string, workers int, opts appendDaysOptions) {
 	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}
@@ -895,11 +902,15 @@ func appendDays(db *gorm.DB, chain string, workers int, supply bool, stale taxap
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
-	srv.SetSupplyRollup(supply)
-	srv.SetStaleOptions(stale)
+	srv.SetSupplyRollup(opts.Supply)
+	srv.SetStaleOptions(opts.Stale)
 	through := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
+	appendRun := srv.AppendBalanceDays
+	if opts.SlashScan {
+		appendRun = srv.AppendBalanceDaysWithSlashScan
+	}
 	// The run logs its own error, so its counts stay the last line.
-	if srv.AppendBalanceDays(chain, "cosmos", node, through, workers, log.Printf) != nil {
+	if appendRun(chain, "cosmos", node, through, workers, log.Printf) != nil {
 		os.Exit(1)
 	}
 }
@@ -920,9 +931,20 @@ func rebuildLongDays(db *gorm.DB, chain string, workers int) {
 // scanSlashes settles slash losses for a span of slash heights. The daily
 // append does the same for the slashes in the days it appends.
 func scanSlashes(db *gorm.DB, chain string, lo, hi int64, cache, archiveREST, archiveRPC string) {
+	// The archive origins are credentials: a transport error names its URL,
+	// so every error is logged with them masked.
+	redact := func(err error) string {
+		msg := err.Error()
+		for _, o := range []string{archiveRPC, archiveREST} {
+			if o = strings.TrimRight(o, "/"); o != "" {
+				msg = strings.ReplaceAll(msg, o, "archive")
+			}
+		}
+		return msg
+	}
 	node, err := taxapi.NewSlashScanNode(cache, archiveREST, archiveRPC)
 	if err != nil {
-		log.Fatal(err)
+		log.Fatal(redact(err))
 	}
 	if hi == 0 {
 		hi = 1<<63 - 1
@@ -930,7 +952,7 @@ func scanSlashes(db *gorm.DB, chain string, lo, hi int64, cache, archiveREST, ar
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	n, err := srv.ScanSlashes(chain, node, lo, hi, log.Printf)
 	if err != nil {
-		log.Fatalf("slash scan: %v", err)
+		log.Fatalf("slash scan: %s", redact(err))
 	}
 	log.Printf("slash scan: %d slashes settled exactly", n)
 }

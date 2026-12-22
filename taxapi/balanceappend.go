@@ -61,7 +61,24 @@ var appendRetryWaits = []time.Duration{15 * time.Second, time.Minute, 4 * time.M
 // Neither holds back the new days, but a failure of either is the run's error.
 // Its log ends with the counts of the queue, after the error of a run that
 // failed.
-func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, through time.Time, workers int, logf func(string, ...any)) (err error) {
+func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, through time.Time, workers int, logf func(string, ...any)) error {
+	return s.appendBalanceDays(chain, prefix, node, through, workers, logf, nil)
+}
+
+// AppendBalanceDaysWithSlashScan keeps a failed optional scan inside the
+// append's retry budget. No scan runs unless both append and stale repair
+// succeeded; a failed run must not silently certify its follow-on work.
+func (s *Server) AppendBalanceDaysWithSlashScan(chain, prefix string, node *ledgerNode, through time.Time, workers int, logf func(string, ...any)) error {
+	return s.appendBalanceDays(chain, prefix, node, through, workers, logf, func() error {
+		_, err := s.ScanRecentSlashes(chain, node, logf)
+		if err != nil {
+			return fmt.Errorf("slash scan: %w", err)
+		}
+		return nil
+	})
+}
+
+func (s *Server) appendBalanceDays(chain, prefix string, node *ledgerNode, through time.Time, workers int, logf func(string, ...any), after func() error) (err error) {
 	defer s.staleOutcome(chain, &err, logf)
 	follow, marked := s.lookStale(chain, logf)
 	began, budget := s.staleBudget(chain, time.Now())
@@ -79,6 +96,17 @@ func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, throu
 	}
 	if err != nil {
 		return err
+	}
+	return s.finishBalanceAppend(chain, after)
+}
+
+// finishBalanceAppend clears the shared retry budget only when every enabled
+// phase succeeded. A scan failure leaves the saved start for the Job retry.
+func (s *Server) finishBalanceAppend(chain string, after func() error) error {
+	if after != nil {
+		if err := after(); err != nil {
+			return err
+		}
 	}
 	return s.staleBudgetDone(chain)
 }

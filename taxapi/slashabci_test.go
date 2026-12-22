@@ -1,0 +1,147 @@
+package taxapi
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	codectypes "github.com/cosmos/cosmos-sdk/codec/types"
+	"github.com/cosmos/cosmos-sdk/crypto/keys/ed25519"
+	sdk "github.com/cosmos/cosmos-sdk/types"
+	"github.com/cosmos/cosmos-sdk/types/bech32"
+	"github.com/cosmos/cosmos-sdk/types/query"
+	slashingtypes "github.com/cosmos/cosmos-sdk/x/slashing/types"
+	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
+	"github.com/cosmos/gogoproto/proto"
+	"github.com/stretchr/testify/require"
+)
+
+// An archive that serves only RPC answers the slash scan over abci_query,
+// paged listings included, and the scan settles the slash exactly as it
+// does from a REST API.
+func TestSlashScanOverABCI(t *testing.T) {
+	op, err := bech32.ConvertAndEncode("cosmosvaloper", make([]byte, 20))
+	require.NoError(t, err)
+	pk := &ed25519.PubKey{Key: make([]byte, 32)}
+	pk.Key[0] = 7
+	anyPK, err := codectypes.NewAnyWithValue(pk)
+	require.NoError(t, err)
+	sum := sha256.Sum256(pk.Key)
+	cons, err := bech32.ConvertAndEncode("cosmosvalcons", sum[:20])
+	require.NoError(t, err)
+
+	const before = int64(999)
+	completion := slashTestBlock.Add(21 * 24 * time.Hour)
+	validator := stakingtypes.Validator{OperatorAddress: op, ConsensusPubkey: anyPK, Tokens: sdk.NewInt(1_000_000_000_000), DelegatorShares: sdk.MustNewDecFromStr("1000000000000")}
+	answer := func(path string, data []byte) (proto.Message, bool) {
+		switch path {
+		case "/cosmos.staking.v1beta1.Query/Validators":
+			return &stakingtypes.QueryValidatorsResponse{Validators: []stakingtypes.Validator{validator}}, true
+		case "/cosmos.slashing.v1beta1.Query/Params":
+			return &slashingtypes.QueryParamsResponse{Params: slashingtypes.Params{SlashFractionDowntime: sdk.MustNewDecFromStr("0.0001"), SlashFractionDoubleSign: sdk.MustNewDecFromStr("0.05")}}, true
+		case "/cosmos.staking.v1beta1.Query/Validator":
+			return &stakingtypes.QueryValidatorResponse{Validator: validator}, true
+		case "/cosmos.staking.v1beta1.Query/ValidatorDelegations":
+			var req stakingtypes.QueryValidatorDelegationsRequest
+			require.NoError(t, proto.Unmarshal(data, &req))
+			// Two pages, to follow next_key.
+			if req.Pagination == nil || len(req.Pagination.Key) == 0 {
+				return &stakingtypes.QueryValidatorDelegationsResponse{
+					DelegationResponses: stakingtypes.DelegationResponses{{Delegation: stakingtypes.Delegation{DelegatorAddress: "a", ValidatorAddress: op, Shares: sdk.MustNewDecFromStr("123456789")}}},
+					Pagination:          &query.PageResponse{NextKey: []byte("next")},
+				}, true
+			}
+			return &stakingtypes.QueryValidatorDelegationsResponse{
+				DelegationResponses: stakingtypes.DelegationResponses{{Delegation: stakingtypes.Delegation{DelegatorAddress: "dust", ValidatorAddress: op, Shares: sdk.MustNewDecFromStr("5000")}}},
+			}, true
+		case "/cosmos.staking.v1beta1.Query/ValidatorUnbondingDelegations":
+			return &stakingtypes.QueryValidatorUnbondingDelegationsResponse{UnbondingResponses: []stakingtypes.UnbondingDelegation{{
+				DelegatorAddress: "u", ValidatorAddress: op,
+				Entries: []stakingtypes.UnbondingDelegationEntry{{CreationHeight: 999, CompletionTime: completion, InitialBalance: sdk.NewInt(50_000_000), Balance: sdk.NewInt(50_000_000)}},
+			}}}, true
+		case "/cosmos.staking.v1beta1.Query/Redelegations":
+			return &stakingtypes.QueryRedelegationsResponse{}, true
+		}
+		return nil, false
+	}
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/abci_query", r.URL.Path)
+		q := r.URL.Query()
+		path := strings.Trim(q.Get("path"), `"`)
+		paths = append(paths, path)
+		require.Equal(t, strconv.FormatInt(before, 10), q.Get(rpcHeightParam))
+		data, err := hex.DecodeString(strings.TrimPrefix(q.Get("data"), "0x"))
+		require.NoError(t, err)
+		msg, ok := answer(path, data)
+		if !ok {
+			t.Errorf("unexpected query %s", path)
+			http.Error(w, "unexpected", http.StatusBadRequest)
+			return
+		}
+		bz, err := proto.Marshal(msg)
+		require.NoError(t, err)
+		var body struct {
+			Result struct {
+				Response struct {
+					Code   uint32 `json:"code"`
+					Value  string `json:"value"`
+					Height string `json:"height"`
+				} `json:"response"`
+			} `json:"result"`
+		}
+		body.Result.Response.Value = base64.StdEncoding.EncodeToString(bz)
+		body.Result.Response.Height = strconv.FormatInt(before, 10)
+		_ = json.NewEncoder(w).Encode(body)
+	}))
+	defer srv.Close()
+
+	t.Setenv("SLASH_SCAN_ARCHIVE_RPS", "10")
+	node, err := NewSlashScanNode("", "", srv.URL)
+	require.NoError(t, err)
+	require.True(t, node.rpcOnly())
+
+	set, err := node.consensusOperators(before)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{cons: op}, set)
+
+	sl := indexedSlash{Height: 1000, Time: slashTestBlock, ConsAddr: cons, Reason: "missing_signature", Power: "1000000", Burned: strconv.Itoa(100_000_000-5_000) + "uatom", hasBurned: true}
+	c, why, err := (&Server{}).readSlashCase(node, sl, op)
+	require.NoError(t, err)
+	require.Empty(t, why)
+	require.Len(t, c.Delegations, 2, "both pages of delegations")
+	require.Len(t, c.Unbonding, 1)
+	out := c.compute()
+	require.Equal(t, slashExact, out.Status, out.Reason)
+	require.Equal(t, "5000", slashLossFor(t, out, "u").Unbonding.String())
+	require.Equal(t, "12346", slashLossFor(t, out, "a").Bonded.String())
+	total := new(big.Int)
+	for _, l := range out.Losses {
+		total.Add(total, l.Bonded).Add(total, l.Unbonding).Add(total, l.Redelegation)
+	}
+	require.True(t, total.Sign() > 0)
+	for _, p := range paths {
+		require.True(t, strings.HasPrefix(p, "/cosmos."), p)
+	}
+}
+
+func TestSlashArchiveGap(t *testing.T) {
+	g, err := slashArchiveGap("")
+	require.NoError(t, err)
+	require.Equal(t, 400*time.Millisecond, g)
+	g, err = slashArchiveGap("4")
+	require.NoError(t, err)
+	require.Equal(t, 250*time.Millisecond, g)
+	for _, bad := range []string{"0", "-1", "11", "fast"} {
+		_, err := slashArchiveGap(bad)
+		require.Error(t, err, bad)
+	}
+}
