@@ -1939,14 +1939,9 @@ func (s *Server) historicalBalances(chain, addr string, days []time.Time, amount
 		// A day the stored build rebuilt is served from it; any other day,
 		// or one the build could not rebuild, is walked back live.
 		if ok && storedDayServed(chain, addr, row) {
-			h, err := decodeHoldings(ht.Height, row.Holdings)
-			if err != nil {
-				return nil, fmt.Errorf("stored balance of %s: %w", row.Day.Format(apiDateLayout), err)
+			if err := s.fillStoredBalance(chain, meta, &out[i], row, ht, d, amountsOnly); err != nil {
+				return nil, err
 			}
-			hb := &out[i]
-			bt := ht.TimeStamp.UTC()
-			hb.Height, hb.BlockTime, hb.AnchorHeight = ht.Height, &bt, row.AnchorHeight
-			s.fillBalanceLinesWith(chain, meta, hb, h, d, amountsOnly)
 			continue
 		}
 		idx, targets = append(idx, i), append(targets, ht)
@@ -1969,6 +1964,19 @@ func (s *Server) historicalBalances(chain, addr string, days []time.Time, amount
 		s.fillBalanceLinesWith(chain, meta, hb, r.Holdings, days[idx[j]], amountsOnly)
 	}
 	return out, nil
+}
+
+// fillStoredBalance fills hb with a served stored row, as of ht, the last
+// block of day.
+func (s *Server) fillStoredBalance(chain string, meta map[string]DenomMeta, hb *HistoricalBalance, row BalanceDay, ht heightTime, day time.Time, amountsOnly bool) error {
+	h, err := decodeHoldings(ht.Height, row.Holdings)
+	if err != nil {
+		return fmt.Errorf("stored balance of %s: %w", row.Day.Format(apiDateLayout), err)
+	}
+	bt := ht.TimeStamp.UTC()
+	hb.Height, hb.BlockTime, hb.AnchorHeight = ht.Height, &bt, row.AnchorHeight
+	s.fillBalanceLinesWith(chain, meta, hb, h, day, amountsOnly)
+	return nil
 }
 
 // walletDay is a wallet's rebuilt holdings at the end of one target block, or

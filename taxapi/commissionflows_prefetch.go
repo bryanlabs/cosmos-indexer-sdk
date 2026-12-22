@@ -680,29 +680,48 @@ func (l *dbFlowLoader) closingReads(order []*flowWallet, day time.Time) *flowClo
 	}
 	sem := make(chan struct{}, slots)
 	go func() {
+		// Each batch of wallets is first read from the stored balance rows
+		// at once; the wallets those do not answer are read one by one.
+		var stored []*flowHoldingRead
 		for i, w := range order {
+			if i%flowClosingBatch == 0 {
+				select {
+				case <-c.quit:
+					return
+				default:
+				}
+				stored = l.storedClosings(order[i:min(i+flowClosingBatch, len(order))], day)
+			}
+			read := stored[i%flowClosingBatch]
 			select {
 			case c.tokens <- struct{}{}:
 			case <-c.quit:
 				return
+			}
+			if read != nil && (read.source.Kind != "" || l.archive == nil) {
+				c.results[i] <- read
+				continue
 			}
 			select {
 			case sem <- struct{}{}:
 			case <-c.quit:
 				return
 			}
-			go func(i int, addr string) {
+			go func(i int, addr string, read *flowHoldingRead) {
 				defer func() { <-sem }()
-				h, source, err := l.s.flowHoldingsAt(l.chain, addr, day, l.private)
-				if err != nil {
-					c.results[i] <- nil
-					return
+				if read == nil {
+					h, source, err := l.s.flowHoldingsAt(l.chain, addr, day, l.private)
+					if err != nil {
+						c.results[i] <- nil
+						return
+					}
+					read = &flowHoldingRead{h: h, source: source}
 				}
-				if source.Kind == "" && l.archive != nil {
+				if read.source.Kind == "" && l.archive != nil {
 					l.archive.warmHoldings(l.s, l.chain, addr, day)
 				}
-				c.results[i] <- &flowHoldingRead{h: h, source: source}
-			}(i, w.Addr)
+				c.results[i] <- read
+			}(i, w.Addr, read)
 		}
 	}()
 	return c

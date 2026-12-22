@@ -537,6 +537,8 @@ type dbFlowLoader struct {
 	// facts keeps the stop rules' answers by address and window, for the
 	// trace state; nil reads every answer.
 	facts *flowFactBook
+	// closingStoredRead overrides the batched stored closing read in tests.
+	closingStoredRead func(addrs []string, day time.Time, strict bool) ([]*flowHoldingRead, error)
 }
 
 // sourceDown reports whether a source this job reads had an outage: the
