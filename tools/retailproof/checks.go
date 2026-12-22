@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -1106,8 +1107,12 @@ func nodeVsStored(stored, node holdings) checkResult {
 }
 
 // volatileKeys are response fields that carry the time a response was
-// generated, not report content.
-var volatileKeys = map[string]bool{"generated_at": true}
+// generated, not report content. generatedStamp is the same time written
+// into prose, as the coverage statement's summary and text do.
+var (
+	volatileKeys   = map[string]bool{"generated_at": true}
+	generatedStamp = regexp.MustCompile(`(?i)\b(generated )\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z| UTC)?`)
+)
 
 // normalizeVolatile drops volatileKeys from a JSON body so two fetches can
 // be compared on content. A body that is not JSON comes back unchanged.
@@ -1133,6 +1138,8 @@ func normalizeVolatile(body []byte) []byte {
 			for i := range t {
 				t[i] = strip(t[i])
 			}
+		case string:
+			return generatedStamp.ReplaceAllString(t, "${1}<time>")
 		}
 		return x
 	}

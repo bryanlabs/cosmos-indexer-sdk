@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"math/big"
 	"strings"
@@ -413,5 +414,17 @@ func TestParseGenericCSVRequiresColumns(t *testing.T) {
 func TestWorst(t *testing.T) {
 	if worst(statusPass, statusIncomplete) != statusIncomplete || worst(statusFail, statusIncomplete) != statusFail || worst(statusPass, statusNA) != statusPass {
 		t.Fatal("ranking")
+	}
+}
+
+func TestNormalizeVolatileGeneratedTimes(t *testing.T) {
+	a := []byte(`{"s":{"generated_at":"2026-12-22T17:41:17.01Z","summary":"indexed through 1 at 2026-12-22 17:00 UTC; generated 2026-12-22T17:41:48Z","text":"Generated 2026-12-22 17:41 UTC from the live chain"}}`)
+	b := []byte(`{"s":{"generated_at":"2026-12-22T17:42:08.75Z","summary":"indexed through 1 at 2026-12-22 17:00 UTC; generated 2026-12-22T17:42:08Z","text":"Generated 2026-12-22 17:42 UTC from the live chain"}}`)
+	if !bytes.Equal(normalizeVolatile(a), normalizeVolatile(b)) {
+		t.Fatalf("generation times still differ: %s vs %s", normalizeVolatile(a), normalizeVolatile(b))
+	}
+	c := []byte(`{"s":{"summary":"indexed through 1 at 2026-12-22 17:05 UTC; generated 2026-12-22T17:42:08Z"}}`)
+	if bytes.Equal(normalizeVolatile(a), normalizeVolatile(c)) {
+		t.Fatal("an indexed-through time is content and must still compare")
 	}
 }
