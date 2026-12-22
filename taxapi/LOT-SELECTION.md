@@ -24,6 +24,10 @@ which method it used.
 - Genesis lots, manual-basis lots from asset review, and reporting currency
   translations all feed the same queues, and HIFO ranks them like any other
   lot.
+- A slash loss (`slash_loss`, OPS-897, methodology v41) is a disposal for no
+  proceeds and takes the wallet's lots by the report's method, like a burned
+  governance deposit. The slashed ATOM is fungible staked ATOM, so FIFO takes
+  the oldest lot and HIFO the dearest from its start date on.
 - Commission flows (`/staking/where-atom-goes`, the commission-flow engines
   with `fifo` and `pro_rata`) are analytics about where rewards went. They do
   not identify tax lots, and this method does not touch them.

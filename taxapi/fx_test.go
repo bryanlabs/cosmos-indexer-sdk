@@ -339,7 +339,7 @@ func TestFXMethodology(t *testing.T) {
 	(&Server{}).Handler().ServeHTTP(rr, httptest.NewRequest("GET", "/methodology", nil))
 	var m Methodology
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &m))
-	require.Equal(t, "v40", m.Version)
+	require.Equal(t, "v41", m.Version)
 	require.Equal(t, "2026-12-22", m.EffectiveDate)
 	for _, text := range []string{"ECB", fxURL, "Weekends and holidays", "USD remains authoritative", "32 decimal places", "not non-US capital-gains", "rounding"} {
 		require.Contains(t, m.ReportingCurrency, text)

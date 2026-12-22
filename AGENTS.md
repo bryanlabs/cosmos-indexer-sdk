@@ -47,6 +47,15 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   `ibccallbackerror-*`, or an error acknowledgement); leaves the rest
   flagged. The chain's credit decides, never the symbol. Stored rows are
   unchanged; a reindex of that span would retire the read-time rule.
+- Slash losses (OPS-897, methodology v39 on its branch, v41 once merged with v40, 2026-12-22): `taxapi/slashloss.go`
+  computes each delegator's exact loss from a slash with the SDK's Keeper.Slash
+  arithmetic on the state before the slash block, `slashscan.go` stores it in
+  `tax_slash_scans` and `tax_slash_losses` (`taxledger -slash-scan`, and after
+  `-days-append` with `-days-append-slash-scan`), and `slashrows.go` reads it into reports as
+  `slash_loss` rows, a zero-proceeds disposal by the lot method. A slash the
+  scan cannot settle gives an incomplete row with no amount, never a guess.
+  Older slashes are scanned from an archive over RPC alone (`slashabci.go`).
+  Release ladder, proofs and the exactness rule: `taxapi/SLASH-LOSSES.md`.
 - Reporting currencies (OPS-761, methodology v37, 2026-12-20): `taxapi/fx.go`
   reads the public ECB EUR-base archive, caches a cross-rate per currency and
   UTC day in memory, and serves `GET /fx-series`. `reporting_currency` defaults

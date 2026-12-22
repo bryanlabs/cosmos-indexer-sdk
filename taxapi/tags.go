@@ -442,6 +442,8 @@ func coinLedgerType(r Row) string {
 		return "Staking"
 	case TagIncome:
 		return apiIncomeLabel
+	case apiSlashLoss:
+		return "Lost"
 	}
 	if r.Direction == apiOut {
 		return "Withdrawal"
@@ -464,6 +466,8 @@ func coinTrackerTag(r Row) string {
 	switch r.Category {
 	case apiReward, apiCommission:
 		return apiStaked
+	case apiSlashLoss:
+		return TagLost
 	case TagIncome:
 		return TagPayment
 	case TagExpense:

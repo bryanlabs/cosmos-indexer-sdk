@@ -51,6 +51,10 @@ type ReportReadiness struct {
 	// (MarkOwnTransfers); each stays as it is with own transfers off. It
 	// does not hold export or close.
 	OwnTransferUnpaired int `json:"own_transfer_unpaired,omitempty"`
+	// SlashLossIncomplete counts slash_loss rows whose amount the slash scan
+	// could not settle; each is counted as 0, and the lots it would have
+	// removed stay open. It does not hold export or close.
+	SlashLossIncomplete int `json:"slash_loss_incomplete,omitempty"`
 }
 
 // semanticReviewReason is the review a row still waits on: its
@@ -90,7 +94,7 @@ func rawSemanticReviewReason(row Row) string {
 }
 
 func previewTaxableText(row Row) string {
-	if semanticReviewReason(row) != "" || row.FeeOutcomeUnknown {
+	if semanticReviewReason(row) != "" || row.amountUnknown() {
 		return apiUnknown
 	}
 	return boolStr(row.isTaxable())
@@ -109,8 +113,11 @@ func PendingSemanticReviews(rows []Row) int {
 func readinessForRows(rows []Row) ReportReadiness {
 	assets, semantics := PendingAssetReviews(rows), PendingSemanticReviews(rows)
 	reasons := map[string]bool{}
-	unknownFees, unconfirmed, unpaired := 0, 0, 0
+	unknownFees, unconfirmed, unpaired, slashes := 0, 0, 0, 0
 	for _, row := range rows {
+		if row.SlashIncomplete {
+			slashes++
+		}
 		if row.OrderUnconfirmed {
 			unconfirmed++
 		}
@@ -134,7 +141,7 @@ func readinessForRows(rows []Row) ReportReadiness {
 		ExportReady:    assets == 0 && semantics == 0, ParserDecodeComplete: true,
 		PendingAssetReviews: assets, PendingSemanticReviews: semantics,
 		FeeOutcomeUnknown: unknownFees, OrderUnconfirmed: unconfirmed, OwnTransferUnpaired: unpaired,
-		Scope: "requested chain, wallets and period; review and retained parser/decode evidence only, not archive coverage, prices or basis",
+		SlashLossIncomplete: slashes, Scope: "requested chain, wallets and period; review and retained parser/decode evidence only, not archive coverage, prices or basis",
 	}
 }
 

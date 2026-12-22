@@ -150,7 +150,7 @@ var journalAccountClasses = []string{
 	acctInProtocol, acctGovDeposits, acctNFTAssets, acctTransfersIn, acctTransfersOut,
 	acctInternal, acctStakingIncome, acctCommission, acctProtocolIncome, acctOtherIncome,
 	acctFees, acctProtocolFees, acctOtherExpense, acctGifts, acctLosses, acctGovDepositBurns,
-	acctSwapDifference, acctSpam,
+	acctSlashLosses, acctSwapDifference, acctSpam,
 }
 
 // Category aliases map to one existing posting class, never both sides of an

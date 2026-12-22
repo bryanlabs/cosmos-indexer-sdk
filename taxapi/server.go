@@ -716,6 +716,9 @@ func (s *Server) priceWalletRows(chain, addr string, input walletRows) []Row {
 				row.MessageIndex, row.hasMessageIndex = mi, true
 			}
 		}
+		if e.Category == apiSlashLoss && detailValue(e.Detail, "status") == slashIncomplete {
+			row.markSlashIncomplete(detailValue(e.Detail, "slash_note"))
+		}
 		attachSpamEvidence(&row, e, chain, addr, memos[e.TxHash])
 		assignSemanticRecordID(&row, e, chain, addr, semanticSeen)
 		row.ChainID = rowChainID(input.stampChain, e.ChainID)

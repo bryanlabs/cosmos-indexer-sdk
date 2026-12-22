@@ -38,8 +38,22 @@ type blockEventAttrRow struct {
 }
 
 // blockEventRows classifies every block lifecycle in [start,end) that names
-// addr, plus the lifecycles that ended a proposal addr deposited on.
+// addr, plus the lifecycles that ended a proposal addr deposited on, and
+// adds addr's slash losses in the span after them (slashrows.go).
 func (s *Server) blockEventRows(chain, addr string, start, end time.Time) ([]tax.TaxableEvent, error) {
+	rows, err := s.blockLifecycleRows(chain, addr, start, end)
+	if err != nil {
+		return nil, err
+	}
+	slashes, err := s.slashEventRows(chain, addr, start, end)
+	if err != nil {
+		return nil, err
+	}
+	return append(rows, slashes...), nil
+}
+
+// blockLifecycleRows is blockEventRows without the slash losses.
+func (s *Server) blockLifecycleRows(chain, addr string, start, end time.Time) ([]tax.TaxableEvent, error) {
 	scope := func(q *gorm.DB) *gorm.DB {
 		return q.Joins("JOIN blocks b ON b.id = be.block_id").
 			Joins("JOIN chains c ON c.id = b.chain_id").

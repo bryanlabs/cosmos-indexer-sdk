@@ -121,6 +121,10 @@ func main() {
 	daysBatch := flag.Int("days-batch", 2000, "addresses read per batch of the build")
 	daysWorkers := flag.Int("days-workers", 8, "addresses built in parallel")
 	daysAppend := flag.Bool("days-append", false, "append the finished days after the stored balance build")
+	daysAppendSlash := flag.Bool("days-append-slash-scan", false, "with -days-append: then settle the slashes whose earlier state the ledger node still holds")
+	slashScan := flag.Bool("slash-scan", false, "settle the delegator losses of the indexed slashes from -slash-scan-from to -slash-scan-to, from the state before each slash (an archive node with -archive-rest, -archive-rpc and -cache, else the ledger node)")
+	slashFrom := flag.Int64("slash-scan-from", 0, "with -slash-scan: lowest slash height, exclusive")
+	slashTo := flag.Int64("slash-scan-to", 0, "with -slash-scan: highest slash height, default the latest indexed block")
 	daysAppendDry := flag.String("days-append-dry-run", "", "read only: plan the next append into this new directory and run the full rebuild, without storing it, for a sample of the stakers it skips and the wallets it rebuilds")
 	daysAppendPreview := flag.Bool("days-append-dry-run-plan-only", false, "with a pinned past-day dry run: verify slash selection and write aggregate preview.json only, no wallet walks; does not cap archive planning")
 	daysAppendSample := flag.Int("days-append-dry-run-sample", 500, "wallets of each kind -days-append-dry-run rebuilds")
@@ -412,7 +416,11 @@ func main() {
 		return
 	}
 	if *daysAppend {
-		appendDays(db, *chain, *daysWorkers)
+		appendDays(db, *chain, *daysWorkers, *daysAppendSlash)
+		return
+	}
+	if *slashScan {
+		scanSlashes(db, *chain, *slashFrom, *slashTo, *cache, *archive, *archiveRPC)
 		return
 	}
 	if *daysRebuild != "" {
@@ -671,7 +679,7 @@ func useAbsent(srv *taxapi.Server) {
 	log.Printf("absent proofs: %d validator heights", len(absent))
 }
 
-func appendDays(db *gorm.DB, chain string, workers int) {
+func appendDays(db *gorm.DB, chain string, workers int, slashScan bool) {
 	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}
@@ -685,6 +693,41 @@ func appendDays(db *gorm.DB, chain string, workers int) {
 	if err := srv.AppendBalanceDays(chain, "cosmos", node, through, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
 	}
+	if !slashScan {
+		return
+	}
+	if _, err := srv.ScanRecentSlashes(chain, node, log.Printf); err != nil {
+		log.Fatalf("slash scan: %v", err)
+	}
+}
+
+// scanSlashes settles slash losses for a span of slash heights. The daily
+// append does the same for the slashes in the days it appends.
+func scanSlashes(db *gorm.DB, chain string, lo, hi int64, cache, archiveREST, archiveRPC string) {
+	// The archive origins are credentials: a transport error names its URL,
+	// so every error is logged with them masked.
+	redact := func(err error) string {
+		msg := err.Error()
+		for _, o := range []string{archiveRPC, archiveREST} {
+			if o = strings.TrimRight(o, "/"); o != "" {
+				msg = strings.ReplaceAll(msg, o, "archive")
+			}
+		}
+		return msg
+	}
+	node, err := taxapi.NewSlashScanNode(cache, archiveREST, archiveRPC)
+	if err != nil {
+		log.Fatal(redact(err))
+	}
+	if hi == 0 {
+		hi = 1<<63 - 1
+	}
+	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	n, err := srv.ScanSlashes(chain, node, lo, hi, log.Printf)
+	if err != nil {
+		log.Fatalf("slash scan: %s", redact(err))
+	}
+	log.Printf("slash scan: %d slashes settled exactly", n)
 }
 
 // dryRunAppend plans the next append and checks its plan against the full
