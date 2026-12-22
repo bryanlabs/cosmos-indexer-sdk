@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +17,8 @@ import (
 	"github.com/cosmos/cosmos-sdk/types/query"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 	"github.com/cosmos/gogoproto/proto"
+
+	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -130,22 +134,45 @@ func (s *Server) ScanSlashes(chain string, node *ledgerNode, lo, hi int64, logf 
 		return 0, err
 	}
 	settled := map[[2]string]bool{}
+	exactAt := map[int64]int{}
 	for _, d := range done {
 		settled[[2]string{strconv.FormatInt(d.Height, 10), d.Validator}] = true
+		exactAt[d.Height]++
+	}
+	slashesAt := map[int64]int{}
+	for _, sl := range slashes {
+		slashesAt[sl.Height]++
 	}
 	floor, err := node.earliestHeight()
 	if err != nil {
 		floor = 0
 	}
 	exact := 0
+	// A height whose every slash is settled needs no validator set read, so
+	// a rerun over settled slashes reads nothing from the node.
 	ops := make([]string, len(slashes))
+	setAt := map[int64]map[string]string{}
 	for i, sl := range slashes {
-		cons, err := s.consensusOperators(node, sl.Height-1)
-		if err != nil && floor > 0 && sl.Height-1 < floor {
-			cons, err = s.consensusOperators(node, floor)
+		if exactAt[sl.Height] >= slashesAt[sl.Height] {
+			continue
 		}
-		if err != nil {
-			return exact, err
+		cons, ok := setAt[sl.Height]
+		if !ok && floor > 0 && sl.Height-1 < floor {
+			// The node cannot answer below its floor: every such slash maps
+			// through the set at the floor plus the recorded validators.
+			cons, ok = setAt[floor]
+			if !ok {
+				if cons, err = s.consensusOperators(node, floor); err != nil {
+					return exact, err
+				}
+				setAt[floor], ok = cons, true
+			}
+		}
+		if !ok {
+			if cons, err = s.consensusOperators(node, sl.Height-1); err != nil {
+				return exact, err
+			}
+			setAt[sl.Height] = cons
 		}
 		op, ok := cons[sl.ConsAddr]
 		if !ok {
@@ -154,6 +181,9 @@ func (s *Server) ScanSlashes(chain string, node *ledgerNode, lo, hi int64, logf 
 		ops[i] = op
 	}
 	for i, sl := range slashes {
+		if exactAt[sl.Height] >= slashesAt[sl.Height] {
+			continue
+		}
 		op := ops[i]
 		var others []string
 		for j, o := range slashes {
@@ -193,14 +223,25 @@ func (s *Server) ScanRecentSlashes(chain string, node *ledgerNode, logf func(str
 }
 
 // NewSlashScanNode is the node a slash scan reads: an archive node when
-// archiveREST is set (with its RPC for the abci queries), else the ledger
-// node.
+// archiveRPC is set (with its REST API when archiveREST is set, else every
+// read over abci_query), else the ledger node.
 func NewSlashScanNode(cache, archiveREST, archiveRPC string) (*ledgerNode, error) {
-	if archiveREST == "" {
+	if archiveREST == "" && archiveRPC == "" {
 		return newLedgerNode()
 	}
 	if archiveRPC == "" {
 		return nil, errors.New("a slash scan from an archive node needs its RPC origin too")
+	}
+	if archiveREST == "" {
+		rpc, err := servicehttp.New(&http.Client{Timeout: 60 * time.Second}, archiveRPC)
+		if err != nil {
+			return nil, errors.New("archive: the RPC origin is not usable")
+		}
+		gap, err := slashArchiveGap(os.Getenv("SLASH_SCAN_ARCHIVE_RPS"))
+		if err != nil {
+			return nil, err
+		}
+		return &ledgerNode{rpc: rpc, pace: &abciPacer{gap: gap}}, nil
 	}
 	node, err := NewArchiveLedgerNode(cache, archiveREST)
 	if err != nil {
@@ -354,7 +395,12 @@ func (s *Server) readSlashCase(node *ledgerNode, sl indexedSlash, op string) (sl
 	if c.Shares, err = parseLegacyDec(rate.Shares.StringFixed(18)); err != nil {
 		return c, "", err
 	}
-	dels, _, err := node.stakers(op, before)
+	var dels []stakerShares
+	if node.rpcOnly() {
+		dels, err = node.validatorDelegationsABCI(op, before)
+	} else {
+		dels, _, err = node.stakers(op, before)
+	}
 	if err != nil {
 		return c, "", err
 	}
@@ -407,6 +453,9 @@ func (n *ledgerNode) bondDenomSuffix() string { return apiUatom }
 
 // unbondingEntries reads every unbonding entry from validator v at height.
 func (n *ledgerNode) unbondingEntries(v string, height int64) ([]slashUnbondingEntry, error) {
+	if n.rpcOnly() {
+		return n.unbondingEntriesABCI(v, height)
+	}
 	var out []slashUnbondingEntry
 	err := n.paged("/cosmos/staking/v1beta1/validators/"+v+"/unbonding_delegations", height, func(get func(any) error) (pageResp, error) {
 		var body struct {
@@ -546,6 +595,7 @@ func (n *ledgerNode) abciQuery(method string, req, resp proto.Message, height in
 			} `json:"response"`
 		} `json:"result"`
 	}
+	n.pace.wait()
 	q := url.Values{"path": {`"` + method + `"`}, "data": {"0x" + hex.EncodeToString(bz)}, rpcHeightParam: {strconv.FormatInt(height, 10)}}
 	if err := n.note(n.rpc.GetJSON("/abci_query", q, &body)); err != nil {
 		return err

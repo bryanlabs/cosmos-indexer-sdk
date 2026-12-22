@@ -191,6 +191,8 @@ type ledgerNode struct {
 	// transient, set only on one rebuild walk's copy, counts the walk's
 	// reads that failed in transport.
 	transient *atomic.Int64
+	// pace, when set, spaces this node's abci queries (a shared archive).
+	pace *abciPacer
 }
 
 func newLedgerNode() (*ledgerNode, error) {
@@ -438,6 +440,9 @@ func (n *ledgerNode) validatorRates(height int64) (map[string]validatorRate, err
 // rateAt reads one validator's bonded tokens and delegator shares at
 // the end of block height.
 func (n *ledgerNode) rateAt(v string, height int64) (validatorRate, error) {
+	if n.rpcOnly() {
+		return n.rateAtABCI(v, height)
+	}
 	var body struct {
 		Validator struct {
 			OperatorAddress string `json:"operator_address"`
@@ -464,6 +469,9 @@ func (n *ledgerNode) rateAt(v string, height int64) (validatorRate, error) {
 
 // consensusOperators maps every validator's consensus address to its operator.
 func (n *ledgerNode) consensusOperators(height int64) (map[string]string, error) {
+	if n.rpcOnly() {
+		return n.consensusOperatorsABCI(height)
+	}
 	out := map[string]string{}
 	err := n.paged("/cosmos/staking/v1beta1/validators", height, func(get func(any) error) (pageResp, error) {
 		var body struct {
@@ -497,6 +505,9 @@ func (n *ledgerNode) consensusOperators(height int64) (map[string]string, error)
 }
 
 func (n *ledgerNode) slashFractions(height int64) (downtime, doubleSign decimal.Decimal, err error) {
+	if n.rpcOnly() {
+		return n.slashFractionsABCI(height)
+	}
 	var body struct {
 		Params struct {
 			Downtime   string `json:"slash_fraction_downtime"`
