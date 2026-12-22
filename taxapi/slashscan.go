@@ -459,6 +459,7 @@ func (s *Server) readSlashCase(node *ledgerNode, sl indexedSlash, op string) (sl
 		return c, "", err
 	}
 	var dels []stakerShares
+	read := new(big.Int)
 	if node.rpcOnly() {
 		dels, err = node.validatorDelegationsABCI(op, before)
 	} else {
@@ -476,6 +477,14 @@ func (s *Server) readSlashCase(node *ledgerNode, sl indexedSlash, op string) (sl
 			return c, "", err
 		}
 		c.Delegations = append(c.Delegations, slashDelegation{Address: d.addr, Shares: sh})
+		read.Add(read, sh)
+	}
+	// The chain keeps the validator's delegator shares equal to the sum of
+	// its delegations' shares. A node that answers from a store layout older
+	// than its own code (the Hub's delegations-by-validator index before
+	// mid-2024) lists fewer or none, which would read as no losses.
+	if read.Cmp(c.Shares) != 0 {
+		return c, "the delegations read before the slash do not add up to the validator's delegator shares", nil
 	}
 	if c.Unbonding, err = node.unbondingEntries(op, before); err != nil {
 		return c, "", err

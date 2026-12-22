@@ -41,6 +41,7 @@ func TestSlashScanOverABCI(t *testing.T) {
 	const before = int64(999)
 	completion := slashTestBlock.Add(21 * 24 * time.Hour)
 	validator := stakingtypes.Validator{OperatorAddress: op, ConsensusPubkey: anyPK, Tokens: sdk.NewInt(1_000_000_000_000), DelegatorShares: sdk.MustNewDecFromStr("1000000000000")}
+	staleIndex := false
 	answer := func(path string, data []byte) (proto.Message, bool) {
 		switch path {
 		case "/cosmos.staking.v1beta1.Query/Validators":
@@ -52,6 +53,11 @@ func TestSlashScanOverABCI(t *testing.T) {
 		case "/cosmos.staking.v1beta1.Query/ValidatorDelegations":
 			var req stakingtypes.QueryValidatorDelegationsRequest
 			require.NoError(t, proto.Unmarshal(data, &req))
+			if staleIndex {
+				// What a current node answers at a height whose state
+				// predates the delegations-by-validator index.
+				return &stakingtypes.QueryValidatorDelegationsResponse{}, true
+			}
 			// Two pages, to follow next_key.
 			if req.Pagination == nil || len(req.Pagination.Key) == 0 {
 				return &stakingtypes.QueryValidatorDelegationsResponse{
@@ -60,7 +66,7 @@ func TestSlashScanOverABCI(t *testing.T) {
 				}, true
 			}
 			return &stakingtypes.QueryValidatorDelegationsResponse{
-				DelegationResponses: stakingtypes.DelegationResponses{{Delegation: stakingtypes.Delegation{DelegatorAddress: "dust", ValidatorAddress: op, Shares: sdk.MustNewDecFromStr("5000")}}},
+				DelegationResponses: stakingtypes.DelegationResponses{{Delegation: stakingtypes.Delegation{DelegatorAddress: "rest", ValidatorAddress: op, Shares: sdk.MustNewDecFromStr("999876543211")}}},
 			}, true
 		case "/cosmos.staking.v1beta1.Query/ValidatorUnbondingDelegations":
 			return &stakingtypes.QueryValidatorUnbondingDelegationsResponse{UnbondingResponses: []stakingtypes.UnbondingDelegation{{
@@ -131,6 +137,13 @@ func TestSlashScanOverABCI(t *testing.T) {
 	for _, p := range paths {
 		require.True(t, strings.HasPrefix(p, "/cosmos."), p)
 	}
+
+	// A listing that does not add up to the validator's shares leaves the
+	// slash unsettled rather than settled with no losses.
+	staleIndex = true
+	_, why, err = (&Server{}).readSlashCase(node, sl, op)
+	require.NoError(t, err)
+	require.Contains(t, why, "do not add up to the validator's delegator shares")
 }
 
 func TestSlashArchiveGap(t *testing.T) {
