@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -835,8 +836,56 @@ func (s *Server) storedBalanceDay(build *BalanceBuild, addr string, day time.Tim
 	if res.Error != nil || res.RowsAffected == 0 {
 		return BalanceDay{}, false, res.Error
 	}
-	if day.After(*build.ToDay) && row.Status != balanceReindexPending {
+	if !storedRowInForce(build, day, row) {
 		return BalanceDay{}, false, nil
 	}
 	return row, true, nil
+}
+
+// storedRowInForce is whether row, the latest stored row of its address on
+// or before day (a UTC day in the built span), is in force at day: a day
+// past the span has no row in force unless a pending reindex fences it.
+func storedRowInForce(build *BalanceBuild, day time.Time, row BalanceDay) bool {
+	return !day.After(*build.ToDay) || row.Status == balanceReindexPending
+}
+
+// storedBalanceDaysBatch is how many addresses one storedBalanceDays query
+// asks for.
+const storedBalanceDaysBatch = 1000
+
+// storedBalanceDays is storedBalanceDay for many addresses: for each address
+// with a stored row in force at the end of day, that row. Each address's row
+// is picked by the same lookup storedBalanceDay makes, as one LATERAL probe
+// per address, so the two agree row for row. Addresses are joined with
+// commas, so one containing a comma is never asked for.
+func (s *Server) storedBalanceDays(build *BalanceBuild, addrs []string, day time.Time) (map[string]BalanceDay, error) {
+	day = day.UTC().Truncate(24 * time.Hour)
+	out := map[string]BalanceDay{}
+	if build == nil || day.Before(*build.FromDay) {
+		return out, nil
+	}
+	ask := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		if a != "" && !strings.Contains(a, ",") {
+			ask = append(ask, a)
+		}
+	}
+	for i := 0; i < len(ask); i += storedBalanceDaysBatch {
+		chunk := ask[i:min(i+storedBalanceDaysBatch, len(ask))]
+		var rows []BalanceDay
+		if err := s.db.Raw(`
+SELECT d.chain, d.address, d.day, d.height, d.anchor_height, d.status, d.reason, d.holdings
+FROM unnest(string_to_array(@addrs, ',')) AS w(address)
+CROSS JOIN LATERAL (SELECT b.chain, b.address, b.day, b.height, b.anchor_height, b.status, b.reason, b.holdings FROM tax_balance_days b
+  WHERE b.chain = @chain AND b.address = w.address AND b.day BETWEEN @from AND @day ORDER BY b.day DESC LIMIT 1) d`,
+			map[string]any{"addrs": strings.Join(chunk, ","), "chain": build.Chain, "from": build.FromDay.Format(apiDateLayout), "day": day.Format(apiDateLayout)}).Scan(&rows).Error; err != nil {
+			return nil, fmt.Errorf("stored balance days: %w", err)
+		}
+		for _, r := range rows {
+			if storedRowInForce(build, day, r) {
+				out[r.Address] = r
+			}
+		}
+	}
+	return out, nil
 }

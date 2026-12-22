@@ -26,6 +26,10 @@ const (
 	flowCountReadAheadUsed = iota
 	flowCountReadAheadInline
 	flowCountReadAheadReleased
+	// Closing reads answered from stored balance rows in batches, and
+	// those left to the per-wallet read.
+	flowCountClosingStored
+	flowCountClosingPerWallet
 	flowCountKinds
 )
 
@@ -38,6 +42,12 @@ func (w *flowWaits) since(kind int, began time.Time) {
 func (w *flowWaits) count(kind int) {
 	if w != nil {
 		w.counts[kind].Add(1)
+	}
+}
+
+func (w *flowWaits) add(kind, n int) {
+	if w != nil {
+		w.counts[kind].Add(int64(n))
 	}
 }
 
@@ -64,6 +74,8 @@ type commissionFlowWaits struct {
 	ReadAheadUsed      int64 `json:"read_ahead_used"`
 	ReadAheadInline    int64 `json:"read_ahead_inline"`
 	ReadAheadReleased  int64 `json:"read_ahead_released"`
+	ClosingStored      int64 `json:"closing_stored"`
+	ClosingPerWallet   int64 `json:"closing_per_wallet"`
 	ArchiveInlineMs    int64 `json:"archive_inline_ms"`
 	ArchiveSendMs      int64 `json:"archive_send_ms"`
 	ArchivePaceMs      int64 `json:"archive_pace_ms"`
@@ -84,6 +96,7 @@ func (w *flowWaits) snapshot(a *flowArchive) *commissionFlowWaits {
 		OpeningMs: w.ms(flowWaitOpening), EventsMs: w.ms(flowWaitEvents), StopCheckMs: w.ms(flowWaitStop), ClosingMs: w.ms(flowWaitClosing),
 		LookAheadMs: w.ms(flowWaitLookAhead), ReadAheadWaitMs: w.ms(flowWaitReadAhead),
 		ReadAheadUsed: w.counts[flowCountReadAheadUsed].Load(), ReadAheadInline: w.counts[flowCountReadAheadInline].Load(), ReadAheadReleased: w.counts[flowCountReadAheadReleased].Load(),
+		ClosingStored: w.counts[flowCountClosingStored].Load(), ClosingPerWallet: w.counts[flowCountClosingPerWallet].Load(),
 	}
 	if a != nil {
 		ms := func(n *atomic.Int64) int64 { return n.Load() / int64(time.Millisecond) }
