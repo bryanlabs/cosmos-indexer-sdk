@@ -148,6 +148,9 @@ func main() {
 	daysBackTail := flag.Bool("days-backward-tail", false, "build the tail queue of the unfinished backward build once its main pass is done (heavy wallets -days-tail-group at a time, -days-segment blocks and -days-readers segments at once; slow wallets -days-workers at a time), then join its days to the built span")
 	daysTailGroup := flag.Int("days-tail-group", 64, "heavy wallets -days-backward-tail walks together")
 	daysWalkTail := flag.Bool("days-walkback-tail", false, "-days-walkback-dry-run walks the wallets as -days-backward-tail does")
+	slashScan := flag.Bool("slash-scan", false, "settle the delegator losses of the indexed slashes from -slash-scan-from to -slash-scan-to, from the state before each slash (an archive node with -archive-rest, -archive-rpc and -cache, else the ledger node)")
+	slashFrom := flag.Int64("slash-scan-from", 0, "with -slash-scan: lowest slash height, exclusive")
+	slashTo := flag.Int64("slash-scan-to", 0, "with -slash-scan: highest slash height, default the latest indexed block")
 	daysAppendDry := flag.String("days-append-dry-run", "", "read only: plan the next append into this new directory and run the full rebuild, without storing it, for a sample of the stakers it skips and the wallets it rebuilds")
 	daysAppendPreview := flag.Bool("days-append-dry-run-plan-only", false, "with a pinned past-day dry run: verify slash selection and write aggregate preview.json only, no wallet walks; does not cap archive planning")
 	daysAppendSample := flag.Int("days-append-dry-run-sample", 500, "wallets of each kind -days-append-dry-run rebuilds")
@@ -565,6 +568,10 @@ func main() {
 		unseededDays(db, *chain, *daysUnseeded, *daysUnseededCandidates, *daysUnseededAfter, *daysUnseededThrough)
 		return
 	}
+	if *slashScan {
+		scanSlashes(db, *chain, *slashFrom, *slashTo, *cache, *archive, *archiveRPC)
+		return
+	}
 	if *daysRebuild != "" {
 		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysRebuildFrom, *daysInvalidateFrom, *daysInvalidateTo, *daysWorkers, *daysRebuildWrite, *daysSeed, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter, Through: *daysRebuildThrough})
 		return
@@ -908,6 +915,24 @@ func rebuildLongDays(db *gorm.DB, chain string, workers int) {
 	if srv.RebuildStaleLong(chain, node, workers, log.Printf) != nil {
 		os.Exit(1)
 	}
+}
+
+// scanSlashes settles slash losses for a span of slash heights. The daily
+// append does the same for the slashes in the days it appends.
+func scanSlashes(db *gorm.DB, chain string, lo, hi int64, cache, archiveREST, archiveRPC string) {
+	node, err := taxapi.NewSlashScanNode(cache, archiveREST, archiveRPC)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if hi == 0 {
+		hi = 1<<63 - 1
+	}
+	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	n, err := srv.ScanSlashes(chain, node, lo, hi, log.Printf)
+	if err != nil {
+		log.Fatalf("slash scan: %v", err)
+	}
+	log.Printf("slash scan: %d slashes settled exactly", n)
 }
 
 // dryRunAppend plans the next append and checks its plan against the full

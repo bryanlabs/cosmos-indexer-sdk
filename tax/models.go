@@ -38,6 +38,9 @@ const (
 	// A governance deposit the chain burned when its proposal ended (vetoed,
 	// or dropped with burning enabled). A disposal for no proceeds.
 	CategoryGovDepositBurn Category = "gov_deposit_burn"
+	// CategorySlashLoss is staked coins the chain slashed: a disposal for no
+	// proceeds. It is built by the API from slash scans, never by the parser.
+	CategorySlashLoss Category = "slash_loss"
 
 	// Record-only categories. These are not taxable events but a controller
 	// needs them to reconcile a wallet: coins the user still owns moved into or
@@ -64,7 +67,7 @@ const (
 func (c Category) Taxable() bool {
 	switch c {
 	case CategoryTransfer, CategoryReward, CategoryCommission, CategoryIBCOut, CategoryIBCIn,
-		CategoryNFTSale, CategoryNFTMint, CategorySwap, CategoryIncome, CategoryExpense, CategoryGovDepositBurn:
+		CategoryNFTSale, CategoryNFTMint, CategorySwap, CategoryIncome, CategoryExpense, CategoryGovDepositBurn, CategorySlashLoss:
 		return true
 	}
 	return false
@@ -74,7 +77,7 @@ func (c Category) Taxable() bool {
 func AllCategories() []Category {
 	return []Category{
 		CategoryTransfer, CategoryReward, CategoryCommission, CategoryIBCOut, CategoryIBCIn,
-		CategoryNFTSale, CategoryNFTMint, CategorySwap, CategoryIncome, CategoryExpense, CategoryGovDepositBurn,
+		CategoryNFTSale, CategoryNFTMint, CategorySwap, CategoryIncome, CategoryExpense, CategoryGovDepositBurn, CategorySlashLoss,
 		CategoryProtocolDeposit, CategoryProtocolWithdrawal, CategoryDelegate, CategoryUndelegate,
 		CategoryRedelegate, CategoryCancelUnbonding, CategoryTokenizeShares, CategoryRedeemShares,
 		CategoryShareRecord, CategoryGovDeposit, CategoryGovDepositRefund, CategoryUnbondingComplete,
