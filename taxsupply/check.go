@@ -1,10 +1,11 @@
 // Package taxsupply checks privately exported daily bank balances offline.
-// It does not discover accounts, fetch chain state, or certify export coverage.
-// Which stored rows count, and how their holdings decode, comes from taxapi,
+// It does not read the database or chain state itself; the taxsupplyverify
+// command fills Input from both. Which stored rows count, and how their holdings decode, comes from taxapi,
 // the code that serves them.
 package taxsupply
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"math/big"
@@ -59,6 +60,22 @@ type ModuleBalance struct {
 	Source  Source
 }
 
+// Holder is one account the chain's bank lists as holding the denomination
+// at the closing block, with its bank amount.
+type Holder struct {
+	Address string
+	Amount  string
+}
+
+// Owners is the chain's own list of every holder of the denomination at the
+// closing block (bank DenomOwners), an inventory independent of the stored
+// rows. Complete says the listing was read to its last page.
+type Owners struct {
+	Holders  []Holder
+	Complete bool
+	Source   Source
+}
+
 // Block is the block the stored rows close the day at, from the same indexed
 // blocks the balance build used: the last block before the next UTC midnight.
 // NextTime is the time of the block after it.
@@ -79,9 +96,13 @@ type Build struct {
 }
 
 // Input is one chain (the stored chain key, such as "mainnet"), denomination
-// and UTC day. InventoryComplete asserts that Accounts lists every bank
-// account other than the filtered modules, deferred wallets included; this
-// package cannot establish it.
+// and UTC day. InventoryComplete asserts that Accounts lists every stored
+// account, deferred wallets included; this package cannot establish it.
+//
+// Owners, when given, is the chain's independent holder inventory. Every
+// holder is then compared with its stored liquid balance, and every stored
+// account given with a balance must be a holder. Without InventoryComplete
+// that leaves stored accounts never given unchecked (stored_universe_unproven).
 type Input struct {
 	Chain             string
 	ChainID           string
@@ -92,7 +113,13 @@ type Input struct {
 	InventoryComplete bool
 	Supply            Supply
 	Modules           []ModuleBalance
+	Owners            *Owners
 	Accounts          []Account
+	// TipPayees are the account addresses of validators' consensus keys.
+	// The fee market pays each transaction's tip to the block proposer's
+	// consensus address as an account, in transaction events the index does
+	// not keep, so these accounts are named in Differences.
+	TipPayees []string
 }
 
 // SourceUsed is the provenance of one independent figure in a result.
@@ -101,18 +128,79 @@ type SourceUsed struct {
 	Source
 }
 
-// Result omits amounts and addresses. Matched means only that the supplied
-// rows and figures reconcile under the inventory assertion.
+// Result omits addresses and per-account amounts. Status is one of:
+//
+//   - matched: every account is known and the figures reconcile exactly
+//     under the inventory assertion.
+//   - bounded: everything known reconciles, but UnknownAccounts stored rows
+//     in force say the balance is not known (incomplete, not reached, or
+//     fenced for reindex). They are never counted as zero, so the day is not
+//     fully reconciled.
+//   - mismatch: a difference unknown rows cannot explain.
+//   - incomplete: evidence is missing or inconsistent; Issues says which.
+//
+// Difference is supply minus the computed total, an aggregate, and is set
+// only for a sum mismatch.
 type Result struct {
 	Status          string
 	Issues          []string
 	AccountsChecked int
 	ModulesChecked  int
-	ChainID         string
-	Day             string
-	Height          int64
-	BlockHash       string
-	Sources         []SourceUsed
+	FilteredSkipped int
+	UnknownAccounts int
+	UnknownByStatus map[string]int
+
+	OwnersListed           int
+	OwnersEqual            int
+	OwnersDiffer           int
+	OwnersDifferTipPayee   int
+	OwnersUnknown          int
+	OwnersWithoutStoredRow int
+	OwnersNotGiven         int
+	StoredHoldingNotOwner  int
+	ModuleOwnerDisagree    int
+
+	// Differences describes up to maxDifferences holders whose stored
+	// balance differs, without their address or amounts.
+	Differences []Difference
+	// MissingRowHashes are address hashes of holders with no stored row in
+	// the built span, up to maxDifferences.
+	MissingRowHashes []string
+	// OwnersGapSign and OwnersGapDigits describe the listed holders' total
+	// against supply: -1 under, +1 over, and the gap's decimal digits.
+	OwnersGapSign   int
+	OwnersGapDigits int
+
+	Difference string
+	ChainID    string
+	Day        string
+	Height     int64
+	BlockHash  string
+	Sources    []SourceUsed
+}
+
+// maxDifferences caps Result.Differences.
+const maxDifferences = 500
+
+// Difference characterises one holder whose stored liquid balance differs
+// from the chain's: a hash of the address (first 16 hex of SHA-256), its
+// account byte length (20 for a key or module account, 32 for a derived
+// one), the stored row used, which side is larger, and how many decimal
+// digits the gap has.
+type Difference struct {
+	AddressHash     string
+	AccountBytes    int
+	RowDay          string
+	RowHeight       int64
+	RowAnchorHeight int64
+	StoredLarger    bool
+	GapDigits       int
+	TipPayee        bool
+}
+
+func addressHash(addr string) string {
+	sum := sha256.Sum256([]byte(addr))
+	return hex.EncodeToString(sum[:8])
 }
 
 func day(s string) (time.Time, error) { return time.Parse("2006-01-02", s) }
@@ -136,30 +224,47 @@ func blockHash(s string) bool {
 	return err == nil && len(b) == 32
 }
 
-// sumCoins adds denom's amount from coins to total. Any malformed entry fails
-// the whole map. An absent denomination is zero.
-func sumCoins(total *big.Int, coins map[string]string, denom string) bool {
-	add := new(big.Int)
+// coinAmount is denom's amount in coins. Any malformed entry fails the whole
+// map. An absent denomination is zero.
+func coinAmount(coins map[string]string, denom string) (*big.Int, bool) {
+	out := new(big.Int)
 	for d, s := range coins {
 		n, ok := amount(s)
 		if d == "" || !ok {
-			return false
+			return nil, false
 		}
 		if d == denom {
-			add = n
+			out = n
 		}
 	}
-	total.Add(total, add)
-	return true
+	return out, true
+}
+
+// unknownStatuses are the stored statuses that say the balance is not known.
+// Each account in force under one is counted, never taken as zero.
+var unknownStatuses = map[string]bool{
+	taxapi.StoredStatusIncomplete:     true,
+	taxapi.StoredStatusNotReached:     true,
+	taxapi.StoredStatusReindexPending: true,
+}
+
+// decision is one stored account's decision at the target day.
+type decision struct {
+	known  bool
+	liquid *big.Int
+	row    Row
+	bytes  int
 }
 
 // Check selects, for every account, its latest row from the built span's
-// first day through Day, as the API does, and sums the liquid amounts the
-// API would serve, with each filtered module's bank balance in place of its
-// refused rows. Malformed input returns an error without echoing private
-// data; missing, refused or inconsistent evidence returns incomplete.
+// first day through Day, as the API does, and decides it as the API would
+// serve it. A filtered module's rows are refused whatever their status (a
+// blank one can predate the refusal); its bank balance from chain state at
+// the closing block stands in. Without Owners the liquid amounts are summed
+// against total supply; with Owners each holder is compared one to one.
+// Malformed input returns an error without echoing private data.
 func Check(in Input) (Result, error) {
-	r := Result{Status: "incomplete", ChainID: in.ChainID, Day: in.Day, Height: in.Close.Height, BlockHash: in.Close.Hash}
+	r := Result{Status: "incomplete", ChainID: in.ChainID, Day: in.Day, Height: in.Close.Height, BlockHash: in.Close.Hash, UnknownByStatus: map[string]int{}}
 	target, err := day(in.Day)
 	if err != nil || in.Denom == "" {
 		return r, fmt.Errorf("invalid target day or denomination")
@@ -169,8 +274,13 @@ func Check(in Input) (Result, error) {
 		return r, fmt.Errorf("invalid expected supply")
 	}
 	issues := map[string]bool{}
-	if !in.InventoryComplete {
+	differs := false
+	switch {
+	case in.InventoryComplete:
+	case in.Owners == nil:
 		issues["account_inventory_unproven"] = true
+	default:
+		issues["stored_universe_unproven"] = true
 	}
 	if len(in.Accounts) == 0 {
 		issues["missing_accounts"] = true
@@ -228,7 +338,29 @@ func Check(in Input) (Result, error) {
 		filtered[taxapi.FilteredModuleAddress(in.Chain, name)] = name
 	}
 	prefix := sdk.GetConfig().GetBech32AccountAddrPrefix()
+	// canonical records addr's account bytes in seen and returns the issue
+	// when addr is not the one lower-case account-prefix encoding of bytes
+	// not seen before.
+	canonical := func(addr string, seen map[string]string, dup string) string {
+		_, bz, err := bech32.DecodeAndConvert(addr)
+		if err != nil {
+			return "account_address_invalid"
+		}
+		if prev, ok := seen[string(bz)]; ok {
+			if prev == addr {
+				return dup
+			}
+			return dup + "_encoding"
+		}
+		seen[string(bz)] = addr
+		if c, err := bech32.ConvertAndEncode(prefix, bz); err != nil || c != addr {
+			return "account_address_noncanonical"
+		}
+		return ""
+	}
 	payloads := map[string]string{}
+	decided := map[string]decision{}
+	missing := map[string]bool{}
 	for _, a := range in.Accounts {
 		dates := map[string]bool{}
 		var selected *Row
@@ -247,38 +379,30 @@ func Check(in Input) (Result, error) {
 				selected, selectedDay = row, d
 			}
 		}
-		_, bz, err := bech32.DecodeAndConvert(a.Address)
-		if err != nil {
-			issues["account_address_invalid"] = true
+		if issue := canonical(a.Address, payloads, "duplicate_account"); issue != "" {
+			issues[issue] = true
 			continue
 		}
-		if prev, dup := payloads[string(bz)]; dup {
-			if prev == a.Address {
-				issues["duplicate_account"] = true
-			} else {
-				issues["duplicate_account_encoding"] = true
+		if _, isModule := filtered[a.Address]; isModule {
+			if taxapi.StoredDayServed(in.Chain, a.Address, "") {
+				return r, fmt.Errorf("filtered module served from stored rows")
 			}
-			continue
-		}
-		payloads[string(bz)] = a.Address
-		if canonical, err := bech32.ConvertAndEncode(prefix, bz); err != nil || canonical != a.Address {
-			issues["account_address_noncanonical"] = true
-			continue
-		}
-		if !taxapi.StoredDayServed(in.Chain, a.Address, "") {
+			r.FilteredSkipped++
 			continue
 		}
 		switch {
 		case selected == nil:
-			issues["missing_stored_row"] = true
+			missing[a.Address] = true
+			if in.Owners == nil {
+				issues["missing_stored_row"] = true
+			}
 			continue
-		case selected.Status == taxapi.StoredStatusReindexPending:
-			issues["reindex_pending"] = true
+		case unknownStatuses[selected.Status]:
+			decided[a.Address] = decision{}
+			r.UnknownAccounts++
+			r.UnknownByStatus[selected.Status]++
 			continue
-		case selected.Status == taxapi.StoredStatusIncomplete || selected.Status == taxapi.StoredStatusNotReached:
-			issues["incomplete_stored_row"] = true
-			continue
-		case selected.Status != "":
+		case !taxapi.StoredDayServed(in.Chain, a.Address, selected.Status):
 			issues["unknown_row_status"] = true
 			continue
 		}
@@ -291,14 +415,18 @@ func Check(in Input) (Result, error) {
 			issues["holdings_undecodable"] = true
 			continue
 		}
-		if !sumCoins(total, liquid, in.Denom) {
+		n, ok := coinAmount(liquid, in.Denom)
+		if !ok {
 			issues["invalid_liquid_amount"] = true
 			continue
 		}
+		_, bz, _ := bech32.DecodeAndConvert(a.Address)
+		decided[a.Address] = decision{known: true, liquid: n, row: *selected, bytes: len(bz)}
+		total.Add(total, n)
 		r.AccountsChecked++
 	}
 
-	named, supplied := map[string]bool{}, map[string]bool{}
+	named, supplied := map[string]bool{}, map[string]*big.Int{}
 	for _, m := range in.Modules {
 		source("module:"+m.Name, m.Source)
 		dup := named[m.Name]
@@ -314,16 +442,101 @@ func Check(in Input) (Result, error) {
 			issues["module_address_mismatch"] = true
 			continue
 		}
-		supplied[m.Name] = true
-		if !sumCoins(total, m.Bank, in.Denom) {
+		n, ok := coinAmount(m.Bank, in.Denom)
+		if !ok {
 			issues["invalid_bank_amount"] = true
 			continue
 		}
+		supplied[m.Name] = n
+		total.Add(total, n)
 		r.ModulesChecked++
 	}
 	for _, name := range filtered {
-		if !supplied[name] {
+		if supplied[name] == nil {
 			issues["module_balance_missing"] = true
+		}
+	}
+
+	if o := in.Owners; o != nil {
+		source("owners", o.Source)
+		if !o.Complete {
+			issues["owners_listing_incomplete"] = true
+		}
+		listed := new(big.Int)
+		tip := map[string]bool{}
+		for _, a := range in.TipPayees {
+			tip[a] = true
+		}
+		seen := map[string]string{}
+		holders := map[string]bool{}
+		for _, h := range o.Holders {
+			if issue := canonical(h.Address, seen, "owner_duplicate"); issue != "" {
+				issues[strings.Replace(issue, "account_", "owner_", 1)] = true
+				continue
+			}
+			n, ok := amount(h.Amount)
+			if !ok {
+				issues["owner_amount_invalid"] = true
+				continue
+			}
+			holders[h.Address] = true
+			listed.Add(listed, n)
+			r.OwnersListed++
+			if name, isModule := filtered[h.Address]; isModule {
+				if m := supplied[name]; m != nil && m.Cmp(n) != 0 {
+					r.ModuleOwnerDisagree++
+					issues["module_owner_disagree"] = true
+				}
+				continue
+			}
+			acc, ok := decided[h.Address]
+			switch {
+			case missing[h.Address]:
+				r.OwnersWithoutStoredRow++
+				issues["missing_stored_row"] = true
+				if len(r.MissingRowHashes) < maxDifferences {
+					r.MissingRowHashes = append(r.MissingRowHashes, addressHash(h.Address))
+				}
+			case !ok:
+				r.OwnersNotGiven++
+				issues["owner_not_exported"] = true
+			case !acc.known:
+				r.OwnersUnknown++
+			case acc.liquid.Cmp(n) == 0:
+				r.OwnersEqual++
+			default:
+				r.OwnersDiffer++
+				differs = true
+				if tip[h.Address] {
+					r.OwnersDifferTipPayee++
+				}
+				if len(r.Differences) < maxDifferences {
+					gap := new(big.Int).Sub(acc.liquid, n)
+					r.Differences = append(r.Differences, Difference{
+						AddressHash: addressHash(h.Address), AccountBytes: acc.bytes,
+						RowDay: acc.row.Day, RowHeight: acc.row.Height, RowAnchorHeight: acc.row.AnchorHeight,
+						StoredLarger: gap.Sign() > 0, GapDigits: len(new(big.Int).Abs(gap).String()), TipPayee: tip[h.Address],
+					})
+				}
+			}
+		}
+		// The bank's holders add up to its supply; if they do not, the
+		// listing is not the whole inventory.
+		if gap := new(big.Int).Sub(listed, expected); gap.Sign() != 0 {
+			issues["owners_do_not_sum_to_supply"] = true
+			r.OwnersGapSign, r.OwnersGapDigits = gap.Sign(), len(new(big.Int).Abs(gap).String())
+		}
+		for name, n := range supplied {
+			if n.Sign() > 0 && !holders[taxapi.FilteredModuleAddress(in.Chain, name)] {
+				r.ModuleOwnerDisagree++
+				issues["module_owner_disagree"] = true
+			}
+		}
+		for addr, acc := range decided {
+			if acc.known && acc.liquid.Sign() > 0 && !holders[addr] {
+				r.StoredHoldingNotOwner++
+				differs = true
+			}
 		}
 	}
 
@@ -331,12 +544,23 @@ func Check(in Input) (Result, error) {
 		r.Issues = append(r.Issues, issue)
 	}
 	sort.Strings(r.Issues)
-	if len(r.Issues) != 0 {
-		return r, nil
-	}
-	r.Status = "mismatch"
-	if total.Cmp(expected) == 0 {
+	switch {
+	case differs:
+		r.Status = "mismatch"
+	case len(r.Issues) != 0:
+	case in.Owners != nil && r.UnknownAccounts == 0:
 		r.Status = "matched"
+	case in.Owners != nil:
+		r.Status = "bounded"
+	case r.UnknownAccounts == 0 && total.Cmp(expected) == 0:
+		r.Status = "matched"
+	case r.UnknownAccounts == 0 || total.Cmp(expected) > 0:
+		// Unknown balances are never negative, so a known total above
+		// supply is wrong whatever they hold.
+		r.Status = "mismatch"
+		r.Difference = new(big.Int).Sub(expected, total).String()
+	default:
+		r.Status = "bounded"
 	}
 	return r, nil
 }

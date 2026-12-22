@@ -254,15 +254,6 @@ func TestEveryIssueCode(t *testing.T) {
 			in.Build.FromDay = "2026-01-02"
 			in.Accounts[0].Rows = in.Accounts[0].Rows[1:]
 		}, "missing_stored_row"},
-		{"fence carried forward", func(in *Input) {
-			in.Accounts[2].Rows = []Row{
-				{Day: "2026-01-01", Height: 100, Holdings: "{}"},
-				{Day: "2026-01-02", Status: taxapi.StoredStatusReindexPending, Reason: "r", Holdings: "{}"},
-				{Day: "2026-01-04", Height: 400, Holdings: "{}"},
-			}
-		}, "reindex_pending"},
-		{"incomplete row", func(in *Input) { row(in, 2).Status, row(in, 2).Holdings = taxapi.StoredStatusIncomplete, "{}" }, "incomplete_stored_row"},
-		{"not reached row", func(in *Input) { row(in, 2).Status, row(in, 2).Holdings = taxapi.StoredStatusNotReached, "{}" }, "incomplete_stored_row"},
 		{"invented status", func(in *Input) { row(in, 2).Status = "filtered_module" }, "unknown_row_status"},
 		{"approximate is not a stored status", func(in *Input) { row(in, 2).Status = "approximate" }, "unknown_row_status"},
 		{"target row at another height", func(in *Input) { row(in, 2).Height = 299 }, "row_height_mismatch"},
@@ -295,6 +286,114 @@ func TestEveryIssueCode(t *testing.T) {
 				t.Fatalf("want incomplete with %s, got %+v %v", tt.issue, r, err)
 			}
 		})
+	}
+}
+
+// Rows the API does not serve as exact are unknown: counted, never zero. A
+// day containing one is bounded, not matched, and stays bounded while the
+// known total is under supply.
+func TestUnknownRowsBoundedNeverZero(t *testing.T) {
+	cases := map[string]func(*Input){
+		"incomplete": func(in *Input) {
+			in.Accounts[2].Rows[0].Status, in.Accounts[2].Rows[0].Reason = taxapi.StoredStatusIncomplete, "r"
+		},
+		"not_reached": func(in *Input) {
+			in.Accounts[2].Rows[0].Status, in.Accounts[2].Rows[0].Reason = taxapi.StoredStatusNotReached, "r"
+		},
+		"reindex_pending": func(in *Input) {
+			in.Accounts[2].Rows = []Row{
+				{Day: "2026-01-01", Height: 100, Holdings: "{}"},
+				{Day: "2026-01-02", Status: taxapi.StoredStatusReindexPending, Reason: "r", Holdings: "{}"},
+				{Day: "2026-01-04", Height: 400, Holdings: "{}"},
+			}
+		},
+	}
+	for status, change := range cases {
+		in := fixture(t)
+		change(&in)
+		r, err := Check(in)
+		if err != nil || r.Status != "bounded" || r.UnknownAccounts != 1 || r.UnknownByStatus[status] != 1 || r.AccountsChecked != 2 {
+			t.Fatalf("%s row not bounded: %+v %v", status, r, err)
+		}
+		// Known total above supply is a mismatch whatever unknowns hold.
+		in.Supply.Amount = "900719925474100000000000000005029"
+		if r, err = Check(in); err != nil || r.Status != "mismatch" {
+			t.Fatalf("%s: known total over supply not a mismatch: %+v %v", status, r, err)
+		}
+		// Under supply stays bounded: the unknown wallet may hold the rest.
+		in.Supply.Amount = "900719925474100000000000000009999"
+		if r, err = Check(in); err != nil || r.Status != "bounded" {
+			t.Fatalf("%s: unknown counted as zero: %+v %v", status, r, err)
+		}
+	}
+	// A filtered module's production row (incomplete with the filtered
+	// reason) is not an unknown: its bank balance stands in.
+	in := fixture(t)
+	in.Accounts[3].Rows[0].Status = taxapi.StoredStatusIncomplete
+	if r, err := Check(in); err != nil || r.Status != "matched" || r.UnknownAccounts != 0 || r.FilteredSkipped != 1 {
+		t.Fatalf("filtered module production row: %+v %v", r, err)
+	}
+}
+
+// owned is the fixture with the chain's holder list for uatom.
+func owned(t *testing.T) Input {
+	in := fixture(t)
+	in.InventoryComplete = false
+	in.Owners = &Owners{Complete: true, Source: src("bank denom owners"), Holders: []Holder{
+		{Address: in.Accounts[0].Address, Amount: "900719925474100000000000000000000"},
+		{Address: taxapi.FilteredModuleAddress("mainnet", "bonded_tokens_pool"), Amount: "5000"},
+		{Address: taxapi.FilteredModuleAddress("mainnet", "distribution"), Amount: "30"},
+	}}
+	return in
+}
+
+func TestOwnersCompareEachHolder(t *testing.T) {
+	in := owned(t)
+	r, err := Check(in)
+	if err != nil || r.Status != "incomplete" || len(r.Issues) != 1 || !hasIssue(r, "stored_universe_unproven") || r.OwnersListed != 3 || r.OwnersEqual != 1 {
+		t.Fatalf("owners check: %+v %v", r, err)
+	}
+	in.InventoryComplete = true
+	if r, err = Check(in); err != nil || r.Status != "matched" {
+		t.Fatalf("owners check with inventory: %+v %v", r, err)
+	}
+	tests := []struct {
+		name   string
+		change func(*Input)
+		status string
+		issue  string
+	}{
+		{"stored differs", func(in *Input) { in.Owners.Holders[0].Amount = "1" }, "mismatch", ""},
+		{"stored balance not a holder", func(in *Input) {
+			in.Accounts[2].Rows[0].Holdings = `{"liquid":{"uatom":"1"}}`
+		}, "mismatch", ""},
+		{"holder with no stored row", func(in *Input) { in.Accounts[0].Rows = nil }, "incomplete", "missing_stored_row"},
+		{"holder not exported", func(in *Input) { in.Accounts = in.Accounts[1:] }, "incomplete", "owner_not_exported"},
+		{"listing cut short", func(in *Input) { in.Owners.Complete = false }, "incomplete", "owners_listing_incomplete"},
+		{"listing short of supply", func(in *Input) { in.Owners.Holders = in.Owners.Holders[:2] }, "incomplete", "owners_do_not_sum_to_supply"},
+		{"holder twice", func(in *Input) { in.Owners.Holders = append(in.Owners.Holders, in.Owners.Holders[0]) }, "incomplete", "owner_duplicate"},
+		{"holder aliased", func(in *Input) {
+			in.Owners.Holders = append(in.Owners.Holders, Holder{Address: synthAddr(t, "osmo", 1), Amount: "0"})
+		}, "incomplete", "owner_duplicate_encoding"},
+		{"module disagrees", func(in *Input) { in.Owners.Holders[2].Amount = "31" }, "incomplete", "module_owner_disagree"},
+		{"module missing from listing", func(in *Input) { in.Owners.Holders = in.Owners.Holders[:2] }, "incomplete", "module_owner_disagree"},
+		{"owners at another block", func(in *Input) { in.Owners.Source.BlockHash = otherHash }, "incomplete", "block_hash_mismatch"},
+	}
+	for _, tt := range tests {
+		in := owned(t)
+		in.InventoryComplete = true
+		tt.change(&in)
+		r, err := Check(in)
+		if err != nil || r.Status != tt.status || (tt.issue != "" && !hasIssue(r, tt.issue)) {
+			t.Fatalf("%s: want %s %s, got %+v %v", tt.name, tt.status, tt.issue, r, err)
+		}
+	}
+	in = owned(t)
+	in.InventoryComplete = true
+	in.Accounts[0].Rows[1].Status = taxapi.StoredStatusIncomplete
+	in.Accounts[0].Rows[1].Holdings = "{}"
+	if r, err = Check(in); err != nil || r.Status != "bounded" || r.OwnersUnknown != 1 || r.UnknownAccounts != 1 {
+		t.Fatalf("unknown holder not bounded: %+v %v", r, err)
 	}
 }
 
