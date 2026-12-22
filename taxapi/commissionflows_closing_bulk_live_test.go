@@ -22,9 +22,10 @@ import (
 // writes only counts, timings and reasons to its output file, never an
 // address or an amount.
 //
-//	COMMISSION_CLOSING_LIVE_DIR      directory with env.json and validators.txt
+//	COMMISSION_CLOSING_LIVE_DIR      directory with validators.txt and, optionally, env.json
 //	COMMISSION_CLOSING_LIVE_VERSION  stored version to compare with
-//	COMMISSION_CLOSING_LIVE_DB_HOST, COMMISSION_CLOSING_LIVE_DB_PORT
+//	COMMISSION_CLOSING_LIVE_DB_HOST, COMMISSION_CLOSING_LIVE_DB_PORT  with env.json
+//	PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD                     without it
 //	COMMISSION_CLOSING_LIVE_OUT      output file
 //	NODE_REST_API                    as for taxledger
 func TestCommissionClosingStoredLive(t *testing.T) {
@@ -39,15 +40,35 @@ func TestCommissionClosingStoredLive(t *testing.T) {
 		require.NoError(t, err)
 		return strings.TrimSpace(string(b))
 	}
-	var env map[string]string
-	require.NoError(t, json.Unmarshal([]byte(read("env.json")), &env))
-	dsn := fmt.Sprintf("host=%s port=%s dbname=%s user=%s password=%s sslmode=disable default_transaction_read_only=on jit=off",
-		os.Getenv("COMMISSION_CLOSING_LIVE_DB_HOST"), os.Getenv("COMMISSION_CLOSING_LIVE_DB_PORT"), env["DB_NAME"], env["DB_USER"], env["DB_PASS"])
+	// The connection comes from env.json when the directory has one, and
+	// otherwise from the standard PG* variables, as a Secret's keys mounted
+	// with envFrom give them.
+	dsn := "sslmode=disable default_transaction_read_only=on jit=off"
+	if b, err := os.ReadFile(filepath.Join(dir, "env.json")); err == nil {
+		var env map[string]string
+		require.NoError(t, json.Unmarshal(b, &env))
+		dsn = fmt.Sprintf("host=%s port=%s dbname=%s user=%s password=%s %s",
+			os.Getenv("COMMISSION_CLOSING_LIVE_DB_HOST"), os.Getenv("COMMISSION_CLOSING_LIVE_DB_PORT"), env["DB_NAME"], env["DB_USER"], env["DB_PASS"], dsn)
+	} else {
+		require.True(t, os.IsNotExist(err), "env.json: %v", err)
+		require.NotEmpty(t, os.Getenv("PGUSER"), "no env.json and no PGUSER")
+	}
 	gdb, err := gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	var ro string
 	require.NoError(t, gdb.Raw("SHOW default_transaction_read_only").Scan(&ro).Error)
 	require.Equal(t, "on", ro, "the live check must run read-only")
+	// Every table the check reads, named before any is read, so a missing
+	// grant stops it at once instead of partway through.
+	var missing []string
+	for _, table := range []string{"tax_commission_flow_versions", "tax_commission_flow_payloads", "tax_commission_flow_payload_chunks", "tax_balance_builds", "tax_balance_days", "chains", "blocks"} {
+		var ok bool
+		require.NoError(t, gdb.Raw("SELECT has_table_privilege(current_user, ?, 'SELECT')", table).Scan(&ok).Error)
+		if !ok {
+			missing = append(missing, table)
+		}
+	}
+	require.Empty(t, missing, "the check's role cannot read these tables")
 	s := &Server{db: gdb, native: DefaultNativeAsset}
 	chain := apiMainnet
 
