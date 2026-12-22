@@ -199,6 +199,23 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   oracle key); never read `q.Get("chain")` raw. `/events?preview=1` emits the preview
   columns the website parses. A Gaia release that changes event shapes gets a
   review entry in `tax/gaia_versions.go`, not a silent parser change.
+- `taxapi/striderate.go`: 2026 Stride voucher prices (OPS-895). The
+  embedded `pricedata/stride_redemption_rates.csv` (built by bare-metal
+  `cluster/apps/wasm-indexer/ops895-stride-prices/build_stride_rates.py`)
+  lists only evidenced days. A market price outside 0.80 to 1.10 of rate x
+  underlying is set aside only as a feed error (0.98 to 1.02 of the
+  underlying's own price, or more than 10x off), and an evidenced day is then
+  priced as rate x underlying with source `stride-redemption-rate` (also the
+  label of oracle rows a data correction stores). Any other out-of-band price
+  is kept and flagged (`PriceMarketFlagged`, outcome `market_flagged`), and
+  so is any stored market price after the 2026-10-12 freeze and before the
+  zone's `strideRedemptionProvenFrom` date (stATOM 2026-11-11, stOSMO
+  2026-11-08, other zones never); in that window a day with no market price
+  stays unpriced (`PriceRedemptionUnproven`, outcome `unproven_no_market`).
+  An in-band price is market whatever its oracle source. `TAX_STRIDE_PRICES` is `on` (default),
+  `off`, or a canary list such as `stATOM:2026-01,stOSMO`. Days before 2026
+  and every other denom are untouched (`TestStrideRuleLeavesOtherPricesUnchanged`).
+  Counts per zone and outcome: `tax_stride_price_days_total` on `/metrics`.
 - `taxapi/validatorstatement.go`: `/validator-statement` reads the validator's
   reward and commission rows once (`readStatementAggregates`, a bitmap scan
   with read-ahead, one snapshot) for the day sums and the distinct

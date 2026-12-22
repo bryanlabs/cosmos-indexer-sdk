@@ -51,6 +51,7 @@ func (s *Server) handlePriceSeries(w http.ResponseWriter, r *http.Request) {
 		usd, found := 0.0, false
 		if !flagged {
 			usd, found = s.oracle.PriceAt(chain, denom, dateStr)
+			usd, _, found, _ = s.oracle.stridePrice(chain, denom, dateStr, usd, "", found)
 		}
 		points = append(points, pricePoint{Date: dateStr, USD: usd, Found: found})
 	}

@@ -155,7 +155,7 @@ func NewServer(db *gorm.DB, oracle *Oracle, native NativeAsset) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
-	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) { writeArchiveMetrics(w) })
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) { writeArchiveMetrics(w); writeStrideMetrics(w) })
 	mux.HandleFunc("GET /events", s.withPeriodCoverage(s.handleEvents))
 	mux.HandleFunc("GET /report-job", s.withPeriodCoverage(s.handleReportJob))
 	mux.HandleFunc("GET /asset-review", s.withPeriodCoverage(s.handleAssetReview))
@@ -919,13 +919,11 @@ func (s *Server) buildRow(chain string, meta map[string]DenomMeta, ts time.Time,
 	priceMissing := false
 	oracleSource := ""
 	date := ts.UTC().Format(apiDateLayout)
-	usdF, source, found := s.oracle.PriceAtSource(chain, base, date)
-	// If denom-trace resolution changed the lookup key, retry the exact voucher.
-	// The oracle may know a price or pinned stablecoin policy for that on-chain
-	// denom even when it has no entry for the trace's base denom.
-	if !found && base != denom {
-		usdF, source, found = s.oracle.PriceAtSource(chain, denom, date)
-	}
+	// ReferencePrice retries the exact voucher when denom-trace resolution
+	// changed the lookup key: the oracle may know a price or pinned stablecoin
+	// policy for that on-chain denom even when it has no entry for the trace's
+	// base denom. A listed Stride voucher then gets the Stride check.
+	usdF, source, found, stride := s.oracle.ReferencePrice(chain, base, denom, date)
 	if found && !mismatch {
 		price = decimal.NewFromFloat(usdF)
 		oracleSource = source
@@ -937,10 +935,13 @@ func (s *Server) buildRow(chain string, meta map[string]DenomMeta, ts time.Time,
 		Symbol: symbol, Denom: denom, Amount: amt,
 		PriceUSD: price, ValueUSD: amt.Mul(price),
 		From: from, To: to, TxHash: hash, IsIBC: isIBC,
-		DecimalsAssumed:   assumed,
-		PriceMissing:      priceMissing,
-		PriceOracleSource: oracleSource,
-		AssetIdentity:     identity,
+		DecimalsAssumed:         assumed,
+		PriceMissing:            priceMissing,
+		PriceOracleSource:       oracleSource,
+		PriceMarketRejected:     stride.rejected() && !mismatch,
+		PriceMarketFlagged:      stride == strideMarketFlagged && !mismatch,
+		PriceRedemptionUnproven: stride == strideUnprovenNoMarket && !mismatch,
+		AssetIdentity:           identity,
 	}
 }
 

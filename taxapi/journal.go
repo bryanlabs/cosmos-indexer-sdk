@@ -196,6 +196,18 @@ func buildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 		if r.PriceUserSupplied {
 			memo += " [user-supplied USD price]"
 		}
+		if priceSource(r) == priceSourceStrideRedemption {
+			memo += " [" + strideRedemptionNote + "]"
+		}
+		if r.PriceMarketRejected {
+			memo += " [market price set aside: outside the Stride redemption band]"
+		}
+		if r.PriceMarketFlagged {
+			memo += " [market price outside the Stride redemption band, kept]"
+		}
+		if r.PriceRedemptionUnproven {
+			memo += " [no market price; Stride redemption unproven after the rate freeze]"
+		}
 		asset := acctDigitalAssets + ": " + r.exportSymbol()
 		val := r.ValueUSD
 		counterparty := ""
