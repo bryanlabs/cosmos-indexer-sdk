@@ -389,6 +389,9 @@ func (r *runner) checkWallet(res *walletResult, tag, addr, joint string, start, 
 		} else {
 			pc := positionsVsChain(pos.Positions, closeDay, r.native, excludedDenoms, r.decimal)
 			pc.Source = "tax_balance_days closing holdings"
+			if sl := r.slashAttribution(&pc, addr, closeDay, rows, closeH); sl != nil {
+				res.private["slashes"+tag] = sl
+			}
 			if !strings.EqualFold(pos.Address, addr) {
 				pc.Status = statusFail
 				pc.reason("POSITIONS_FOR_OTHER_WALLET")

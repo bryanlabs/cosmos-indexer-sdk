@@ -258,6 +258,8 @@ type checkResult struct {
 	Millis  int64          `json:"millis"`
 	// Detail holds amounts and identifiers; it goes to the private file only.
 	Detail any `json:"-"`
+	// excess is each mismatched denom as lots and chain base units.
+	excess [][3]string
 }
 
 func (c *checkResult) reason(code string) {
@@ -1058,6 +1060,7 @@ func positionsVsChain(pos []positionLine, close holdings, native string, exclude
 			c.reason("LOTS_NOT_CHAIN")
 			c.count("denoms_mismatch", 1)
 			bad = append(bad, mis{p.Denom, q.String(), chain.String()})
+			c.excess = append(c.excess, [3]string{p.Denom, q.String(), chain.String()})
 		} else {
 			c.count("denoms_tied", 1)
 		}
