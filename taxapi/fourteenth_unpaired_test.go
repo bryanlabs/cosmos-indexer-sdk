@@ -12,8 +12,9 @@ import (
 // runs them in and each one's Form 8949 lines, every field, with the
 // wallet's address as form8949ForWallet gives it, and the open position,
 // every field, of each queue keepPos selects by its asset.
-func unpairedView(rows []Row, w string, joint bool, keep func(Row) bool, keepPos func(string) bool) string {
+func unpairedView(rows []Row, w string, joint bool, keep func(Row) bool, keepPos func(string) bool, sel lotSelection) string {
 	e, p := newEngine8949(joint), newEnginePositions(joint)
+	e.sel, p.sel = sel, sel
 	var out []string
 	for _, r := range lotOrder(rows, joint) {
 		e.step(r)
@@ -92,7 +93,7 @@ func carriedText(rows []Row, wallets []string) string {
 		w = strings.ToLower(strings.TrimSpace(w))
 		keep := func(r Row) bool { return carried[w+" "+class(r)] }
 		keepPos := func(asset string) bool { return carried[w+" "+posClass(asset)] }
-		for _, l := range strings.Split(unpairedView(rows, w, true, keep, keepPos), "\n") {
+		for _, l := range strings.Split(unpairedView(rows, w, true, keep, keepPos, lotSelection{}), "\n") {
 			if !strings.HasPrefix(l, "row ") && strings.TrimSpace(l) != "" {
 				out = append(out, w+" "+strings.TrimPrefix(l, "lines "))
 			}
@@ -129,7 +130,7 @@ func TestFourteenthUnpairedEqualsOff(t *testing.T) {
 				w = strings.ToLower(strings.TrimSpace(w))
 				keep := func(r Row) bool { return !carried[w+" "+class(r)] }
 				keepPos := func(asset string) bool { return !carried[w+" "+posClass(asset)] }
-				if a, b := unpairedView(on, w, true, keep, keepPos), unpairedView(rowsOfWallet(rows, w), w, false, keep, keepPos); a != b {
+				if a, b := unpairedView(on, w, true, keep, keepPos, lotSelection{}), unpairedView(rowsOfWallet(rows, w), w, false, keep, keepPos, lotSelection{}); a != b {
 					return fmt.Sprintf("%s: %s with own transfers on\n%s\noff\n%s", name, w, a, b)
 				}
 				compared.Add(1)

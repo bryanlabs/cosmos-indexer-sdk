@@ -66,8 +66,8 @@ type readFigure struct{ on, off string }
 // open positions of those classes with no such row; and, for every wallet,
 // whether its classes with no kept carry give exactly what its own report
 // gives with own transfers off for the same read order.
-func readView(read []Row, wallets []string) (verdicts string, carried map[string]readFigure, off string, paired bool) {
-	on := MarkOwnTransfers(append([]Row(nil), read...), wallets)
+func readView(read []Row, wallets []string, sel lotSelection) (verdicts string, carried map[string]readFigure, off string, paired bool) {
+	on := MarkOwnTransfersWith(append([]Row(nil), read...), wallets, sel)
 	class, posClass, kept := carriedClasses(on)
 	type mark struct {
 		id   int
@@ -108,6 +108,7 @@ func readView(read []Row, wallets []string) (verdicts string, carried map[string
 		}
 	}
 	e, p := newEngine8949(true), newEnginePositions(true)
+	e.sel, p.sel = sel, sel
 	for _, r := range lotOrder(on, true) {
 		e.step(r)
 		e.stamp()
@@ -132,6 +133,7 @@ func readView(read []Row, wallets []string) (verdicts string, carried map[string
 		w = strings.ToLower(strings.TrimSpace(w))
 		mine := rowsOfWallet(read, w)
 		e, p := newEngine8949(false), newEnginePositions(false)
+		e.sel, p.sel = sel, sel
 		for _, r := range lotOrder(mine, false) {
 			e.step(r)
 			e.stamp()
@@ -153,7 +155,7 @@ func readView(read []Row, wallets []string) (verdicts string, carried map[string
 		})
 		keep := func(r Row) bool { return !kept[w+" "+class(r)] }
 		keepPos := func(asset string) bool { return !kept[w+" "+posClass(asset)] }
-		if a, b := unpairedView(on, w, true, keep, keepPos), unpairedView(mine, w, false, keep, keepPos); a != b {
+		if a, b := unpairedView(on, w, true, keep, keepPos, sel), unpairedView(mine, w, false, keep, keepPos, sel); a != b {
 			diff = append(diff, fmt.Sprintf("%s with own transfers on\n%s\noff\n%s", w, a, b))
 		}
 	}
@@ -172,6 +174,12 @@ func readView(read []Row, wallets []string) (verdicts string, carried map[string
 // own transfers off); and every class that holds no kept carry gives
 // exactly what own transfers off gives for that same read order.
 func TestFifteenthReadOrderProperty(t *testing.T) {
+	readOrderProperty(t, lotSelection{})
+}
+
+// readOrderProperty is TestFifteenthReadOrderProperty under the lot
+// selection sel.
+func readOrderProperty(t *testing.T, sel lotSelection) {
 	var histories, orders, paired atomic.Int64
 	runNetBlocks(t, thirteenthSeeds(60), func(seed int64, _ *netStats) string {
 		rng := rand.New(rand.NewSource(seed))
@@ -195,7 +203,7 @@ func TestFifteenthReadOrderProperty(t *testing.T) {
 				for i, j := range perm {
 					read[i] = base[j]
 				}
-				v, c, off, kept := readView(read, h.wallets)
+				v, c, off, kept := readView(read, h.wallets, sel)
 				if off != "" {
 					return fmt.Sprintf("%s read order %v: %s", name, perm, off)
 				}
