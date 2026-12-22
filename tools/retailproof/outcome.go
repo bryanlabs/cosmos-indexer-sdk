@@ -18,6 +18,9 @@ type Outcome struct {
 	BasisUnknownLines int      `json:"basis_unknown_lines"`
 	Lines             int      `json:"lines"`
 	NotTied           []string `json:"not_tied,omitempty"`
+	// FilerExcludedReceipts counts label-mismatch receipts the run excluded
+	// as valueless on the filer's behalf (-exclude-label-mismatch).
+	FilerExcludedReceipts int `json:"filer_excluded_receipts,omitempty"`
 }
 
 var basisOnlyReasons = map[string]bool{"BASIS_OR_PROCEEDS_UNKNOWN": true, "OPEN_LOTS_BASIS_UNKNOWN": true}

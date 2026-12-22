@@ -63,6 +63,7 @@ type runner struct {
 	oracleCache       map[string]oracleAnswer
 	maxOracle         int
 	hifo              bool
+	excludeLM         bool
 }
 
 func main() {
@@ -78,6 +79,7 @@ func main() {
 		eventCap    = flag.Int("event-cap", 5000, "largest lifetime taxable_events count per wallet")
 		maxOracle   = flag.Int("max-oracle", 2000, "largest number of oracle price lookups")
 		native      = flag.String("native", "uatom", "native denom")
+		excludeLM   = flag.Bool("exclude-label-mismatch", false, "act as a filer who excludes every pending label-mismatch receipt (not suspected spam) as valueless; disclosed in the outcome")
 		hifo        = flag.Bool("hifo", false, "also compare HIFO from 2026-01-01 against FIFO (two more 8949 fetches)")
 		ignoreClock = flag.Bool("ignore-clock", false, "run inside minutes 20 to 40 (the hourly balance top-up)")
 	)
@@ -109,12 +111,14 @@ func main() {
 		log.Fatalf("db: %v", err)
 	}
 	r := &runner{api: strings.TrimRight(*api, "/"), node: strings.TrimRight(*node, "/"), oracle: strings.TrimRight(*oracle, "/"),
-		db: db, client: &http.Client{Timeout: 5 * time.Minute}, native: *native, oracleCache: map[string]oracleAnswer{}, maxOracle: *maxOracle, hifo: *hifo}
+		db: db, client: &http.Client{Timeout: 5 * time.Minute}, native: *native, oracleCache: map[string]oracleAnswer{}, maxOracle: *maxOracle, hifo: *hifo, excludeLM: *excludeLM}
 	started := time.Now()
 	res := r.run(set, *label, *year, *asOf, *eventCap)
 	res.Millis = time.Since(started).Milliseconds()
 	res.Requests = r.req
+	fx := res.Outcome.FilerExcludedReceipts
 	res.Outcome = classify(res)
+	res.Outcome.FilerExcludedReceipts = fx
 	writeResults(*outDir, *label, res)
 	pub, _ := json.MarshalIndent(res.public(), "", "  ")
 	fmt.Println(string(pub))
@@ -261,6 +265,16 @@ func (r *runner) run(set walletSet, label string, year int, asOfFlag string, eve
 	joint := ""
 	if len(set.Addresses) > 1 {
 		joint = "&own_transfers=auto&wallets=" + url.QueryEscape(strings.Join(set.Addresses, ","))
+	}
+	if r.excludeLM {
+		dec, n, err := r.labelMismatchDecisions(set.Addresses, start, end, joint)
+		if err != nil {
+			return fail("setup", "ASSET_REVIEW_UNREADABLE", err)
+		}
+		res.Outcome.FilerExcludedReceipts = n
+		if dec != "" {
+			joint += "&asset_decisions=" + url.QueryEscape(dec)
+		}
 	}
 	for wi, addr := range set.Addresses {
 		tag := ""
@@ -489,6 +503,46 @@ func (r *runner) checkWallet(res *walletResult, tag, addr, joint string, start, 
 	pc := priceCoverage(rows)
 	pc.Source = "row price flags and named sources"
 	res.add(pc, 0, tag)
+}
+
+// labelMismatchDecisions reads /asset-review for each address and returns
+// the asset_decisions JSON that excludes every pending label-mismatch group
+// that is not suspected spam, with the number of receipts it covers.
+func (r *runner) labelMismatchDecisions(addrs []string, start, end time.Time, joint string) (string, int, error) {
+	dec := map[string]map[string]string{}
+	n := 0
+	for _, a := range addrs {
+		body, code, err := r.getAPI("/asset-review?address=" + url.QueryEscape(a) + "&start=" + start.Format("2006-01-02") + "&end=" + end.Format("2006-01-02") + "&spam_policy=valueless" + joint)
+		// The review answers 409 with its full body while receipts are pending.
+		if err != nil || (code != 200 && code != 409) {
+			return "", 0, fmt.Errorf("asset-review status %d", code)
+		}
+		var ar struct {
+			Groups []struct {
+				DecisionKey   string   `json:"decision_key"`
+				ReasonCodes   []string `json:"reason_codes"`
+				Pending       int      `json:"pending"`
+				SuspectedSpam bool     `json:"suspected_spam"`
+			} `json:"groups"`
+		}
+		if err := json.Unmarshal(body, &ar); err != nil {
+			return "", 0, err
+		}
+		for _, g := range ar.Groups {
+			if g.Pending == 0 || g.SuspectedSpam || len(g.ReasonCodes) != 1 || g.ReasonCodes[0] != "label_mismatch" {
+				continue
+			}
+			if _, ok := dec[g.DecisionKey]; !ok {
+				dec[g.DecisionKey] = map[string]string{"mode": "exclude"}
+			}
+			n += g.Pending
+		}
+	}
+	if len(dec) == 0 {
+		return "", 0, nil
+	}
+	b, err := json.Marshal(dec)
+	return string(b), n, err
 }
 
 func (r *runner) getAPI(path string) ([]byte, int, error) {
