@@ -146,6 +146,7 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 		b, _ := json.Marshal(l)
 		out = append(out, b...)
 		out = append(out, '\n')
+		logf("walk-back wallet %s", b)
 	}
 	if err := writePrivate(filepath.Join(dir, "results.jsonl"), string(out)); err != nil {
 		return res, err
