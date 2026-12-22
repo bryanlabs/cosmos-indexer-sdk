@@ -10,7 +10,7 @@ on:
     branches:
       - main
 env:
-  GO_VERSION: '^1.26'
+  GO_VERSION: '1.26.12'
 
 jobs:
   pre-commit:
@@ -23,7 +23,7 @@ jobs:
       - run: go version
       - run: go install golang.org/x/tools/cmd/goimports@latest
       - run: go install golang.org/x/lint/golint@latest
-      - run: curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -  -b $(go env GOPATH)/bin v1.51.2
+      - run: curl -sSfL https://raw.githubusercontent.com/golangci/golangci-lint/master/install.sh | sh -s -  -b $(go env GOPATH)/bin v2.15.0
       - run: echo "PATH=$PATH:/home/runner/go/bin" >> $GITHUB_ENV
       - uses: pre-commit/action@v3.0.0
       - uses: pre-commit-ci/lite-action@v1.0.1
