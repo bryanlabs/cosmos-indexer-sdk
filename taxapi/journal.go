@@ -204,6 +204,9 @@ func buildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 		if r.PriceMarketFlagged {
 			memo += " [market price outside the Stride redemption band, kept]"
 		}
+		if r.PriceRedemptionUnproven {
+			memo += " [no market price; Stride redemption unproven after the rate freeze]"
+		}
 		asset := acctDigitalAssets + ": " + r.exportSymbol()
 		val := r.ValueUSD
 		counterparty := ""

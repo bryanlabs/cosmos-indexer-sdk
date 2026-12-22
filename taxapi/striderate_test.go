@@ -15,6 +15,7 @@ const (
 	testStATOM     = "ibc/B05539B66B72E2739B986B86391E5D08F12B8D5D2C2A7F8F8CF9ADF674DFA231"
 	testStOSMO     = "ibc/054892D6BB43AF8B93AAC28AA5FD7019D2C59A15DAFD6F45C1FA2BF9BDA22454"
 	testStJUNO     = "ibc/88DCAA43A9CD099E1F9BBB80B9A90F64782EBA115A84B2CD8398757ADA4F4B40"
+	testStEVMOS    = "ibc/B38AAA0F7A3EC4D7C8E12DFA33FF93205FE7A42738A4B0590E2FF15BC60A612B"
 	testUnlistedSt = "ibc/0000000000000000000000000000000000000000000000000000000000000001"
 )
 
@@ -111,7 +112,13 @@ func TestDecideStridePrice(t *testing.T) {
 		{"stATOM priced as ATOM the day before redemption is proven", "stATOM", "2026-11-10", 4, true, 4, true, strideMarketFlagged, 4, true, "coingecko", false},
 		{"stATOM priced as ATOM from the proven day", "stATOM", "2026-11-11", 4, true, 4, true, strideMarketRejectedDerived, frozenAtom * 4, true, priceSourceStrideRedemption, true},
 		{"a zone with no proven date stays market after the freeze", "stINJ", "2026-11-20", 20, true, 20, true, strideMarketFlagged, 20, true, "coingecko", false},
-		{"no market after the freeze is derived", "stOSMO", "2026-11-02", 0, false, 0.12, true, strideDerived, osmoRate * 0.12, true, priceSourceStrideRedemption, false},
+		{"no market before stOSMO redemption is proven stays unpriced", "stOSMO", "2026-11-02", 0, false, 0.12, true, strideUnprovenNoMarket, 0, false, "", false},
+		{"no market once stOSMO redemption is proven is derived", "stOSMO", "2026-11-12", 0, false, 0.12, true, strideDerived, osmoRate * 0.12, true, priceSourceStrideRedemption, false},
+		{"no market the day before stATOM redemption is proven stays unpriced", "stATOM", "2026-11-10", 0, false, 4, true, strideUnprovenNoMarket, 0, false, "", false},
+		{"no market from the stATOM proven day is derived", "stATOM", "2026-11-11", 0, false, 4, true, strideDerived, frozenAtom * 4, true, priceSourceStrideRedemption, false},
+		{"stEVMOS after the freeze, no market, stays unpriced", "stEVMOS", "2026-10-20", 0, false, 0.001, true, strideUnprovenNoMarket, 0, false, "", false},
+		{"stEVMOS before the freeze, no market, is derived", "stEVMOS", "2026-09-20", 0, false, 0.001, true, strideDerived, mustRate(t, "stEVMOS", "2026-09-20") * 0.001, true, priceSourceStrideRedemption, false},
+		{"no market on the freeze day is derived", "stEVMOS", "2026-10-12", 0, false, 0.001, true, strideDerived, mustRate(t, "stEVMOS", "2026-10-12") * 0.001, true, priceSourceStrideRedemption, false},
 		{"2,000 times the value", "stATOM", "2026-05-05", 2000 * atomRate * 4, true, 4, true, strideMarketRejectedDerived, atomRate * 4, true, priceSourceStrideRedemption, true},
 		{"usual discount kept", "stATOM", "2026-05-05", 0.98 * atomRate * 4, true, 4, true, strideMarketKept, 0.98 * atomRate * 4, true, "coingecko", false},
 		{"band bottom kept", "stATOM", "2026-05-05", strideBandLow * atomRate * 4, true, 4, true, strideMarketKept, strideBandLow * atomRate * 4, true, "coingecko", false},
@@ -124,7 +131,8 @@ func TestDecideStridePrice(t *testing.T) {
 		{"stOSMO November discount after the freeze stays market", "stOSMO", "2026-11-13", 0.661 * osmoRate * 0.12, true, 0.12, true, strideMarketFlagged, 0.661 * osmoRate * 0.12, true, "coingecko", false},
 		{"stJUNO August stays market", "stJUNO", "2026-08-15", 0.736 * mustRate(t, "stJUNO", "2026-08-15") * 0.04, true, 0.04, true, strideMarketFlagged, 0.736 * mustRate(t, "stJUNO", "2026-08-15") * 0.04, true, "coingecko", false},
 		{"DefiLlama market price in the band is market", "stATOM", "2026-01-10", 0.987 * mustRate(t, "stATOM", "2026-01-10") * 2.590, true, 2.590, true, strideMarketKept, 0.987 * mustRate(t, "stATOM", "2026-01-10") * 2.590, true, "coingecko", false},
-		{"no market, evidenced rate", "stSOMM", "2026-11-05", 0, false, 0.01, true, strideDerived, mustRate(t, "stSOMM", "2026-11-05") * 0.01, true, priceSourceStrideRedemption, false},
+		{"no market, evidenced rate", "stSOMM", "2026-09-20", 0, false, 0.01, true, strideDerived, mustRate(t, "stSOMM", "2026-09-20") * 0.01, true, priceSourceStrideRedemption, false},
+		{"no market, evidenced rate after the freeze, unproven", "stSOMM", "2026-11-05", 0, false, 0.01, true, strideUnprovenNoMarket, 0, false, "", false},
 		{"no market, no evidenced rate", "stSOMM", "2026-05-01", 0, false, 0.01, true, strideNoRate, 0, false, "", false},
 		{"no market, glitch day left out", "stATOM", "2026-01-17", 0, false, 4, true, strideNoRate, 0, false, "", false},
 		{"no rate, market inside the rates around it", "stATOM", "2026-01-17", 1.75 * 4, true, 4, true, strideMarketKept, 1.75 * 4, true, "coingecko", false},
@@ -268,7 +276,7 @@ func TestStrideRowsUseRedemptionValue(t *testing.T) {
 	osmo := strideVouchers[testStOSMO].underlying
 	juno := strideVouchers[testStJUNO].underlying
 	prices := map[string]map[string]float64{
-		apiUatom:   {"2026-01-10": 2, "2026-01-17": 2, "2026-01-18": 2, "2026-05-05": 2, "2026-11-05": 2, "2026-12-01": 2, "2025-06-01": 2},
+		apiUatom:   {"2026-01-10": 2, "2026-01-17": 2, "2026-01-18": 2, "2026-05-05": 2, "2026-11-20": 2, "2026-12-01": 2, "2025-06-01": 2},
 		osmo:       {"2026-11-09": 0.12},
 		juno:       {"2026-01-10": 0.05},
 		testStOSMO: {"2026-11-09": 0.12},
@@ -285,7 +293,7 @@ func TestStrideRowsUseRedemptionValue(t *testing.T) {
 	s := NewServer(nil, NewOracle(strideTestOracle(t, prices).URL, strideTestNode(t).URL), DefaultNativeAsset)
 	derived := []struct{ denom, zone, day string }{
 		{testStATOM, "stATOM", "2026-01-10"},
-		{testStATOM, "stATOM", "2026-11-05"},
+		{testStATOM, "stATOM", "2026-11-20"},
 		{testStATOM, "stATOM", "2026-12-01"},
 		{testStOSMO, "stOSMO", "2026-11-09"},
 		{testStJUNO, "stJUNO", "2026-01-10"},
@@ -480,5 +488,39 @@ func TestStrideFlaggedAndStoredSourceRows(t *testing.T) {
 	writeStrideMetrics(rec)
 	if want := `tax_stride_price_days_total{zone="stOSMO",outcome="market_flagged"}`; !strings.Contains(rec.Body.String(), want) {
 		t.Fatalf("metrics lack %s:\n%s", want, rec.Body.String())
+	}
+}
+
+// A day after the rate freeze, before the zone's redemption is proven, with no
+// market price stays unpriced and says why in the row, the journal and the
+// metric; the derived value is not used.
+func TestStrideUnprovenNoMarketRowsUnpriced(t *testing.T) {
+	evmos := strideVouchers[testStEVMOS].underlying
+	prices := map[string]map[string]float64{evmos: {"2026-10-20": 0.001, "2026-09-20": 0.001}}
+	s := NewServer(nil, NewOracle(strideTestOracle(t, prices).URL, strideTestNode(t).URL), DefaultNativeAsset)
+
+	row := strideRow(t, s, testStEVMOS, "2026-10-20")
+	if !row.PriceMissing || !row.PriceRedemptionUnproven || row.PriceMarketRejected || row.PriceMarketFlagged || priceSource(row) != "missing" {
+		t.Fatalf("unproven day not unpriced: %+v", row)
+	}
+	if !strings.Contains(row.description(), strideUnprovenNote) {
+		t.Fatalf("unproven row description: %s", row.description())
+	}
+	if p, ok := s.positionPrice(apiMainnet, "2026-10-20")(testStEVMOS); ok {
+		t.Fatalf("unproven day position price %s", p)
+	}
+	if got := seriesPoint(t, s, testStEVMOS, "2026-10-20"); got.Found {
+		t.Fatalf("unproven day price-series %+v", got)
+	}
+	rec := httptest.NewRecorder()
+	writeStrideMetrics(rec)
+	if want := `tax_stride_price_days_total{zone="stEVMOS",outcome="unproven_no_market"}`; !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("metrics lack %s:\n%s", want, rec.Body.String())
+	}
+
+	before := strideRow(t, s, testStEVMOS, "2026-09-20")
+	if want := decimal.NewFromFloat(mustRate(t, "stEVMOS", "2026-09-20") * 0.001); before.PriceMissing || !before.PriceUSD.Equal(want) ||
+		before.PriceRedemptionUnproven || priceSource(before) != priceSourceStrideRedemption {
+		t.Fatalf("pre-freeze stEVMOS day not derived: %+v", before)
 	}
 }

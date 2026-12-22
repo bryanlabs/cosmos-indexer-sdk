@@ -71,6 +71,10 @@ type Row struct {
 	// PriceMarketFlagged marks a Stride token row that keeps a market price
 	// outside the Stride redemption band because it is not a feed error.
 	PriceMarketFlagged bool `json:",omitempty"`
+	// PriceRedemptionUnproven marks an unpriced Stride token row on a day
+	// after the rate freeze, before the zone's redemption is proven, that has
+	// no market price.
+	PriceRedemptionUnproven bool `json:",omitempty"`
 	// FeeOutcomeUnknown marks a fee row of a failed transaction whose charge
 	// the index has not recorded: the chain charged either DeclaredFee or
 	// nothing. Amount and ValueUSD are 0 and the row is left out of totals,
@@ -336,6 +340,9 @@ func (r Row) description() string {
 	if r.PriceMarketRejected {
 		d += strideRejectedNote
 	}
+	if r.PriceRedemptionUnproven {
+		d += strideUnprovenNote
+	}
 	if r.PriceMissing {
 		d += " (price missing)"
 	}
@@ -348,6 +355,10 @@ const strideRejectedNote = " (market price set aside: outside the Stride redempt
 // strideFlaggedNote marks a Stride token row that keeps its market price
 // outside the band.
 const strideFlaggedNote = " (market price outside the Stride redemption band, kept)"
+
+// strideUnprovenNote says why a Stride token row with no market price after
+// the rate freeze is unpriced.
+const strideUnprovenNote = " (no market price; Stride redemption unproven after the 2026-10-12 rate freeze)"
 
 // userPriceNote marks a row valued at a price the user entered.
 const userPriceNote = " (user-supplied price, not an oracle price)"

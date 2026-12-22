@@ -232,6 +232,11 @@ const (
 	strideMarketFlagged
 	// strideNoRate: no market price and no evidenced rate; unpriced.
 	strideNoRate
+	// strideUnprovenNoMarket: no market price on a day after the freeze and
+	// before the zone's redemption is proven, so no holder is shown to have
+	// been able to get the rate and rate times underlying would be a guess;
+	// unpriced.
+	strideUnprovenNoMarket
 )
 
 var strideOutcomeNames = map[strideOutcome]string{
@@ -242,6 +247,7 @@ var strideOutcomeNames = map[strideOutcome]string{
 	strideMarketRejectedMissing: "market_rejected_missing",
 	strideMarketFlagged:         "market_flagged",
 	strideNoRate:                "no_rate",
+	strideUnprovenNoMarket:      "unproven_no_market",
 }
 
 type strideDecision struct {
@@ -298,7 +304,7 @@ var strideRedemptionProvenFrom = map[string]string{
 
 // strideRedemptionUnproven reports whether the day falls after the freeze and
 // before the zone's redemption is proven, when a stored market price is never
-// set aside.
+// set aside and a missing one is not replaced by the redemption value.
 func strideRedemptionUnproven(zone, day string) bool {
 	if day <= strideFrozen {
 		return false
@@ -310,8 +316,8 @@ func strideRedemptionUnproven(zone, day string) bool {
 // decideStridePrice applies the Stride rule to one voucher day: the market
 // price when it is inside the band around the redemption value, or outside it
 // but not a feed error, or on a day whose redemption is unproven (flagged); for
-// a feed error, the redemption value where the day's rate is evidenced,
-// otherwise no price.
+// a feed error, or no market price, the redemption value where the day's rate
+// is evidenced and redemption is not unproven, otherwise no price.
 func decideStridePrice(t strideRateTable, zone, day string, market float64, marketSource string, marketFound bool, underlying float64, underlyingFound bool) strideDecision {
 	keep := strideDecision{usd: market, found: marketFound, source: marketSource, outcome: strideUnchecked}
 	if !underlyingFound || underlying <= 0 {
@@ -322,6 +328,9 @@ func decideStridePrice(t strideRateTable, zone, day string, market float64, mark
 		value := r.rate * underlying
 		derived := strideDecision{usd: value, found: true, source: priceSourceStrideRedemption, outcome: strideDerived}
 		if !marketFound {
+			if strideRedemptionUnproven(zone, day) {
+				return strideDecision{outcome: strideUnprovenNoMarket}
+			}
 			return derived
 		}
 		ratio := market / value
@@ -447,6 +456,8 @@ func noteStrideOutcome(zone, day string, market float64, d strideDecision) {
 		log.Printf("stride price: %s %s market %g is %.3f times the underlying, outside the rates around a day with no evidenced rate; left unpriced", zone, day, market, d.ratio)
 	case strideMarketFlagged:
 		log.Printf("stride price: %s %s market %g is outside the redemption band (ratio %.3f) but not a feed error; kept and flagged", zone, day, market, d.ratio)
+	case strideUnprovenNoMarket:
+		log.Printf("stride price: %s %s has no market price and redemption is unproven after the rate freeze; left unpriced", zone, day)
 	}
 }
 

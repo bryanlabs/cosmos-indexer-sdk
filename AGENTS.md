@@ -202,8 +202,9 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   is kept and flagged (`PriceMarketFlagged`, outcome `market_flagged`), and
   so is any stored market price after the 2026-10-12 freeze and before the
   zone's `strideRedemptionProvenFrom` date (stATOM 2026-11-11, stOSMO
-  2026-11-08, other zones never). An in-band price is market whatever its
-  oracle source. `TAX_STRIDE_PRICES` is `on` (default),
+  2026-11-08, other zones never); in that window a day with no market price
+  stays unpriced (`PriceRedemptionUnproven`, outcome `unproven_no_market`).
+  An in-band price is market whatever its oracle source. `TAX_STRIDE_PRICES` is `on` (default),
   `off`, or a canary list such as `stATOM:2026-01,stOSMO`. Days before 2026
   and every other denom are untouched (`TestStrideRuleLeavesOtherPricesUnchanged`).
   Counts per zone and outcome: `tax_stride_price_days_total` on `/metrics`.
