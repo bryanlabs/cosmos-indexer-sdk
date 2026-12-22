@@ -36,6 +36,14 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   the second with seqscan and hashjoin off) against the node's proposal
   list, commission changes from create and edit validator messages.
   Slashing stays null until the ledger records it. Private: no cache.
+- Returning native ATOM (OPS-894, methodology v40, 2026-12-22): Hub ibc_in
+  rows indexed before 00c810e store the packet denom, so ATOM coming home
+  reads `transfer/channel-N/uatom`. `taxapi/returning_native.go` reads it as
+  uatom only when that one hop is the recv_packet source and the chain
+  credited the receiver that uatom amount; a forward or failed receive that
+  credited the receiver nothing is dropped; anything else stays flagged.
+  Stored rows are unchanged; a reindex of heights 29,099,880 to 33,739,574
+  would retire the read-time rule.
 - Reporting currencies (OPS-761, methodology v37, 2026-12-20): `taxapi/fx.go`
   reads the public ECB EUR-base archive, caches a cross-rate per currency and
   UTC day in memory, and serves `GET /fx-series`. `reporting_currency` defaults
