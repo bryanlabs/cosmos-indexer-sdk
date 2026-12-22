@@ -186,7 +186,9 @@ func (s *Server) dryRunBalanceAppend(chain, prefix string, node *ledgerNode, thr
 			return s.slashedStakers(prefix, sp, node, selected)
 		}, logf)
 	}
-	for name, list := range map[string][]string{"selected.txt": plan.wallets, "skipped.txt": plan.skipped} {
+	// skipped-32byte.txt is the skipped stakers that are 32-byte accounts, so
+	// that a proof can name them with -days-append-dry-run-wallets.
+	for name, list := range map[string][]string{"selected.txt": plan.wallets, "skipped.txt": plan.skipped, "skipped-32byte.txt": plan.skippedLong()} {
 		if err := writePrivate(filepath.Join(dir, name), strings.Join(list, "\n")+"\n"); err != nil {
 			return res, err
 		}

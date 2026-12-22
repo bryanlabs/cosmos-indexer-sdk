@@ -2008,10 +2008,7 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 	mainnet := chainParam(chain) == apiMainnet
 	transfers := mainnet && s.earlyHub.transfers
 	attribute := mainnet && s.earlyHub.unnamedStaking
-	var recordsNamedFrom int64
-	if mainnet {
-		recordsNamedFrom = hubStakingDelegatorFrom
-	}
+	recordsNamedFrom := shareRecordsNamedFrom(chain)
 	if len(usable) == 0 {
 		return out, tip.Height, nil
 	}

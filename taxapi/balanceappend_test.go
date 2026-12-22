@@ -266,7 +266,7 @@ func TestAppendWalletsPostgres(t *testing.T) {
 		a(28),     // a row is already stored in the new day
 		a(30),     // an index hole after the window names it
 		a(32),     // its shares cannot be read
-		long,      // a 32-byte account
+		long,      // a 32-byte account in a window below shareRecordsNamedFrom
 	}
 	sort.Strings(want)
 	require.Equal(t, want, plan.wallets)
@@ -278,7 +278,8 @@ func TestAppendWalletsPostgres(t *testing.T) {
 	sum := plan.summary()
 	for _, part := range []string{
 		"named by an event, fee or grant 6", "named by an index hole 1", "last stored day not built 2",
-		stakeSlashedInWindow + " 1", stakeMoved + " 3", "stakers skipped with an unchanged stake 4",
+		stakeSlashedInWindow + " 1", stakeMoved + " 3", "stakers skipped with an unchanged stake 4 (32-byte accounts 0)",
+		stakeKept + " (" + stakeRecordUnnamed + ") 1",
 	} {
 		require.Contains(t, sum, part)
 	}
@@ -622,4 +623,94 @@ func TestAppendEachResumesPostgres(t *testing.T) {
 	}, t.Logf)
 	require.NoError(t, err)
 	require.Len(t, calls, 4)
+}
+
+func TestShareRecordsNamedFrom(t *testing.T) {
+	for _, chain := range []string{apiMainnet, apiCosmoshub, apiHubChainID} {
+		require.Equal(t, int64(hubStakingDelegatorFrom), shareRecordsNamedFrom(chain), chain)
+	}
+	require.Zero(t, shareRecordsNamedFrom("testnet"), "the testnet names share records throughout")
+}
+
+// Which unchanged stakers are rebuilt anyway. A 32-byte account is checked by
+// its stake like any other once the window lies where every message that
+// moves a share record names it, whether it is a share record, an interchain
+// account or a contract.
+func TestStakerKeptWhy(t *testing.T) {
+	cut := int64(hubStakingDelegatorFrom)
+	plain := testAddress(t, 1)
+	record := testRecord(t, "170001")
+	ica := testAccount(t, "cosmos", 9, 32)
+	contract := testLongAddress(t, 7)
+	holes := map[string]bool{testAddress(t, 2): true, testLongAddress(t, 3): true}
+	day := int64(29_000_000)
+	for _, tc := range []struct {
+		name, chain, addr string
+		lo                int64
+		want              string
+	}{
+		{"20-byte wallet", "mainnet", plain, day, ""},
+		{"share record on an ordinary day", "mainnet", record, day, ""},
+		{"interchain account on an ordinary day", "mainnet", ica, day, ""},
+		{"contract on an ordinary day", apiHubChainID, contract, day, ""},
+		{"share record, window from two blocks below lo at the cutoff", "mainnet", record, cut + 2, ""},
+		{"share record, window one block below the cutoff", "mainnet", record, cut + 1, stakeRecordUnnamed},
+		{"interchain account before records were named", "mainnet", ica, cut - 1000, stakeRecordUnnamed},
+		{"20-byte wallet before records were named", "mainnet", plain, cut - 1000, ""},
+		{"32-byte account on the testnet", "testnet", record, 10, ""},
+		{"20-byte wallet named by a later hole", "mainnet", testAddress(t, 2), day, "named by an index hole after the window"},
+		{"32-byte account named by a later hole", "mainnet", testLongAddress(t, 3), day, "named by an index hole after the window"},
+		{"32-byte account named by a later hole before the cutoff", "mainnet", testLongAddress(t, 3), cut, stakeRecordUnnamed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, stakerKeptWhy(tc.chain, tc.lo, tc.addr, holes))
+		})
+	}
+}
+
+// Above the cutoff a share record with no event in the window walks back
+// exactly as a 20-byte wallet with the same holdings does: its anchor's
+// shares at the rate of each day end, which is what the stake check compares
+// with its stored row. Below the cutoff the record is refused while the
+// 20-byte wallet is answered, which is why the rule stays there.
+func TestWalkBackUnnamedLongAccountMatchesPlainWallet(t *testing.T) {
+	val := testAccount(t, "cosmosvaloper", 7, 20)
+	plain := testAccount(t, "cosmos", 3, 20)
+	walk := func(addr string, cut int64, heights []int64) (map[int64]ledgerHoldings, error) {
+		in := shareRecordInput(addr, val, "600", nil)
+		in.Anchor.Bank["uatom"] = big.NewInt(5)
+		in.Anchor.Rates[val] = rate(1001, 1000)
+		in.Samples = map[string][]rateSample{val: {{60, rate(1000, 1000)}, {80, rate(1001, 1000)}}}
+		in.RecordsNamedFrom = cut
+		return walkBack(in, heights)
+	}
+	heights := []int64{80, 60}
+	for _, long := range []string{testRecord(t, "42"), testAccount(t, "cosmos", 9, 32)} {
+		want, err := walk(plain, 50, heights)
+		require.NoError(t, err)
+		got, err := walk(long, 50, heights)
+		require.NoError(t, err)
+		for _, h := range heights {
+			require.Equal(t, fmt.Sprint(want[h].Delegations), fmt.Sprint(got[h].Delegations), "h%d", h)
+			require.Equal(t, fmt.Sprint(want[h].Liquid), fmt.Sprint(got[h].Liquid), "h%d", h)
+			require.Empty(t, got[h].DelegationError, "h%d", h)
+		}
+		require.Equal(t, int64(600), got[60].Delegations[val].Int64())
+		require.Equal(t, int64(600), got[80].Delegations[val].Int64(), "600 shares at 1.001 still show 600")
+	}
+	_, err := walk(testRecord(t, "42"), 70, heights)
+	var unk ledgerUnknown
+	require.ErrorAs(t, err, &unk, "a share record walked below the cutoff is refused")
+	_, err = walk(plain, 70, heights)
+	require.NoError(t, err)
+}
+
+func TestAppendPlanSummaryCountsLongSkipped(t *testing.T) {
+	plan := appendPlan{
+		skipped: sortedCopy([]string{testAddress(t, 1), testRecord(t, "42"), testLongAddress(t, 5)}),
+		counts:  []appendCount{{"named by an event, fee or grant", 2}},
+	}
+	require.Equal(t, sortedCopy([]string{testRecord(t, "42"), testLongAddress(t, 5)}), plan.skippedLong())
+	require.Equal(t, "named by an event, fee or grant 2, stakers skipped with an unchanged stake 3 (32-byte accounts 2)", plan.summary())
+	require.Empty(t, appendPlan{}.skippedLong())
 }
