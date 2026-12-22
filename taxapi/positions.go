@@ -343,10 +343,7 @@ func (s *Server) positionPrice(chain, day string) func(denom string) (decimal.De
 			return decimal.Zero, false
 		}
 		base, _ := s.resolveBaseDenom(denom)
-		if p, ok := s.oracle.PriceAt(chain, base, day); ok {
-			return decimal.NewFromFloat(p), true
-		}
-		if p, ok := s.oracle.PriceAt(chain, denom, day); ok {
+		if p, _, ok, _ := s.oracle.ReferencePrice(chain, base, denom, day); ok {
 			return decimal.NewFromFloat(p), true
 		}
 		return decimal.Zero, false

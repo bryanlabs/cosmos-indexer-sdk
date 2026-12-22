@@ -63,6 +63,11 @@ type Row struct {
 	// and for every row not priced by the oracle. priceSource names it only
 	// for the sources in namedPriceSources.
 	PriceOracleSource string `json:",omitempty"`
+	// PriceMarketRejected marks a Stride token row whose market price the
+	// Stride check set aside as implausible against the token's redemption
+	// value (striderate.go): the row then carries the redemption value, or no
+	// price when that day's redemption rate is not evidenced.
+	PriceMarketRejected bool `json:",omitempty"`
 	// FeeOutcomeUnknown marks a fee row of a failed transaction whose charge
 	// the index has not recorded: the chain charged either DeclaredFee or
 	// nothing. Amount and ValueUSD are 0 and the row is left out of totals,
@@ -319,11 +324,20 @@ func (r Row) description() string {
 	if r.FeeOutcomeUnknown {
 		d += " (fee outcome unknown, declared " + r.DeclaredFee + " " + r.exportSymbol() + ", counted as 0)"
 	}
+	if priceSource(r) == priceSourceStrideRedemption {
+		d += " (" + strideRedemptionNote + ")"
+	}
+	if r.PriceMarketRejected {
+		d += strideRejectedNote
+	}
 	if r.PriceMissing {
 		d += " (price missing)"
 	}
 	return d
 }
+
+// strideRejectedNote marks a Stride token row whose market price was set aside.
+const strideRejectedNote = " (market price set aside: outside the Stride redemption band)"
 
 // userPriceNote marks a row valued at a price the user entered.
 const userPriceNote = " (user-supplied price, not an oracle price)"
@@ -339,11 +353,11 @@ const priceSourceReference = "reference"
 
 // namedPriceSources are the oracle sources a row's price_source names instead
 // of reference, because their rule differs from the market reference prices.
-var namedPriceSources = map[string]bool{priceSourceOsmosisDEX: true}
+var namedPriceSources = map[string]bool{priceSourceOsmosisDEX: true, priceSourceStrideRedemption: true}
 
 // priceSource names where a row's USD price came from: reference (the oracle
 // or the documented USDC peg), an oracle source in namedPriceSources (such as
-// osmosis-dex-daily-open), implied (the other leg of the swap), user (a price
+// osmosis-dex-daily-open or stride-redemption-rate), implied (the other leg of the swap), user (a price
 // the user entered), asset_review (an identity decision's own value or
 // exclusion, or a row the user classified exclude), or missing.
 func priceSource(r Row) string {

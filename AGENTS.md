@@ -183,6 +183,16 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   oracle key); never read `q.Get("chain")` raw. `/events?preview=1` emits the preview
   columns the website parses. A Gaia release that changes event shapes gets a
   review entry in `tax/gaia_versions.go`, not a silent parser change.
+- `taxapi/striderate.go`: 2026 Stride voucher prices (OPS-895). The
+  embedded `pricedata/stride_redemption_rates.csv` (built by bare-metal
+  `cluster/apps/wasm-indexer/ops895-stride-prices/build_stride_rates.py`)
+  lists only evidenced days; a market price outside 0.80 to 1.10 of rate x
+  underlying is set aside, and an evidenced day is priced as rate x
+  underlying with source `stride-redemption-rate` (also the label of oracle
+  rows a data correction stores). `TAX_STRIDE_PRICES` is `on` (default),
+  `off`, or a canary list such as `stATOM:2026-01,stOSMO`. Days before 2026
+  and every other denom are untouched (`TestStrideRuleLeavesOtherPricesUnchanged`).
+  Counts per zone and outcome: `tax_stride_price_days_total` on `/metrics`.
 - `taxapi/validatorstatement.go`: `/validator-statement` reads the validator's
   reward and commission rows once (`readStatementAggregates`, a bitmap scan
   with read-ahead, one snapshot) for the day sums and the distinct
