@@ -728,9 +728,12 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 		if n > 0 {
 			return days, ends, nil
 		}
-		return append(append([]time.Time(nil), days...), fillDays...), append(append([]heightTime(nil), ends...), fillEnds...), nil
+		// Building it through the whole built span would delete and store
+		// again its rows there, which a backward build never does. It keeps
+		// the rows it has, and days before them read from the live walk.
+		return nil, nil, nil
 	}
-	var built, stored int
+	var built, stored, skipped int
 	buildEach := func(addrs []string) error {
 		var mu sync.Mutex
 		var firstErr error
@@ -743,6 +746,12 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 				for a := range work {
 					wd, we, err := walletDays(a)
 					n := 0
+					if err == nil && wd == nil {
+						mu.Lock()
+						skipped++
+						mu.Unlock()
+						continue
+					}
 					if err == nil {
 						n, err = s.buildWalletDays(chain, ids, node, a, wd, we, nil)
 					}
@@ -812,6 +821,9 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 	})
 	if err != nil {
 		return err
+	}
+	if skipped > 0 {
+		logf("balance days: %d addresses have no row on %s, so they keep the rows they have and read days before them live", skipped, buildFromDayText(fillDays))
 	}
 	logf("balance days: built %s to %s for %d addresses, %d rows stored; built span %s to %s", from.Format(apiDateLayout), to.Format(apiDateLayout), built, stored, build.FromDay.Format(apiDateLayout), build.ToDay.Format(apiDateLayout))
 	return nil
@@ -915,4 +927,12 @@ CROSS JOIN LATERAL (SELECT b.chain, b.address, b.day, b.height, b.anchor_height,
 		}
 	}
 	return out, nil
+}
+
+// buildFromDayText is the first day of fillDays, the built span's first day.
+func buildFromDayText(fillDays []time.Time) string {
+	if len(fillDays) == 0 {
+		return ""
+	}
+	return fillDays[0].Format(apiDateLayout)
 }
