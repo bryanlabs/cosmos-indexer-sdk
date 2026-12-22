@@ -91,6 +91,14 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   `|own:auto` only when it is on for two or more wallets. The preview adds
   an `Own Transfer` column only when a row is paired. The site turns it on
   for an entity report of two or more wallets),
+  `taxapi/lotselection.go` (OPS-893 lot method, `taxapi/LOT-SELECTION.md`:
+  `lot_method=hifo` with `lot_method_since=YYYY-MM-DD` on `/8949`,
+  `/schedule-d`, `/positions`, `/report-job` and every own-transfer route
+  takes the highest cost lot in the wallet for disposals from that date;
+  earlier disposals stay FIFO, unknown-basis lots go last and stay flagged,
+  own transfers still carry FIFO. FIFO, the default, is byte-identical and
+  its cache key, columns and fields are unchanged; `TestLotMethodFIFOGolden`
+  holds it),
   OPS-827 backend contracts: `taxapi/OPS-827-BACKEND.md` is the site integration
   contract. `reportmappings.go` validates stateless `counterparty_labels` for
   row/preview/income/journal responses and `account_mapping` for journal posting
