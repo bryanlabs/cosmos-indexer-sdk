@@ -603,8 +603,8 @@ func (s *Server) loadWalletRows(chain, addr string, start, end time.Time, refund
 	}
 	phases.next("legacy_correction")
 	reconcileIBCRefunds(events, refundPairs)
-	phases.next("returning_native")
-	if events, err = s.returningNativeRows(chain, events); err != nil {
+	phases.next("ibc_receipt_denoms")
+	if events, err = s.ibcReceiptDenomRows(chain, events); err != nil {
 		return walletRows{}, err
 	}
 	phases.next("stream_lots")

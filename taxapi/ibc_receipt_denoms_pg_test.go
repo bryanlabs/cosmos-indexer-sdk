@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"encoding/hex"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// rnPGEvents stores a message's recv_packet and coin_received events the way
+// rnPGEvents stores a message's recv_packet (arriving on the Hub's
+// transfer/channel-141) and coin_received events the way
 // the indexer does: one row per event, attributes in index order, and a
 // legacy coin_received that merged several receivers into one event.
 func rnPGEvents(t *testing.T, s *Server, msg uint, srcPort, srcChannel string, credits ...[2]string) {
@@ -22,7 +24,7 @@ func rnPGEvents(t *testing.T, s *Server, msg uint, srcPort, srcChannel string, c
 		require.NoError(t, s.db.Exec(sql, args...).Error, sql)
 	}
 	exec("INSERT INTO pg_temp.message_events (id, message_id, message_event_type_id, index) VALUES (?, ?, 1, 0), (?, ?, 2, 1)", base, msg, base+1, msg)
-	exec("INSERT INTO pg_temp.message_event_attributes VALUES (?, 1, 0, 'payload'), (?, 2, 1, ?), (?, 3, 2, ?), (?, 4, 3, 'transfer')", base, base, srcPort, base, srcChannel, base)
+	exec("INSERT INTO pg_temp.message_event_attributes VALUES (?, 1, 0, 'payload'), (?, 2, 1, ?), (?, 3, 2, ?), (?, 4, 3, 'transfer'), (?, 8, 4, 'channel-141')", base, base, srcPort, base, srcChannel, base, base)
 	for i, c := range credits {
 		exec("INSERT INTO pg_temp.message_event_attributes VALUES (?, 5, ?, ?), (?, 6, ?, ?)", base+1, 2*i, c[0], base+1, 2*i+1, c[1])
 	}
@@ -37,12 +39,14 @@ func rnPGRow(t *testing.T, s *Server, id uint, category, amount, denom, from, to
 // Through the real read path: a native ATOM coming home under its in-transit
 // denom is ATOM in the asset review, Form 8949 and the export, with lots in
 // the ATOM queue; a packet-forward hop that never credited the wallet is not
-// a receipt, nor is a failed receive; a lookalike stored with the same denom shape still answers 409.
-func TestReturningNativeReadPathPostgres(t *testing.T) {
+// a receipt, nor is a failed receive; another chain's uatom stored plain reads
+// as its voucher; a lookalike stored with the same denom shape still answers
+// 409.
+func TestIBCReceiptReadPathPostgres(t *testing.T) {
 	s := refundCachePGFixture(t)
 	for _, sql := range []string{
 		"INSERT INTO pg_temp.message_event_types VALUES (1,'recv_packet'),(2,'coin_received')",
-		"INSERT INTO pg_temp.message_event_attribute_keys VALUES (1,'packet_data'),(2,'packet_src_port'),(3,'packet_src_channel'),(4,'packet_dst_port'),(5,'receiver'),(6,'amount')",
+		"INSERT INTO pg_temp.message_event_attribute_keys VALUES (1,'packet_data'),(2,'packet_src_port'),(3,'packet_src_channel'),(4,'packet_dst_port'),(5,'receiver'),(6,'amount'),(8,'packet_dst_channel')",
 		"INSERT INTO pg_temp.txes VALUES (5,3,'forward',0,''),(6,3,'lookalike',0,'')",
 		"INSERT INTO pg_temp.messages(id,tx_id,opaque) VALUES (5,5,false),(6,6,false)",
 	} {
@@ -76,8 +80,33 @@ func TestReturningNativeReadPathPostgres(t *testing.T) {
 		"INSERT INTO pg_temp.message_event_types VALUES (3,'ibccallbackerror-fungible_token_packet')",
 		"INSERT INTO pg_temp.message_event_attribute_keys VALUES (7,'success')",
 		"INSERT INTO pg_temp.message_events (id, message_id, message_event_type_id, index) VALUES (70, 7, 1, 0), (71, 7, 3, 1)",
-		"INSERT INTO pg_temp.message_event_attributes VALUES (70, 2, 0, 'transfer'), (70, 3, 1, 'channel-0'), (71, 5, 0, 'wallet'), (71, 6, 1, '30000000'), (71, 7, 2, 'false')",
+		"INSERT INTO pg_temp.message_event_attributes VALUES (70, 2, 0, 'transfer'), (70, 3, 1, 'channel-0'), (70, 4, 2, 'transfer'), (70, 8, 3, 'channel-141'), (71, 5, 0, 'wallet'), (71, 6, 1, '30000000'), (71, 7, 2, 'false')",
 	} {
+		require.NoError(t, s.db.Exec(sql).Error, sql)
+	}
+
+	// Another chain's uatom stored plain: the chain credited its voucher.
+	foreignATOM := rnVoucher(t, "transfer/channel-141/uatom")
+	require.NoError(t, s.db.Exec("INSERT INTO pg_temp.txes VALUES (8,3,'foreign',0,'')").Error)
+	require.NoError(t, s.db.Exec("INSERT INTO pg_temp.messages(id,tx_id,opaque) VALUES (8,8,false)").Error)
+	rnPGRow(t, s, 8, string(tax.CategoryIBCIn), "5000000", apiUatom, rnSender, rnOther, jan2)
+	rnPGEvents(t, s, 8, "transfer", "channel-0", [2]string{rnOther, "5000000" + foreignATOM})
+
+	// A failed receive before ibc-go kept error events: only the error
+	// acknowledgement says the chain credited nothing.
+	rnPGRow(t, s, 9, string(tax.CategoryIBCIn), "20000000", "transfer/channel-0/uatom", rnSender, apiWallet, jan2)
+	for _, sql := range []string{
+		"INSERT INTO pg_temp.txes VALUES (9,3,'errorack',0,'')",
+		"INSERT INTO pg_temp.messages(id,tx_id,opaque) VALUES (9,9,false)",
+		"INSERT INTO pg_temp.message_event_types VALUES (4,'write_acknowledgement')",
+		"INSERT INTO pg_temp.message_event_attribute_keys VALUES (9,'packet_ack_hex')",
+		"INSERT INTO pg_temp.message_events (id, message_id, message_event_type_id, index) VALUES (90, 9, 1, 0), (91, 9, 4, 1)",
+		"INSERT INTO pg_temp.message_event_attributes VALUES (90, 2, 0, 'transfer'), (90, 3, 1, 'channel-0'), (90, 4, 2, 'transfer'), (90, 8, 3, 'channel-141'), (91, 9, 0, ?)",
+	} {
+		if strings.Contains(sql, "?") {
+			require.NoError(t, s.db.Exec(sql, hex.EncodeToString([]byte(`{"error":"ABCI code: 1: error handling packet: see events for details"}`))).Error, sql)
+			continue
+		}
 		require.NoError(t, s.db.Exec(sql).Error, sql)
 	}
 
@@ -101,6 +130,7 @@ func TestReturningNativeReadPathPostgres(t *testing.T) {
 	require.Equal(t, http.StatusOK, events.Code, events.Body.String())
 	require.NotContains(t, events.Body.String(), "40000000", "the forwarded hop is no receipt")
 	require.NotContains(t, events.Body.String(), "RNPG7", "the failed receive is no receipt")
+	require.NotContains(t, events.Body.String(), "RNPG9", "the error-acknowledged receive is no receipt")
 	require.NotContains(t, events.Body.String(), "transfer/channel-")
 
 	held := get("/asset-review", testOtherWallet)
@@ -108,4 +138,8 @@ func TestReturningNativeReadPathPostgres(t *testing.T) {
 	require.Contains(t, held.Body.String(), "transfer/channel-0/uatom")
 	blocked := get("/8949", testOtherWallet)
 	require.Equal(t, http.StatusConflict, blocked.Code, blocked.Body.String())
+	other := get("/events", rnOther)
+	require.Equal(t, http.StatusOK, other.Code, other.Body.String())
+	require.Contains(t, other.Body.String(), foreignATOM, "the foreign coin reads as the voucher the chain credited")
+	require.NotContains(t, other.Body.String(), `"denom":"uatom"`)
 }

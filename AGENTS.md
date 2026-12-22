@@ -36,14 +36,17 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   the second with seqscan and hashjoin off) against the node's proposal
   list, commission changes from create and edit validator messages.
   Slashing stays null until the ledger records it. Private: no cache.
-- Returning native ATOM (OPS-894, methodology v40, 2026-12-22): Hub ibc_in
-  rows indexed before 00c810e store the packet denom, so ATOM coming home
-  reads `transfer/channel-N/uatom`. `taxapi/returning_native.go` reads it as
-  uatom only when that one hop is the recv_packet source and the chain
-  credited the receiver that uatom amount; a forward or failed receive that
-  credited the receiver nothing is dropped; anything else stays flagged.
-  Stored rows are unchanged; a reindex of heights 29,099,880 to 33,739,574
-  would retire the read-time rule.
+- Packet-form IBC receipts (OPS-894, methodology v40, 2026-12-22): Hub ibc_in
+  rows indexed before 00c810e (heights about 29.1M to 33.74M) store the
+  packet denom, not the credited coin: `transfer/channel-N/uatom` for ATOM
+  coming home, plain `uatom` for another chain's ATOM, sender-side names for
+  other tokens. `taxapi/ibc_receipt_denoms.go` reads each as the one ICS-20
+  local denom (`tax.IBCReceiveDenoms`, v1 channels or v2 `transfer/<client>`)
+  the chain credited the receiver in that amount; drops a row whose receiver
+  was credited nothing while the events say what was credited (bank events,
+  `ibccallbackerror-*`, or an error acknowledgement); leaves the rest
+  flagged. The chain's credit decides, never the symbol. Stored rows are
+  unchanged; a reindex of that span would retire the read-time rule.
 - Reporting currencies (OPS-761, methodology v37, 2026-12-20): `taxapi/fx.go`
   reads the public ECB EUR-base archive, caches a cross-rate per currency and
   UTC day in memory, and serves `GET /fx-series`. `reporting_currency` defaults
