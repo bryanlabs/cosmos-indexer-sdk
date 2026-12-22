@@ -837,13 +837,17 @@ func formTies(lines []form8949Line, sd scheduleD, rows []eventRow, wallet string
 	}
 	ok, drift, diff := tieCents(rowProceeds, proceeds)
 	ties = append(ties, tie{"proceeds_from_rows", rowProceeds.String(), diff.String()})
-	if !ok {
+	switch {
+	case ok:
+	case drift:
+		// The form prints each lot line rounded to the cent and its totals
+		// are the sum of those printed lines (Dan's printed-totals
+		// decision), so the exact row values can differ from the printed
+		// lines by at most half a cent a line. Known class F2, disclosed.
+		c.count("proceeds_rows_line_rounding", 1)
+	default:
 		c.Status = statusFail
-		if drift {
-			c.reason("PROCEEDS_ROUNDING_DRIFT")
-		} else {
-			c.reason("PROCEEDS_FROM_ROWS_MISMATCH")
-		}
+		c.reason("PROCEEDS_FROM_ROWS_MISMATCH")
 	}
 	for _, l := range lines {
 		if !strings.EqualFold(l.Address, wallet) {
