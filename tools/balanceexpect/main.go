@@ -173,7 +173,7 @@ func (a *archive) get(path string, height int64, field string, each func(json.Ra
 		if wait := a.gap - time.Since(a.last); wait > 0 {
 			time.Sleep(wait)
 		}
-		q := url.Values{"pagination.limit": {"1000"}}
+		q := url.Values{"pagination.limit": {"100"}}
 		if key != "" {
 			q.Set("pagination.key", key)
 		}
