@@ -127,7 +127,11 @@ func transfersOutAsSales(lines []form8949Line, rows []eventRow) checkResult {
 				attributed += len(qs)
 				continue
 			}
-			if m, ok := subsetCount(qs, want); ok {
+			// The other disposals that day are usually one or two fees:
+			// find their few lines first, the rest are the transfers'.
+			if m, ok := smallSubsetCount(qs, d.otherQty[asset], 4); ok {
+				attributed += len(qs) - m
+			} else if m, ok := subsetCount(qs, want); ok {
 				attributed += m
 			} else {
 				unattributed++
@@ -241,4 +245,24 @@ func mergeKeys(a, b map[string]decimal.Decimal) map[string]bool {
 		out[k] = true
 	}
 	return out
+}
+
+// smallSubsetCount finds a subset of at most k of qs adding to want.
+func smallSubsetCount(qs []decimal.Decimal, want decimal.Decimal, k int) (int, bool) {
+	var walk func(start, left int, sum decimal.Decimal, size int) (int, bool)
+	walk = func(start, left int, sum decimal.Decimal, size int) (int, bool) {
+		if size > 0 && sum.Equal(want) {
+			return size, true
+		}
+		if left == 0 {
+			return 0, false
+		}
+		for i := start; i < len(qs); i++ {
+			if m, ok := walk(i+1, left-1, sum.Add(qs[i]), size+1); ok {
+				return m, true
+			}
+		}
+		return 0, false
+	}
+	return walk(0, k, decimal.Zero, 0)
 }

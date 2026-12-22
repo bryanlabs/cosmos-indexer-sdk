@@ -508,3 +508,20 @@ func TestHIFOCheck(t *testing.T) {
 		t.Fatalf("lower known basis must fail: %+v", c)
 	}
 }
+
+func TestTransfersOutAsSalesManyLines(t *testing.T) {
+	day := time.Date(2026, 4, 1, 0, 0, 0, 0, time.UTC)
+	rows := []eventRow{
+		{Time: day, Category: "transfer", Direction: "out", Taxable: true, Asset: "ATOM", Amount: decimal.NewFromInt(25), Value: "250.00"},
+		{Time: day, Category: "fee", Direction: "out", Taxable: true, Asset: "ATOM", Amount: decimal.RequireFromString("0.003"), Value: "0.03"},
+	}
+	var lines []form8949Line
+	for i := 0; i < 25; i++ {
+		lines = append(lines, form8949Line{Sold: "04/01/2026", Asset: "ATOM", Quantity: decimal.NewFromInt(1)})
+	}
+	lines = append(lines, form8949Line{Sold: "04/01/2026", Asset: "ATOM", Quantity: decimal.RequireFromString("0.003")})
+	c := transfersOutAsSales(lines, rows)
+	if c.Counts["lines"] != 25 || c.Counts["days_unattributed"] != 0 {
+		t.Fatalf("counts %+v", c.Counts)
+	}
+}
