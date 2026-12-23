@@ -159,7 +159,7 @@ func (ValidatorRateSample) TableName() string { return "tax_validator_rates" }
 // The index scan and explicit hole recheck read a block's source transactions
 // to verify membership, which a stored transaction count cannot establish.
 func BalanceHistoryMigrate(db *gorm.DB) error {
-	if err := db.AutoMigrate(&FailedTxFee{}, &FeeGrantUse{}, &LedgerScan{}, &ValidatorConsensus{}, &IndexHole{}, &IndexHoleAddress{}, &ValidatorRateSample{}, &BalanceDay{}, &BalanceBuild{}, &BalanceDeferred{}, &BalanceAppended{}); err != nil {
+	if err := db.AutoMigrate(&FailedTxFee{}, &FeeGrantUse{}, &LedgerScan{}, &ValidatorConsensus{}, &IndexHole{}, &IndexHoleAddress{}, &ValidatorRateSample{}, &BalanceDay{}, &BalanceBuild{}, &BalanceDeferred{}, &BalanceAppended{}, &BalanceSupplyDay{}, &BalanceSupplyFence{}); err != nil {
 		return err
 	}
 	if err := inclusionsMigrate(db); err != nil {
@@ -1914,6 +1914,10 @@ func (s *Server) historicalBalances(chain, addr string, days []time.Time, amount
 	if !amountsOnly {
 		meta = s.oracle.Denoms(chain)
 	}
+	consensus, err := s.consensusAccount(chain, addr)
+	if err != nil {
+		return nil, err
+	}
 	var idx []int
 	var targets []heightTime
 	for i, d := range days {
@@ -1938,7 +1942,7 @@ func (s *Server) historicalBalances(chain, addr string, days []time.Time, amount
 		}
 		// A day the stored build rebuilt is served from it; any other day,
 		// or one the build could not rebuild, is walked back live.
-		if ok && storedDayServed(chain, addr, row) {
+		if ok && storedDayServed(chain, addr, row, consensus) {
 			if err := s.fillStoredBalance(chain, meta, &out[i], row, ht, d, amountsOnly); err != nil {
 				return nil, err
 			}
@@ -2205,6 +2209,20 @@ func (s *Server) ledgerTargets(chain string, ids []int64, addr string, targets [
 				continue
 			}
 			out[i].Status, out[i].Reason = balanceIncompleteS, filteredModuleReason(name)
+		}
+		return out, nil, tip.Height, nil
+	}
+	consensus, err := s.consensusAccount(chain, addr)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	if consensus {
+		for i, t := range targets {
+			if t.Height > tip.Height {
+				out[i].Status, out[i].Reason = balanceNotReached, "the index has not reached the end of this day yet"
+				continue
+			}
+			out[i].Status, out[i].Reason = balanceIncompleteS, consensusAccountReason
 		}
 		return out, nil, tip.Height, nil
 	}

@@ -2,6 +2,7 @@ package taxapi
 
 import (
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -23,6 +24,7 @@ const (
 	closingReindexPending = "reindex_pending"
 	closingStatusRow      = "status_row"
 	closingFilteredModule = "filtered_module"
+	closingConsensus      = "consensus_account"
 	closingDecode         = "decode"
 )
 
@@ -32,7 +34,7 @@ var errStoredClosingsOff = errors.New("stored closings not used for this read")
 // day, for the wallets whose answer comes from a stored balance row. reads[i]
 // is nil, and why[i] says why, for a wallet the per-wallet read must answer:
 // no row in force, a pending reindex, a row with a status, a filtered module
-// account, or a row that does not decode. An error means no wallet was
+// account, a validator's consensus-key account, or a row that does not decode. An error means no wallet was
 // answered and every one is read per wallet.
 func (s *Server) storedFlowClosings(chain string, addrs []string, day time.Time, strict bool) (reads []*flowHoldingRead, why []string, err error) {
 	// historicalBalances with labels and prices, or on a day an earlier Hub
@@ -60,12 +62,18 @@ func (s *Server) storedFlowClosings(chain string, addrs []string, day time.Time,
 	if err != nil {
 		return nil, nil, err
 	}
+	var consensus map[string]bool
+	if chainParam(chain) == apiMainnet {
+		if consensus, err = s.consensusAccountSet(); err != nil {
+			return nil, nil, fmt.Errorf("recorded validator consensus addresses: %w", err)
+		}
+	}
 	reads, why = make([]*flowHoldingRead, len(addrs)), make([]string, len(addrs))
 	var ht heightTime
 	haveEnd := false
 	for i, addr := range addrs {
 		row, ok := rows[addr]
-		if why[i] = storedClosingSkip(chain, addr, row, ok); why[i] != "" {
+		if why[i] = storedClosingSkip(chain, addr, row, ok, consensus[addr]); why[i] != "" {
 			continue
 		}
 		// A day whose last block cannot be named gives every wallet a
@@ -86,7 +94,7 @@ func (s *Server) storedFlowClosings(chain string, addrs []string, day time.Time,
 // storedClosingSkip is why historicalBalances would not serve addr's day
 // from row, its stored row in force (ok false for none), or "" when it
 // would.
-func storedClosingSkip(chain, addr string, row BalanceDay, ok bool) string {
+func storedClosingSkip(chain, addr string, row BalanceDay, ok, consensus bool) string {
 	switch {
 	case !ok:
 		return closingNoRow
@@ -94,7 +102,9 @@ func storedClosingSkip(chain, addr string, row BalanceDay, ok bool) string {
 		return closingReindexPending
 	case row.Status != "":
 		return closingStatusRow
-	case !storedDayServed(chain, addr, row):
+	case consensus:
+		return closingConsensus
+	case !storedDayServed(chain, addr, row, false):
 		return closingFilteredModule
 	}
 	return ""
