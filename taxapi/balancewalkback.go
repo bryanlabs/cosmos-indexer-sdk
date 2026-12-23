@@ -21,6 +21,66 @@ type WalkBackDryRun struct {
 	NoStored  int `json:"no_stored"`
 	Carried   int `json:"carried"`
 	Moved     int `json:"moved"`
+	// Prior* compare the rows already stored inside the walked days, as a
+	// partial earlier build left them, with the walk: PriorDays is every
+	// wallet day from its first stored row on, compared on the row in force
+	// (status, reason and holdings); PriorRows is every stored row after a
+	// wallet's first, compared field by field (day, height, status, reason,
+	// holdings) with the walk's row on that day, and any walk row on a day
+	// in that range without a stored row counts as a differing row too.
+	PriorWallets    int `json:"prior_wallets"`
+	PriorDays       int `json:"prior_days"`
+	PriorDayDiffers int `json:"prior_day_differs"`
+	PriorRows       int `json:"prior_rows"`
+	PriorRowDiffers int `json:"prior_row_differs"`
+	// Seconds is how long the wallets took to walk, after the day ends were
+	// found.
+	Seconds float64 `json:"seconds"`
+}
+
+// priorCompare compares stored, a wallet's rows inside days before the last,
+// ascending, with rows, the walk's rows over days; see WalkBackDryRun.
+func priorCompare(days []time.Time, rows, stored []BalanceDay) (nDays, dayDiffers, nRows, rowDiffers int) {
+	if len(stored) == 0 {
+		return
+	}
+	inForce := func(rs []BalanceDay, d time.Time) *BalanceDay {
+		var at *BalanceDay
+		for k := range rs {
+			if !rs[k].Day.After(d) {
+				at = &rs[k]
+			}
+		}
+		return at
+	}
+	first, last := stored[0].Day, days[len(days)-2]
+	for _, d := range days[:len(days)-1] {
+		if d.Before(first) {
+			continue
+		}
+		nDays++
+		a, b := inForce(rows, d), inForce(stored, d)
+		if a == nil || b == nil || a.Status != b.Status || a.Reason != b.Reason || !sameJSON(a.Holdings, b.Holdings) {
+			dayDiffers++
+		}
+	}
+	walk := map[string]BalanceDay{}
+	for _, r := range rows {
+		if r.Day.After(first) && !r.Day.After(last) {
+			walk[r.Day.Format(apiDateLayout)] = r
+		}
+	}
+	for _, st := range stored[1:] {
+		nRows++
+		k := st.Day.Format(apiDateLayout)
+		r, ok := walk[k]
+		delete(walk, k)
+		if !ok || r.Height != st.Height || r.Status != st.Status || r.Reason != st.Reason || !sameJSON(r.Holdings, st.Holdings) {
+			rowDiffers++
+		}
+	}
+	rowDiffers += len(walk)
+	return
 }
 
 // DryRunWalkBack walks each wallet in named back over the days from through
@@ -68,8 +128,10 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 		Result  string `json:"result"`
 		Moved   bool   `json:"moved"`
 		Defer   int64  `json:"deferred,omitempty"`
+		Prior   []int  `json:"prior,omitempty"`
 		Failure string `json:"error,omitempty"`
 	}
+	started := time.Now()
 	lines := make([]line, len(named))
 	var mu sync.Mutex
 	work := make(chan int)
@@ -80,7 +142,7 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 			defer wg.Done()
 			for i := range work {
 				l := line{N: i + 1}
-				rows, deferRows, err := s.walletDayChange(chain, ids, node, named[i], days, ends)
+				rows, deferRows, err := s.backwardDayChange(chain, ids, node, named[i], days, ends)
 				switch {
 				case err != nil:
 					l.Failure = err.Error()
@@ -95,6 +157,13 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 						}
 					}
 					l.Moved = len(rows) > 0 && rows[len(rows)-1].Day.Equal(to) && len(rows) > 1
+					var prior []BalanceDay
+					if err := s.db.Where("chain = ? AND address = ? AND day >= ? AND day < ?", chain, named[i], from.Format(apiDateLayout), to.Format(apiDateLayout)).Order("day").Find(&prior).Error; err != nil {
+						l.Failure = err.Error()
+					} else if len(prior) > 0 {
+						nd, dd, nr, rd := priorCompare(days, rows, prior)
+						l.Prior = []int{nd, dd, nr, rd}
+					}
 					var stored BalanceDay
 					r := s.db.Where("chain = ? AND address = ? AND day = ?", chain, named[i], to.Format(apiDateLayout)).Limit(1).Find(&stored)
 					switch {
@@ -110,6 +179,13 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 				}
 				lines[i] = l
 				mu.Lock()
+				if len(l.Prior) == 4 {
+					res.PriorWallets++
+					res.PriorDays += l.Prior[0]
+					res.PriorDayDiffers += l.Prior[1]
+					res.PriorRows += l.Prior[2]
+					res.PriorRowDiffers += l.Prior[3]
+				}
 				res.Wallets++
 				res.Rows += l.Rows
 				switch {
@@ -140,6 +216,7 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 	}
 	close(work)
 	wg.Wait()
+	res.Seconds = time.Since(started).Seconds()
 	sort.SliceStable(lines, func(a, b int) bool { return lines[a].N < lines[b].N })
 	var out []byte
 	for _, l := range lines {
