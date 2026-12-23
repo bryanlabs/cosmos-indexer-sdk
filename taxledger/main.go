@@ -304,6 +304,12 @@ func main() {
 	if *daysDeferred {
 		runtime = append(runtime, "jit=off")
 	}
+	// A build of days, and its walk-back dry run, read each wallet with the
+	// same small queries; with JIT on, compiling the candidate and event
+	// reads cost about 3.5 s of Postgres CPU per wallet for 0.1 s of work.
+	if *daysFrom != "" {
+		runtime = append(runtime, "jit=off", "application_name=taxledger-days")
+	}
 	if *flowsDryRun != "" {
 		if !*flows || strings.TrimSpace(*flowsVersion) == "" {
 			log.Fatal("a dry run requires versioned commission collection")
@@ -372,6 +378,13 @@ func main() {
 	)
 	if err != nil {
 		log.Fatalf("db connect: %v", err)
+	}
+	if *daysFrom != "" {
+		// Every worker keeps its session, so the build does not open and
+		// close a backend for most of its queries.
+		if sqlDB, err := db.DB(); err == nil {
+			sqlDB.SetMaxIdleConns(2**daysWorkers + 4)
+		}
 	}
 	if *deriveLabels != "" {
 		deriveFollowLabels(db, *chain, *flowsFrom, *flowsAsOf, *deriveLabels)
