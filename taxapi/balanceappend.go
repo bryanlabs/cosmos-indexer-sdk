@@ -103,11 +103,27 @@ func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, throu
 		logf("balance days: %d addresses have a day of %s to %s that reads as not reached, so they are rebuilt whatever an earlier run recorded", len(redo), from.Format(apiDateLayout), to.Format(apiDateLayout))
 		wallets = withWallets(wallets, redo)
 	}
+	hist, err := s.appendHistory(chain, sp.ids, build, wallets, days, ends)
+	if err != nil {
+		return err
+	}
+	if len(hist.fresh) > 0 {
+		logf("balance days: %d of %d addresses have no stored day before %s, so each is walked over the whole built span first", len(hist.fresh), len(wallets), from.Format(apiDateLayout))
+	}
 	stored, err := s.appendEach(chain, wallets, to, workers, redo, func(a string, mark func(*gorm.DB) error) (int, error) {
+		if hist.fresh[a] {
+			n, done, err := s.buildFreshWalletDays(chain, sp.ids, node, a, hist, mark)
+			if done || err != nil {
+				return n, err
+			}
+		}
 		return s.buildWalletDays(chain, sp.ids, node, a, days, ends, mark)
 	}, logf)
 	if err != nil {
 		return err
+	}
+	if n := hist.held.Load(); n > 0 {
+		logf("balance days: %d addresses stored for the first time held before %s, so their whole span is stored and %d earlier supply rollup days were added to", n, from.Format(apiDateLayout), hist.rollupDays.Load())
 	}
 	var supply []BalanceSupplyDay
 	var fence BalanceSupplyFence
