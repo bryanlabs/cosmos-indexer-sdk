@@ -84,7 +84,7 @@ func (s *Server) withReadSnapshotTimeout(timeout time.Duration, fn func(*Server)
 		if err := tx.Exec("SET LOCAL plan_cache_mode = force_custom_plan").Error; err != nil {
 			return err
 		}
-		reader := &Server{db: tx, consensus: s.consensus, legacy: &legacyEraCache{state: s.legacyEras(apiMainnet)}, readOnlyLedger: s.readOnlyLedger, privateReadSnapshotTimeout: s.privateReadSnapshotTimeout, readSnapshotStarted: started, commissionPrivateProfile: s.commissionPrivateProfile, privateProjectionReceipts: pending, commissionSourceCorrections: s.commissionSourceCorrections, sourceCorrectionReceipts: pendingCorrections, covRollup: s.covRollup, ledgerCovShared: s.ledgerCoverageMemory(), ledgerCovSince: started, feeMovesOff: s.feeMovesOff, feeMovePreview: s.feeMovePreview}
+		reader := &Server{db: tx, consensus: s.consensus, legacy: &legacyEraCache{state: s.legacyEras(apiMainnet)}, readOnlyLedger: s.readOnlyLedger, privateReadSnapshotTimeout: s.privateReadSnapshotTimeout, readSnapshotStarted: started, commissionPrivateProfile: s.commissionPrivateProfile, privateProjectionReceipts: pending, commissionSourceCorrections: s.commissionSourceCorrections, sourceCorrectionReceipts: pendingCorrections, covRollup: s.covRollup, ledgerCovShared: s.ledgerCoverageMemory(), ledgerCovSince: started, feeMovesOff: s.feeMovesOff, feeMovePreview: s.feeMovePreview, feeMovesSeen: s.feeMovesSeen}
 		if err := reader.validatePrivateProjection(); err != nil {
 			return err
 		}
