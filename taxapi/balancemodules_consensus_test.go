@@ -27,7 +27,7 @@ func TestConsensusAccountsShareTheKeyBytes(t *testing.T) {
 
 func TestConsensusAccountPostgres(t *testing.T) {
 	database := balanceDaysTestDB(t)
-	require.NoError(t, database.Exec("CREATE TEMP TABLE tax_validator_consensus (cons_address text PRIMARY KEY, operator text)").Error)
+	require.NoError(t, database.Exec("CREATE TEMP TABLE IF NOT EXISTS tax_validator_consensus (cons_address text PRIMARY KEY, operator text)").Error)
 	raw := append([]byte{9}, make([]byte, 19)...)
 	valcons, err := bech32.ConvertAndEncode("cosmosvalcons", raw)
 	require.NoError(t, err)

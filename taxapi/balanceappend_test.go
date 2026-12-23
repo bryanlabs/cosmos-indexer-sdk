@@ -114,7 +114,7 @@ func appendTestDB(t *testing.T) *gorm.DB {
 		"CREATE TEMP TABLE tax_index_hole_addresses (chain text, height bigint, address text)",
 		tempInclusionsTable,
 		tempClearancesTable,
-		"CREATE TEMP TABLE tax_validator_consensus (cons_address text PRIMARY KEY, operator text)",
+		"CREATE TEMP TABLE IF NOT EXISTS tax_validator_consensus (cons_address text PRIMARY KEY, operator text)",
 		"CREATE TEMP TABLE tax_validator_rates (chain text, operator text, height bigint, tokens numeric, shares numeric)",
 		"INSERT INTO block_event_types VALUES (1, 'slash'), (2, 'transfer')",
 		"INSERT INTO block_event_attribute_keys VALUES (1, 'address'), (2, 'reason'), (3, 'recipient')",
