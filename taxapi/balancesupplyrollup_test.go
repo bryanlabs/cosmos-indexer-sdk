@@ -59,7 +59,7 @@ func sameRollup(t *testing.T, want, got BalanceSupplyDay) {
 
 func TestSupplyRollupPostgres(t *testing.T) {
 	database := balanceDaysTestDB(t)
-	require.NoError(t, database.Exec("CREATE TEMP TABLE tax_validator_consensus (cons_address text PRIMARY KEY, operator text)").Error)
+	require.NoError(t, database.Exec("CREATE TEMP TABLE IF NOT EXISTS tax_validator_consensus (cons_address text PRIMARY KEY, operator text)").Error)
 	s := &Server{db: database}
 
 	a, b, d, e := testAddress(t, 1), testAddress(t, 2), testAddress(t, 4), testAddress(t, 5)
