@@ -91,6 +91,9 @@ type Server struct {
 	// backWalletLimit bounds one wallet's walk in a backward build's main
 	// pass (SetBackwardWalletLimit).
 	backWalletLimit time.Duration
+	// backFeedAhead is how many addresses a backward build lists past its
+	// saved cursor (SetBackwardFeedAhead).
+	backFeedAhead int
 	// ledgerCovShared, when set, is the coverage memory of the Server this
 	// facade was made from (see ledgerCoverageMemory).
 	ledgerCovShared *ledgerCoverage

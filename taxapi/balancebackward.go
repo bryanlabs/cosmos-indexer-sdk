@@ -96,6 +96,29 @@ func BackwardProgress() int64 { return backProgress.Load() }
 // Zero walks every wallet to the end.
 func (s *Server) SetBackwardWalletLimit(d time.Duration) { s.backWalletLimit = d }
 
+// SetBackwardFeedAhead bounds how many addresses a backward build lists past
+// its saved cursor while a wallet before them is still walking. Zero sizes
+// it from the workers and the per-wallet limit (backFeedPages).
+func (s *Server) SetBackwardFeedAhead(n int) { s.backFeedAhead = n }
+
+// backFeedPages is how many listing pages of batch addresses a backward
+// build keeps in flight: enough that workers walking about a second each
+// keep busy for the whole per-wallet limit while one wallet holds the
+// saved cursor, and at least two so the next page is listed while one
+// builds.
+func (s *Server) backFeedPages(batch, workers int) int {
+	batch = max(batch, 1)
+	ahead := s.backFeedAhead
+	if ahead <= 0 {
+		limit := s.backWalletLimit
+		if limit <= 0 {
+			limit = 5 * time.Minute
+		}
+		ahead = max(workers, 1) * int(limit/time.Second)
+	}
+	return max((ahead+batch-1)/batch, 2)
+}
+
 // backTally counts what a backward build did with each listed address.
 type backTally struct {
 	listed, built, done, noAnchor, heavy, tailHeavy, tailSlow, stored int
@@ -115,7 +138,9 @@ func (t backTally) String() string {
 // address again and builds those that gained a row on the span's first day
 // meanwhile (a wallet another run seeded behind the cursor). A heavy wallet,
 // and one whose walk runs past the per-wallet limit, is left to the tail
-// queue (BuildBalanceDaysBackwardTail) so it never holds the pass. Then,
+// queue (BuildBalanceDaysBackwardTail) so it never holds the pass. Workers
+// take addresses from one continuous stream, so a wallet walking up to that
+// limit holds only its own worker while the rest go on. Then,
 // once the tail queue has nothing left to build, under the build row's lock
 // the built span starts at days[0].
 func (s *Server) buildBalanceDaysBackward(chain, prefix string, node *ledgerNode, ids []int64, days []time.Time, ends []heightTime, batch, workers int, logf func(string, ...any)) error {
@@ -220,69 +245,136 @@ func (s *Server) buildBalanceDaysBackward(chain, prefix string, node *ledgerNode
 		}
 		return nil
 	}
-	each := func(addrs []string, sweep bool, t *backTally) error {
+	pages := s.backFeedPages(batch, workers)
+	// pass lists every address after cursor, a page of batch addresses at a
+	// time, and feeds them to the workers as one stream: a worker takes the
+	// next address as soon as its wallet is done, so a slow wallet holds one
+	// worker, never the others. Pages are listed ahead while earlier ones
+	// build, at most pages of them past the saved cursor. A page's end is
+	// saved with save only once that page and every page before it are
+	// finished, so the saved cursor is always one a page-at-a-time pass
+	// would have saved, every address up to it is done, and a resumed build
+	// lists from it and skips the wallets past it already marked built or
+	// left to the tail queue.
+	pass := func(cursor string, sweep bool, save func(tx *gorm.DB, next string) error) (backTally, error) {
+		what := "listing"
+		if sweep {
+			what = "sweep"
+		}
+		var t backTally
 		var mu sync.Mutex
 		var firstErr error
-		// An error names the address's place in the batch, never the
-		// address: the log is kept.
-		work := make(chan int)
+		stop := make(chan struct{})
+		fail := func(err error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if firstErr == nil {
+				firstErr = err
+				close(stop)
+			}
+		}
+		// page is one listing page; left counts its addresses not yet done.
+		type page struct {
+			n, left int
+			next    string
+		}
+		type item struct {
+			p    *page
+			addr string
+			i    int
+		}
+		// done carries each page to the saver as it is listed (addr empty),
+		// before any of its addresses reach a worker, then once for each of
+		// its addresses that finished; only the saver touches left.
+		done := make(chan item, 4*max(workers, 1))
+		slots := make(chan struct{}, pages)
+		work := make(chan item)
+		var saverDone sync.WaitGroup
+		saverDone.Add(1)
+		go func() {
+			defer saverDone.Done()
+			var open []*page
+			saving := true
+			for it := range done {
+				if it.addr == "" {
+					open = append(open, it.p)
+				} else {
+					it.p.left--
+				}
+				for saving && len(open) > 0 && open[0].left == 0 {
+					p := open[0]
+					open = open[1:]
+					mu.Lock()
+					t.listed += p.n
+					tally := t
+					mu.Unlock()
+					if p.next != "" {
+						if err := s.db.Transaction(func(tx *gorm.DB) error { return save(tx, p.next) }); err != nil {
+							fail(err)
+							saving = false
+							break
+						}
+						logf("balance days: backward %s of %s to %s: %s", what, from.Format(apiDateLayout), to.Format(apiDateLayout), tally)
+					}
+					<-slots
+				}
+			}
+		}()
 		var wg sync.WaitGroup
 		for w := 0; w < max(workers, 1); w++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				for i := range work {
-					if err := one(addrs[i], sweep, t, &mu); err != nil {
-						mu.Lock()
-						if firstErr == nil {
-							firstErr = fmt.Errorf("address %d of %d in the batch: %w", i+1, len(addrs), err)
-						}
-						mu.Unlock()
+				for it := range work {
+					// An error names the address's place in its page,
+					// never the address: the log is kept. A failed
+					// address is not reported done, so no cursor passes
+					// it.
+					if err := one(it.addr, sweep, &t, &mu); err != nil {
+						fail(fmt.Errorf("address %d of %d in the %s page after the saved cursor: %w", it.i+1, it.p.n, what, err))
+						continue
 					}
+					done <- it
 				}
 			}()
 		}
-		for i := range addrs {
-			mu.Lock()
-			stop := firstErr != nil
-			mu.Unlock()
-			if stop {
-				break
+		// The listing feeds the workers until it ends or a wallet fails.
+		listErr := func() error {
+			for {
+				select {
+				case slots <- struct{}{}:
+				case <-stop:
+					return nil
+				}
+				addrs, next, err := s.LedgerAddresses(prefix, cursor, batch)
+				if err != nil {
+					return err
+				}
+				p := &page{n: len(addrs), left: len(addrs), next: next}
+				done <- item{p: p}
+				for i, a := range addrs {
+					select {
+					case work <- item{p: p, addr: a, i: i}:
+					case <-stop:
+						return nil
+					}
+				}
+				if next == "" {
+					return nil
+				}
+				cursor = next
 			}
-			work <- i
+		}()
+		if listErr != nil {
+			fail(listErr)
 		}
 		close(work)
 		wg.Wait()
+		close(done)
+		saverDone.Wait()
 		mu.Lock()
-		t.listed += len(addrs)
-		mu.Unlock()
-		return firstErr
-	}
-	// pass lists every address after cursor, a batch at a time, recording
-	// the last address of each finished batch with save.
-	pass := func(cursor string, sweep bool, save func(tx *gorm.DB, next string) error) (backTally, error) {
-		var t backTally
-		for {
-			addrs, next, err := s.LedgerAddresses(prefix, cursor, batch)
-			if err != nil {
-				return t, err
-			}
-			if err := each(addrs, sweep, &t); err != nil {
-				return t, err
-			}
-			if next == "" {
-				return t, nil
-			}
-			cursor = next
-			if err := s.db.Transaction(func(tx *gorm.DB) error { return save(tx, cursor) }); err != nil {
-				return t, err
-			}
-			what := "listing"
-			if sweep {
-				what = "sweep"
-			}
-			logf("balance days: backward %s of %s to %s: %s", what, from.Format(apiDateLayout), to.Format(apiDateLayout), t)
-		}
+		defer mu.Unlock()
+		return t, firstErr
 	}
 	if !bb.Sweeping {
 		t, err := pass(bb.Cursor, false, func(tx *gorm.DB, next string) error {

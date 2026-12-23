@@ -134,6 +134,7 @@ func main() {
 	daysWalkDry := flag.String("days-walkback-dry-run", "", "read only: with -days-from and -days-to (the first day of the built span), walk the wallets of -days-walkback-wallets back over those days without storing anything, and compare the last day with its stored rows; writes counts to this new directory")
 	daysWalkWallets := flag.String("days-walkback-wallets", "", "file of account addresses, one per line, -days-walkback-dry-run walks")
 	daysWalletLimit := flag.Duration("days-wallet-limit", 0, "a backward build's main pass (and -days-walkback-dry-run) cancels a wallet's walk past this and leaves the wallet to the tail queue; 0 walks every wallet to the end")
+	daysFeedAhead := flag.Int("days-feed-ahead", 0, "a backward build lists at most this many addresses past its saved cursor while an earlier wallet is still walking; 0 sizes it from -days-workers and -days-wallet-limit")
 	daysBackTail := flag.Bool("days-backward-tail", false, "build the tail queue of the unfinished backward build once its main pass is done (heavy wallets -days-tail-group at a time, -days-segment blocks and -days-readers segments at once; slow wallets -days-workers at a time), then join its days to the built span")
 	daysTailGroup := flag.Int("days-tail-group", 64, "heavy wallets -days-backward-tail walks together")
 	daysWalkTail := flag.Bool("days-walkback-tail", false, "-days-walkback-dry-run walks the wallets as -days-backward-tail does")
@@ -517,7 +518,7 @@ func main() {
 		return
 	}
 	if *daysFrom != "" {
-		buildDays(db, *chain, *daysFrom, *daysTo, *daysBatch, *daysWorkers, *daysWalletLimit)
+		buildDays(db, *chain, *daysFrom, *daysTo, *daysBatch, *daysWorkers, *daysWalletLimit, *daysFeedAhead)
 		return
 	}
 	node, err := taxapi.NewArchiveLedgerNode(*cache, *archive)
@@ -597,7 +598,7 @@ func main() {
 	}
 }
 
-func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int, walletLimit time.Duration) {
+func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int, walletLimit time.Duration, feedAhead int) {
 	from, err := time.Parse(time.DateOnly, fromText)
 	if err != nil {
 		log.Fatalf("-days-from: %v", err)
@@ -618,6 +619,7 @@ func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int, 
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
 	srv.SetBackwardWalletLimit(walletLimit)
+	srv.SetBackwardFeedAhead(feedAhead)
 	go backwardHeartbeat("main")
 	if err := srv.BuildBalanceDays(chain, "cosmos", node, from, to, batch, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
