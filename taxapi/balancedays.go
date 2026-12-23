@@ -676,6 +676,16 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 		}
 		days, ends = append(days, d), append(ends, ht)
 	}
+	// Days before the built span are built under their own state, so the
+	// append goes on meanwhile.
+	if built, err := s.balanceBuild(chain); err != nil {
+		return err
+	} else if built != nil && to.Before(*built.FromDay) {
+		if !to.Equal(built.FromDay.AddDate(0, 0, -1)) {
+			return fmt.Errorf("the span %s to %s does not touch the built span %s to %s", from.Format(apiDateLayout), to.Format(apiDateLayout), built.FromDay.Format(apiDateLayout), built.ToDay.Format(apiDateLayout))
+		}
+		return s.buildBalanceDaysBackward(chain, prefix, node, ids, days, ends, batch, workers, logf)
+	}
 	var build BalanceBuild
 	cursor := ""
 	err = s.lockBalanceBuild(chain, func(tx *gorm.DB, b *BalanceBuild) error {
@@ -703,33 +713,6 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 	if cursor != "" {
 		logf("balance days: resuming %s to %s after %s", from.Format(apiDateLayout), to.Format(apiDateLayout), cursor)
 	}
-	// A wallet first built here, before the built span, has no row on the
-	// span's first day, so its rows here would wrongly stay in force through
-	// the span. It is built through the whole span instead.
-	var fillDays []time.Time
-	var fillEnds []heightTime
-	if build.FromDay != nil && to.Before(*build.FromDay) {
-		for d := *build.FromDay; !d.After(*build.ToDay); d = d.AddDate(0, 0, 1) {
-			ht, err := s.dayEndBlock(ids, d)
-			if err != nil {
-				return fmt.Errorf("end of %s: %w", d.Format(apiDateLayout), err)
-			}
-			fillDays, fillEnds = append(fillDays, d), append(fillEnds, ht)
-		}
-	}
-	walletDays := func(addr string) ([]time.Time, []heightTime, error) {
-		if fillDays == nil {
-			return days, ends, nil
-		}
-		var n int64
-		if err := s.db.Model(&BalanceDay{}).Where("chain = ? AND address = ? AND day = ?", chain, addr, build.FromDay.Format(apiDateLayout)).Count(&n).Error; err != nil {
-			return nil, nil, err
-		}
-		if n > 0 {
-			return days, ends, nil
-		}
-		return append(append([]time.Time(nil), days...), fillDays...), append(append([]heightTime(nil), ends...), fillEnds...), nil
-	}
 	var built, stored int
 	buildEach := func(addrs []string) error {
 		var mu sync.Mutex
@@ -741,11 +724,7 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 			go func() {
 				defer wg.Done()
 				for a := range work {
-					wd, we, err := walletDays(a)
-					n := 0
-					if err == nil {
-						n, err = s.buildWalletDays(chain, ids, node, a, wd, we, nil)
-					}
+					n, err := s.buildWalletDays(chain, ids, node, a, days, ends, nil)
 					mu.Lock()
 					if err != nil && firstErr == nil {
 						firstErr = fmt.Errorf("%s: %w", a, err)

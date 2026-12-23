@@ -131,6 +131,13 @@ func main() {
 	daysBatch := flag.Int("days-batch", 2000, "addresses read per batch of the build")
 	daysWorkers := flag.Int("days-workers", 8, "addresses built in parallel")
 	daysAppend := flag.Bool("days-append", false, "append the finished days after the stored balance build")
+	daysWalkDry := flag.String("days-walkback-dry-run", "", "read only: with -days-from and -days-to (the first day of the built span), walk the wallets of -days-walkback-wallets back over those days without storing anything, and compare the last day with its stored rows; writes counts to this new directory")
+	daysWalkWallets := flag.String("days-walkback-wallets", "", "file of account addresses, one per line, -days-walkback-dry-run walks")
+	daysWalletLimit := flag.Duration("days-wallet-limit", 0, "a backward build's main pass (and -days-walkback-dry-run) cancels a wallet's walk past this and leaves the wallet to the tail queue; 0 walks every wallet to the end")
+	daysFeedAhead := flag.Int("days-feed-ahead", 0, "a backward build lists at most this many addresses past its saved cursor while an earlier wallet is still walking; 0 sizes it from -days-workers and -days-wallet-limit")
+	daysBackTail := flag.Bool("days-backward-tail", false, "build the tail queue of the unfinished backward build once its main pass is done (heavy wallets -days-tail-group at a time, -days-segment blocks and -days-readers segments at once; slow wallets -days-workers at a time), then join its days to the built span")
+	daysTailGroup := flag.Int("days-tail-group", 64, "heavy wallets -days-backward-tail walks together")
+	daysWalkTail := flag.Bool("days-walkback-tail", false, "-days-walkback-dry-run walks the wallets as -days-backward-tail does")
 	daysAppendDry := flag.String("days-append-dry-run", "", "read only: plan the next append into this new directory and run the full rebuild, without storing it, for a sample of the stakers it skips and the wallets it rebuilds")
 	daysAppendPreview := flag.Bool("days-append-dry-run-plan-only", false, "with a pinned past-day dry run: verify slash selection and write aggregate preview.json only, no wallet walks; does not cap archive planning")
 	daysAppendSample := flag.Int("days-append-dry-run-sample", 500, "wallets of each kind -days-append-dry-run rebuilds")
@@ -302,6 +309,18 @@ func main() {
 	if *daysDeferred {
 		runtime = append(runtime, "jit=off")
 	}
+	// A build of days, and its walk-back dry run, read each wallet with the
+	// same small queries; with JIT on, compiling the candidate and event
+	// reads cost about 3.5 s of Postgres CPU per wallet for 0.1 s of work.
+	if *daysFrom != "" {
+		runtime = append(runtime, "jit=off", "application_name=taxledger-days")
+	}
+	if *daysBackTail {
+		if otherOp || *daysFrom != "" || *daysDeferred || *daysAppendDry != "" || *daysAppend || *daysRebuild != "" || *apply || *backup != "" {
+			log.Fatal("-days-backward-tail cannot be combined with another ledger operation")
+		}
+		runtime = append(runtime, "jit=off", "application_name=taxledger-days-tail")
+	}
 	if *flowsDryRun != "" {
 		if !*flows || strings.TrimSpace(*flowsVersion) == "" {
 			log.Fatal("a dry run requires versioned commission collection")
@@ -350,6 +369,15 @@ func main() {
 	if *daysAppendDry != "" {
 		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", daysAppendTimeout.Milliseconds()))
 	}
+	if *daysWalkDry != "" {
+		if *daysFrom == "" || *daysTo == "" || *daysWalkWallets == "" {
+			log.Fatal("-days-walkback-dry-run needs -days-from, -days-to and -days-walkback-wallets")
+		}
+		if *daysAppendDry != "" || *daysAppend || *daysRebuild != "" || *daysDeferred || *flows || *apply {
+			log.Fatal("-days-walkback-dry-run cannot be combined with another ledger operation")
+		}
+		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", daysAppendTimeout.Milliseconds()))
+	}
 	db, err := indexerDB.PostgresDbConnect(
 		env("DB_HOST", "localhost"),
 		env("DB_PORT", "5432"),
@@ -361,6 +389,13 @@ func main() {
 	)
 	if err != nil {
 		log.Fatalf("db connect: %v", err)
+	}
+	if *daysFrom != "" || *daysBackTail {
+		// Every worker keeps its session, so the build does not open and
+		// close a backend for most of its queries.
+		if sqlDB, err := db.DB(); err == nil {
+			sqlDB.SetMaxIdleConns(2**daysWorkers + *daysReaders + 4)
+		}
 	}
 	if *deriveLabels != "" {
 		deriveFollowLabels(db, *chain, *flowsFrom, *flowsAsOf, *deriveLabels)
@@ -474,8 +509,16 @@ func main() {
 		deferredDays(db, *chain, *daysSegment, *daysReaders, *daysOnly, *daysWriteWait)
 		return
 	}
+	if *daysBackTail {
+		backwardTail(db, *chain, *daysSegment, *daysReaders, *daysTailGroup, *daysWorkers)
+		return
+	}
+	if *daysWalkDry != "" {
+		walkBackDryRun(db, *chain, *daysFrom, *daysTo, *daysWalkWallets, *daysWalkDry, *daysWorkers, *daysReaders, taxapi.WalkBackOptions{Limit: *daysWalletLimit, Tail: *daysWalkTail, Group: *daysTailGroup})
+		return
+	}
 	if *daysFrom != "" {
-		buildDays(db, *chain, *daysFrom, *daysTo, *daysBatch, *daysWorkers)
+		buildDays(db, *chain, *daysFrom, *daysTo, *daysBatch, *daysWorkers, *daysWalletLimit, *daysFeedAhead)
 		return
 	}
 	node, err := taxapi.NewArchiveLedgerNode(*cache, *archive)
@@ -555,7 +598,7 @@ func main() {
 	}
 }
 
-func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int) {
+func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int, walletLimit time.Duration, feedAhead int) {
 	from, err := time.Parse(time.DateOnly, fromText)
 	if err != nil {
 		log.Fatalf("-days-from: %v", err)
@@ -575,8 +618,38 @@ func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int) 
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
+	srv.SetBackwardWalletLimit(walletLimit)
+	srv.SetBackwardFeedAhead(feedAhead)
+	go backwardHeartbeat("main")
 	if err := srv.BuildBalanceDays(chain, "cosmos", node, from, to, batch, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
+	}
+}
+
+func walkBackDryRun(db *gorm.DB, chain, fromText, toText, walletsPath, dir string, workers, readers int, opts taxapi.WalkBackOptions) {
+	from, err := time.Parse(time.DateOnly, fromText)
+	if err != nil {
+		log.Fatalf("-days-from: %v", err)
+	}
+	to, err := time.Parse(time.DateOnly, toText)
+	if err != nil {
+		log.Fatalf("-days-to: %v", err)
+	}
+	raw, err := os.ReadFile(walletsPath)
+	if err != nil {
+		log.Fatal(err)
+	}
+	named := strings.Fields(string(raw))
+	node, err := taxapi.NewLedgerNode()
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
+	srv.SetSegmentReaders(readers)
+	go backwardHeartbeat("dryrun")
+	if _, err := srv.DryRunWalkBack(chain, node, from, to, named, workers, dir, opts, log.Printf); err != nil {
+		log.Fatalf("balance days walk-back dry run: %v", err)
 	}
 }
 
@@ -972,6 +1045,34 @@ func heightList(v string) ([]int64, error) {
 		out = append(out, h)
 	}
 	return out, nil
+}
+
+// backwardHeartbeat logs, once a minute, how much a backward build (op main)
+// or its tail (op tail) has walked. The line is the build's watcher: its
+// alerts fire when it stops (the process is gone or hung) or when walked stands
+// still while it goes on.
+func backwardHeartbeat(op string) {
+	for range time.Tick(time.Minute) {
+		log.Printf("balance days: backward progress op=%s walked=%d", op, taxapi.BackwardProgress())
+	}
+}
+
+// backwardTail builds the tail queue of the unfinished backward build.
+func backwardTail(db *gorm.DB, chain string, segment int64, readers, group, workers int) {
+	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
+		log.Fatalf("migrate: %v", err)
+	}
+	node, err := taxapi.NewLedgerNode()
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
+	srv.SetSegmentReaders(readers)
+	go backwardHeartbeat("tail")
+	if err := srv.BuildBalanceDaysBackwardTail(chain, node, segment, group, workers, log.Printf); err != nil {
+		log.Fatalf("balance days: %v", err)
+	}
 }
 
 func deferredDays(db *gorm.DB, chain string, segment int64, readers int, only string, writeWait time.Duration) {

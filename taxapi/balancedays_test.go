@@ -102,6 +102,9 @@ func balanceDaysTestDB(t *testing.T) *gorm.DB {
 		// Stored days of a consensus-key account are refused; the set is read
 		// from the recorded validator consensus addresses.
 		"CREATE TEMP TABLE tax_validator_consensus (cons_address text PRIMARY KEY, operator text)",
+		"CREATE TEMP TABLE tax_balance_backbuilds (chain text PRIMARY KEY, from_day date, to_day date, cursor text, sweeping boolean, sweep_cursor text, swept boolean, started_at timestamptz, updated_at timestamptz)",
+		"CREATE TEMP TABLE tax_balance_backtail (chain text, address text, kind text, rows bigint, ms bigint, failed text, created_at timestamptz, PRIMARY KEY (chain, address))",
+		"CREATE TEMP TABLE tax_balance_backbuilt (chain text, address text, PRIMARY KEY (chain, address))",
 	} {
 		require.NoError(t, database.Exec(sql).Error, sql)
 	}
