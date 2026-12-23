@@ -93,6 +93,9 @@ type priceCacheEntry struct {
 	found   bool
 	settled bool
 	cached  time.Time
+	// seededFrom identifies the oracle denom listing that proved a seeded
+	// miss (see seedMissingPrice); zero for an answer from the oracle.
+	seededFrom uintptr
 }
 
 // fresh reports whether the entry can be served at now without asking the
@@ -106,6 +109,22 @@ func (e priceCacheEntry) fresh(now time.Time) bool {
 	default:
 		return now.Sub(e.cached) < priceMissTTL
 	}
+}
+
+// usable reports whether a cached price for chain can be served at now. A
+// seeded miss is also dropped once the chain's denom listing has been
+// replaced, so a denom the new listing names is asked for at once. o.mu must
+// be held.
+func (o *Oracle) usable(chain string, e priceCacheEntry, now time.Time) bool {
+	if !e.fresh(now) {
+		return false
+	}
+	if e.seededFrom != 0 {
+		if cur, ok := o.denoms[chain]; ok && mapIdentity(cur) != e.seededFrom {
+			return false
+		}
+	}
+	return true
 }
 
 // denomTraceMissTTL bounds how long an unresolved trace is trusted before
@@ -274,7 +293,7 @@ func (o *Oracle) PriceAtSource(chain, denom, date string) (float64, string, bool
 	key := chain + "|" + denom + "|" + date
 
 	o.mu.Lock()
-	if e, ok := o.prices[key]; ok && e.fresh(nowUTC()) {
+	if e, ok := o.prices[key]; ok && o.usable(chain, e, nowUTC()) {
 		o.mu.Unlock()
 		return e.usd, e.source, e.found
 	}
@@ -282,7 +301,7 @@ func (o *Oracle) PriceAtSource(chain, denom, date string) (float64, string, bool
 
 	v, _, _ := o.lookups.Do("price:"+key, func() (any, error) {
 		o.mu.Lock()
-		if e, ok := o.prices[key]; ok && e.fresh(nowUTC()) {
+		if e, ok := o.prices[key]; ok && o.usable(chain, e, nowUTC()) {
 			o.mu.Unlock()
 			return e, nil
 		}
@@ -400,17 +419,20 @@ func (o *Oracle) BankMetaListingOnly(denom string) (DenomMeta, bool) {
 
 // seedMissingPrice records a confirmed oracle miss for a denom that has no
 // oracle metadata, avoiding a network price request for every unknown IBC dust
-// denom in a large stored balance. Callers must only use it when the chain's
-// completed denom listing proves the denom has no asset entry that /price could
-// join to a price.
-func (o *Oracle) seedMissingPrice(chain, denom, date string) {
+// denom in a large stored balance. Callers must only use it when meta, the
+// chain's completed denom listing, proves the denom has no asset entry that
+// /price could join to a price. The seed lasts priceMissTTL and only while
+// meta is the chain's current listing. With renew, a miss already cached
+// (seeded or answered) is replaced by a new seed, since this listing proves
+// it again; a found price is never replaced.
+func (o *Oracle) seedMissingPrice(chain string, meta map[string]DenomMeta, denom, date string, renew bool) {
 	if chain == "" || denom == "" || date == "" {
 		return
 	}
 	key := chain + "|" + denom + "|" + date
 	o.mu.Lock()
-	if _, ok := o.prices[key]; !ok {
-		o.prices[key] = priceCacheEntry{found: false, cached: nowUTC()}
+	if e, ok := o.prices[key]; !ok || (renew && !e.found) {
+		o.prices[key] = priceCacheEntry{found: false, cached: nowUTC(), seededFrom: mapIdentity(meta)}
 	}
 	o.mu.Unlock()
 }

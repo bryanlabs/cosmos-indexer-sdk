@@ -880,7 +880,11 @@ func (s *Server) labelDenomUsing(chain string, meta map[string]DenomMeta, denom 
 }
 
 func (s *Server) buildRow(chain string, meta map[string]DenomMeta, ts time.Time, hash, category, dir, denom, amountBase, from, to string) Row {
-	l := s.labelDenom(chain, meta, denom)
+	return s.buildLabelledRow(chain, meta, s.labelDenom(chain, meta, denom), ts, hash, category, dir, denom, amountBase, from, to)
+}
+
+// buildLabelledRow is buildRow with the denom's label already made.
+func (s *Server) buildLabelledRow(chain string, meta map[string]DenomMeta, l denomLabel, ts time.Time, hash, category, dir, denom, amountBase, from, to string) Row {
 	base, isIBC := l.base, l.isIBC
 	decimals, symbol, assumed := l.decimals, l.symbol, l.assumed
 	unverifiedFactory, atomMismatch := l.unverifiedFactory, l.atomMismatch
@@ -951,6 +955,11 @@ func (s *Server) buildRow(chain string, meta map[string]DenomMeta, ts time.Time,
 // base denom and whether a prefix was stripped. "transfer/channel-0/uatom" ->
 // ("uatom", true); "ibc/HASH" and "uatom" pass through unchanged (false).
 func ibcBaseDenom(denom string) (string, bool) {
+	// A denom whose first segment is not a transfer port is not a trace path;
+	// returning early skips the split for every plain or factory denom.
+	if first, _, ok := strings.Cut(denom, "/"); !ok || (first != apiTransfer && !strings.HasPrefix(first, "08-wasm-")) {
+		return denom, false
+	}
 	parts := strings.Split(denom, "/")
 	i := 0
 	for i+1 < len(parts) && (parts[i] == apiTransfer || strings.HasPrefix(parts[i], "08-wasm-")) {

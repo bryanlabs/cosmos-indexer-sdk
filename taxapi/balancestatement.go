@@ -75,7 +75,7 @@ func (s *Server) handleHistoricalBalance(w http.ResponseWriter, r *http.Request,
 	}
 	fx.metadata(body)
 	w.Header().Set(apiContentType, apiJSONContentType)
-	writeJSON(w, body)
+	writeBalanceJSON(w, body)
 }
 
 // statementDates is the quarter ends and year end of year, or the listed
