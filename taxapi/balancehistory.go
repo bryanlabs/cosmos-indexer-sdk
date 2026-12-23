@@ -922,6 +922,10 @@ ORDER BY height, event_id, attr_index`
 
 // ledgerQueries are ledgerStakeEvents' reads of a wallet's message events,
 // block events and candidate unattributed staking messages in (@lo, @hi].
+// The wallet's own create_validator is found from the messages that name the
+// wallet (the account that creates a validator signs and sends the message),
+// never from every attribute that names the operator, which for a large
+// validator is millions of rows and ran past the statement limit.
 func (s *Server) ledgerQueries(rel string) (msgQuery, blockQuery, redelQuery string) {
 	msgQuery = `SELECT * FROM (` + datedBranches(`
 SELECT me.id AS event_id, me.message_id, b.height, b.time_stamp, 1 AS phase, t.type, k.key, a.value, a.index AS attr_index
@@ -938,10 +942,12 @@ AND b.chain_id IN @ids AND b.height > @lo AND b.height <= @hi {{OWN}}`, rel, `me
   SELECT a0.message_event_id FROM message_event_attributes a0
   WHERE left(a0.value, 100) = left(@addr, 100) AND a0.value = @addr
   UNION
-  SELECT a1.message_event_id FROM message_event_attributes a1
-  JOIN message_events me1 ON me1.id = a1.message_event_id
+  SELECT me1.id FROM message_event_attributes a1
+  JOIN message_events me0 ON me0.id = a1.message_event_id
+  JOIN message_events me1 ON me1.message_id = me0.message_id
   JOIN message_event_types t1 ON t1.id = me1.message_event_type_id
-  WHERE left(a1.value, 100) = left(@op, 100) AND a1.value = @op AND t1.type = 'create_validator')`,
+  WHERE left(a1.value, 100) = left(@addr, 100) AND a1.value = @addr AND t1.type = 'create_validator'
+  AND EXISTS (SELECT 1 FROM message_event_attributes a2 WHERE a2.message_event_id = me1.id AND a2.value = @op))`,
 		`(EXISTS (SELECT 1 FROM message_event_attributes a0 WHERE a0.message_event_id = me.id AND a0.value = @addr)
   OR (t.type = 'create_validator' AND EXISTS (SELECT 1 FROM message_event_attributes a1 WHERE a1.message_event_id = me.id AND a1.value = @op)))`) + `) u
 ORDER BY height, event_id, attr_index`

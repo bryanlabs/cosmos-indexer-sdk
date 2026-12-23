@@ -1150,6 +1150,19 @@ func (e ledgerUnknown) Error() string { return e.msg }
 // cancelled from them after h, plus everything that completed after h minus
 // the entries created after h that had also completed by the anchor. The
 // second map bounds the figures a slash after h reached.
+//
+// An unbond event's amount is not always what its entry held. Before the
+// SDK reported the undelegated amount, the event carried the tokens the
+// message asked for, while the entry got those tokens turned into shares and
+// back, rounded down, which on a validator below one token per share is one
+// less; a slash after it lowers the entry further. The completion pays what
+// the entries held. So the entries created after h are taken off in groups,
+// one per completion: each entry matured at the first completion of its
+// validator whose block time reached its completion time, and a group takes
+// off what it asked for but never more than that completion paid. A
+// completion that paid only entries created after h then cancels exactly;
+// one that also paid an entry open at h is left no lower than with the
+// amounts the events name.
 func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.Int) {
 	out := map[string]*big.Int{}
 	bounds := map[string]*big.Int{}
@@ -1163,8 +1176,14 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 		height    int64
 	}
 	created := map[entryKey]*big.Int{}
-	completesByAnchor := map[entryKey]bool{}
+	completesByAnchor := map[entryKey]time.Time{}
 	cancelled := map[entryKey]*big.Int{}
+	type completion struct {
+		height int64
+		at     time.Time
+		amount *big.Int
+	}
+	completions := map[string][]completion{}
 	for _, ev := range in.Events {
 		if ev.Height <= h {
 			continue
@@ -1187,7 +1206,7 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 					created[k] = new(big.Int).Set(amt)
 				}
 				if done, err := time.Parse(time.RFC3339Nano, rec["completion_time"]); err == nil && !done.After(in.Anchor.Time) {
-					completesByAnchor[k] = true
+					completesByAnchor[k] = done
 				}
 			case "cancel_unbonding_delegation":
 				ch, err := strconv.ParseInt(rec["creation_height"], 10, 64)
@@ -1206,15 +1225,51 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 				}
 			case "complete_unbonding":
 				addInt(out, rec["validator"], amt)
+				completions[rec["validator"]] = append(completions[rec["validator"]], completion{ev.Height, ev.Time, amt})
 			}
 		}
 	}
-	for k := range completesByAnchor {
-		done := new(big.Int).Set(created[k])
+	for _, cs := range completions {
+		sort.SliceStable(cs, func(i, j int) bool { return cs[i].height < cs[j].height })
+	}
+	// asked is what the entries of each completion asked for, by validator
+	// and the completion's index in completions.
+	type group struct {
+		validator string
+		index     int
+	}
+	asked := map[group]*big.Int{}
+	for k, done := range completesByAnchor {
+		left := new(big.Int).Set(created[k])
 		if c, ok := cancelled[k]; ok {
-			done.Sub(done, c)
+			left.Sub(left, c)
 		}
-		subInt(out, k.validator, done)
+		if left.Sign() <= 0 {
+			subInt(out, k.validator, left)
+			continue
+		}
+		// Block times are stored to the microsecond.
+		due := done.Truncate(time.Microsecond)
+		at := -1
+		for i, c := range completions[k.validator] {
+			if c.height > k.height && !c.at.IsZero() && !c.at.Before(due) {
+				at = i
+				break
+			}
+		}
+		if at < 0 {
+			subInt(out, k.validator, left)
+			continue
+		}
+		g := group{k.validator, at}
+		if a, ok := asked[g]; ok {
+			a.Add(a, left)
+		} else {
+			asked[g] = left
+		}
+	}
+	for g, a := range asked {
+		subInt(out, g.validator, minInt(a, completions[g.validator][g.index].amount))
 	}
 	// A slash reaches unbonding entries created at or after its infraction
 	// height: any entry for a double sign, and for downtime only entries from
@@ -1235,6 +1290,13 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 		}
 	}
 	return out, bounds
+}
+
+func minInt(a, b *big.Int) *big.Int {
+	if a.Cmp(b) < 0 {
+		return a
+	}
+	return b
 }
 
 // hashLabel names a validator in logs without printing its address.
