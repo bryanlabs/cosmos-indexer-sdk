@@ -160,3 +160,22 @@ func TestWindowIndexedCountsDistinctHeightsAcrossChainRows(t *testing.T) {
 	require.EqualValues(t, 1, missing)
 	require.NoError(t, m.ExpectationsWereMet())
 }
+
+// A check tool seeds the span a coverage statement already proved and caps
+// what is left to count live: only the tail above the span is counted, and a
+// window over the cap fails without reading blocks.
+func TestRememberedSpanAndCountLimit(t *testing.T) {
+	s, m := coverageTestServer(t)
+	m.ExpectQuery(`SELECT "id" FROM "chains"`).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+	require.NoError(t, s.RememberIndexedSpan("mainnet", 99, 900, time.Now()))
+	s.SetLedgerCoverageCountLimit(150)
+
+	expectBlockCount(m, 900, 1000, 100)
+	missing, err := s.windowIndexed([]int64{1}, 100, 1000)
+	require.NoError(t, err)
+	require.Zero(t, missing)
+
+	// Below the seeded span the window is 900 heights, over the cap.
+	_, err = s.prefetchReader().windowIndexed([]int64{1}, 50, 950)
+	require.ErrorContains(t, err, "over this run's limit of 150")
+}

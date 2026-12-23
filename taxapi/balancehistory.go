@@ -672,6 +672,10 @@ func (s *Server) ledgerTip(ids []int64, node *ledgerNode, scannedTo int64) (heig
 type ledgerCoverage struct {
 	mu       sync.Mutex
 	verified map[coverKey]coveredSpan
+	// maxCount, when above zero, is the most heights one windowIndexed may
+	// count live; a longer window is an error instead of a long scan. The
+	// API leaves it zero.
+	maxCount int64
 }
 
 // coverKey names a window's start and the chain rows it was counted over.
@@ -732,7 +736,11 @@ func (s *Server) windowIndexed(ids []int64, lo, hi int64) (int64, error) {
 		cov.mu.Unlock()
 		return 0, nil
 	}
+	limit := cov.maxCount
 	cov.mu.Unlock()
+	if limit > 0 && hi-from > limit {
+		return 0, fmt.Errorf("counting the indexed blocks from height %d to %d live is %d heights, over this run's limit of %d", from, hi, hi-from, limit)
+	}
 	var n int64
 	q := s.db.Table("blocks").Where("chain_id IN ? AND height > ? AND height <= ? AND tx_indexed AND block_events_indexed", ids, from, hi)
 	if len(ids) > 1 {
@@ -752,6 +760,38 @@ func (s *Server) windowIndexed(ids []int64, lo, hi int64) (int64, error) {
 		cov.mu.Unlock()
 	}
 	return missing, nil
+}
+
+// SetLedgerCoverageCountLimit bounds how many heights one coverage count may
+// read live (zero, the default, is no bound), for check tools on the
+// production database. A window over the bound fails instead of scanning.
+func (s *Server) SetLedgerCoverageCountLimit(n int64) {
+	cov := s.ledgerCoverageMemory()
+	cov.mu.Lock()
+	cov.maxCount = n
+	cov.mu.Unlock()
+}
+
+// RememberIndexedSpan records every block in (lo, hi] as indexed, verified
+// at at, the way a full coverage count would, so later counts start at hi.
+// It is for check tools that take the span from a coverage statement already
+// computed over the same database; the API never calls it.
+func (s *Server) RememberIndexedSpan(chain string, lo, hi int64, at time.Time) error {
+	ids, err := s.chainRowIDs(chain)
+	if err != nil {
+		return err
+	}
+	if hi <= lo {
+		return fmt.Errorf("span (%d, %d] is empty", lo, hi)
+	}
+	cov := s.ledgerCoverageMemory()
+	cov.mu.Lock()
+	defer cov.mu.Unlock()
+	if cov.verified == nil {
+		cov.verified = map[coverKey]coveredSpan{}
+	}
+	cov.verified[coverKey{ids: fmt.Sprint(ids), lo: lo}] = coveredSpan{hi: hi, at: at}
+	return nil
 }
 
 // indexHoles counts the recorded index holes in (lo, hi] that may touch addr
