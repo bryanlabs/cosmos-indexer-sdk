@@ -18,6 +18,12 @@ type WalkBackDryRun struct {
 	Errors    int `json:"errors"`
 	Identical int `json:"identical"`
 	Differs   int `json:"differs"`
+	// BoundOnly counts wallets whose walk agrees with the stored row on
+	// status, reason and every figure, and differs only in the rounding
+	// bounds (delegation_error, unbonding_error): a walk from a later anchor
+	// can cross an undelegation that leaves shares to rounding, so it bounds
+	// a figure the stored row, walked from an earlier anchor, had exact.
+	BoundOnly int `json:"bound_only"`
 	NoStored  int `json:"no_stored"`
 	Carried   int `json:"carried"`
 	Moved     int `json:"moved"`
@@ -200,6 +206,8 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 							l.Failure = err.Error()
 						case same:
 							l.Result = "identical"
+						case boundOnly(at.Holdings, stored.Holdings):
+							l.Result = "bound_only"
 						default:
 							l.Result = "differs"
 						}
@@ -227,6 +235,8 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 					res.Identical++
 				case l.Result == "differs":
 					res.Differs++
+				case l.Result == "bound_only":
+					res.BoundOnly++
 				default:
 					res.NoStored++
 				}
@@ -275,4 +285,27 @@ func (s *Server) jsonbSame(walk, stored string) (bool, error) {
 		return false, err
 	}
 	return text == stored, nil
+}
+
+// boundOnly reports whether walk and stored, two holdings, have the same
+// liquid, delegated and unbonding figures and differ only in their rounding
+// bounds.
+func boundOnly(walk, stored string) bool {
+	var a, b storedHoldings
+	if json.Unmarshal([]byte(walk), &a) != nil || json.Unmarshal([]byte(stored), &b) != nil {
+		return false
+	}
+	same := func(x, y map[string]string) bool {
+		if len(x) != len(y) {
+			return false
+		}
+		for k, v := range x {
+			if w, ok := y[k]; !ok || w != v {
+				return false
+			}
+		}
+		return true
+	}
+	return same(a.Liquid, b.Liquid) && same(a.Delegations, b.Delegations) && same(a.Unbonding, b.Unbonding) &&
+		!(same(a.DelegationError, b.DelegationError) && same(a.UnbondingError, b.UnbondingError))
 }
