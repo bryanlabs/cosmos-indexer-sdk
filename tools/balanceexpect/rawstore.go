@@ -298,8 +298,10 @@ func (n *rpcNode) query(store string, key []byte, h int64) (abciResponse, error)
 }
 
 // validatorPrefix lists the operator addresses of every validator record in
-// the staking store at h through a subspace query. It carries no proof; the
-// records it names are read again by key with proofs.
+// the staking store through a subspace query. The IAVL store answers a
+// subspace query from its latest version, not h (measured: the same 658 keys
+// at 7,000,000 and 20,000,000). It carries no proof; the records it names are
+// read again by key with proofs at h.
 func (n *rpcNode) validatorPrefix(h int64) ([]string, error) {
 	prefix := []byte{0x21}
 	q := url.Values{
@@ -441,6 +443,10 @@ type rawReader struct {
 	// allValidators reads every validator at the height, not only the
 	// wallet's REST lists; it is always so before Gaia v6.
 	allValidators bool
+	// liquidDenoms, when set, are the only denoms read for the liquid
+	// balance from Gaia v6 on, by key with proofs, instead of REST's list.
+	// Any other denom the wallet holds is not seen.
+	liquidDenoms []string
 	// extraValidators are read at every height besides the lists (the
 	// genesis export's validators, when one is given).
 	extraValidators []string
@@ -519,8 +525,12 @@ func (r *rawReader) validatorSet(h int64) ([]string, error) {
 		return nil
 	}); err != nil {
 		// The REST list is only a list of names: each validator's record
-		// is read again by key with a proof. The store's own listing of
-		// the validator prefix names the same set when REST is down.
+		// is read again by key with a proof. When REST is down the store's
+		// listing of the validator prefix stands in, but the archive
+		// answers that listing from its latest state whatever height is
+		// asked, so a validator removed since h is missing from it. Run
+		// with -extra-validators-file naming every validator ever created
+		// to cover those.
 		listed, lerr := r.rpc.validatorPrefix(h)
 		if lerr != nil {
 			return nil, fmt.Errorf("validator list: REST: %v; store listing: %v", err, lerr)
@@ -599,7 +609,23 @@ func (r *rawReader) holdings(addr string, h int64) (taxapi.HeightHoldings, map[s
 	}
 
 	// Liquid.
-	if newLayout(h) {
+	if newLayout(h) && len(r.liquidDenoms) > 0 {
+		for _, denom := range r.liquidDenoms {
+			v, err := r.rpc.storeKey("bank", balanceKey(del, denom, h), h)
+			if err != nil {
+				return out, nil, err
+			}
+			if v == nil {
+				continue
+			}
+			n, err := decodeBalance(v, denom)
+			if err != nil {
+				return out, nil, err
+			}
+			addInt(out.Liquid, denom, n)
+		}
+		src["liquid"] = "bank store keys with proofs for " + strings.Join(r.liquidDenoms, ",") + " only"
+	} else if newLayout(h) {
 		listed := map[string]sdkmath.Int{}
 		if err := r.rest.get("/cosmos/bank/v1beta1/balances/"+addr, h, "balances", func(m json.RawMessage) error {
 			var c coin
@@ -662,7 +688,7 @@ func (r *rawReader) holdings(addr string, h int64) (taxapi.HeightHoldings, map[s
 
 	// Which validators to read.
 	set := map[string]bool{}
-	if !newLayout(h) {
+	if !newLayout(h) || r.allValidators {
 		for _, v := range r.extraValidators {
 			set[v] = true
 		}
@@ -724,8 +750,8 @@ func (r *rawReader) holdings(addr string, h int64) (taxapi.HeightHoldings, map[s
 			set[v] = true
 		}
 		src["delegations"] = fmt.Sprintf("staking store keys with proofs for each of the %d validators listed at the height", len(vals))
-		if !newLayout(h) && len(r.extraValidators) > 0 {
-			src["delegations"] += fmt.Sprintf(" and the %d genesis validators", len(r.extraValidators))
+		if len(r.extraValidators) > 0 {
+			src["delegations"] += fmt.Sprintf(" and %d validators from genesis and -extra-validators-file", len(r.extraValidators))
 		}
 		src["unbonding"] = src["delegations"]
 	}

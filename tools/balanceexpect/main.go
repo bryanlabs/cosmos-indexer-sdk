@@ -288,6 +288,8 @@ func main() {
 	mode := flag.String("source", "auto", "rest: REST lists only; raw: proven store keys; auto: raw when -archive-rpc is set")
 	workers := flag.Int("workers", 4, "raw store reads in flight at once, paced together under -rps")
 	allValidators := flag.Bool("all-validators", false, "read every validator's keys at the height, not only the wallet's REST lists (always so before Gaia v6)")
+	extraFile := flag.String("extra-validators-file", "", "file of operator addresses, one per line, read at every height besides the lists (validators removed since, which the store listing cannot name)")
+	liquidDenoms := flag.String("liquid-denoms", "", "from Gaia v6, read only these comma-separated denoms' bank keys for the liquid balance instead of REST's list")
 	flag.Parse()
 	if *outPath == "" || *heightList == "" {
 		log.Fatal("-heights and -out are required")
@@ -337,7 +339,26 @@ func main() {
 		}
 		raw = newRawReader(node, a)
 		raw.allValidators = *allValidators
+		if *liquidDenoms != "" {
+			raw.liquidDenoms = strings.Split(*liquidDenoms, ",")
+		}
 		raw.extraValidators = genesisValidators
+		if *extraFile != "" {
+			b, err := os.ReadFile(*extraFile)
+			if err != nil {
+				log.Fatal("extra-validators-file unreadable")
+			}
+			seen := map[string]bool{}
+			for _, v := range raw.extraValidators {
+				seen[v] = true
+			}
+			for _, line := range strings.Fields(string(b)) {
+				if !seen[line] {
+					seen[line] = true
+					raw.extraValidators = append(raw.extraValidators, line)
+				}
+			}
+		}
 	case *mode == "rest" || *mode == "auto":
 	default:
 		log.Fatalf("-source %q", *mode)
