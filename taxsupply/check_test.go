@@ -124,7 +124,7 @@ func TestProductionRowShapes(t *testing.T) {
 		t.Fatal("filtered module universe changed")
 	}
 	for _, name := range taxapi.FilteredModules("mainnet") {
-		if a := taxapi.FilteredModuleAddress("mainnet", name); a == "" || taxapi.StoredDayServed("mainnet", a, "") {
+		if a := taxapi.FilteredModuleAddress("mainnet", name); a == "" || taxapi.StoredDayServed("mainnet", a, "", false) {
 			t.Fatalf("filtered module %s served from stored rows", name)
 		}
 	}

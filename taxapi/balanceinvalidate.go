@@ -97,6 +97,9 @@ func (s *Server) InvalidateBalanceDaysFor(chain, prefix string, ids []int64, lis
 		if err := tx.Where("chain = ? AND address IN ?", chain, addrs).Delete(&BalanceDeferred{}).Error; err != nil {
 			return err
 		}
+		if err := fenceSupplyRollup(tx, chain, start); err != nil {
+			return err
+		}
 		// A rebuild prepared before this fence must not publish old rows.
 		return tx.Model(&BalanceBuild{}).Where("chain = ?", chain).Update("updated_at", time.Now().UTC()).Error
 	}

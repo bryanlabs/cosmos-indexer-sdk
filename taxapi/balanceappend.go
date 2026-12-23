@@ -109,9 +109,40 @@ func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, throu
 	if err != nil {
 		return err
 	}
+	var supply []BalanceSupplyDay
+	var fence BalanceSupplyFence
+	if s.supplyRollup {
+		start := time.Now()
+		if err := s.db.Where("chain = ?", chain).Limit(1).Find(&fence).Error; err != nil {
+			return err
+		}
+		var skip string
+		supply, skip, err = s.appendSupplyRows(chain, wallets, from, to)
+		if err != nil {
+			return err
+		}
+		if skip != "" {
+			logf("balance days: supply rollup not stored: %s; run -days-supply-backfill", skip)
+		} else {
+			logf("balance days: supply rollup of %d days from %d rebuilt addresses in %s", len(supply), len(wallets), time.Since(start).Round(time.Millisecond))
+		}
+	}
 	err = s.lockBalanceBuild(chain, func(tx *gorm.DB, b *BalanceBuild) error {
 		if err := tx.Where("chain = ?", chain).Delete(&BalanceAppended{}).Error; err != nil {
 			return err
+		}
+		if len(supply) > 0 {
+			var now BalanceSupplyFence
+			if err := tx.Where("chain = ?", chain).Limit(1).Find(&now).Error; err != nil {
+				return err
+			}
+			if now.ChangedAt.Equal(fence.ChangedAt) {
+				if err := storeSupplyRows(tx, supply); err != nil {
+					return err
+				}
+			} else {
+				logf("balance days: stored days were rewritten while the supply rollup was summed, so it is not stored")
+			}
 		}
 		b.ToDay, b.AppendingTo = &to, nil
 		return tx.Save(b).Error

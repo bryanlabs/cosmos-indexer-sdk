@@ -114,13 +114,19 @@ func TestLedgerTargetsRefuseFilteredModule(t *testing.T) {
 
 func TestStoredDayOfFilteredModuleNotServed(t *testing.T) {
 	clean := BalanceDay{Holdings: `{"liquid":{"uatom":"1"}}`}
-	if storedDayServed("mainnet", moduleAccount("distribution"), clean) {
+	if storedDayServed("mainnet", moduleAccount("distribution"), clean, false) {
 		t.Fatal("a stored distribution account day served as rebuilt")
 	}
-	if !storedDayServed("mainnet", backTestSigner, clean) || !storedDayServed("testnet", moduleAccount("distribution"), clean) {
+	if !storedDayServed("mainnet", backTestSigner, clean, false) || !storedDayServed("testnet", moduleAccount("distribution"), clean, false) {
 		t.Fatal("an ordinary stored day not served")
 	}
-	if storedDayServed("mainnet", backTestSigner, BalanceDay{Status: balanceIncompleteS}) || storedDayServed("mainnet", moduleAccount("mint"), BalanceDay{Status: balanceIncompleteS}) {
+	if storedDayServed("mainnet", backTestSigner, BalanceDay{Status: balanceIncompleteS}, false) || storedDayServed("mainnet", moduleAccount("mint"), BalanceDay{Status: balanceIncompleteS}, false) {
 		t.Fatal("an incomplete stored day served")
+	}
+	if storedDayServed("mainnet", backTestSigner, clean, true) {
+		t.Fatal("a consensus account's stored day served as rebuilt")
+	}
+	if storedDayServed("mainnet", moduleAccount("feemarket-fee-collector"), clean, false) {
+		t.Fatal("a stored feemarket collector day served as rebuilt")
 	}
 }

@@ -97,6 +97,8 @@ func balanceDaysTestDB(t *testing.T) *gorm.DB {
 		"CREATE TEMP TABLE tax_balance_days (chain text, address text, day date, height bigint, anchor_height bigint, status text, reason text, holdings jsonb, PRIMARY KEY (chain, address, day))",
 		"CREATE TEMP TABLE tax_balance_builds (chain text PRIMARY KEY, from_day date, to_day date, building_from date, building_to date, cursor text, appending_to date, updated_at timestamptz)",
 		"CREATE TEMP TABLE tax_balance_deferred (chain text, address text, rows bigint, created_at timestamptz, PRIMARY KEY (chain, address))",
+		"CREATE TEMP TABLE tax_balance_supply_days (chain text, day date, wallets bigint, statuses jsonb, liquid jsonb, delegated numeric, delegation_error numeric, unbonding numeric, unbonding_error numeric, consensus_sha text, computed_at timestamptz, PRIMARY KEY (chain, day))",
+		"CREATE TEMP TABLE tax_balance_supply_fences (chain text PRIMARY KEY, changed_at timestamptz)",
 	} {
 		require.NoError(t, database.Exec(sql).Error, sql)
 	}

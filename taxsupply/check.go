@@ -120,6 +120,11 @@ type Input struct {
 	// consensus address as an account, in transaction events the index does
 	// not keep, so these accounts are named in Differences.
 	TipPayees []string
+	// ConsensusAccounts is taxapi.ConsensusAccounts as the API reads it:
+	// the stored days of these accounts are refused, so they count as
+	// unknown. A tip payee missing from it is an issue, since the API would
+	// serve that account's stored days.
+	ConsensusAccounts []string
 }
 
 // SourceUsed is the provenance of one independent figure in a result.
@@ -178,6 +183,11 @@ type Result struct {
 	BlockHash  string
 	Sources    []SourceUsed
 }
+
+// UnknownConsensusAccount is the UnknownByStatus key of a validator
+// consensus-key account, whose stored days the API refuses whatever their
+// status.
+const UnknownConsensusAccount = "consensus_account"
 
 // maxDifferences caps Result.Differences.
 const maxDifferences = 500
@@ -358,6 +368,15 @@ func Check(in Input) (Result, error) {
 		}
 		return ""
 	}
+	consensus := map[string]bool{}
+	for _, a := range in.ConsensusAccounts {
+		consensus[a] = true
+	}
+	for _, a := range in.TipPayees {
+		if !consensus[a] {
+			issues["consensus_account_unrecorded"] = true
+		}
+	}
 	payloads := map[string]string{}
 	decided := map[string]decision{}
 	missing := map[string]bool{}
@@ -384,10 +403,19 @@ func Check(in Input) (Result, error) {
 			continue
 		}
 		if _, isModule := filtered[a.Address]; isModule {
-			if taxapi.StoredDayServed(in.Chain, a.Address, "") {
+			if taxapi.StoredDayServed(in.Chain, a.Address, "", false) {
 				return r, fmt.Errorf("filtered module served from stored rows")
 			}
 			r.FilteredSkipped++
+			continue
+		}
+		if consensus[a.Address] {
+			if taxapi.StoredDayServed(in.Chain, a.Address, "", true) {
+				return r, fmt.Errorf("consensus account served from stored rows")
+			}
+			decided[a.Address] = decision{}
+			r.UnknownAccounts++
+			r.UnknownByStatus[UnknownConsensusAccount]++
 			continue
 		}
 		switch {
@@ -402,7 +430,7 @@ func Check(in Input) (Result, error) {
 			r.UnknownAccounts++
 			r.UnknownByStatus[selected.Status]++
 			continue
-		case !taxapi.StoredDayServed(in.Chain, a.Address, selected.Status):
+		case !taxapi.StoredDayServed(in.Chain, a.Address, selected.Status, false):
 			issues["unknown_row_status"] = true
 			continue
 		}
