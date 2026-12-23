@@ -4,6 +4,7 @@ import (
 	"context"
 	"math/big"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -216,6 +217,19 @@ func TestFeePayerMovesMissingTablePostgres(t *testing.T) {
 	require.Equal(t, 2, n)
 	require.Equal(t, int64(16), sum)
 	require.True(t, s.feeMovesSeen.Load())
+}
+
+// Readers made from a commission trace keep reading stored payers, so the
+// commission results do not change; every derived reader keeps the preview
+// and the table check.
+func TestFeePayerMoveSettingsReachDerivedReaders(t *testing.T) {
+	preview := []FeePayerMove{{TxID: 2, IndexedPayerID: 1, PayerID: 2}}
+	s := &Server{feeMovesOff: true, feeMovePreview: preview, feeMovesSeen: new(atomic.Bool)}
+	for name, r := range map[string]*Server{"prefetch": s.prefetchReader(), "shared": s.sharedReader()} {
+		require.True(t, r.feeMovesOff, name)
+		require.Equal(t, preview, r.feeMovePreview, name)
+		require.Same(t, s.feeMovesSeen, r.feeMovesSeen, name)
+	}
 }
 
 func TestReadFeePayerMoves(t *testing.T) {
