@@ -2495,13 +2495,14 @@ func (s *Server) fillBalanceLinesWith(chain string, meta map[string]DenomMeta, h
 	}
 	hb.Status = balanceExact
 	liquidDenoms := sortedKeys(h.Liquid)
+	var labels *balanceLabels
 	if !amountsOnly {
 		denoms := liquidDenoms
 		if (len(h.Delegations) > 0 || len(h.Unbonding) > 0) && h.Liquid[s.native.Denom] == nil {
 			denoms = append(append([]string(nil), denoms...), s.native.Denom)
 		}
 		if len(denoms) > 1 {
-			s.prewarmBalancePrices(chain, meta, denoms, day)
+			labels = s.prewarmBalancePrices(chain, meta, denoms, day)
 		}
 	}
 	if len(hb.Lines) == 0 {
@@ -2509,8 +2510,9 @@ func (s *Server) fillBalanceLinesWith(chain string, meta map[string]DenomMeta, h
 	}
 	add := func(bucket, validator, denom string, amt, bound *big.Int) {
 		approx := bound != nil && bound.Sign() > 0
+		amountBase := amt.String()
 		if amountsOnly {
-			line := BalanceLine{Bucket: bucket, Validator: validator, Denom: denom, AmountBase: amt.String(), Approximate: approx}
+			line := BalanceLine{Bucket: bucket, Validator: validator, Denom: denom, AmountBase: amountBase, Approximate: approx}
 			if approx {
 				line.MaxErrorBase = bound.String()
 				hb.Status = balanceApproximate
@@ -2518,10 +2520,15 @@ func (s *Server) fillBalanceLinesWith(chain string, meta map[string]DenomMeta, h
 			hb.Lines = append(hb.Lines, line)
 			return
 		}
-		row := s.buildRow(chain, meta, day, "", "balance", "", denom, amt.String(), "", "")
+		var row Row
+		if l, ok := labels.get(denom); ok {
+			row = s.buildLabelledRow(chain, meta, l, day, "", "balance", "", denom, amountBase, "", "")
+		} else {
+			row = s.buildRow(chain, meta, day, "", "balance", "", denom, amountBase, "", "")
+		}
 		line := BalanceLine{
 			Bucket: bucket, Validator: validator, Denom: denom, Symbol: row.exportSymbol(),
-			AmountBase: amt.String(), Quantity: row.Amount, PriceMissing: row.PriceMissing,
+			AmountBase: amountBase, Quantity: row.Amount, PriceMissing: row.PriceMissing,
 			DecimalsAssumed: row.DecimalsAssumed, Approximate: approx,
 		}
 		if approx {

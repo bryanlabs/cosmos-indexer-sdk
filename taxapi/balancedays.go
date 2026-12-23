@@ -203,6 +203,14 @@ func encodeHoldings(h ledgerHoldings) (string, error) {
 }
 
 func decodeHoldings(height int64, text string) (ledgerHoldings, error) {
+	if h, ok := decodeHoldingsFast(height, text); ok {
+		return h, nil
+	}
+	return decodeHoldingsJSON(height, text)
+}
+
+// decodeHoldingsJSON reads any stored holdings text with encoding/json.
+func decodeHoldingsJSON(height int64, text string) (ledgerHoldings, error) {
 	var st storedHoldings
 	if err := json.Unmarshal([]byte(text), &st); err != nil {
 		return ledgerHoldings{}, err
