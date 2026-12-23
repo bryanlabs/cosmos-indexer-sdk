@@ -84,7 +84,7 @@ func (s *Server) withReadSnapshotTimeout(timeout time.Duration, fn func(*Server)
 		if err := tx.Exec("SET LOCAL plan_cache_mode = force_custom_plan").Error; err != nil {
 			return err
 		}
-		reader := &Server{db: tx, consensus: s.consensus, legacy: &legacyEraCache{state: s.legacyEras(apiMainnet)}, readOnlyLedger: s.readOnlyLedger, privateReadSnapshotTimeout: s.privateReadSnapshotTimeout, readSnapshotStarted: started, commissionPrivateProfile: s.commissionPrivateProfile, privateProjectionReceipts: pending, commissionSourceCorrections: s.commissionSourceCorrections, sourceCorrectionReceipts: pendingCorrections, covRollup: s.covRollup, ledgerCovShared: s.ledgerCoverageMemory(), ledgerCovSince: started}
+		reader := &Server{db: tx, consensus: s.consensus, legacy: &legacyEraCache{state: s.legacyEras(apiMainnet)}, readOnlyLedger: s.readOnlyLedger, privateReadSnapshotTimeout: s.privateReadSnapshotTimeout, readSnapshotStarted: started, commissionPrivateProfile: s.commissionPrivateProfile, privateProjectionReceipts: pending, commissionSourceCorrections: s.commissionSourceCorrections, sourceCorrectionReceipts: pendingCorrections, covRollup: s.covRollup, ledgerCovShared: s.ledgerCoverageMemory(), ledgerCovSince: started, feeMovesOff: s.feeMovesOff, feeMovePreview: s.feeMovePreview}
 		if err := reader.validatePrivateProjection(); err != nil {
 			return err
 		}
@@ -120,22 +120,24 @@ func (s *Server) readReportInput(chain string, addresses []string, start, end ti
 	if err := s.checkReportRowCap(addresses, start, end); err != nil {
 		return reportInput{}, err
 	}
-	return s.readWalletInput(chain, addresses, start, end, fingerprint, s.legacyEras(chain), 0)
+	return s.readWalletInput(chain, addresses, start, end, fingerprint, s.legacyEras(chain), 0, false)
 }
 
 // readReportJobInput is readReportInput for a background report job. The row
 // cap is checked when the job is started, in getOrStartReportJob.
 func (s *Server) readReportJobInput(chain string, addresses []string, start, end time.Time) (reportInput, error) {
-	return s.readWalletInput(chain, addresses, start, end, true, s.legacyEras(chain), reportJobReadSnapshotTimeout)
+	return s.readWalletInput(chain, addresses, start, end, true, s.legacyEras(chain), reportJobReadSnapshotTimeout, false)
 }
 
 // readCurrentChainInput is readReportInput on cosmoshub-4 alone, for
-// readers keyed by cosmoshub-4 heights (commission flows).
+// readers keyed by cosmoshub-4 heights (commission flows). It reads every fee
+// at its stored payer: commission flows correct the multisig fees in
+// tax_fee_payer_moves from their own source corrections.
 func (s *Server) readCurrentChainInput(chain string, addresses []string, start, end time.Time) (reportInput, error) {
-	return s.readWalletInput(chain, addresses, start, end, false, nil, 0)
+	return s.readWalletInput(chain, addresses, start, end, false, nil, 0, true)
 }
 
-func (s *Server) readWalletInput(chain string, addresses []string, start, end time.Time, fingerprint bool, eras *legacyEraState, timeout time.Duration) (input reportInput, err error) {
+func (s *Server) readWalletInput(chain string, addresses []string, start, end time.Time, fingerprint bool, eras *legacyEraState, timeout time.Duration, storedPayers bool) (input reportInput, err error) {
 	phases := s.privateReadPhases(addresses, start, end, "snapshot")
 	defer func() { err = phases.wrap(err) }()
 	// The era state is read before the snapshot opens: the reader facade
@@ -144,6 +146,9 @@ func (s *Server) readWalletInput(chain string, addresses []string, start, end ti
 	// a report's transaction.
 	err = s.withReadSnapshotTimeout(timeout, func(reader *Server) error {
 		var err error
+		if storedPayers {
+			reader.feeMovesOff = true
+		}
 		input, err = reader.walletInputInSnapshot(chain, addresses, start, end, fingerprint, eras, phases)
 		return err
 	})

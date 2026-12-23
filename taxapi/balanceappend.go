@@ -510,7 +510,8 @@ func (s *Server) appendWallets(chain, prefix string, ids []int64, node *ledgerNo
 	// slash in it can reach new entries, up to the tip the stakers are read
 	// at, so a staker who left a validator after the window is still found.
 	rel, rp := s.effectiveRel()
-	params := withParams(rp, map[string]any{qpIDs: ids, "lo": lo - 2, "hi": tip.Height, "pattern": prefix + "%"})
+	moves, mp := s.feeMovesRel()
+	params := withParams(rp, mp, map[string]any{qpIDs: ids, "lo": lo - 2, "hi": tip.Height, "pattern": prefix + "%"})
 	var named []string
 	// Left to itself the planner scans every event attribute for a day's
 	// blocks; walked from the blocks through the indexes it takes seconds.
@@ -535,6 +536,11 @@ JOIN txes x ON x.block_id = b.id
 JOIN fees f ON f.tx_id = x.id
 JOIN addresses ad ON ad.id = f.payer_address_id
 WHERE b.chain_id IN @ids AND b.height > @lo AND b.height <= @hi`, `
+SELECT DISTINCT ad.address FROM blocks b
+JOIN txes x ON x.block_id = b.id
+JOIN ` + moves + ` mv ON mv.tx_id = x.id
+JOIN addresses ad ON ad.id = mv.payer_id
+WHERE b.chain_id IN @ids AND b.height > @lo AND b.height <= @hi`, `
 SELECT DISTINCT g.granter FROM blocks b
 JOIN txes x ON x.block_id = b.id
 JOIN tax_fee_grants g ON g.tx_id = x.id
@@ -552,6 +558,11 @@ SELECT DISTINCT ad.address FROM blocks b
 JOIN ` + rel + ` p ON p.block_id = b.id
 JOIN fees f ON f.tx_id = p.tx_id
 JOIN addresses ad ON ad.id = f.payer_address_id
+WHERE b.chain_id IN @ids AND b.height > @lo AND b.height <= @hi`, `
+SELECT DISTINCT ad.address FROM blocks b
+JOIN ` + rel + ` p ON p.block_id = b.id
+JOIN ` + moves + ` mv ON mv.tx_id = p.tx_id
+JOIN addresses ad ON ad.id = mv.payer_id
 WHERE b.chain_id IN @ids AND b.height > @lo AND b.height <= @hi`, `
 SELECT DISTINCT p.granter FROM blocks b
 JOIN ` + rel + ` p ON p.block_id = b.id

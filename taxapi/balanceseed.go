@@ -58,7 +58,8 @@ func (s *Server) LateIndexedAddresses(prefix string, afterID, throughID int64) (
 		return nil, fmt.Errorf("block id range (%d, %d] is empty", afterID, throughID)
 	}
 	out := map[string]bool{}
-	params := map[string]any{"lo": afterID, "hi": throughID, "pattern": prefix + "%"}
+	moves, mp := s.feeMovesRel()
+	params := withParams(mp, map[string]any{"lo": afterID, "hi": throughID, "pattern": prefix + "%"})
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec("SET LOCAL enable_seqscan = off; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off").Error; err != nil {
 			return err
@@ -78,6 +79,11 @@ SELECT DISTINCT ad.address FROM blocks b
 JOIN txes x ON x.block_id = b.id
 JOIN fees f ON f.tx_id = x.id
 JOIN addresses ad ON ad.id = f.payer_address_id
+WHERE b.id > @lo AND b.id <= @hi`, `
+SELECT DISTINCT ad.address FROM blocks b
+JOIN txes x ON x.block_id = b.id
+JOIN ` + moves + ` mv ON mv.tx_id = x.id
+JOIN addresses ad ON ad.id = mv.payer_id
 WHERE b.id > @lo AND b.id <= @hi`, `
 SELECT DISTINCT g.granter FROM blocks b
 JOIN txes x ON x.block_id = b.id

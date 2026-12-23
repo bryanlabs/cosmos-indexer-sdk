@@ -134,6 +134,11 @@ type Server struct {
 	// preview, set only on a repair run's own Server, stands in for the
 	// inclusion and clearance tables.
 	preview *inclusionPreview
+	// feeMovesOff reads every fee at its stored payer, ignoring
+	// tax_fee_payer_moves (commission flows); feeMovePreview, set only by a
+	// read-only check, stands in for that table.
+	feeMovesOff    bool
+	feeMovePreview []FeePayerMove
 	// blockReads, set only on a repair run's own Server, reads a wallet's
 	// events from the blocks of a window a few blocks wide instead of from
 	// the wallet's attribute index, which module accounts fill with millions

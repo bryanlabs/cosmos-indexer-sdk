@@ -16,7 +16,10 @@
 // -pre-v6 and -unnamed-staking switch on the Hub ledger before Gaia v6 and
 // before Gaia v15 for this run only, as TAX_BALANCE_PRE_V6_TRANSFERS and
 // TAX_BALANCE_UNNAMED_STAKING do for the API. -no-migrate skips the balance
-// history migration, for a read only connection.
+// history migration, for a read only connection. -fee-payer-moves reads fee
+// payer moves from a file (tx_id, indexed payer id, payer id per line) in
+// place of the tax_fee_payer_moves table, so a read only check can prove
+// them against a database that does not hold them yet.
 //
 // Env: the same DB_* and NODE_REST_API as taxapid, ORACLE_URL for prices.
 package main
@@ -51,7 +54,16 @@ func main() {
 	noMigrate := flag.Bool("no-migrate", false, "skip the balance history migration")
 	preV6 := flag.Bool("pre-v6", false, "rebuild Hub balances before Gaia v6 from transfer events")
 	unnamed := flag.Bool("unnamed-staking", false, "attribute Hub staking events before Gaia v15 from the staking rows")
+	movesPath := flag.String("fee-payer-moves", "", "read fee payer moves from this file instead of tax_fee_payer_moves")
 	flag.Parse()
+	var moves []taxapi.FeePayerMove
+	if *movesPath != "" {
+		var err error
+		if moves, err = taxapi.ReadFeePayerMoves(*movesPath); err != nil {
+			log.Fatalf("fee payer moves: %v", err)
+		}
+		log.Printf("fee payer moves: %d from the file", len(moves))
+	}
 	if *heightList != "" {
 		if *outPath == "" {
 			log.Fatal("-heights needs -out")
@@ -65,6 +77,9 @@ func main() {
 			heights = append(heights, n)
 		}
 		srv := connect(*noMigrate, *preV6, *unnamed)
+		if *movesPath != "" {
+			srv.UseFeePayerMovePreview(moves)
+		}
 		checkHeights(srv, heights, *expect, *outPath)
 		return
 	}
@@ -77,6 +92,9 @@ func main() {
 		days = append(days, t)
 	}
 	srv := connect(*noMigrate, *preV6, *unnamed)
+	if *movesPath != "" {
+		srv.UseFeePayerMovePreview(moves)
+	}
 	enc := json.NewEncoder(os.Stdout)
 	sc := bufio.NewScanner(os.Stdin)
 	for sc.Scan() {

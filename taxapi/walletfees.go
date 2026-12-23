@@ -53,15 +53,9 @@ func (s *Server) walletFees(chain, addr string, start, end time.Time) ([]feeRec,
 	}
 	// Resolve the unique address before planning the fee query. A join hides
 	// heavy payers from PostgreSQL's per-payer cardinality statistics.
-	q := s.db.Table("fees").
-		Select("fees.amount::text AS amount, denoms.base AS denom, blocks.time_stamp AS ts, txes.hash AS hash, "+feeOutcomeUnknownColumn).
-		Joins("JOIN denoms ON denoms.id = fees.denomination_id").
-		Joins("JOIN txes ON txes.id = fees.tx_id").
-		Joins("JOIN blocks ON blocks.id = txes.block_id").
-		Joins("JOIN chains ON chains.id = blocks.chain_id").
-		Where("chains.chain_id IN ?", chainIDs(chain)).
-		Where("fees.payer_address_id = ? AND blocks.time_stamp >= ? AND blocks.time_stamp < ?", payer.ID, start, end).
-		Where(feeChargedCondition)
+	moves, mp := s.feeMovesRel()
+	args := withParams(mp, map[string]any{"chains": chainIDs(chain), "payer": payer.ID, "start": start, "end": end})
+	bounds := ""
 
 	// On one chain, consensus timestamps are monotonic with height. Proven day
 	// boundaries provide a redundant height range, letting a heavy payer's
@@ -85,13 +79,30 @@ func (s *Server) walletFees(chain, addr string, start, end time.Time) ([]feeRec,
 					return nil, err
 				}
 				if err == nil {
-					q = q.Where("blocks.height > ? AND blocks.height <= ?", lo.Height, hi.Height)
+					args["lo"], args["hi"] = lo.Height, hi.Height
+					bounds = " AND blocks.height > @lo AND blocks.height <= @hi"
 				}
 			}
 		}
 	}
+	// A fee in tax_fee_payer_moves is its true payer's: it leaves the stored
+	// payer's fees and joins the true payer's.
+	const projection = `SELECT fees.id AS fee_id, fees.amount::text AS amount, denoms.base AS denom, blocks.time_stamp AS ts, txes.hash AS hash, ` + feeOutcomeUnknownColumn
+	const joins = `
+ JOIN denoms ON denoms.id = fees.denomination_id
+ JOIN txes ON txes.id = fees.tx_id
+ JOIN blocks ON blocks.id = txes.block_id
+ JOIN chains ON chains.id = blocks.chain_id
+ WHERE chains.chain_id IN @chains AND blocks.time_stamp >= @start AND blocks.time_stamp < @end AND ` + feeChargedCondition
+	query := `SELECT * FROM (` + projection + ` FROM fees` + joins + bounds + `
+ AND fees.payer_address_id = @payer
+ AND NOT EXISTS (SELECT 1 FROM ` + moves + ` mx WHERE mx.tx_id = fees.tx_id AND mx.indexed_payer_id = fees.payer_address_id)
+ UNION ALL ` + projection + ` FROM ` + moves + ` mv
+ JOIN fees ON fees.tx_id = mv.tx_id AND fees.payer_address_id = mv.indexed_payer_id` + joins + bounds + `
+ AND mv.payer_id = @payer
+ ) attributed ORDER BY ts, fee_id`
 	var fees []feeRec
-	err := q.Order("blocks.time_stamp asc, fees.id asc").Scan(&fees).Error
+	err := s.db.Raw(query, args).Scan(&fees).Error
 	return fees, err
 }
 

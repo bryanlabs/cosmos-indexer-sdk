@@ -36,7 +36,8 @@ func (s *Server) effectiveWalletFees(chain, addr string, start, end time.Time) (
 	if err != nil {
 		return nil, err
 	}
-	args := map[string]any{"payer": payer.ID, "has_payer": payerResult.RowsAffected > 0, "addr": addr, "ids": ids, "start": start, "end": end}
+	moves, mp := s.feeMovesRel()
+	args := withParams(mp, map[string]any{"payer": payer.ID, "has_payer": payerResult.RowsAffected > 0, "addr": addr, "ids": ids, "start": start, "end": end})
 	bounds := ""
 	// Keep timestamps authoritative and add only proven whole-UTC-day bounds.
 	// Multiple chain aliases or incomplete boundaries retain the time-only path.
@@ -59,16 +60,26 @@ func (s *Server) effectiveWalletFees(chain, addr string, start, end time.Time) (
 	// Resolve payer ID before planning, preserving per-wallet fee statistics.
 	// The grant branch must run even when the granter has no addresses row.
 	// EXISTS avoids multiplying rows even if source grant records repeat.
-	const projection = `SELECT f.id AS fee_id, x.id AS tx_id, x.hash, x.code,
+	// A fee in tax_fee_payer_moves is its true payer's, unless a grant paid it.
+	const columns = `SELECT f.id AS fee_id, x.id AS tx_id, x.hash, x.code,
  d.base AS denom, f.amount::text AS amount, b.time_stamp AS ts,
- o.tx_id IS NOT NULL AND o.charged IS NOT NULL AS resolved, COALESCE(o.charged, '') AS charged
- FROM fees f JOIN txes x ON x.id=f.tx_id
+ o.tx_id IS NOT NULL AND o.charged IS NOT NULL AS resolved, COALESCE(o.charged, '') AS charged`
+	const rest = `
  JOIN blocks b ON b.id=x.block_id
  JOIN denoms d ON d.id=f.denomination_id
  LEFT JOIN tax_failed_tx_fees o ON o.tx_id=x.id
  WHERE b.chain_id IN @ids AND b.time_stamp >= @start AND b.time_stamp < @end`
+	movedProjection := columns + `
+ FROM ` + moves + ` mv JOIN fees f ON f.tx_id=mv.tx_id AND f.payer_address_id=mv.indexed_payer_id
+ JOIN txes x ON x.id=f.tx_id` + rest
+	const projection = columns + `
+ FROM fees f JOIN txes x ON x.id=f.tx_id` + rest
 	query := `SELECT * FROM (` + projection + bounds + `
  AND @has_payer AND f.payer_address_id=@payer
+ AND NOT EXISTS (SELECT 1 FROM tax_fee_grants g WHERE g.tx_id=f.tx_id)
+ AND NOT EXISTS (SELECT 1 FROM ` + moves + ` mx WHERE mx.tx_id=f.tx_id AND mx.indexed_payer_id=f.payer_address_id)
+ UNION ALL ` + movedProjection + bounds + `
+ AND @has_payer AND mv.payer_id=@payer
  AND NOT EXISTS (SELECT 1 FROM tax_fee_grants g WHERE g.tx_id=f.tx_id)
  UNION ALL ` + projection + bounds + `
  AND EXISTS (SELECT 1 FROM tax_fee_grants g WHERE g.tx_id=f.tx_id AND g.granter=@addr)

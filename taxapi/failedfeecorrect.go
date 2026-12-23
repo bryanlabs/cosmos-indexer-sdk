@@ -237,11 +237,13 @@ FOR SHARE OF x`, map[string]any{"tx": fixIDs[i:min(len(fixIDs), i+5000)], "ids":
 	return out, nil
 }
 
-// failedFeeWallets returns, sorted, the fee payers and fee granters of the
-// given transactions, and with signers set their signers too.
+// failedFeeWallets returns, sorted, the fee payers (stored and moved) and fee
+// granters of the given transactions, and with signers set their signers too.
 func (s *Server) failedFeeWallets(txIDs []uint, signers bool) ([]string, error) {
+	moves, mp := s.feeMovesRel()
 	q := `
 SELECT a.address FROM fees f JOIN addresses a ON a.id = f.payer_address_id WHERE f.tx_id IN @tx
+UNION SELECT a.address FROM ` + moves + ` mv JOIN addresses a ON a.id = mv.payer_id WHERE mv.tx_id IN @tx
 UNION SELECT g.granter FROM tax_fee_grants g WHERE g.tx_id IN @tx AND g.granter <> ''`
 	if signers {
 		q += `
@@ -251,7 +253,7 @@ UNION SELECT a.address FROM tx_signer_addresses t JOIN addresses a ON a.id = t.a
 	for i := 0; i < len(txIDs); i += 5000 {
 		var part []string
 		if err := s.db.Raw(q,
-			map[string]any{"tx": txIDs[i:min(len(txIDs), i+5000)]}).Scan(&part).Error; err != nil {
+			withParams(mp, map[string]any{"tx": txIDs[i:min(len(txIDs), i+5000)]})).Scan(&part).Error; err != nil {
 			return nil, fmt.Errorf("fee wallets: %w", err)
 		}
 		for _, a := range part {

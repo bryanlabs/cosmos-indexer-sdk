@@ -72,7 +72,8 @@ func recordFailedTxFees(db *gorm.DB, fees []FailedTxFee, batch int) error {
 			Where("status = ? AND computed_through > ?", ReportJobReady, staleReportTime).
 			Where(`string_to_array(addresses, ',') && ARRAY(
  SELECT a.address FROM fees f JOIN addresses a ON a.id = f.payer_address_id WHERE f.tx_id IN ?
- UNION SELECT g.granter FROM tax_fee_grants g WHERE g.tx_id IN ?)`, added, added).
+ UNION SELECT a.address FROM tax_fee_payer_moves mv JOIN addresses a ON a.id = mv.payer_id WHERE mv.tx_id IN ?
+ UNION SELECT g.granter FROM tax_fee_grants g WHERE g.tx_id IN ?)`, added, added, added).
 			Update("computed_through", staleReportTime).Error; err != nil {
 			return err
 		}
@@ -159,7 +160,7 @@ func (ValidatorRateSample) TableName() string { return "tax_validator_rates" }
 // The index scan and explicit hole recheck read a block's source transactions
 // to verify membership, which a stored transaction count cannot establish.
 func BalanceHistoryMigrate(db *gorm.DB) error {
-	if err := db.AutoMigrate(&FailedTxFee{}, &FeeGrantUse{}, &LedgerScan{}, &ValidatorConsensus{}, &IndexHole{}, &IndexHoleAddress{}, &ValidatorRateSample{}, &BalanceDay{}, &BalanceBuild{}, &BalanceDeferred{}, &BalanceAppended{}, &BalanceSupplyDay{}, &BalanceSupplyFence{}); err != nil {
+	if err := db.AutoMigrate(&FailedTxFee{}, &FeeGrantUse{}, &FeePayerMove{}, &LedgerScan{}, &ValidatorConsensus{}, &IndexHole{}, &IndexHoleAddress{}, &ValidatorRateSample{}, &BalanceDay{}, &BalanceBuild{}, &BalanceDeferred{}, &BalanceAppended{}, &BalanceSupplyDay{}, &BalanceSupplyFence{}); err != nil {
 		return err
 	}
 	if err := inclusionsMigrate(db); err != nil {
@@ -1443,7 +1444,8 @@ type ledgerFeeRow struct {
 
 // ledgerFees loads the fees addr paid in (lo, hi]: the fees of its own
 // transactions that no fee grant covered, and those of transactions its fee
-// grants paid for. A successful transaction paid its declared fee. A failed
+// grants paid for. A fee in tax_fee_payer_moves is its true payer's, not the
+// stored payer's. A successful transaction paid its declared fee. A failed
 // one paid what its block results show; ones not yet recorded are read from
 // the node, and the count still unknown is returned.
 func (s *Server) ledgerFees(chain string, ids []int64, addr string, lo, hi int64, node *ledgerNode) ([]ledgerFee, int, error) {
@@ -1451,11 +1453,15 @@ func (s *Server) ledgerFees(chain string, ids []int64, addr string, lo, hi int64
 	// A row with an effective inclusion pays as that inclusion did: at its
 	// block, with its outcome and through its fee grant.
 	rel, rp := s.effectiveRel()
-	prefix, payer, granted := "", `fees f
+	moves, mp := s.feeMovesRel()
+	prefix, payer, granted, moved := "", `fees f
   JOIN addresses ad ON ad.id = f.payer_address_id
   WHERE ad.address = @addr`, `tax_fee_grants g
   JOIN fees f ON f.tx_id = g.tx_id
-  WHERE g.granter = @addr`
+  WHERE g.granter = @addr`, moves+` mv
+  JOIN addresses ad ON ad.id = mv.payer_id
+  JOIN fees f ON f.tx_id = mv.tx_id AND f.payer_address_id = mv.indexed_payer_id
+  WHERE ad.address = @addr`
 	if s.blockReads {
 		// A repair checks one block at a time, and some wallets it names have
 		// paid over a million fees, so the fees are read from the window's
@@ -1470,14 +1476,24 @@ payer AS MATERIALIZED (SELECT id FROM addresses WHERE address = @addr)
   JOIN tax_fee_grants g ON g.tx_id = w.tx_id
   JOIN fees f ON f.tx_id = g.tx_id
   WHERE g.granter = @addr`
+		moved = `w
+  JOIN ` + moves + ` mv ON mv.tx_id = w.tx_id
+  JOIN fees f ON f.tx_id = mv.tx_id AND f.payer_address_id = mv.indexed_payer_id
+  WHERE mv.payer_id IN (SELECT id FROM payer)`
 	}
+	// A moved fee leaves its stored payer for its true payer; a fee grant
+	// still decides before either.
+	unmoved := ` AND NOT EXISTS (SELECT 1 FROM ` + moves + ` mx WHERE mx.tx_id = f.tx_id AND mx.indexed_payer_id = f.payer_address_id)`
+	ungranted := ` AND NOT EXISTS (SELECT 1 FROM tax_fee_grants g WHERE g.tx_id = f.tx_id)
+  AND NOT EXISTS (SELECT 1 FROM ` + rel + ` pg WHERE pg.tx_id = f.tx_id AND pg.granter <> '')`
 	if err := s.db.Raw(prefix+`SELECT * FROM (`+datedBranches(`
 SELECT x.id AS tx_id, x.hash, b.height, COALESCE(p.code, x.code) AS code, d.base AS denom, f.amount::text AS amount,
        (p.tx_id IS NOT NULL OR o.tx_id IS NOT NULL) AS resolved,
        CASE WHEN p.tx_id IS NOT NULL THEN p.charged ELSE COALESCE(o.charged, '') END AS charged
 FROM (
-  SELECT f.tx_id, f.denomination_id, f.amount FROM `+payer+` AND NOT EXISTS (SELECT 1 FROM tax_fee_grants g WHERE g.tx_id = f.tx_id)
-  AND NOT EXISTS (SELECT 1 FROM `+rel+` pg WHERE pg.tx_id = f.tx_id AND pg.granter <> '')
+  SELECT f.tx_id, f.denomination_id, f.amount FROM `+payer+ungranted+unmoved+`
+  UNION ALL
+  SELECT f.tx_id, f.denomination_id, f.amount FROM `+moved+ungranted+`
   UNION ALL
   SELECT f.tx_id, f.denomination_id, f.amount FROM `+granted+`
   UNION ALL
@@ -1492,7 +1508,7 @@ JOIN denoms d ON d.id = f.denomination_id
 LEFT JOIN tax_failed_tx_fees o ON o.tx_id = x.id
 WHERE b.chain_id IN @ids AND b.height > @lo AND b.height <= @hi {{OWN}}`, rel)+`) u
 ORDER BY height, tx_id`,
-		withParams(rp, map[string]any{qpAddr: addr, qpIDs: ids, "lo": lo, "hi": hi})).
+		withParams(rp, mp, map[string]any{qpAddr: addr, qpIDs: ids, "lo": lo, "hi": hi})).
 		Scan(&rows).Error; err != nil {
 		return nil, 0, fmt.Errorf("fees: %w", err)
 	}
