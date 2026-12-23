@@ -3,6 +3,7 @@ package taxapi
 import (
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,9 +25,14 @@ type WalkBackDryRun struct {
 	// can cross an undelegation that leaves shares to rounding, so it bounds
 	// a figure the stored row, walked from an earlier anchor, had exact.
 	BoundOnly int `json:"bound_only"`
-	NoStored  int `json:"no_stored"`
-	Carried   int `json:"carried"`
-	Moved     int `json:"moved"`
+	// WithinBound counts wallets whose figures differ from the stored row,
+	// liquid balances aside, by no more than the rounding bound either row
+	// states for that figure (a single base unit of rounding residue left on
+	// a delegation the other walk has at zero).
+	WithinBound int `json:"within_bound"`
+	NoStored    int `json:"no_stored"`
+	Carried     int `json:"carried"`
+	Moved       int `json:"moved"`
 	// Prior* compare the rows already stored inside the walked days, as a
 	// partial earlier build left them, with the walk: PriorDays is every
 	// wallet day from its first stored row on, compared on the row in force
@@ -208,6 +214,8 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 							l.Result = "identical"
 						case boundOnly(at.Holdings, stored.Holdings):
 							l.Result = "bound_only"
+						case withinBound(at.Holdings, stored.Holdings):
+							l.Result = "within_bound"
 						default:
 							l.Result = "differs"
 						}
@@ -237,6 +245,8 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 					res.Differs++
 				case l.Result == "bound_only":
 					res.BoundOnly++
+				case l.Result == "within_bound":
+					res.WithinBound++
 				default:
 					res.NoStored++
 				}
@@ -308,4 +318,57 @@ func boundOnly(walk, stored string) bool {
 	}
 	return same(a.Liquid, b.Liquid) && same(a.Delegations, b.Delegations) && same(a.Unbonding, b.Unbonding) &&
 		!(same(a.DelegationError, b.DelegationError) && same(a.UnbondingError, b.UnbondingError))
+}
+
+// withinBound reports whether walk and stored, two holdings, have the same
+// liquid balances and every delegated and unbonding figure of one is within
+// the larger of the two rows' rounding bounds for it of the other's.
+func withinBound(walk, stored string) bool {
+	var a, b storedHoldings
+	if json.Unmarshal([]byte(walk), &a) != nil || json.Unmarshal([]byte(stored), &b) != nil {
+		return false
+	}
+	if len(a.Liquid) != len(b.Liquid) {
+		return false
+	}
+	for k, v := range a.Liquid {
+		if w, ok := b.Liquid[k]; !ok || w != v {
+			return false
+		}
+	}
+	num := func(m map[string]string, k string) (*big.Int, bool) {
+		v, ok := m[k]
+		if !ok {
+			return new(big.Int), true
+		}
+		n, ok := new(big.Int).SetString(v, 10)
+		return n, ok && n.Sign() >= 0
+	}
+	near := func(x, y, xe, ye map[string]string) bool {
+		keys := map[string]bool{}
+		for k := range x {
+			keys[k] = true
+		}
+		for k := range y {
+			keys[k] = true
+		}
+		for k := range keys {
+			p, ok1 := num(x, k)
+			q, ok2 := num(y, k)
+			pe, ok3 := num(xe, k)
+			qe, ok4 := num(ye, k)
+			if !ok1 || !ok2 || !ok3 || !ok4 {
+				return false
+			}
+			if pe.Cmp(qe) < 0 {
+				pe = qe
+			}
+			if new(big.Int).Abs(new(big.Int).Sub(p, q)).Cmp(pe) > 0 {
+				return false
+			}
+		}
+		return true
+	}
+	return near(a.Delegations, b.Delegations, a.DelegationError, b.DelegationError) &&
+		near(a.Unbonding, b.Unbonding, a.UnbondingError, b.UnbondingError)
 }
