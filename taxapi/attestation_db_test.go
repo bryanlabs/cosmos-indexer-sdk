@@ -81,9 +81,7 @@ func TestAttestationScanner(t *testing.T) {
 
 	rr := httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, httptest.NewRequest(apiMethodGET, "/validators/jurisdictions?chain=cosmoshub", nil))
-	if rr.Code != 200 {
-		t.Fatalf("registry: %d %s", rr.Code, rr.Body.String())
-	}
+	requireJSONAnswer(t, "/validators/jurisdictions", rr)
 	var reg struct {
 		ValidatorsDisclosed int `json:"validators_disclosed"`
 		Jurisdictions       []struct {
@@ -128,6 +126,7 @@ func TestAttestationScanner(t *testing.T) {
 	}
 	rr = httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, httptest.NewRequest(apiMethodGET, "/validators/jurisdictions", nil))
+	requireJSONAnswer(t, "/validators/jurisdictions after revoke", rr)
 	if err := json.Unmarshal(rr.Body.Bytes(), &reg); err != nil {
 		t.Fatal(err)
 	}
@@ -138,6 +137,7 @@ func TestAttestationScanner(t *testing.T) {
 	// The check endpoint explains a memo and names the signer.
 	rr = httptest.NewRecorder()
 	s.Handler().ServeHTTP(rr, httptest.NewRequest(apiMethodGET, "/validators/attest/check?memo=bryanlabs-tax:jurisdiction+v1+country=ch&operator="+operator, nil))
+	requireJSONAnswer(t, "/validators/attest/check with an operator", rr)
 	var chk map[string]any
 	if err := json.Unmarshal(rr.Body.Bytes(), &chk); err != nil {
 		t.Fatal(err)

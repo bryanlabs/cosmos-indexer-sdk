@@ -44,5 +44,6 @@ func (s *Server) handleChainReleases(w http.ResponseWriter, _ *http.Request) {
 		resp["attention"] = last.Attention
 		resp["stale"] = time.Since(last.CheckedAt) > 36*time.Hour
 	}
+	w.Header().Set(apiContentType, apiJSONContentType)
 	writeJSON(w, resp)
 }
