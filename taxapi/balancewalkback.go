@@ -39,10 +39,22 @@ type WalkBackDryRun struct {
 }
 
 // priorCompare compares stored, a wallet's rows inside days before the last,
-// ascending, with rows, the walk's rows over days; see WalkBackDryRun.
-func priorCompare(days []time.Time, rows, stored []BalanceDay) (nDays, dayDiffers, nRows, rowDiffers int) {
+// ascending, with rows, the walk's rows over days; see WalkBackDryRun. Holdings
+// are equal when same says so; the dry run passes jsonbSame, so a walk row is
+// equal only when the jsonb it would store is byte for byte the stored jsonb.
+func priorCompare(days []time.Time, rows, stored []BalanceDay, same func(a, b string) (bool, error)) (nDays, dayDiffers, nRows, rowDiffers int, err error) {
 	if len(stored) == 0 {
 		return
+	}
+	eq := func(a, b string) bool {
+		if err != nil {
+			return false
+		}
+		ok, e := same(a, b)
+		if e != nil {
+			err = e
+		}
+		return ok
 	}
 	inForce := func(rs []BalanceDay, d time.Time) *BalanceDay {
 		var at *BalanceDay
@@ -60,7 +72,7 @@ func priorCompare(days []time.Time, rows, stored []BalanceDay) (nDays, dayDiffer
 		}
 		nDays++
 		a, b := inForce(rows, d), inForce(stored, d)
-		if a == nil || b == nil || a.Status != b.Status || a.Reason != b.Reason || !sameJSON(a.Holdings, b.Holdings) {
+		if a == nil || b == nil || a.Status != b.Status || a.Reason != b.Reason || !eq(a.Holdings, b.Holdings) {
 			dayDiffers++
 		}
 	}
@@ -75,7 +87,7 @@ func priorCompare(days []time.Time, rows, stored []BalanceDay) (nDays, dayDiffer
 		k := st.Day.Format(apiDateLayout)
 		r, ok := walk[k]
 		delete(walk, k)
-		if !ok || r.Height != st.Height || r.Status != st.Status || r.Reason != st.Reason || !sameJSON(r.Holdings, st.Holdings) {
+		if !ok || r.Height != st.Height || r.Status != st.Status || r.Reason != st.Reason || !eq(r.Holdings, st.Holdings) {
 			rowDiffers++
 		}
 	}
@@ -161,8 +173,12 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 					if err := s.db.Where("chain = ? AND address = ? AND day >= ? AND day < ?", chain, named[i], from.Format(apiDateLayout), to.Format(apiDateLayout)).Order("day").Find(&prior).Error; err != nil {
 						l.Failure = err.Error()
 					} else if len(prior) > 0 {
-						nd, dd, nr, rd := priorCompare(days, rows, prior)
-						l.Prior = []int{nd, dd, nr, rd}
+						nd, dd, nr, rd, err := priorCompare(days, rows, prior, s.jsonbSame)
+						if err != nil {
+							l.Failure = err.Error()
+						} else {
+							l.Prior = []int{nd, dd, nr, rd}
+						}
 					}
 					var stored BalanceDay
 					r := s.db.Where("chain = ? AND address = ? AND day = ?", chain, named[i], to.Format(apiDateLayout)).Limit(1).Find(&stored)
@@ -171,10 +187,18 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 						l.Failure = r.Error.Error()
 					case r.RowsAffected == 0:
 						l.Result = "no_stored"
-					case at != nil && at.Status == stored.Status && at.Reason == stored.Reason && sameJSON(at.Holdings, stored.Holdings):
-						l.Result = "identical"
-					default:
+					case at == nil || at.Status != stored.Status || at.Reason != stored.Reason:
 						l.Result = "differs"
+					default:
+						same, err := s.jsonbSame(at.Holdings, stored.Holdings)
+						switch {
+						case err != nil:
+							l.Failure = err.Error()
+						case same:
+							l.Result = "identical"
+						default:
+							l.Result = "differs"
+						}
 					}
 				}
 				lines[i] = l
@@ -234,4 +258,15 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 	}
 	logf("balance days walk-back dry run %s to %s: %s", from.Format(apiDateLayout), to.Format(apiDateLayout), b)
 	return res, nil
+}
+
+// jsonbSame reports whether walk, a walk's holdings, would store as stored,
+// holdings read from tax_balance_days: Postgres's text of walk as jsonb equals
+// stored byte for byte.
+func (s *Server) jsonbSame(walk, stored string) (bool, error) {
+	var text string
+	if err := s.db.Raw("SELECT CAST(? AS jsonb)::text", walk).Scan(&text).Error; err != nil {
+		return false, err
+	}
+	return text == stored, nil
 }
