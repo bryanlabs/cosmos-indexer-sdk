@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gorm.io/gorm"
@@ -81,6 +82,15 @@ type BalanceBackTail struct {
 
 func (BalanceBackTail) TableName() string { return "tax_balance_backtail" }
 
+// backProgress counts what a backward build or its tail has walked: each
+// listed address, each tail wallet stored and each block segment read. It
+// only grows while the build moves, so its watcher alerts on it standing still.
+var backProgress atomic.Int64
+
+// BackwardProgress is how much the backward build or tail in this process
+// has walked so far.
+func BackwardProgress() int64 { return backProgress.Load() }
+
 // SetBackwardWalletLimit bounds one wallet's walk in a backward build's main
 // pass; a walk past it is cancelled and the wallet left to the tail queue.
 // Zero walks every wallet to the end.
@@ -148,6 +158,7 @@ func (s *Server) buildBalanceDaysBackward(chain, prefix string, node *ledgerNode
 		return n > 0, err
 	}
 	one := func(a string, sweep bool, t *backTally, mu *sync.Mutex) error {
+		defer backProgress.Add(1)
 		count := func(f func(*backTally)) {
 			mu.Lock()
 			f(t)
@@ -553,6 +564,7 @@ func (s *Server) BuildBalanceDaysBackwardTail(chain string, node *ledgerNode, se
 		if err == nil && s.backBuildHook != nil {
 			err = s.backBuildHook(a)
 		}
+		backProgress.Add(1)
 		return n, err
 	}
 	var built, refused, stored int

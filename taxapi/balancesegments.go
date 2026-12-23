@@ -224,6 +224,7 @@ func (s *Server) segmentedHoldings(chain string, ids []int64, node *ledgerNode, 
 			}
 		}
 		answer(sp.lo)
+		backProgress.Add(1)
 		if n := i + 1; n%500 == 0 {
 			logf("balance segments: %d of %d segments read, at height %d of %d to %d, %s", n, len(spans), sp.lo, globalLowest, tip.Height, time.Since(started).Round(time.Second))
 		}

@@ -618,6 +618,7 @@ func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int, 
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
 	srv.SetBackwardWalletLimit(walletLimit)
+	go backwardHeartbeat("main")
 	if err := srv.BuildBalanceDays(chain, "cosmos", node, from, to, batch, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
 	}
@@ -644,6 +645,7 @@ func walkBackDryRun(db *gorm.DB, chain, fromText, toText, walletsPath, dir strin
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
 	srv.SetSegmentReaders(readers)
+	go backwardHeartbeat("dryrun")
 	if _, err := srv.DryRunWalkBack(chain, node, from, to, named, workers, dir, opts, log.Printf); err != nil {
 		log.Fatalf("balance days walk-back dry run: %v", err)
 	}
@@ -1043,6 +1045,16 @@ func heightList(v string) ([]int64, error) {
 	return out, nil
 }
 
+// backwardHeartbeat logs, once a minute, how much a backward build (op main)
+// or its tail (op tail) has walked. The line is the build's watcher: its
+// alerts fire when it stops (the process is gone or hung) or when walked stands
+// still while it goes on.
+func backwardHeartbeat(op string) {
+	for range time.Tick(time.Minute) {
+		log.Printf("balance days: backward progress op=%s walked=%d", op, taxapi.BackwardProgress())
+	}
+}
+
 // backwardTail builds the tail queue of the unfinished backward build.
 func backwardTail(db *gorm.DB, chain string, segment int64, readers, group, workers int) {
 	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
@@ -1055,6 +1067,7 @@ func backwardTail(db *gorm.DB, chain string, segment int64, readers, group, work
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
 	srv.SetSegmentReaders(readers)
+	go backwardHeartbeat("tail")
 	if err := srv.BuildBalanceDaysBackwardTail(chain, node, segment, group, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
 	}

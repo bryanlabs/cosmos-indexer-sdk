@@ -299,6 +299,7 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 				}
 				l.Ms = time.Since(began).Milliseconds()
 				lines[i] = l
+				backProgress.Add(1)
 				mu.Lock()
 				res.WalletSeconds += float64(l.Ms) / 1000
 				if len(l.Prior) == 4 {
