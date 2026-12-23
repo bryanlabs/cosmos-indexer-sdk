@@ -34,8 +34,10 @@ type WalkBackDryRun struct {
 	PriorRows       int `json:"prior_rows"`
 	PriorRowDiffers int `json:"prior_row_differs"`
 	// Seconds is how long the wallets took to walk, after the day ends were
-	// found.
-	Seconds float64 `json:"seconds"`
+	// found; WalletSeconds adds up each wallet's own time, so WalletSeconds
+	// over Wallets is the mean time a worker spends on one wallet.
+	Seconds       float64 `json:"seconds"`
+	WalletSeconds float64 `json:"wallet_seconds"`
 }
 
 // priorCompare compares stored, a wallet's rows inside days before the last,
@@ -141,6 +143,7 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 		Moved   bool   `json:"moved"`
 		Defer   int64  `json:"deferred,omitempty"`
 		Prior   []int  `json:"prior,omitempty"`
+		Ms      int64  `json:"ms"`
 		Failure string `json:"error,omitempty"`
 	}
 	started := time.Now()
@@ -154,6 +157,7 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 			defer wg.Done()
 			for i := range work {
 				l := line{N: i + 1}
+				began := time.Now()
 				rows, deferRows, err := s.backwardDayChange(chain, ids, node, named[i], days, ends)
 				switch {
 				case err != nil:
@@ -201,8 +205,10 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 						}
 					}
 				}
+				l.Ms = time.Since(began).Milliseconds()
 				lines[i] = l
 				mu.Lock()
+				res.WalletSeconds += float64(l.Ms) / 1000
 				if len(l.Prior) == 4 {
 					res.PriorWallets++
 					res.PriorDays += l.Prior[0]
