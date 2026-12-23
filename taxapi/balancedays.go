@@ -133,12 +133,16 @@ func (s *Server) deferHeavyWallet(chain, addr string) (bool, error) {
 }
 
 // heavyRows is walletRows up to ledgerHeavyRows for the balance build. A
-// module account whose block movements the index leaves out counts as light:
-// its walk refuses every day as incomplete without reading its events, so it
-// is never deferred to a build that would rebuild it a segment at a time.
+// module account whose block movements the index leaves out, or a validator's
+// consensus-key account, counts as light: its walk refuses every day as
+// incomplete without reading its events, so it is never deferred to a build
+// that would rebuild it a segment at a time.
 func (s *Server) heavyRows(chain, addr string) (int64, error) {
 	if filteredModuleAccount(chain, addr) != "" {
 		return 0, nil
+	}
+	if consensus, err := s.consensusAccount(chain, addr); err != nil || consensus {
+		return 0, err
 	}
 	return s.walletRows(addr, ledgerHeavyRows)
 }

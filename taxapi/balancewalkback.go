@@ -30,9 +30,14 @@ type WalkBackDryRun struct {
 	// states for that figure (a single base unit of rounding residue left on
 	// a delegation the other walk has at zero).
 	WithinBound int `json:"within_bound"`
-	NoStored    int `json:"no_stored"`
-	Carried     int `json:"carried"`
-	Moved       int `json:"moved"`
+	// ConsensusRefused counts validator consensus-key accounts: the walk
+	// refuses every day as incomplete (feemarket tips reach them in events
+	// the index does not keep), while the stored row predates that refusal.
+	// Their earlier stored rows are not compared.
+	ConsensusRefused int `json:"consensus_refused"`
+	NoStored         int `json:"no_stored"`
+	Carried          int `json:"carried"`
+	Moved            int `json:"moved"`
 	// Prior* compare the rows already stored inside the walked days, as a
 	// partial earlier build left them, with the walk: PriorDays is every
 	// wallet day from its first stored row on, compared on the row in force
@@ -185,15 +190,19 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 						}
 					}
 					l.Moved = len(rows) > 0 && rows[len(rows)-1].Day.Equal(to) && len(rows) > 1
-					var prior []BalanceDay
-					if err := s.db.Where("chain = ? AND address = ? AND day >= ? AND day < ?", chain, named[i], from.Format(apiDateLayout), to.Format(apiDateLayout)).Order("day").Find(&prior).Error; err != nil {
-						l.Failure = err.Error()
-					} else if len(prior) > 0 {
-						nd, dd, nr, rd, err := priorCompare(days, rows, prior, s.jsonbSame)
-						if err != nil {
+					// A consensus account's walk refuses every day, so its earlier stored
+					// rows, which predate the refusal, are not compared.
+					if refused := at != nil && at.Status == balanceIncompleteS && at.Reason == consensusAccountReason; !refused {
+						var prior []BalanceDay
+						if err := s.db.Where("chain = ? AND address = ? AND day >= ? AND day < ?", chain, named[i], from.Format(apiDateLayout), to.Format(apiDateLayout)).Order("day").Find(&prior).Error; err != nil {
 							l.Failure = err.Error()
-						} else {
-							l.Prior = []int{nd, dd, nr, rd}
+						} else if len(prior) > 0 {
+							nd, dd, nr, rd, err := priorCompare(days, rows, prior, s.jsonbSame)
+							if err != nil {
+								l.Failure = err.Error()
+							} else {
+								l.Prior = []int{nd, dd, nr, rd}
+							}
 						}
 					}
 					var stored BalanceDay
@@ -203,21 +212,9 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 						l.Failure = r.Error.Error()
 					case r.RowsAffected == 0:
 						l.Result = "no_stored"
-					case at == nil || at.Status != stored.Status || at.Reason != stored.Reason:
-						l.Result = "differs"
 					default:
-						same, err := s.jsonbSame(at.Holdings, stored.Holdings)
-						switch {
-						case err != nil:
+						if l.Result, err = walkBackResult(at, stored, s.jsonbSame); err != nil {
 							l.Failure = err.Error()
-						case same:
-							l.Result = "identical"
-						case boundOnly(at.Holdings, stored.Holdings):
-							l.Result = "bound_only"
-						case withinBound(at.Holdings, stored.Holdings):
-							l.Result = "within_bound"
-						default:
-							l.Result = "differs"
 						}
 					}
 				}
@@ -247,6 +244,8 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 					res.BoundOnly++
 				case l.Result == "within_bound":
 					res.WithinBound++
+				case l.Result == "consensus_refused":
+					res.ConsensusRefused++
 				default:
 					res.NoStored++
 				}
@@ -371,4 +370,28 @@ func withinBound(walk, stored string) bool {
 	}
 	return near(a.Delegations, b.Delegations, a.DelegationError, b.DelegationError) &&
 		near(a.Unbonding, b.Unbonding, a.UnbondingError, b.UnbondingError)
+}
+
+// walkBackResult classes a wallet's walk on the last walked day, at (nil when
+// the walk has no row by then), against the row stored on that day; see
+// WalkBackDryRun. same compares holdings.
+func walkBackResult(at *BalanceDay, stored BalanceDay, same func(a, b string) (bool, error)) (string, error) {
+	switch {
+	case at != nil && at.Status == balanceIncompleteS && at.Reason == consensusAccountReason && stored.Status == "":
+		return "consensus_refused", nil
+	case at == nil || at.Status != stored.Status || at.Reason != stored.Reason:
+		return "differs", nil
+	}
+	ok, err := same(at.Holdings, stored.Holdings)
+	switch {
+	case err != nil:
+		return "", err
+	case ok:
+		return "identical", nil
+	case boundOnly(at.Holdings, stored.Holdings):
+		return "bound_only", nil
+	case withinBound(at.Holdings, stored.Holdings):
+		return "within_bound", nil
+	}
+	return "differs", nil
 }

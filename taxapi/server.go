@@ -71,6 +71,10 @@ type Server struct {
 	commissionSourceCorrections *CommissionSourceCorrections
 	sourceCorrectionReceipts    *commissionCorrectionJournal
 
+	// consensus caches the validator consensus-key accounts whose stored
+	// days are refused; nil reads them on every check.
+	consensus *consensusAccounts
+
 	attestOnce sync.Once
 	attest     *attestationCache
 
@@ -152,7 +156,7 @@ type Server struct {
 }
 
 func NewServer(db *gorm.DB, oracle *Oracle, native NativeAsset) *Server {
-	return &Server{db: db, oracle: oracle, native: native, covRollup: newCoverageRollup(db), staking: newStakingTables(db), unbonding: newUnbondingCalendarFromEnv(), earlyHub: earlyHubLedgerFromEnv()}
+	return &Server{db: db, oracle: oracle, native: native, consensus: &consensusAccounts{}, covRollup: newCoverageRollup(db), staking: newStakingTables(db), unbonding: newUnbondingCalendarFromEnv(), earlyHub: earlyHubLedgerFromEnv()}
 }
 
 func (s *Server) Handler() http.Handler {
