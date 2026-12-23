@@ -123,11 +123,13 @@ func (s *Server) reviewEvidenceInSnapshot(chain string, addresses []string, ev *
 	// no move keep their digests.
 	moves, mp := s.feeMovesRel()
 	var moved []string
-	if err := s.db.Raw(`SELECT jsonb_build_array(mv.tx_id, ia.address, pa.address)::text FROM `+moves+` mv
+	if moves != feeMovesEmpty {
+		if err := s.db.Raw(`SELECT jsonb_build_array(mv.tx_id, ia.address, pa.address)::text FROM `+moves+` mv
  JOIN addresses ia ON ia.id = mv.indexed_payer_id JOIN addresses pa ON pa.id = mv.payer_id
  WHERE ia.address IN @addrs OR pa.address IN @addrs ORDER BY mv.tx_id`,
-		withParams(mp, map[string]any{"addrs": addresses})).Scan(&moved).Error; err != nil {
-		return "", err
+			withParams(mp, map[string]any{"addrs": addresses})).Scan(&moved).Error; err != nil {
+			return "", err
+		}
 	}
 	for _, exact := range moved {
 		writeFinancialFingerprintRow(h, "fee_move", exact)

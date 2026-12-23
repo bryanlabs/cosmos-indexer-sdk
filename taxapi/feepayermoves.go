@@ -7,6 +7,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+
+	"gorm.io/gorm"
 )
 
 // FeePayerMove records a fee the index stored against the wrong account.
@@ -36,7 +38,7 @@ func (FeePayerMove) TableName() string { return "tax_fee_payer_moves" }
 // moves off, or before the table exists (a database not yet migrated by this
 // release, or a fixture without it), it is empty, so fees read as stored.
 func (s *Server) feeMovesRel() (string, map[string]any) {
-	const empty = "(SELECT NULL::bigint AS tx_id, NULL::bigint AS indexed_payer_id, NULL::bigint AS payer_id WHERE false)"
+	const empty = feeMovesEmpty
 	if s.feeMovesOff {
 		return empty, map[string]any{}
 	}
@@ -54,6 +56,16 @@ func (s *Server) feeMovesRel() (string, map[string]any) {
 		map[string]any{"fm_rows": string(raw)}
 }
 
+// feeMovesEmpty is the relation of no moves.
+const feeMovesEmpty = "(SELECT NULL::bigint AS tx_id, NULL::bigint AS indexed_payer_id, NULL::bigint AS payer_id WHERE false)"
+
+// feeMovesTablePresent reports whether tax_fee_payer_moves resolves on db.
+func feeMovesTablePresent(db *gorm.DB) (bool, error) {
+	var exists bool
+	err := db.Raw("SELECT to_regclass('tax_fee_payer_moves') IS NOT NULL").Scan(&exists).Error
+	return exists, err
+}
+
 // feeMovesTableExists reports whether tax_fee_payer_moves resolves on s's
 // connection. Once it has, it is not asked again. A failed check reports the
 // table present, so the fee read itself fails rather than reading no moves.
@@ -64,8 +76,8 @@ func (s *Server) feeMovesTableExists() bool {
 	if s.db == nil {
 		return false
 	}
-	var exists bool
-	if err := s.db.Raw("SELECT to_regclass('tax_fee_payer_moves') IS NOT NULL").Scan(&exists).Error; err != nil {
+	exists, err := feeMovesTablePresent(s.db)
+	if err != nil {
 		return true
 	}
 	if exists && s.feeMovesSeen != nil {

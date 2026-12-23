@@ -322,6 +322,7 @@ func TestLedgerFeesNodeOutageIsAnOutage(t *testing.T) {
 	rpc, err := servicehttp.New(&http.Client{Timeout: 5 * time.Second}, srv.URL)
 	require.NoError(t, err)
 	s, m := correctionTestSQL(t, nil)
+	m.ExpectQuery("to_regclass").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 	m.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"tx_id", "hash", "height", "code", "resolved"}).AddRow(7, "AB", 30000000, 1, false))
 	_, unknown, err := s.ledgerFees(apiMainnet, []int64{1}, "w", 29999999, 30000000, &ledgerNode{rpc: rpc})
 	require.Error(t, err)

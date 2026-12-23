@@ -375,7 +375,7 @@ func (s *Server) handleReconciliation(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	out := make([]Reconciliation, 0, len(input.wallets))
 	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		reader := &Server{db: tx, consensus: s.consensus, oracle: s.oracle, native: s.native, readOnlyLedger: true, legacy: s.legacy, legacySchema: s.legacySchema, earlyHub: s.earlyHub, ledgerAbsent: s.ledgerAbsent}
+		reader := &Server{db: tx, consensus: s.consensus, oracle: s.oracle, native: s.native, readOnlyLedger: true, legacy: s.legacy, legacySchema: s.legacySchema, earlyHub: s.earlyHub, ledgerAbsent: s.ledgerAbsent, feeMovesOff: s.feeMovesOff, feeMovePreview: s.feeMovePreview, feeMovesSeen: s.feeMovesSeen}
 		for _, addr := range input.wallets {
 			days := []time.Time{input.start.AddDate(0, 0, -1), input.end.AddDate(0, 0, -1)}
 			balances, err := reader.historicalBalances(chain, addr, days, true)
