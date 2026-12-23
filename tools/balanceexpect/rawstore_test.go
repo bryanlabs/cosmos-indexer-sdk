@@ -117,6 +117,7 @@ type chain struct {
 	restDelVals   []string
 	restUnbonding map[string]string
 	restBroken    bool
+	valsBroken    bool
 }
 
 func newChain(t *testing.T, h int64) *chain {
@@ -160,8 +161,8 @@ func (c *chain) rpc() *httptest.Server {
 				http.Error(w, "data", http.StatusBadRequest)
 				return
 			}
-			store := strings.TrimSuffix(strings.TrimPrefix(strings.Trim(q.Get("path"), `"`), "/store/"), "/key")
-			resp := c.ms.Query(abci.RequestQuery{Path: "/" + store + "/key", Data: key, Height: h, Prove: q.Get("prove") == "true"})
+			path := strings.TrimPrefix(strings.Trim(q.Get("path"), `"`), "/store")
+			resp := c.ms.Query(abci.RequestQuery{Path: path, Data: key, Height: h, Prove: q.Get("prove") == "true"})
 			_ = json.NewEncoder(w).Encode(map[string]any{"result": map[string]any{"response": map[string]any{
 				"code": resp.Code, "key": resp.Key, "value": resp.Value, "proofOps": resp.ProofOps, "height": strconv.FormatInt(resp.Height, 10),
 			}}})
@@ -184,6 +185,9 @@ func (c *chain) rest() *httptest.Server {
 			return out
 		}
 		switch {
+		case p == "/cosmos/staking/v1beta1/validators" && c.valsBroken:
+			http.Error(w, `{"code":2,"message":"invalid denom"}`, http.StatusInternalServerError)
+			return
 		case p == "/cosmos/staking/v1beta1/validators":
 			page["validators"] = ops(c.restVals)
 		case c.restBroken:
@@ -280,6 +284,38 @@ func TestRawHoldingsBeforeV6(t *testing.T) {
 	require.Empty(t, got.Liquid)
 	require.Empty(t, got.Delegations)
 	require.Empty(t, got.Unbonding)
+}
+
+// When the REST validator list fails, the store's own listing of the
+// validator prefix names the set, and each record is still read by key with
+// a proof.
+func TestValidatorSetFromStoreListing(t *testing.T) {
+	c := newChain(t, 7_000_000)
+	del, delAddr, _ := testAddr(0x01)
+	v1, _, v1op := testAddr(0x11)
+	v2, _, v2op := testAddr(0x12)
+	c.valsBroken = true
+	supply := &banktypes.Supply{Total: sdk.NewCoins(sdk.NewInt64Coin("uatom", 1_000_000))}
+	sbz, err := supply.Marshal()
+	require.NoError(t, err)
+	c.set(c.bank, supplyKeyV042, &codectypes.Any{TypeUrl: "/cosmos.bank.v1beta1.Supply", Value: sbz})
+	c.set(c.staking, validatorKey(v1, c.h), validatorRecord(v1op, 10, "10"))
+	c.set(c.staking, validatorKey(v2, c.h), validatorRecord(v2op, 999, "1000"))
+	c.set(c.staking, delegationKey(del, v2, c.h), &stakingtypes.Delegation{DelegatorAddress: delAddr, ValidatorAddress: v2op, Shares: sdk.MustNewDecFromStr("500")})
+	// A key past the validator prefix stays out of the listing.
+	c.ms.GetKVStore(c.staking).Set([]byte{0x22, 0x01}, []byte{0x01})
+	c.commit(t)
+
+	r, done := c.reader(t)
+	defer done()
+	set, err := r.validatorSet(c.h)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{v1op, v2op}, set)
+	require.Equal(t, 1, r.rpc.listings)
+	got, _, err := r.holdings(delAddr, c.h)
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{v2op: "499"}, got.Delegations)
+	require.Equal(t, r.rpc.reads, r.rpc.proofs)
 }
 
 // After Gaia v6: length-prefixed keys, REST lists name the validators and

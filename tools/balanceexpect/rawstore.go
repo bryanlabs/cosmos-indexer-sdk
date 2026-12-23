@@ -35,6 +35,7 @@ import (
 	"github.com/cosmos/cosmos-sdk/store/rootmulti"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 	"github.com/cosmos/cosmos-sdk/types/bech32"
+	"github.com/cosmos/cosmos-sdk/types/kv"
 	banktypes "github.com/cosmos/cosmos-sdk/x/bank/types"
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 
@@ -143,7 +144,7 @@ type rpcNode struct {
 	workers int
 	mu      sync.Mutex
 
-	reads, proofs, absent, fallbacks, confirmed int
+	reads, proofs, absent, fallbacks, confirmed, listings int
 }
 
 func newRPCNode(origin string, client *http.Client, pace *pacer) *rpcNode {
@@ -294,6 +295,47 @@ func (n *rpcNode) query(store string, key []byte, h int64) (abciResponse, error)
 	var r abciResponse
 	err := n.call("/abci_query", q, &r)
 	return r, err
+}
+
+// validatorPrefix lists the operator addresses of every validator record in
+// the staking store at h through a subspace query. It carries no proof; the
+// records it names are read again by key with proofs.
+func (n *rpcNode) validatorPrefix(h int64) ([]string, error) {
+	prefix := []byte{0x21}
+	q := url.Values{
+		"path":   {`"/store/staking/subspace"`},
+		"data":   {"0x" + hex.EncodeToString(prefix)},
+		"height": {strconv.FormatInt(h, 10)},
+	}
+	var r abciResponse
+	if err := n.call("/abci_query", q, &r); err != nil {
+		return nil, err
+	}
+	if r.Response.Code != 0 {
+		return nil, fmt.Errorf("subspace query at %d answered code %d", h, r.Response.Code)
+	}
+	if r.Response.Height != strconv.FormatInt(h, 10) {
+		return nil, fmt.Errorf("subspace query for %d answered height %s", h, r.Response.Height)
+	}
+	var pairs kv.Pairs
+	if err := pairs.Unmarshal(r.Response.Value); err != nil {
+		return nil, fmt.Errorf("subspace listing at %d: %v", h, err)
+	}
+	var out []string
+	for _, p := range pairs.Pairs {
+		if !bytes.HasPrefix(p.Key, prefix) {
+			return nil, fmt.Errorf("subspace listing at %d holds a key outside the validator prefix", h)
+		}
+		var v stakingtypes.Validator
+		if err := v.Unmarshal(p.Value); err != nil {
+			return nil, fmt.Errorf("validator record in the listing at %d: %v", h, err)
+		}
+		out = append(out, v.OperatorAddress)
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("the store lists no validators at %d", h)
+	}
+	return out, nil
 }
 
 // storeKey reads one key of a module store as of the state after block h
@@ -476,7 +518,15 @@ func (r *rawReader) validatorSet(h int64) ([]string, error) {
 		out = append(out, v.OperatorAddress)
 		return nil
 	}); err != nil {
-		return nil, err
+		// The REST list is only a list of names: each validator's record
+		// is read again by key with a proof. The store's own listing of
+		// the validator prefix names the same set when REST is down.
+		listed, lerr := r.rpc.validatorPrefix(h)
+		if lerr != nil {
+			return nil, fmt.Errorf("validator list: REST: %v; store listing: %v", err, lerr)
+		}
+		out = listed
+		r.rpc.count(func() { r.rpc.listings++ })
 	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("the validator list at %d is empty", h)

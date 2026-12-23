@@ -349,7 +349,7 @@ func main() {
 	fmt.Printf("wrote %d expected states, %d failed\n", written, failed)
 	if raw != nil {
 		n := raw.rpc
-		fmt.Printf("raw store reads %d, proofs verified %d (absent %d), headers checked %d, confirmed on the second archive %d, store reads retried there %d\n", n.reads, n.proofs, n.absent, len(n.roots), n.confirmed, n.fallbacks)
+		fmt.Printf("raw store reads %d, proofs verified %d (absent %d), headers checked %d, confirmed on the second archive %d, store reads retried there %d, validator sets from the store listing %d\n", n.reads, n.proofs, n.absent, len(n.roots), n.confirmed, n.fallbacks, n.listings)
 	}
 }
 
