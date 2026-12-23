@@ -26,7 +26,7 @@ func fxHTTPFixture(t *testing.T) (*Server, string, string) {
 	}
 	database := isolatedAPIFixtureDB(t)
 	require.NoError(t, dbpkg.MigrateModels(database))
-	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &FailedTxFee{}, &FeeGrantUse{}, &BalanceBuild{}, &BalanceDay{}, &ValidatorKey{}, &ValidatorReportUsage{}))
+	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &FailedTxFee{}, &FeeGrantUse{}, &BalanceBuild{}, &BalanceDay{}, &ValidatorKey{}, &ValidatorReportUsage{}, &ValidatorConsensus{}))
 	wallet, val := testAddress(t, 71), flowPGValoper(71)
 	require.NoError(t, database.Exec("INSERT INTO addresses(id,address) VALUES(1,?)", wallet).Error)
 	for _, q := range []string{

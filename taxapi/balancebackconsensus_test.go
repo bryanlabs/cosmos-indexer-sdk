@@ -12,7 +12,6 @@ import (
 // as incomplete, and the build never defers it as heavy.
 func TestLedgerTargetsRefuseConsensusAccountPostgres(t *testing.T) {
 	database := balanceDaysTestDB(t)
-	require.NoError(t, database.Exec("CREATE TEMP TABLE tax_validator_consensus (cons_address text PRIMARY KEY, operator text)").Error)
 	valcons, err := bech32.ConvertAndEncode("cosmosvalcons", append([]byte{9}, make([]byte, 19)...))
 	require.NoError(t, err)
 	require.NoError(t, database.Create(&ValidatorConsensus{ConsAddress: valcons, Operator: "op"}).Error)

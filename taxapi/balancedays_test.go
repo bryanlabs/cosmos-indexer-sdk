@@ -99,6 +99,8 @@ func balanceDaysTestDB(t *testing.T) *gorm.DB {
 		"CREATE TEMP TABLE tax_balance_deferred (chain text, address text, rows bigint, created_at timestamptz, PRIMARY KEY (chain, address))",
 		"CREATE TEMP TABLE tax_balance_backbuilds (chain text PRIMARY KEY, from_day date, to_day date, cursor text, sweeping boolean, sweep_cursor text, started_at timestamptz, updated_at timestamptz)",
 		"CREATE TEMP TABLE tax_balance_backbuilt (chain text, address text, PRIMARY KEY (chain, address))",
+		// Hub reads refuse validator consensus-key accounts listed here.
+		"CREATE TEMP TABLE tax_validator_consensus (cons_address text PRIMARY KEY, operator text)",
 	} {
 		require.NoError(t, database.Exec(sql).Error, sql)
 	}
