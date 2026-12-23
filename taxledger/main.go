@@ -133,6 +133,10 @@ func main() {
 	daysAppend := flag.Bool("days-append", false, "append the finished days after the stored balance build")
 	daysWalkDry := flag.String("days-walkback-dry-run", "", "read only: with -days-from and -days-to (the first day of the built span), walk the wallets of -days-walkback-wallets back over those days without storing anything, and compare the last day with its stored rows; writes counts to this new directory")
 	daysWalkWallets := flag.String("days-walkback-wallets", "", "file of account addresses, one per line, -days-walkback-dry-run walks")
+	daysWalletLimit := flag.Duration("days-wallet-limit", 0, "a backward build's main pass (and -days-walkback-dry-run) cancels a wallet's walk past this and leaves the wallet to the tail queue; 0 walks every wallet to the end")
+	daysBackTail := flag.Bool("days-backward-tail", false, "build the tail queue of the unfinished backward build once its main pass is done (heavy wallets -days-tail-group at a time, -days-segment blocks and -days-readers segments at once; slow wallets -days-workers at a time), then join its days to the built span")
+	daysTailGroup := flag.Int("days-tail-group", 64, "heavy wallets -days-backward-tail walks together")
+	daysWalkTail := flag.Bool("days-walkback-tail", false, "-days-walkback-dry-run walks the wallets as -days-backward-tail does")
 	daysAppendDry := flag.String("days-append-dry-run", "", "read only: plan the next append into this new directory and run the full rebuild, without storing it, for a sample of the stakers it skips and the wallets it rebuilds")
 	daysAppendPreview := flag.Bool("days-append-dry-run-plan-only", false, "with a pinned past-day dry run: verify slash selection and write aggregate preview.json only, no wallet walks; does not cap archive planning")
 	daysAppendSample := flag.Int("days-append-dry-run-sample", 500, "wallets of each kind -days-append-dry-run rebuilds")
@@ -310,6 +314,12 @@ func main() {
 	if *daysFrom != "" {
 		runtime = append(runtime, "jit=off", "application_name=taxledger-days")
 	}
+	if *daysBackTail {
+		if otherOp || *daysFrom != "" || *daysDeferred || *daysAppendDry != "" || *daysAppend || *daysRebuild != "" || *apply || *backup != "" {
+			log.Fatal("-days-backward-tail cannot be combined with another ledger operation")
+		}
+		runtime = append(runtime, "jit=off", "application_name=taxledger-days-tail")
+	}
 	if *flowsDryRun != "" {
 		if !*flows || strings.TrimSpace(*flowsVersion) == "" {
 			log.Fatal("a dry run requires versioned commission collection")
@@ -379,11 +389,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("db connect: %v", err)
 	}
-	if *daysFrom != "" {
+	if *daysFrom != "" || *daysBackTail {
 		// Every worker keeps its session, so the build does not open and
 		// close a backend for most of its queries.
 		if sqlDB, err := db.DB(); err == nil {
-			sqlDB.SetMaxIdleConns(2**daysWorkers + 4)
+			sqlDB.SetMaxIdleConns(2**daysWorkers + *daysReaders + 4)
 		}
 	}
 	if *deriveLabels != "" {
@@ -498,12 +508,16 @@ func main() {
 		deferredDays(db, *chain, *daysSegment, *daysReaders, *daysOnly, *daysWriteWait)
 		return
 	}
+	if *daysBackTail {
+		backwardTail(db, *chain, *daysSegment, *daysReaders, *daysTailGroup, *daysWorkers)
+		return
+	}
 	if *daysWalkDry != "" {
-		walkBackDryRun(db, *chain, *daysFrom, *daysTo, *daysWalkWallets, *daysWalkDry, *daysWorkers)
+		walkBackDryRun(db, *chain, *daysFrom, *daysTo, *daysWalkWallets, *daysWalkDry, *daysWorkers, *daysReaders, taxapi.WalkBackOptions{Limit: *daysWalletLimit, Tail: *daysWalkTail, Group: *daysTailGroup})
 		return
 	}
 	if *daysFrom != "" {
-		buildDays(db, *chain, *daysFrom, *daysTo, *daysBatch, *daysWorkers)
+		buildDays(db, *chain, *daysFrom, *daysTo, *daysBatch, *daysWorkers, *daysWalletLimit)
 		return
 	}
 	node, err := taxapi.NewArchiveLedgerNode(*cache, *archive)
@@ -583,7 +597,7 @@ func main() {
 	}
 }
 
-func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int) {
+func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int, walletLimit time.Duration) {
 	from, err := time.Parse(time.DateOnly, fromText)
 	if err != nil {
 		log.Fatalf("-days-from: %v", err)
@@ -603,12 +617,13 @@ func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int) 
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
+	srv.SetBackwardWalletLimit(walletLimit)
 	if err := srv.BuildBalanceDays(chain, "cosmos", node, from, to, batch, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
 	}
 }
 
-func walkBackDryRun(db *gorm.DB, chain, fromText, toText, walletsPath, dir string, workers int) {
+func walkBackDryRun(db *gorm.DB, chain, fromText, toText, walletsPath, dir string, workers, readers int, opts taxapi.WalkBackOptions) {
 	from, err := time.Parse(time.DateOnly, fromText)
 	if err != nil {
 		log.Fatalf("-days-from: %v", err)
@@ -628,7 +643,8 @@ func walkBackDryRun(db *gorm.DB, chain, fromText, toText, walletsPath, dir strin
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
-	if _, err := srv.DryRunWalkBack(chain, node, from, to, named, workers, dir, log.Printf); err != nil {
+	srv.SetSegmentReaders(readers)
+	if _, err := srv.DryRunWalkBack(chain, node, from, to, named, workers, dir, opts, log.Printf); err != nil {
 		log.Fatalf("balance days walk-back dry run: %v", err)
 	}
 }
@@ -1025,6 +1041,23 @@ func heightList(v string) ([]int64, error) {
 		out = append(out, h)
 	}
 	return out, nil
+}
+
+// backwardTail builds the tail queue of the unfinished backward build.
+func backwardTail(db *gorm.DB, chain string, segment int64, readers, group, workers int) {
+	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
+		log.Fatalf("migrate: %v", err)
+	}
+	node, err := taxapi.NewLedgerNode()
+	if err != nil {
+		log.Fatal(err)
+	}
+	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
+	useAbsent(srv)
+	srv.SetSegmentReaders(readers)
+	if err := srv.BuildBalanceDaysBackwardTail(chain, node, segment, group, workers, log.Printf); err != nil {
+		log.Fatalf("balance days: %v", err)
+	}
 }
 
 func deferredDays(db *gorm.DB, chain string, segment int64, readers int, only string, writeWait time.Duration) {

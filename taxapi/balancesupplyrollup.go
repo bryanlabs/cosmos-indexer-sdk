@@ -72,6 +72,20 @@ func fenceSupplyRollup(tx *gorm.DB, chain string, day time.Time) error {
 	return tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&BalanceSupplyFence{Chain: chain, ChangedAt: time.Now().UTC()}).Error
 }
 
+// fenceSupplyRollupDays drops the rollup of the days from through to only,
+// inside the transaction that gives the built span those days, and moves the
+// fence so a rollup run that read them before notices.
+func fenceSupplyRollupDays(tx *gorm.DB, chain string, from, to time.Time) error {
+	exists, err := supplyRollupTables(tx)
+	if err != nil || !exists {
+		return err
+	}
+	if err := tx.Where("chain = ? AND day BETWEEN ? AND ?", chain, from.Format(apiDateLayout), to.Format(apiDateLayout)).Delete(&BalanceSupplyDay{}).Error; err != nil {
+		return fmt.Errorf("supply rollup fence: %w", err)
+	}
+	return tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&BalanceSupplyFence{Chain: chain, ChangedAt: time.Now().UTC()}).Error
+}
+
 // supplyRollupTables reports whether the rollup's tables exist, resolved by
 // the search path as every statement here is.
 func supplyRollupTables(tx *gorm.DB) (bool, error) {

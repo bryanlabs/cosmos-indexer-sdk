@@ -35,9 +35,16 @@ type WalkBackDryRun struct {
 	// the index does not keep), while the stored row predates that refusal.
 	// Their earlier stored rows are not compared.
 	ConsensusRefused int `json:"consensus_refused"`
-	NoStored         int `json:"no_stored"`
-	Carried          int `json:"carried"`
-	Moved            int `json:"moved"`
+	// TailHeavy and TailSlow count the wallets a main pass with a per-wallet
+	// limit leaves to the tail queue (heavy, or walked past the limit);
+	// they are not compared. TailSeconds is the tail mode's segmented walk
+	// of the heavy wallets, all groups.
+	TailHeavy   int     `json:"tail_heavy"`
+	TailSlow    int     `json:"tail_slow"`
+	TailSeconds float64 `json:"tail_seconds"`
+	NoStored    int     `json:"no_stored"`
+	Carried     int     `json:"carried"`
+	Moved       int     `json:"moved"`
 	// Prior* compare the rows already stored inside the walked days, as a
 	// partial earlier build left them, with the walk: PriorDays is every
 	// wallet day from its first stored row on, compared on the row in force
@@ -123,13 +130,24 @@ func priorCompare(days []time.Time, rows, stored []BalanceDay, same func(a, b st
 // before to and to (moved) or not (carried), which is how a wallet that did
 // nothing on to must read. Only counts and a numbered line per wallet are
 // written, to a new private directory, never an address.
-func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Time, named []string, workers int, dir string, logf func(string, ...any)) (WalkBackDryRun, error) {
+//
+// With opts.Limit the wallets are walked as a backward build's main pass
+// walks them: a heavy wallet, and one walked past the limit, is counted for
+// the tail queue and not compared. With opts.Tail they are walked as the
+// tail queue walks them: the heavy wallets opts.Group at a time together, a
+// segment at a time, and every other wallet to the end.
+func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Time, named []string, workers int, dir string, opts WalkBackOptions, logf func(string, ...any)) (WalkBackDryRun, error) {
 	var res WalkBackDryRun
 	from, to = from.UTC().Truncate(24*time.Hour), to.UTC().Truncate(24*time.Hour)
 	if to.Before(from) {
 		return res, fmt.Errorf("the span ends before it starts")
 	}
+	readers := s.segmentReaders
 	s = s.dryRunReader()
+	s.segmentReaders = readers
+	if !opts.Tail {
+		s.backWalletLimit = opts.Limit
+	}
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return res, err
 	}
@@ -159,11 +177,57 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 		Result  string `json:"result"`
 		Moved   bool   `json:"moved"`
 		Defer   int64  `json:"deferred,omitempty"`
+		Tail    string `json:"tail,omitempty"`
 		Prior   []int  `json:"prior,omitempty"`
 		Ms      int64  `json:"ms"`
 		Failure string `json:"error,omitempty"`
 	}
 	started := time.Now()
+	// The tail mode walks the heavy wallets first, together.
+	type segWalk struct {
+		rows []BalanceDay
+		err  error
+	}
+	segWalked := map[int]segWalk{}
+	if opts.Tail {
+		var heavy []int
+		for i, a := range named {
+			n, err := s.heavyRows(chain, a)
+			if err != nil {
+				return res, err
+			}
+			if n > ledgerHeavyRows {
+				heavy = append(heavy, i)
+			}
+		}
+		group := max(opts.Group, 1)
+		tailStart := time.Now()
+		for lo := 0; lo < len(heavy); lo += group {
+			idx := heavy[lo:min(lo+group, len(heavy))]
+			var addrs []string
+			for _, i := range idx {
+				addrs = append(addrs, named[i])
+			}
+			began := time.Now()
+			got, anchor, failed, err := s.segmentedHoldings(chain, ids, node, addrs, ends, ledgerSegmentBlocks, nil)
+			if err == nil {
+				err = reachedEnds(anchor, ends)
+			}
+			for _, i := range idx {
+				w := segWalk{err: err}
+				switch {
+				case err != nil:
+				case failed[named[i]] != nil:
+					w.err = fmt.Errorf("%s", backTailRefused)
+				default:
+					w.rows, w.err = dayRows(s.db, chain, named[i], days, ends, sameAnchor(len(days), anchor), got[named[i]])
+				}
+				segWalked[i] = w
+			}
+			logf("walk-back tail heavy group of %d walked in %s", len(idx), time.Since(began).Round(time.Second))
+		}
+		res.TailSeconds = time.Since(tailStart).Seconds()
+	}
 	lines := make([]line, len(named))
 	var mu sync.Mutex
 	work := make(chan int)
@@ -175,12 +239,27 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 			for i := range work {
 				l := line{N: i + 1}
 				began := time.Now()
-				rows, deferRows, err := s.backwardDayChange(chain, ids, node, named[i], days, ends)
+				var rows []BalanceDay
+				var deferRows int64
+				var err error
+				switch w, ok := segWalked[i]; {
+				case ok:
+					rows, err = w.rows, w.err
+				case opts.Tail:
+					rows, err = s.backwardLightChange(chain, ids, node, named[i], days, ends)
+				default:
+					var tail *BalanceBackTail
+					rows, deferRows, tail, err = s.backwardMainWalk(chain, ids, node, named[i], days, ends)
+					if tail != nil {
+						l.Tail = tail.Kind
+					}
+				}
 				switch {
 				case err != nil:
 					l.Failure = err.Error()
 				case deferRows > 0:
 					l.Defer = deferRows
+				case l.Tail != "":
 				default:
 					l.Rows = len(rows)
 					var at *BalanceDay
@@ -236,6 +315,10 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 					res.Errors++
 				case l.Defer > 0:
 					res.Deferred++
+				case l.Tail == backTailHeavy:
+					res.TailHeavy++
+				case l.Tail == backTailSlow:
+					res.TailSlow++
 				case l.Result == "identical":
 					res.Identical++
 				case l.Result == "differs":
@@ -249,7 +332,7 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 				default:
 					res.NoStored++
 				}
-				if l.Failure == "" && l.Defer == 0 {
+				if l.Failure == "" && l.Defer == 0 && l.Tail == "" {
 					if l.Moved {
 						res.Moved++
 					} else {
@@ -283,6 +366,13 @@ func (s *Server) DryRunWalkBack(chain string, node *ledgerNode, from, to time.Ti
 	}
 	logf("balance days walk-back dry run %s to %s: %s", from.Format(apiDateLayout), to.Format(apiDateLayout), b)
 	return res, nil
+}
+
+// WalkBackOptions chooses how DryRunWalkBack walks its wallets.
+type WalkBackOptions struct {
+	Limit time.Duration
+	Tail  bool
+	Group int
 }
 
 // jsonbSame reports whether walk, a walk's holdings, would store as stored,

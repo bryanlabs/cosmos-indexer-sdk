@@ -88,6 +88,9 @@ type Server struct {
 	// backBuildHook, set only by tests, runs after each wallet a backward
 	// balance build stores; an error stops the build there.
 	backBuildHook func(addr string) error
+	// backWalletLimit bounds one wallet's walk in a backward build's main
+	// pass (SetBackwardWalletLimit).
+	backWalletLimit time.Duration
 	// ledgerCovShared, when set, is the coverage memory of the Server this
 	// facade was made from (see ledgerCoverageMemory).
 	ledgerCovShared *ledgerCoverage

@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -26,8 +27,11 @@ type BalanceBackBuild struct {
 	// on the built span's first day after the listing passed them.
 	Sweeping    bool
 	SweepCursor string
-	StartedAt   time.Time
-	UpdatedAt   time.Time
+	// Swept is set once the sweep is done. The built span then takes the
+	// days as soon as the tail queue holds no wallet still to build.
+	Swept     bool
+	StartedAt time.Time
+	UpdatedAt time.Time
 }
 
 func (BalanceBackBuild) TableName() string { return "tax_balance_backbuilds" }
@@ -42,13 +46,53 @@ type BalanceBackBuilt struct {
 
 func (BalanceBackBuilt) TableName() string { return "tax_balance_backbuilt" }
 
+// Kinds of wallet the main pass of a backward build leaves to the tail queue.
+const (
+	// backTailHeavy names more event attribute rows than one walk loads, so
+	// it is walked a segment at a time, which reads every block of the span
+	// (hours for one wallet); the tail walks them together.
+	backTailHeavy = "heavy"
+	// backTailSlow is a wallet whose walk ran past the main pass's
+	// per-wallet limit; the walk was cancelled and nothing of it kept.
+	backTailSlow = "slow"
+)
+
+// backTailRefused is the Failed class of a heavy wallet the segmented walk
+// cannot build exactly; its new days read live, as an unbuilt wallet's do.
+const backTailRefused = "the segmented walk refused it"
+
+// BalanceBackTail is a wallet the main pass of an unfinished backward build
+// left for the tail queue: nothing is stored for it in the new days until
+// the tail builds it, and the built span does not take the days while one is
+// left to build. A wallet the tail cannot build exactly keeps its row with
+// Failed set and reads its new days live.
+type BalanceBackTail struct {
+	Chain   string `gorm:"primaryKey"`
+	Address string `gorm:"primaryKey"`
+	Kind    string
+	// Rows is a heavy wallet's event attribute row count (past the limit,
+	// at least ledgerHeavyRows+1); Ms is how long a slow wallet's walk ran
+	// before it was cancelled.
+	Rows      int64
+	Ms        int64
+	Failed    string
+	CreatedAt time.Time
+}
+
+func (BalanceBackTail) TableName() string { return "tax_balance_backtail" }
+
+// SetBackwardWalletLimit bounds one wallet's walk in a backward build's main
+// pass; a walk past it is cancelled and the wallet left to the tail queue.
+// Zero walks every wallet to the end.
+func (s *Server) SetBackwardWalletLimit(d time.Duration) { s.backWalletLimit = d }
+
 // backTally counts what a backward build did with each listed address.
 type backTally struct {
-	listed, built, done, noAnchor, heavy, stored int
+	listed, built, done, noAnchor, heavy, tailHeavy, tailSlow, stored int
 }
 
 func (t backTally) String() string {
-	return fmt.Sprintf("%d listed, %d built, %d already built, %d without a row on the built span's first day, %d heavy left to read live, %d rows stored", t.listed, t.built, t.done, t.noAnchor, t.heavy, t.stored)
+	return fmt.Sprintf("%d listed, %d built, %d already built, %d without a row on the built span's first day, %d heavy left to read live, %d heavy and %d slow left to the tail queue, %d rows stored", t.listed, t.built, t.done, t.noAnchor, t.heavy, t.tailHeavy, t.tailSlow, t.stored)
 }
 
 // buildBalanceDaysBackward builds days, which end the day before the built
@@ -59,8 +103,11 @@ func (t backTally) String() string {
 // wallet's rows commit with its marker, so a stopped build resumes without
 // building a finished wallet again. After the listing, a sweep lists every
 // address again and builds those that gained a row on the span's first day
-// meanwhile (a wallet another run seeded behind the cursor). Then, under the
-// build row's lock, the built span starts at days[0].
+// meanwhile (a wallet another run seeded behind the cursor). A heavy wallet,
+// and one whose walk runs past the per-wallet limit, is left to the tail
+// queue (BuildBalanceDaysBackwardTail) so it never holds the pass. Then,
+// once the tail queue has nothing left to build, under the build row's lock
+// the built span starts at days[0].
 func (s *Server) buildBalanceDaysBackward(chain, prefix string, node *ledgerNode, ids []int64, days []time.Time, ends []heightTime, batch, workers int, logf func(string, ...any)) error {
 	from, to := days[0], days[len(days)-1]
 	anchor := to.AddDate(0, 0, 1)
@@ -89,6 +136,9 @@ func (s *Server) buildBalanceDaysBackward(chain, prefix string, node *ledgerNode
 	if err != nil {
 		return err
 	}
+	if bb.Swept {
+		return s.joinBackward(chain, from, to, logf)
+	}
 	if bb.Cursor != "" || bb.Sweeping {
 		logf("balance days: resuming the backward build of %s to %s (sweep %v)", from.Format(apiDateLayout), to.Format(apiDateLayout), bb.Sweeping)
 	}
@@ -116,6 +166,9 @@ func (s *Server) buildBalanceDaysBackward(chain, prefix string, node *ledgerNode
 		} else {
 			ok, err = has(s.db.Model(&BalanceBackBuilt{}).Where("chain = ? AND address = ?", chain, a))
 		}
+		if err == nil && !ok {
+			ok, err = has(s.db.Model(&BalanceBackTail{}).Where("chain = ? AND address = ?", chain, a))
+		}
 		if err != nil {
 			return err
 		}
@@ -123,12 +176,25 @@ func (s *Server) buildBalanceDaysBackward(chain, prefix string, node *ledgerNode
 			count(func(t *backTally) { t.done++ })
 			return nil
 		}
-		rows, deferRows, err := s.backwardDayChange(chain, ids, node, a, days, ends)
+		rows, deferRows, tail, err := s.backwardMainWalk(chain, ids, node, a, days, ends)
 		if err != nil {
 			return err
 		}
 		if deferRows > 0 {
 			count(func(t *backTally) { t.heavy++ })
+			return nil
+		}
+		if tail != nil {
+			if err := s.db.Clauses(clause.OnConflict{DoNothing: true}).Create(tail).Error; err != nil {
+				return err
+			}
+			count(func(t *backTally) {
+				if tail.Kind == backTailHeavy {
+					t.tailHeavy++
+				} else {
+					t.tailSlow++
+				}
+			})
 			return nil
 		}
 		n, err := s.storeWalletDays(chain, a, days, rows, 0, func(tx *gorm.DB) error {
@@ -232,17 +298,64 @@ func (s *Server) buildBalanceDaysBackward(chain, prefix string, node *ledgerNode
 		return err
 	}
 	logf("balance days: backward sweep of %s to %s done: %s", from.Format(apiDateLayout), to.Format(apiDateLayout), t)
+	if err := s.db.Model(&BalanceBackBuild{}).Where("chain = ?", chain).Update("swept", true).Error; err != nil {
+		return err
+	}
+	return s.joinBackward(chain, from, to, logf)
+}
+
+// tailLeft counts the tail queue's wallets still to build, by kind.
+func (s *Server) tailLeft(chain string) (heavy, slow, refused int64, err error) {
+	type kindCount struct {
+		Kind   string
+		Failed bool
+		N      int64
+	}
+	var got []kindCount
+	if err := s.db.Model(&BalanceBackTail{}).Select("kind, failed <> '' AS failed, count(*) AS n").Where("chain = ?", chain).Group("kind, failed <> ''").Scan(&got).Error; err != nil {
+		return 0, 0, 0, err
+	}
+	for _, k := range got {
+		switch {
+		case k.Failed:
+			refused += k.N
+		case k.Kind == backTailHeavy:
+			heavy += k.N
+		default:
+			slow += k.N
+		}
+	}
+	return heavy, slow, refused, nil
+}
+
+// joinBackward gives the built span the backward build's days once the
+// tail queue has no wallet left to build; until then it only says what is
+// left. The tail's refused wallets read their new days live.
+func (s *Server) joinBackward(chain string, from, to time.Time, logf func(string, ...any)) error {
+	heavy, slow, refused, err := s.tailLeft(chain)
+	if err != nil {
+		return err
+	}
+	if heavy+slow > 0 {
+		logf("balance days: backward build of %s to %s waits for its tail queue: %d heavy and %d slow wallets to build, %d refused; run -days-backward-tail", from.Format(apiDateLayout), to.Format(apiDateLayout), heavy, slow, refused)
+		return nil
+	}
+	anchor := to.AddDate(0, 0, 1)
 	var build BalanceBuild
 	err = s.lockBalanceBuild(chain, func(tx *gorm.DB, b *BalanceBuild) error {
 		if b.FromDay == nil || !b.FromDay.Equal(anchor) {
 			return errors.New("the built span no longer starts the day after the backward build; nothing was joined")
 		}
-		b.FromDay = &from
-		if err := tx.Where("chain = ?", chain).Delete(&BalanceBackBuilt{}).Error; err != nil {
+		// No supply rollup is kept for days the span does not hold yet;
+		// any row for the joined days predates their stored rows.
+		if err := fenceSupplyRollupDays(tx, chain, from, to); err != nil {
 			return err
 		}
-		if err := tx.Where("chain = ?", chain).Delete(&BalanceBackBuild{}).Error; err != nil {
-			return err
+		b.FromDay = &from
+		for _, m := range []any{&BalanceBackBuilt{}, &BalanceBackTail{}, &BalanceBackBuild{}} {
+			if err := tx.Where("chain = ?", chain).Delete(m).Error; err != nil {
+				return err
+			}
 		}
 		build = *b
 		return tx.Save(b).Error
@@ -250,8 +363,62 @@ func (s *Server) buildBalanceDaysBackward(chain, prefix string, node *ledgerNode
 	if err != nil {
 		return err
 	}
-	logf("balance days: built %s to %s backward; built span %s to %s", from.Format(apiDateLayout), to.Format(apiDateLayout), build.FromDay.Format(apiDateLayout), build.ToDay.Format(apiDateLayout))
+	logf("balance days: built %s to %s backward (%d tail wallets refused, reading live); built span %s to %s", from.Format(apiDateLayout), to.Format(apiDateLayout), refused, build.FromDay.Format(apiDateLayout), build.ToDay.Format(apiDateLayout))
 	return nil
+}
+
+// backwardMainWalk is backwardDayChange for the main pass of a backward
+// build: a heavy wallet the forward build already stored, or one whose walk
+// runs past the per-wallet limit, is returned as a tail queue row instead,
+// and nothing of its walk is kept.
+func (s *Server) backwardMainWalk(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime) ([]BalanceDay, int64, *BalanceBackTail, error) {
+	n, err := s.heavyRows(chain, addr)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	if n > ledgerHeavyRows {
+		built, err := s.heavyWalletBuilt(chain, addr)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		if !built {
+			return nil, n, nil, nil
+		}
+		return nil, 0, &BalanceBackTail{Chain: chain, Address: addr, Kind: backTailHeavy, Rows: n, CreatedAt: time.Now().UTC()}, nil
+	}
+	if s.backWalletLimit <= 0 {
+		rows, err := s.backwardLightChange(chain, ids, node, addr, days, ends)
+		return rows, 0, nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), s.backWalletLimit)
+	defer cancel()
+	began := time.Now()
+	rows, err := s.walletReader(s.db.WithContext(ctx)).backwardLightChange(chain, ids, node, addr, days, ends)
+	if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return nil, 0, &BalanceBackTail{Chain: chain, Address: addr, Kind: backTailSlow, Ms: time.Since(began).Milliseconds(), CreatedAt: time.Now().UTC()}, nil
+	}
+	return rows, 0, nil, err
+}
+
+// walletReader is s reading through db, a handle bound to one wallet's
+// deadline, sharing s's caches. Locks and once-only state are not copied;
+// they are per Server and only guard caches a wallet's walk does not need
+// shared.
+func (s *Server) walletReader(db *gorm.DB) *Server {
+	return &Server{
+		db: db, oracle: s.oracle, fx: s.fx, native: s.native,
+		readOnlyLedger: s.readOnlyLedger, appendStoredBefore: s.appendStoredBefore,
+		pinnedScan: s.pinnedScan, pinnedTip: s.pinnedTip, ledgerAbsent: s.ledgerAbsent,
+		deferredWriteWait: s.deferredWriteWait, reportRowCap: s.reportRowCap,
+		consensus: s.consensus, supplyRollup: s.supplyRollup,
+		ledgerCovShared: s.ledgerCoverageMemory(), ledgerCovSince: s.ledgerCovSince,
+		statementMaxRows: s.statementMaxRows, statementTimeout: s.statementTimeout, statementSummaryOff: s.statementSummaryOff,
+		legacy: s.legacy, legacySchema: s.legacySchema, covRollup: s.covRollup,
+		staking: s.staking, unbonding: s.unbonding, earlyHub: s.earlyHub,
+		rebuildStrict: s.rebuildStrict, preview: s.preview, blockReads: s.blockReads,
+		segmentReaders: s.segmentReaders, earlyMessages: s.earlyMessages, stakeChunk: s.stakeChunk,
+		backWalletLimit: s.backWalletLimit, flowShared: s.flowShared,
+	}
 }
 
 // backwardDayChange is walletDayChange for a backward build. A walk-back that
@@ -272,6 +439,13 @@ func (s *Server) backwardDayChange(chain string, ids []int64, node *ledgerNode, 
 	if n > ledgerHeavyRows {
 		return s.walletDayChange(chain, ids, node, addr, days, ends)
 	}
+	rows, err := s.backwardLightChange(chain, ids, node, addr, days, ends)
+	return rows, 0, err
+}
+
+// backwardLightChange is backwardDayChange for a wallet under the heavy
+// limit.
+func (s *Server) backwardLightChange(chain string, ids []int64, node *ledgerNode, addr string, days []time.Time, ends []heightTime) ([]BalanceDay, error) {
 	walk := func(lo int) ([]walletDay, int64, error) {
 		got, anchor, err := s.rebuildHoldings(chain, ids, node, addr, ends[lo:])
 		if err != nil {
@@ -284,14 +458,14 @@ func (s *Server) backwardDayChange(chain string, ids []int64, node *ledgerNode, 
 	}
 	rebuilt, anchor, err := walk(0)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	anchors := sameAnchor(len(days), anchor)
 	last := len(days) - 1
 	if last > 0 && rebuilt[last].Status != "" {
 		top, topAnchor, err := walk(last)
 		if err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		if top[0].Status == "" {
 			// Days from good on are reached without refusing; days up to
@@ -301,7 +475,7 @@ func (s *Server) backwardDayChange(chain string, ids []int64, node *ledgerNode, 
 				mid := (bad + good) / 2
 				got, a, err := walk(mid)
 				if err != nil {
-					return nil, 0, err
+					return nil, err
 				}
 				if got[0].Status == "" {
 					good, best, bestAnchor = mid, got, a
@@ -315,6 +489,146 @@ func (s *Server) backwardDayChange(chain string, ids []int64, node *ledgerNode, 
 			}
 		}
 	}
-	rows, err := dayRows(s.db, chain, addr, days, ends, anchors, rebuilt)
-	return rows, 0, err
+	return dayRows(s.db, chain, addr, days, ends, anchors, rebuilt)
+}
+
+// BuildBalanceDaysBackwardTail builds the wallets the main pass of the
+// unfinished backward build left to its tail queue, once that pass is done:
+// the heavy wallets group at a time, walked together a segment at a time
+// (segment blocks; one walk reads every block of the span whatever the
+// group's size), and the slow wallets workers at a time with no limit. Each
+// wallet's rows commit with its marker and the removal of its tail row. A
+// heavy wallet the segmented walk cannot build exactly keeps its tail row,
+// marked refused, and reads its new days live. When none is left to build,
+// the built span takes the days.
+func (s *Server) BuildBalanceDaysBackwardTail(chain string, node *ledgerNode, segment int64, group, workers int, logf func(string, ...any)) error {
+	var bbs []BalanceBackBuild
+	if err := s.db.Where("chain = ?", chain).Find(&bbs).Error; err != nil {
+		return err
+	}
+	if len(bbs) == 0 {
+		return errors.New("no backward build is unfinished")
+	}
+	bb := bbs[0]
+	if !bb.Swept {
+		return errors.New("the backward build's main pass is not done; its tail waits for it")
+	}
+	if err := refusePendingReindex(s.db, chain); err != nil {
+		return err
+	}
+	from, to := bb.FromDay.UTC(), bb.ToDay.UTC()
+	ids, err := s.chainRowIDs(chain)
+	if err != nil {
+		return err
+	}
+	var days []time.Time
+	var ends []heightTime
+	for d := from; !d.After(to); d = d.AddDate(0, 0, 1) {
+		ht, err := s.dayEndBlock(ids, d)
+		if err != nil {
+			return fmt.Errorf("end of %s: %w", d.Format(apiDateLayout), err)
+		}
+		days, ends = append(days, d), append(ends, ht)
+	}
+	var tail []BalanceBackTail
+	if err := s.db.Where("chain = ? AND failed = ''", chain).Order("address").Find(&tail).Error; err != nil {
+		return err
+	}
+	var heavy, slow []string
+	for _, w := range tail {
+		if w.Kind == backTailHeavy {
+			heavy = append(heavy, w.Address)
+		} else {
+			slow = append(slow, w.Address)
+		}
+	}
+	logf("balance days: backward tail of %s to %s: %d heavy and %d slow wallets to build", from.Format(apiDateLayout), to.Format(apiDateLayout), len(heavy), len(slow))
+	store := func(a string, rows []BalanceDay) (int, error) {
+		n, err := s.storeWalletDays(chain, a, days, rows, 0, func(tx *gorm.DB) error {
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&BalanceBackBuilt{Chain: chain, Address: a}).Error; err != nil {
+				return err
+			}
+			return tx.Where("chain = ? AND address = ?", chain, a).Delete(&BalanceBackTail{}).Error
+		})
+		if err == nil && s.backBuildHook != nil {
+			err = s.backBuildHook(a)
+		}
+		return n, err
+	}
+	var built, refused, stored int
+	if segment <= 0 {
+		segment = ledgerSegmentBlocks
+	}
+	group = max(group, 1)
+	for lo := 0; lo < len(heavy); lo += group {
+		addrs := heavy[lo:min(lo+group, len(heavy))]
+		began := time.Now()
+		got, anchor, failed, err := s.segmentedHoldings(chain, ids, node, addrs, ends, segment, logf)
+		if err != nil {
+			return err
+		}
+		if err := reachedEnds(anchor, ends); err != nil {
+			return err
+		}
+		for _, a := range addrs {
+			if failed[a] != nil {
+				if err := s.db.Model(&BalanceBackTail{}).Where("chain = ? AND address = ?", chain, a).Update("failed", backTailRefused).Error; err != nil {
+					return err
+				}
+				refused++
+				continue
+			}
+			rows, err := dayRows(s.db, chain, a, days, ends, sameAnchor(len(days), anchor), got[a])
+			if err != nil {
+				return err
+			}
+			n, err := store(a, rows)
+			if err != nil {
+				return err
+			}
+			built, stored = built+1, stored+n
+		}
+		logf("balance days: backward tail heavy group of %d walked in %s: %d built, %d refused, %d rows stored so far", len(addrs), time.Since(began).Round(time.Second), built, refused, stored)
+	}
+	var mu sync.Mutex
+	var firstErr error
+	work := make(chan string)
+	var wg sync.WaitGroup
+	for w := 0; w < max(workers, 1); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for a := range work {
+				rows, err := s.backwardLightChange(chain, ids, node, a, days, ends)
+				var n int
+				if err == nil {
+					n, err = store(a, rows)
+				}
+				mu.Lock()
+				if err != nil && firstErr == nil {
+					firstErr = fmt.Errorf("a slow tail wallet: %w", err)
+				}
+				if err == nil {
+					built, stored = built+1, stored+n
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, a := range slow {
+		mu.Lock()
+		stop := firstErr != nil
+		mu.Unlock()
+		if stop {
+			break
+		}
+		work <- a
+	}
+	close(work)
+	wg.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	logf("balance days: backward tail of %s to %s done: %d built, %d refused, %d rows stored", from.Format(apiDateLayout), to.Format(apiDateLayout), built, refused, stored)
+	return s.joinBackward(chain, from, to, logf)
 }

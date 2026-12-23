@@ -197,7 +197,7 @@ func TestDryRunWalkBackComparesPriorRowsPostgres(t *testing.T) {
 	}
 	before := backRows(t, sc)
 	run := func(name string) WalkBackDryRun {
-		res, err := sc.s.DryRunWalkBack(segChain, sc.node, backDay(1), backDay(4), sc.wallets, 2, t.TempDir()+"/"+name, t.Logf)
+		res, err := sc.s.DryRunWalkBack(segChain, sc.node, backDay(1), backDay(4), sc.wallets, 2, t.TempDir()+"/"+name, WalkBackOptions{}, t.Logf)
 		require.NoError(t, err)
 		require.Equal(t, before, backRows(t, sc), "the dry run wrote nothing")
 		return res

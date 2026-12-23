@@ -33,7 +33,7 @@ func TestBackwardBuildKeepsBuiltRowsPostgres(t *testing.T) {
 			named = append(named, w)
 		}
 	}
-	res, err := sc.s.DryRunWalkBack(segChain, sc.node, d(3), d(4), named, 2, dir, t.Logf)
+	res, err := sc.s.DryRunWalkBack(segChain, sc.node, d(3), d(4), named, 2, dir, WalkBackOptions{}, t.Logf)
 	require.NoError(t, err)
 	require.Equal(t, len(named), res.Identical, "%+v", res)
 	require.Zero(t, res.Differs+res.Errors+res.NoStored+res.Deferred)
