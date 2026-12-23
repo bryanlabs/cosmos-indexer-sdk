@@ -135,7 +135,9 @@ func TestReconciliationEarlyStakingBankFlowsPostgres(t *testing.T) {
 	require.NoError(t, s.db.Exec("INSERT INTO taxable_events VALUES (?,150,'delegate','55','uatom',?,?,?,'',0)", message, addr, validator, validator).Error)
 	operator, err := AccountOperator(addr)
 	require.NoError(t, err)
-	sc.f.msg(165, fxe("create_validator", "validator", operator, "amount", "25uatom"))
+	// The chain names the signer on the message, as the staking module's
+	// message event and the self bond's coin_spent do.
+	sc.f.msg(165, fxe("create_validator", "validator", operator, "amount", "25uatom"), fxe("message", "sender", addr))
 	in, out, status, err := s.nativeBankFlows(apiMainnet, addr, 123, 243)
 	require.NoError(t, err)
 	require.Equal(t, balanceExact, status)
