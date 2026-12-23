@@ -190,7 +190,7 @@ func TestTagMigrateEndpoint(t *testing.T) {
 		require.Equal(t, 403, rr.Code, scopes)
 	}
 	rr = postMigrate(t, s, wallet, tags, "tax:read, tax:write")
-	require.Equal(t, 200, rr.Code, rr.Body.String())
+	requireJSONAnswer(t, tagMigratePath, rr)
 	var got struct {
 		Tags      UserTags     `json:"tags"`
 		Migration TagMigration `json:"migration"`

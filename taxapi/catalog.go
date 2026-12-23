@@ -12,6 +12,7 @@ import (
 // user tag vocabulary, the export formats and the Gaia releases reviewed. The
 // web "What we track" page and llms.txt render from this.
 func (s *Server) handleCatalog(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set(apiContentType, apiJSONContentType)
 	writeJSON(w, map[string]any{
 		apiMethodologyVersion: MethodologyVersion,
 		"methodology_date":    MethodologyDate,
