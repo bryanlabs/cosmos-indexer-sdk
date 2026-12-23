@@ -133,12 +133,16 @@ func (s *Server) deferHeavyWallet(chain, addr string) (bool, error) {
 }
 
 // heavyRows is walletRows up to ledgerHeavyRows for the balance build. A
-// module account whose block movements the index leaves out counts as light:
-// its walk refuses every day as incomplete without reading its events, so it
-// is never deferred to a build that would rebuild it a segment at a time.
+// module account whose block movements the index leaves out, or a validator's
+// consensus-key account, counts as light: its walk refuses every day as
+// incomplete without reading its events, so it is never deferred to a build
+// that would rebuild it a segment at a time.
 func (s *Server) heavyRows(chain, addr string) (int64, error) {
 	if filteredModuleAccount(chain, addr) != "" {
 		return 0, nil
+	}
+	if consensus, err := s.consensusAccount(chain, addr); err != nil || consensus {
+		return 0, err
 	}
 	return s.walletRows(addr, ledgerHeavyRows)
 }
@@ -147,8 +151,14 @@ func (s *Server) heavyRows(chain, addr string) (int64, error) {
 // any rows stored for it.
 func (s *Server) deferWallet(chain, addr string, n int64, mark func(tx *gorm.DB) error) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Where("chain = ? AND address = ?", chain, addr).Delete(&BalanceDay{}).Error; err != nil {
-			return err
+		res := tx.Where("chain = ? AND address = ?", chain, addr).Delete(&BalanceDay{})
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected > 0 {
+			if err := fenceSupplyRollup(tx, chain, time.Time{}); err != nil {
+				return err
+			}
 		}
 		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&BalanceDeferred{Chain: chain, Address: addr, Rows: n}).Error; err != nil {
 			return err
@@ -574,6 +584,9 @@ func (s *Server) BuildDeferredBalanceDays(chain string, node *ledgerNode, segmen
 					return err
 				}
 			}
+			if written > 0 {
+				return fenceSupplyRollup(tx, chain, from)
+			}
 			return nil
 		})
 		if err != nil {
@@ -660,6 +673,9 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 	err = s.lockBalanceBuild(chain, func(tx *gorm.DB, b *BalanceBuild) error {
 		if b.AppendingTo != nil {
 			return fmt.Errorf("an append through %s is unfinished; finish it with -days-append first", b.AppendingTo.Format(apiDateLayout))
+		}
+		if err := fenceSupplyRollup(tx, chain, from); err != nil {
+			return err
 		}
 		if b.FromDay != nil && (from.After(b.ToDay.AddDate(0, 0, 1)) || to.Before(b.FromDay.AddDate(0, 0, -1))) {
 			return fmt.Errorf("the span %s to %s does not touch the built span %s to %s", from.Format(apiDateLayout), to.Format(apiDateLayout), b.FromDay.Format(apiDateLayout), b.ToDay.Format(apiDateLayout))
@@ -781,6 +797,9 @@ func (s *Server) BuildBalanceDays(chain, prefix string, node *ledgerNode, from, 
 		}
 		b.BuildingFrom, b.BuildingTo, b.Cursor = nil, nil, ""
 		build = *b
+		if err := fenceSupplyRollup(tx, chain, from); err != nil {
+			return err
+		}
 		return tx.Save(b).Error
 	})
 	if err != nil {

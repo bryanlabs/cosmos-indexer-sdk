@@ -36,9 +36,10 @@ func FilteredModules(chain string) []string {
 }
 
 // StoredDayServed reports whether the API serves a stored row of addr with
-// status as the rebuilt balance.
-func StoredDayServed(chain, addr, status string) bool {
-	return storedDayServed(chain, addr, BalanceDay{Status: status})
+// status as the rebuilt balance; consensus is whether addr is in
+// ConsensusAccounts.
+func StoredDayServed(chain, addr, status string, consensus bool) bool {
+	return storedDayServed(chain, addr, BalanceDay{Status: status}, consensus)
 }
 
 // StoredLiquid is the liquid map of a stored row's holdings text, with the

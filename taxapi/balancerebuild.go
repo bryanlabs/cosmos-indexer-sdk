@@ -75,14 +75,46 @@ func (s *Server) RebuildBalanceDaysFor(chain, prefix string, node *ledgerNode, a
 // equal rows against the preserved prefix as usual. A pending correction is
 // removed only with the complete replacement, never by a partial walk.
 func (s *Server) RebuildBalanceDaysFrom(chain, prefix string, node *ledgerNode, addressIDs []int64, listed []string, fromDay time.Time, workers int, write bool, before, after, rollback io.Writer, expect RebuildExpect, logf func(string, ...any)) (BalanceRebuild, error) {
-	var out BalanceRebuild
 	if node == nil {
-		return out, errors.New("a balance rebuild reads the node, and none is configured")
+		return BalanceRebuild{}, errors.New("a balance rebuild reads the node, and none is configured")
 	}
 	addrs, err := s.rebuildAddresses(chain, prefix, addressIDs, listed)
 	if err != nil {
-		return out, err
+		return BalanceRebuild{}, err
 	}
+	return s.rebuildBalanceDays(chain, prefix, node, addrs, fromDay, workers, write, before, after, rollback, expect, logf)
+}
+
+// SeedBalanceDaysFor stores the days of the listed accounts that have no
+// stored day at all, over the whole built span, through the same walk-back
+// and files as a rebuild. They are wallets the build never listed: every
+// event naming them was indexed after it ran (an older height backfilled
+// later), or none names them. A listed account that already has a stored
+// day refuses the seed, as do filtered module and consensus accounts, whose
+// days are not served.
+func (s *Server) SeedBalanceDaysFor(chain, prefix string, node *ledgerNode, listed []string, workers int, write bool, before, after, rollback io.Writer, expect RebuildExpect, logf func(string, ...any)) (BalanceRebuild, error) {
+	if node == nil {
+		return BalanceRebuild{}, errors.New("a balance seed reads the node, and none is configured")
+	}
+	if len(listed) == 0 {
+		return BalanceRebuild{}, errors.New("no addresses")
+	}
+	addrs, err := s.resolveBalanceAddresses(chain, prefix, nil, listed, false)
+	if err != nil {
+		return BalanceRebuild{}, err
+	}
+	unseeded, err := s.UnseededAddresses(chain, addrs)
+	if err != nil {
+		return BalanceRebuild{}, err
+	}
+	if len(unseeded) != len(addrs) {
+		return BalanceRebuild{}, fmt.Errorf("%d of %d listed addresses are unseeded accounts; a seed stores only wallets with no stored day that are not module or consensus accounts", len(unseeded), len(addrs))
+	}
+	return s.rebuildBalanceDays(chain, prefix, node, addrs, time.Time{}, workers, write, before, after, rollback, expect, logf)
+}
+
+func (s *Server) rebuildBalanceDays(chain, prefix string, node *ledgerNode, addrs []string, fromDay time.Time, workers int, write bool, before, after, rollback io.Writer, expect RebuildExpect, logf func(string, ...any)) (BalanceRebuild, error) {
+	var out BalanceRebuild
 	build, err := s.balanceBuild(chain)
 	if err != nil {
 		return out, err
@@ -234,6 +266,9 @@ func (s *Server) RebuildBalanceDaysFrom(chain, prefix string, node *ledgerNode, 
 			if err := replaceWalletDays(tx, chain, a, days, rows[i]); err != nil {
 				return fmt.Errorf("wallet %d: %w", i+1, err)
 			}
+		}
+		if err := fenceSupplyRollup(tx, chain, days[0]); err != nil {
+			return err
 		}
 		return tx.Where("chain = ? AND address IN ?", chain, addrs).Delete(&BalanceAppended{}).Error
 	}

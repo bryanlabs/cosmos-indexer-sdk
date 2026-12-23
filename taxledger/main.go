@@ -26,6 +26,16 @@
 // together, and clears their deferral. -days-only limits it to a
 // comma-separated list of those wallets.
 //
+// With -days-supply-backfill it sums the stored days of the built span into
+// the per-day supply rollup (tax_balance_supply_days), reading the table in
+// page ranges of -days-supply-backfill-pages, each one statement inside
+// -days-rebuild-statement-timeout; -days-supply-backfill-write stores it.
+// -days-append -days-supply-rollup then adds each appended day to it.
+//
+// With -days-unseeded it lists, read only, the accounts a holder list or a
+// range of newly indexed blocks names that have no stored day at all, and
+// -days-rebuild with -days-seed builds those over the whole built span.
+//
 // With -commission-flows it traces every validator's withdrawn commission
 // from -commission-flows-from to today and stores where it went (OPS-818).
 //
@@ -130,6 +140,11 @@ func main() {
 	daysAppendTip := flag.Int64("days-append-dry-run-tip-blocks", 600, "blocks past the end of -days-append-dry-run-day the replayed plan takes as the tip")
 	daysAppendTimeout := flag.Duration("days-append-dry-run-statement-timeout", time.Minute, "read only: per-statement limit of -days-append-dry-run")
 	daysRebuild := flag.String("days-rebuild", "", "file of address ids, account addresses or module:<name> lines for filtered module accounts, one per line, whose stored balance days are rebuilt over the built span")
+	daysSeed := flag.Bool("days-seed", false, "with -days-rebuild: seed accounts that have no stored day at all over the built span, instead of rebuilding stored ones (refuses a listed account that has one)")
+	daysUnseeded := flag.String("days-unseeded", "", "read only: new private file to write the unseeded accounts to, one per line: those -days-unseeded-candidates lists or blocks -days-unseeded-after-block-id to -days-unseeded-through-block-id name, with no stored day")
+	daysUnseededCandidates := flag.String("days-unseeded-candidates", "", "file of account addresses, one per line, -days-unseeded checks (a holder list read from chain state)")
+	daysUnseededAfter := flag.Int64("days-unseeded-after-block-id", -1, "with -days-unseeded: also check the accounts named in the blocks indexed after this block id")
+	daysUnseededThrough := flag.Int64("days-unseeded-through-block-id", 0, "with -days-unseeded-after-block-id: the last block id read")
 	daysRebuildTimeout := flag.Duration("days-rebuild-statement-timeout", time.Minute, "per-statement database limit for -days-rebuild and -days-invalidate-from")
 	daysRebuildFrom := flag.String("days-rebuild-from", "", "first corrected UTC day for -days-rebuild; preserves all earlier rows")
 	daysInvalidateFrom := flag.String("days-invalidate-from", "", "with -days-rebuild: fence these touched wallets from this UTC day before reindexing, rather than rebuilding; -days-rebuild-write applies it")
@@ -138,6 +153,10 @@ func main() {
 	daysRebuildWrite := flag.Bool("days-rebuild-write", false, "replace the rows; without it the rebuild only writes its files")
 	daysRebuildBefore := flag.String("days-rebuild-expect-before-sha256", "", "with -days-rebuild, store nothing unless the before.jsonl it writes has this digest")
 	daysRebuildAfter := flag.String("days-rebuild-expect-after-sha256", "", "with -days-rebuild, store nothing unless the after.jsonl it writes, anchor_height fields removed, has this digest")
+	daysSupply := flag.Bool("days-supply-rollup", false, "with -days-append: also store the per-day supply rollup of the appended days (tax_balance_supply_days)")
+	daysSupplyBackfill := flag.Bool("days-supply-backfill", false, "sum the stored days of the built span into the per-day supply rollup; read only unless -days-supply-backfill-write")
+	daysSupplyPages := flag.Int64("days-supply-backfill-pages", 20000, "table pages -days-supply-backfill reads per statement")
+	daysSupplyWrite := flag.Bool("days-supply-backfill-write", false, "store the rollup -days-supply-backfill sums")
 	daysDeferred := flag.Bool("days-deferred", false, "build the deferred heavy wallets over the stored balance build's span")
 	daysSegment := flag.Int64("days-segment", 2000, "blocks read at a time by -days-deferred")
 	daysReaders := flag.Int("days-readers", 1, "segments -days-deferred reads at once, each on its own connection")
@@ -292,6 +311,30 @@ func main() {
 	if *deriveLabels != "" {
 		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", deriveTimeout.Milliseconds()), "plan_cache_mode=force_custom_plan")
 	}
+	if *daysSeed && (*daysRebuild == "" || *daysRebuildFrom != "" || *daysInvalidateFrom != "") {
+		log.Fatal("-days-seed seeds the whole built span of a -days-rebuild list")
+	}
+	if *daysUnseeded != "" && (otherOp || *daysRebuild != "" || *daysDeferred || *daysAppendDry != "" || *recheck || *repeated || *apply || *backup != "") {
+		log.Fatal("-days-unseeded cannot be combined with another ledger operation")
+	}
+	if *daysUnseeded != "" {
+		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", daysRebuildTimeout.Milliseconds()))
+	}
+	if *daysSupply && !*daysAppend {
+		log.Fatal("-days-supply-rollup belongs to -days-append")
+	}
+	if *daysSupplyWrite && !*daysSupplyBackfill {
+		log.Fatal("-days-supply-backfill-write belongs to -days-supply-backfill")
+	}
+	if *daysSupplyBackfill && (otherOp || *daysRebuild != "" || *daysDeferred || *daysAppendDry != "" || *daysUnseeded != "" || *recheck || *repeated || *apply || *backup != "") {
+		log.Fatal("-days-supply-backfill cannot be combined with another ledger operation")
+	}
+	if *daysSupplyBackfill {
+		runtime = append(runtime, fmt.Sprintf("statement_timeout=%d", daysRebuildTimeout.Milliseconds()))
+		if !*daysSupplyWrite {
+			runtime = append(runtime, "default_transaction_read_only=on")
+		}
+	}
 	if *daysRebuild != "" {
 		if *daysRebuildTimeout < time.Millisecond {
 			log.Fatal("-days-rebuild-statement-timeout must be at least 1ms")
@@ -412,11 +455,19 @@ func main() {
 		return
 	}
 	if *daysAppend {
-		appendDays(db, *chain, *daysWorkers)
+		appendDays(db, *chain, *daysWorkers, *daysSupply)
+		return
+	}
+	if *daysSupplyBackfill {
+		backfillSupply(db, *chain, *daysSupplyPages, *daysSupplyWrite)
+		return
+	}
+	if *daysUnseeded != "" {
+		unseededDays(db, *chain, *daysUnseeded, *daysUnseededCandidates, *daysUnseededAfter, *daysUnseededThrough)
 		return
 	}
 	if *daysRebuild != "" {
-		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysRebuildFrom, *daysInvalidateFrom, *daysWorkers, *daysRebuildWrite, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter})
+		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysRebuildFrom, *daysInvalidateFrom, *daysWorkers, *daysRebuildWrite, *daysSeed, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter})
 		return
 	}
 	if *daysDeferred {
@@ -529,7 +580,7 @@ func buildDays(db *gorm.DB, chain, fromText, toText string, batch, workers int) 
 	}
 }
 
-func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalidateText string, workers int, write bool, expect taxapi.RebuildExpect) {
+func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalidateText string, workers int, write, seed bool, expect taxapi.RebuildExpect) {
 	raw, err := os.ReadFile(idsPath)
 	if err != nil {
 		log.Fatal(err)
@@ -575,7 +626,16 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalid
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
 	var r taxapi.BalanceRebuild
-	if invalidateText != "" {
+	if seed && len(ids) > 0 {
+		log.Fatal("-days-seed lists account addresses, not address ids")
+	}
+	if seed {
+		node, nerr := taxapi.NewLedgerNode()
+		if nerr != nil {
+			log.Fatal(nerr)
+		}
+		r, err = srv.SeedBalanceDaysFor(chain, "cosmos", node, listed, workers, write, before, after, rollback, expect, log.Printf)
+	} else if invalidateText != "" {
 		from, _ := time.Parse(time.DateOnly, invalidateText)
 		r, err = srv.InvalidateBalanceDaysFor(chain, "cosmos", ids, listed, from, write, before, after, rollback)
 	} else {
@@ -671,7 +731,7 @@ func useAbsent(srv *taxapi.Server) {
 	log.Printf("absent proofs: %d validator heights", len(absent))
 }
 
-func appendDays(db *gorm.DB, chain string, workers int) {
+func appendDays(db *gorm.DB, chain string, workers int, supply bool) {
 	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}
@@ -681,6 +741,7 @@ func appendDays(db *gorm.DB, chain string, workers int) {
 	}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
+	srv.SetSupplyRollup(supply)
 	through := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
 	if err := srv.AppendBalanceDays(chain, "cosmos", node, through, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)

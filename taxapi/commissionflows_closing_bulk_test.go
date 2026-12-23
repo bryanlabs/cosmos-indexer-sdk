@@ -3,6 +3,7 @@ package taxapi
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -29,6 +30,9 @@ func TestStoredClosingSkip(t *testing.T) {
 		{"pending reindex", wallet, BalanceDay{Status: balanceReindexPending, Holdings: "{}"}, true, closingReindexPending},
 		{"incomplete row", wallet, BalanceDay{Status: balanceIncompleteS, Reason: "x", Holdings: "{}"}, true, closingStatusRow},
 		{"filtered module account", module, clean, true, closingFilteredModule},
+		{"feemarket collector", moduleAccount("feemarket-fee-collector"), clean, true, closingFilteredModule},
+		{"consensus account", wallet, clean, true, closingConsensus},
+		{"consensus account with no row", wallet, BalanceDay{}, false, closingNoRow},
 		{"module account on another chain", module, clean, true, ""},
 		{"served row", wallet, clean, true, ""},
 	}
@@ -37,10 +41,11 @@ func TestStoredClosingSkip(t *testing.T) {
 		if c.name == "module account on another chain" {
 			chain = apiTestnet
 		}
-		require.Equal(t, c.want, storedClosingSkip(chain, c.addr, c.row, c.ok), c.name)
+		consensus := strings.HasPrefix(c.name, "consensus account")
+		require.Equal(t, c.want, storedClosingSkip(chain, c.addr, c.row, c.ok, consensus), c.name)
 		// The skip is exactly historicalBalances' choice between serving
 		// the stored row and reading the wallet another way.
-		served := c.ok && c.row.Status != balanceReindexPending && storedDayServed(chain, c.addr, c.row)
+		served := c.ok && c.row.Status != balanceReindexPending && storedDayServed(chain, c.addr, c.row, consensus)
 		require.Equal(t, served, c.want == "", c.name)
 	}
 }

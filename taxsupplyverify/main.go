@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -425,6 +426,21 @@ func run(ctx context.Context, c config, w io.Writer) error {
 			break
 		}
 	}
+
+	// The consensus accounts whose stored days the API refuses, by its rule.
+	var cons []string
+	if err := d.query(ctx, func(r pgx.Rows) error { var c string; cons = append(cons, c); return r.Scan(&cons[len(cons)-1]) },
+		`SELECT cons_address FROM tax_validator_consensus`); err != nil {
+		return fmt.Errorf("recorded validators: %w", err)
+	}
+	consensus, err := taxapi.ConsensusAccounts(cons)
+	if err != nil {
+		return err
+	}
+	for a := range consensus {
+		in.ConsensusAccounts = append(in.ConsensusAccounts, a)
+	}
+	sort.Strings(in.ConsensusAccounts)
 
 	// Each holder's stored row in force, by the API's own probe.
 	asked := map[string]bool{}
