@@ -33,13 +33,17 @@ func (FeePayerMove) TableName() string { return "tax_fee_payer_moves" }
 
 // feeMovesRel is the relation of fee payer moves the readers join, with
 // columns tx_id, indexed_payer_id and payer_id, and its parameters. With
-// moves off it is empty.
+// moves off, or before the table exists (a database not yet migrated by this
+// release, or a fixture without it), it is empty, so fees read as stored.
 func (s *Server) feeMovesRel() (string, map[string]any) {
 	const empty = "(SELECT NULL::bigint AS tx_id, NULL::bigint AS indexed_payer_id, NULL::bigint AS payer_id WHERE false)"
 	if s.feeMovesOff {
 		return empty, map[string]any{}
 	}
 	if s.feeMovePreview == nil {
+		if !s.feeMovesTableExists() {
+			return empty, map[string]any{}
+		}
 		return "tax_fee_payer_moves", map[string]any{}
 	}
 	if len(s.feeMovePreview) == 0 {
@@ -48,6 +52,26 @@ func (s *Server) feeMovesRel() (string, map[string]any) {
 	raw, _ := json.Marshal(s.feeMovePreview)
 	return "(SELECT * FROM jsonb_to_recordset(CAST(@fm_rows AS jsonb)) AS fm(tx_id bigint, indexed_payer_id bigint, payer_id bigint))",
 		map[string]any{"fm_rows": string(raw)}
+}
+
+// feeMovesTableExists reports whether tax_fee_payer_moves resolves on s's
+// connection. Once it has, it is not asked again. A failed check reports the
+// table present, so the fee read itself fails rather than reading no moves.
+func (s *Server) feeMovesTableExists() bool {
+	if s.feeMovesSeen != nil && s.feeMovesSeen.Load() {
+		return true
+	}
+	if s.db == nil {
+		return false
+	}
+	var exists bool
+	if err := s.db.Raw("SELECT to_regclass('tax_fee_payer_moves') IS NOT NULL").Scan(&exists).Error; err != nil {
+		return true
+	}
+	if exists && s.feeMovesSeen != nil {
+		s.feeMovesSeen.Store(true)
+	}
+	return exists
 }
 
 // UseFeePayerMovePreview makes s read the given moves in place of the

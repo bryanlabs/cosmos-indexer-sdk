@@ -183,6 +183,41 @@ func TestFeePayerMovesOffAndPreviewPostgres(t *testing.T) {
 	require.Equal(t, 3, n)
 }
 
+// A database this release has not migrated yet, and a fixture without the
+// table, read every fee at its stored payer; the moves apply once the table
+// exists, without a restart.
+func TestFeePayerMovesMissingTablePostgres(t *testing.T) {
+	db := feePayerMovesDB(t)
+	ids := []int64{1}
+	start, end := time.Date(2026, 1, 1, 1, 0, 0, 0, time.UTC), time.Date(2026, 1, 1, 3, 0, 0, 0, time.UTC)
+	require.NoError(t, db.Exec("DROP TABLE tax_fee_payer_moves").Error)
+	s := NewServer(db, nil, DefaultNativeAsset)
+	member, _, err := s.ledgerFees(apiMainnet, ids, "cosmos1member", 0, 100, nil)
+	require.NoError(t, err)
+	n, sum := ledgerFeeTotal(t, member)
+	require.Equal(t, 3, n)
+	require.Equal(t, int64(23), sum)
+	for _, readOnly := range []bool{false, true} {
+		s.readOnlyLedger = readOnly
+		multisig, err := s.walletFees(apiMainnet, "cosmos1multisig", start, end)
+		require.NoError(t, err)
+		n, sum = reportFeeTotal(t, multisig)
+		require.Equal(t, 1, n, "read only %v", readOnly)
+		require.Equal(t, int64(9), sum, "read only %v", readOnly)
+	}
+	require.False(t, s.feeMovesSeen.Load())
+
+	require.NoError(t, db.Exec("CREATE TEMP TABLE tax_fee_payer_moves (tx_id bigint PRIMARY KEY, indexed_payer_id bigint NOT NULL, payer_id bigint NOT NULL)").Error)
+	require.NoError(t, db.Exec("INSERT INTO tax_fee_payer_moves VALUES (2,1,2),(3,1,2),(4,3,2)").Error)
+	s.readOnlyLedger = false
+	member, _, err = s.ledgerFees(apiMainnet, ids, "cosmos1member", 0, 100, nil)
+	require.NoError(t, err)
+	n, sum = ledgerFeeTotal(t, member)
+	require.Equal(t, 2, n)
+	require.Equal(t, int64(16), sum)
+	require.True(t, s.feeMovesSeen.Load())
+}
+
 func TestReadFeePayerMoves(t *testing.T) {
 	dir := t.TempDir()
 	write := func(body string) string {

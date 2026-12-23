@@ -139,6 +139,9 @@ type Server struct {
 	// read-only check, stands in for that table.
 	feeMovesOff    bool
 	feeMovePreview []FeePayerMove
+	// feeMovesSeen, shared with the readers made from s, records that
+	// tax_fee_payer_moves exists, so its presence is checked only until then.
+	feeMovesSeen *atomic.Bool
 	// blockReads, set only on a repair run's own Server, reads a wallet's
 	// events from the blocks of a window a few blocks wide instead of from
 	// the wallet's attribute index, which module accounts fill with millions
@@ -160,7 +163,7 @@ type Server struct {
 }
 
 func NewServer(db *gorm.DB, oracle *Oracle, native NativeAsset) *Server {
-	return &Server{db: db, oracle: oracle, native: native, consensus: &consensusAccounts{}, covRollup: newCoverageRollup(db), staking: newStakingTables(db), unbonding: newUnbondingCalendarFromEnv(), earlyHub: earlyHubLedgerFromEnv()}
+	return &Server{db: db, oracle: oracle, native: native, consensus: &consensusAccounts{}, covRollup: newCoverageRollup(db), staking: newStakingTables(db), unbonding: newUnbondingCalendarFromEnv(), earlyHub: earlyHubLedgerFromEnv(), feeMovesSeen: new(atomic.Bool)}
 }
 
 func (s *Server) Handler() http.Handler {
