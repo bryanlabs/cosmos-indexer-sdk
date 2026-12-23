@@ -75,18 +75,23 @@ ORDER BY b.height, me.id, a.index`,
 		}
 	}
 	var extra []ledgerEvent
+	// Both message-list reads in this file start from the messages' primary
+	// key and look each message's events up by message id. Written as a
+	// plain message_id IN list, the planner estimates about 1,700 events per
+	// message and past roughly a hundred messages scans the whole
+	// message_events index in parallel instead (over a minute).
 	if err := inChunks(senderMsgs, func(chunk []uint64) error {
 		var part []ledgerAttrRow
 		if err := s.db.Raw(`
 SELECT me.id AS event_id, me.message_id, b.height, b.time_stamp, 1 AS phase, t.type, k.key, a.value
-FROM message_events me
+FROM messages m
+CROSS JOIN LATERAL (SELECT e.id, e.message_id, e.message_event_type_id FROM message_events e WHERE e.message_id = m.id OFFSET 0) me
 JOIN message_event_types t ON t.id = me.message_event_type_id
-JOIN messages m ON m.id = me.message_id
 JOIN txes x ON x.id = m.tx_id
 JOIN blocks b ON b.id = x.block_id
 JOIN message_event_attributes a ON a.message_event_id = me.id
 JOIN message_event_attribute_keys k ON k.id = a.message_event_attribute_key_id
-WHERE me.message_id IN @msgs AND t.type = 'transfer'
+WHERE m.id IN @msgs AND t.type = 'transfer'
 ORDER BY b.height, me.id, a.index`,
 			map[string]any{"msgs": chunk}).
 			Scan(&part).Error; err != nil {
@@ -318,14 +323,14 @@ ORDER BY te.message_id, te.sub_index`,
 		var part []ledgerAttrRow
 		if err := s.db.Raw(`
 SELECT me.id AS event_id, me.message_id, b.height, b.time_stamp, 1 AS phase, t.type, k.key, a.value
-FROM message_events me
+FROM messages m
+CROSS JOIN LATERAL (SELECT e.id, e.message_id, e.message_event_type_id FROM message_events e WHERE e.message_id = m.id OFFSET 0) me
 JOIN message_event_types t ON t.id = me.message_event_type_id
-JOIN messages m ON m.id = me.message_id
 JOIN txes x ON x.id = m.tx_id
 JOIN blocks b ON b.id = x.block_id
 JOIN message_event_attributes a ON a.message_event_id = me.id
 JOIN message_event_attribute_keys k ON k.id = a.message_event_attribute_key_id
-WHERE me.message_id IN @msgs AND t.type IN ('delegate', 'unbond', 'redelegate', 'cancel_unbonding_delegation')
+WHERE m.id IN @msgs AND t.type IN ('delegate', 'unbond', 'redelegate', 'cancel_unbonding_delegation')
 AND b.chain_id IN @ids
 ORDER BY b.height, me.message_id, me.id, a.index`,
 			map[string]any{"msgs": chunk, "ids": ids}).
