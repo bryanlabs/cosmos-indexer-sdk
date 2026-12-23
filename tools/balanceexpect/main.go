@@ -29,6 +29,11 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+// genesisValidators lists the export's validators once -genesis is read;
+// raw reads check them at every height too, so a delegation or unbonding to
+// a validator since removed from the set is still found.
+var genesisValidators []string
+
 type coin struct {
 	Denom  string `json:"denom"`
 	Amount string `json:"amount"`
@@ -119,7 +124,9 @@ func fromGenesis(path string, wanted map[string]bool) (int64, map[string]taxapi.
 	}
 	type rate struct{ tokens, shares decimal.Decimal }
 	rates := map[string]rate{}
+	genesisValidators = genesisValidators[:0]
 	for _, v := range g.AppState.Staking.Validators {
+		genesisValidators = append(genesisValidators, v.OperatorAddress)
 		t, err1 := decimal.NewFromString(v.Tokens)
 		s, err2 := decimal.NewFromString(v.DelegatorShares)
 		if err1 != nil || err2 != nil {
@@ -161,8 +168,7 @@ func fromGenesis(path string, wanted map[string]bool) (int64, map[string]taxapi.
 type archive struct {
 	origin string
 	client *http.Client
-	gap    time.Duration
-	last   time.Time
+	pace   *pacer
 }
 
 // get reads every page of one REST list at a height, waiting out the
@@ -170,9 +176,7 @@ type archive struct {
 func (a *archive) get(path string, height int64, field string, each func(json.RawMessage) error) error {
 	key := ""
 	for {
-		if wait := a.gap - time.Since(a.last); wait > 0 {
-			time.Sleep(wait)
-		}
+		a.pace.wait()
 		q := url.Values{"pagination.limit": {"100"}}
 		if key != "" {
 			q.Set("pagination.key", key)
@@ -182,7 +186,6 @@ func (a *archive) get(path string, height int64, field string, each func(json.Ra
 			return err
 		}
 		req.Header.Set("x-cosmos-block-height", strconv.FormatInt(height, 10))
-		a.last = time.Now()
 		resp, err := a.client.Do(req)
 		if err != nil {
 			// The request error names the URL, which holds the wallet.
@@ -199,6 +202,10 @@ func (a *archive) get(path string, height int64, field string, each func(json.Ra
 		}
 		if resp.StatusCode != http.StatusOK {
 			return fmt.Errorf("archive %s at %d: HTTP %d", strings.Split(path, "/")[2], height, resp.StatusCode)
+		}
+		// An archive that ignored the height would answer for its tip.
+		if got := resp.Header.Get("x-cosmos-block-height"); got != strconv.FormatInt(height, 10) {
+			return fmt.Errorf("archive %s at %d answered for height %q", strings.Split(path, "/")[2], height, got)
 		}
 		var page map[string]json.RawMessage
 		if err := json.Unmarshal(body, &page); err != nil {
@@ -274,7 +281,13 @@ func main() {
 	origin := flag.String("archive-rest", os.Getenv("ARCHIVE_REST"), "archive node REST origin for every other height")
 	heightList := flag.String("heights", "", "comma-separated block heights")
 	outPath := flag.String("out", "", "private JSONL output")
-	rps := flag.Float64("rps", 1, "archive requests per second")
+	rps := flag.Float64("rps", 1, "archive requests per second, REST and RPC together")
+	rpcOrigin := flag.String("archive-rpc", os.Getenv("ARCHIVE_RPC"), "archive node Tendermint RPC origin for raw store reads with proofs")
+	confirmFile := flag.String("confirm-rpc-file", "", "file holding a second archive's RPC origin: headers must match it, and a failed store read is asked of it once")
+	confirmRPS := flag.Float64("confirm-rps", 1, "second archive requests per second")
+	mode := flag.String("source", "auto", "rest: REST lists only; raw: proven store keys; auto: raw when -archive-rpc is set")
+	workers := flag.Int("workers", 4, "raw store reads in flight at once, paced together under -rps")
+	allValidators := flag.Bool("all-validators", false, "read every validator's keys at the height, not only the wallet's REST lists (always so before Gaia v6)")
 	flag.Parse()
 	if *outPath == "" || *heightList == "" {
 		log.Fatal("-heights and -out are required")
@@ -304,15 +317,50 @@ func main() {
 			log.Fatalf("genesis: %v", err)
 		}
 	}
-	a := &archive{origin: strings.TrimRight(*origin, "/"), client: &http.Client{Timeout: 60 * time.Second}, gap: time.Duration(float64(time.Second) / *rps)}
-	written, failed, err := write(*outPath, addrs, heights, genesisHeight, atGenesis, a)
+	client := &http.Client{Timeout: 120 * time.Second}
+	pace := &pacer{gap: time.Duration(float64(time.Second) / *rps)}
+	a := &archive{origin: strings.TrimRight(*origin, "/"), client: client, pace: pace}
+	var raw *rawReader
+	switch {
+	case *mode == "raw" || (*mode == "auto" && *rpcOrigin != ""):
+		if *rpcOrigin == "" || a.origin == "" {
+			log.Fatal("-source raw needs -archive-rpc and -archive-rest")
+		}
+		node := newRPCNode(*rpcOrigin, client, pace)
+		node.workers = *workers
+		if *confirmFile != "" {
+			b, err := os.ReadFile(*confirmFile)
+			if err != nil {
+				log.Fatal("confirm-rpc-file unreadable")
+			}
+			node.confirm = newRPCNode(strings.TrimSpace(string(b)), client, &pacer{gap: time.Duration(float64(time.Second) / *confirmRPS)})
+		}
+		raw = newRawReader(node, a)
+		raw.allValidators = *allValidators
+		raw.extraValidators = genesisValidators
+	case *mode == "rest" || *mode == "auto":
+	default:
+		log.Fatalf("-source %q", *mode)
+	}
+	written, failed, err := write(*outPath, addrs, heights, genesisHeight, atGenesis, a, raw)
 	if err != nil {
 		log.Fatalf("out: %v", err)
 	}
 	fmt.Printf("wrote %d expected states, %d failed\n", written, failed)
+	if raw != nil {
+		n := raw.rpc
+		fmt.Printf("raw store reads %d, proofs verified %d (absent %d), headers checked %d, confirmed on the second archive %d, store reads retried there %d\n", n.reads, n.proofs, n.absent, len(n.roots), n.confirmed, n.fallbacks)
+	}
 }
 
-func write(path string, addrs []string, heights []int64, genesisHeight int64, atGenesis map[string]taxapi.HeightHoldings, a *archive) (written, failed int, err error) {
+// expected is one line of the output: the holdings, and for a raw read where
+// each section's list came from.
+type expected struct {
+	taxapi.HeightHoldings
+	Sources map[string]string `json:"sources,omitempty"`
+}
+
+func write(path string, addrs []string, heights []int64, genesisHeight int64, atGenesis map[string]taxapi.HeightHoldings, a *archive, raw *rawReader) (written, failed int, err error) {
 	out, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return 0, 0, err
@@ -325,13 +373,21 @@ func write(path string, addrs []string, heights []int64, genesisHeight int64, at
 	enc := json.NewEncoder(out)
 	for i, addr := range addrs {
 		for _, h := range heights {
-			r := atGenesis[addr]
-			if h != genesisHeight {
+			r := expected{HeightHoldings: atGenesis[addr]}
+			if h == genesisHeight {
+				r.Sources = map[string]string{"all": "genesis export"}
+			} else {
 				if a.origin == "" {
 					return written, failed, fmt.Errorf("height %d needs -archive-rest", h)
 				}
 				var gerr error
-				if r, gerr = a.holdings(addr, h); gerr != nil {
+				if raw != nil {
+					r.HeightHoldings, r.Sources, gerr = raw.holdings(addr, h)
+				} else {
+					r.HeightHoldings, gerr = a.holdings(addr, h)
+					r.Sources = map[string]string{"all": "REST lists at the height"}
+				}
+				if gerr != nil {
 					failed++
 					fmt.Printf("wallet %d height %d: %v\n", i+1, h, gerr)
 					continue

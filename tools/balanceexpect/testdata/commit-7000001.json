@@ -1,0 +1,19 @@
+{
+ "jsonrpc": "2.0",
+ "id": -1,
+ "result": {
+  "signed_header": {
+   "header": {
+    "chain_id": "cosmoshub-4",
+    "height": "7000001",
+    "app_hash": "BB9B47C2F084279E0D97E2BA53AB93FEB1F751C9E028AF05EF53C8ADAFAADA39"
+   },
+   "commit": {
+    "height": "7000001",
+    "block_id": {
+     "hash": "A2777D9528FD16E7B34B311E6F9ED772258915832F1D07FB1E9431106887A7F4"
+    }
+   }
+  }
+ }
+}
