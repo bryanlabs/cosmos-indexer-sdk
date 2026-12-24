@@ -74,6 +74,20 @@ func TestUndoUnbondProvenByBlockMove(t *testing.T) {
 	if _, bound := undo(in); bound.Sign() == 0 {
 		t.Fatalf("another move in the block was taken as proof")
 	}
+
+	// A block change that fits a request but pays other tokens than the
+	// event names is not this unbond alone, so the bound stands.
+	evPaid := ev
+	ev = ledgerEvent{ID: 1, Msg: 7, Height: h, Phase: 1, Type: "unbond", Attrs: []ledgerAttr{
+		{Key: "validator", Value: "val"}, {Key: "delegator", Value: "w"},
+		{Key: "amount", Value: req.String() + "uatom"}, {Key: "completion_time", Value: "2026-01-01T00:00:00Z"},
+	}}
+	in = ledgerInput{Address: "w", BondDenom: "uatom", Samples: samples,
+		Anchor: ledgerAnchor{Height: h, Rates: map[string]validatorRate{"val": post}}}
+	if _, bound := undo(in); bound.Sign() == 0 {
+		t.Fatalf("a block change paying other tokens than the event was taken as proof")
+	}
+	ev = evPaid
 }
 
 // A redelegation names the tokens asked for; a one-token-per-share

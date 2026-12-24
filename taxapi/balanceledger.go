@@ -1009,8 +1009,10 @@ func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledge
 				}
 				// Since Gaia v15 the event names only the tokens paid, so the
 				// request was amt or amt+1. The validator's change in the
-				// block can prove which and the shares taken.
-				if s, _, ok := book.provenTake(v, ev.Height, amt, amt.Add(one)); ok {
+				// block can prove which and the shares taken. The tokens it
+				// lost must be the tokens the event paid, or another move
+				// touched it.
+				if s, p, ok := book.provenTake(v, ev.Height, amt, amt.Add(one)); ok && p.Equal(amt) {
 					add(v, s, s)
 					continue
 				}
