@@ -17,11 +17,28 @@ import (
 )
 
 // StatusError is a response other than 200. Message is the service's own
-// JSON error message, when it sent one; the error text leaves it out, since
-// it can echo request values.
+// JSON error message, when it sent one, and Data a JSON-RPC error's data (a
+// CometBFT RPC sends its reason there, under a generic message); the error
+// text leaves both out, since they can echo request values.
 type StatusError struct {
 	Code    int
 	Message string
+	Data    string
+}
+
+// errorBody is the part of an error response a StatusError keeps: a REST
+// service's message, or a JSON-RPC error's data.
+type errorBody struct {
+	Message string `json:"message"`
+	Error   struct {
+		Data string `json:"data"`
+	} `json:"error"`
+}
+
+func statusError(code int, raw []byte) *StatusError {
+	var body errorBody
+	_ = json.Unmarshal(raw, &body)
+	return &StatusError{Code: code, Message: body.Message, Data: body.Error.Data}
 }
 
 func (e *StatusError) Error() string { return fmt.Sprintf("service HTTP status %d", e.Code) }
@@ -172,12 +189,8 @@ func (e *Endpoint) GetJSONWithHeaders(path string, query url.Values, headers map
 			if resp.StatusCode == http.StatusOK || e.retry == nil || resp.StatusCode < 500 {
 				defer resp.Body.Close()
 				if resp.StatusCode != http.StatusOK {
-					var body struct {
-						Message string `json:"message"`
-					}
 					raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-					_ = json.Unmarshal(raw, &body)
-					return &StatusError{Code: resp.StatusCode, Message: body.Message}
+					return statusError(resp.StatusCode, raw)
 				}
 				if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
 					var ne net.Error
@@ -189,13 +202,9 @@ func (e *Endpoint) GetJSONWithHeaders(path string, query url.Values, headers map
 				return nil
 			}
 			status = resp.StatusCode
-			var body struct {
-				Message string `json:"message"`
-			}
 			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 			resp.Body.Close()
-			_ = json.Unmarshal(raw, &body)
-			se := &StatusError{Code: status, Message: body.Message}
+			se := statusError(status, raw)
 			if e.retry.Answer != nil && e.retry.Answer(se) {
 				return se
 			}
