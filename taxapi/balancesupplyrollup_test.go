@@ -108,10 +108,15 @@ func TestSupplyRollupPostgres(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 2, dry.Statements)
 	require.EqualValues(t, len(rows), dry.Rows)
+	// A wait before each statement (the quiet minutes) changes nothing stored.
+	waits := 0
+	SupplyBackfillWait = func() { waits++ }
 	out, err := s.BackfillSupplyRollup("mainnet", 1, true, t.Logf)
+	SupplyBackfillWait = nil
 	require.NoError(t, err)
 	require.True(t, out.Written)
 	require.Equal(t, 2*int(out.Pages), out.Statements)
+	require.Equal(t, out.Statements, waits)
 	require.Equal(t, 5, out.Days)
 	require.EqualValues(t, 405, out.Wallets)
 	require.Greater(t, out.Pages, int64(3))
