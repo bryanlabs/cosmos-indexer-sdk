@@ -127,6 +127,9 @@ type ledgerInput struct {
 	// RateAt, when set, reads a validator's rate at the end of a block from
 	// chain state, for a point no recorded rate bounds on one side.
 	RateAt func(v string, height int64) (validatorRate, error)
+	// StateAt, when set, reads a validator's tokens and shares at the end of
+	// a block from the node, never an archive, for proving one staking move.
+	StateAt func(v string, height int64) (validatorRate, error)
 	// OnAbsent, when set, hears of each delegation RateAt found no validator
 	// for at a target, and whether it was shown as zero.
 	OnAbsent func(v string, height int64, sp shareSpan, accepted bool)
@@ -283,6 +286,10 @@ type rateBook struct {
 	fetch  func(string) ([]rateSample, error)
 	loaded map[string]bool
 	rates  map[string]validatorRate
+	// state reads the exact states a staking move is proven from, kept in
+	// states apart from the samples so the rate bounds do not change.
+	state  func(v string, height int64) (validatorRate, error)
+	states map[rateRead]*validatorRate
 }
 
 // samplesOf is v's samples, ascending, read on first use when the book
@@ -315,7 +322,7 @@ type rateRead struct {
 }
 
 func newRateBook(in ledgerInput) rateBook {
-	b := rateBook{unit: map[string]bool{}, samples: map[string][]rateSample{}, slashes: map[string][]ledgerSlash{}, anchor: in.Anchor.Height, read: in.RateAt, unread: map[rateRead]bool{}, absent: map[rateRead]bool{}}
+	b := rateBook{unit: map[string]bool{}, samples: map[string][]rateSample{}, slashes: map[string][]ledgerSlash{}, anchor: in.Anchor.Height, read: in.RateAt, unread: map[rateRead]bool{}, absent: map[rateRead]bool{}, state: in.StateAt, states: map[rateRead]*validatorRate{}}
 	for _, sl := range in.Slashes {
 		b.slashes[sl.Validator] = append(b.slashes[sl.Validator], sl)
 	}
@@ -435,6 +442,87 @@ func (b rateBook) sharesFor(v string, h int64, tlo, thi decimal.Decimal) (decima
 		return tlo, thi, err
 	}
 	return shareTrunc(tlo.DivRound(rhi, rateDigits)), shareTrunc(thi.DivRound(rlo, rateDigits)), nil
+}
+
+// stateAt is v's tokens and shares at the end of block h: a sample the book
+// holds, or the node's state, read once.
+func (b rateBook) stateAt(v string, h int64) (validatorRate, bool) {
+	if ss, err := b.samplesOf(v); err == nil {
+		i := sort.Search(len(ss), func(k int) bool { return ss[k].Height >= h })
+		if i < len(ss) && ss[i].Height == h && ss[i].Rate.Tokens != nil {
+			return ss[i].Rate, true
+		}
+	}
+	if b.state == nil || h < 1 || h > b.anchor {
+		return validatorRate{}, false
+	}
+	key := rateRead{v, h}
+	r, seen := b.states[key]
+	if !seen {
+		got, err := b.state(v, h)
+		if err == nil && got.Tokens != nil {
+			r = &got
+		}
+		b.states[key] = r
+	}
+	if r == nil {
+		return validatorRate{}, false
+	}
+	return *r, true
+}
+
+// blockMove is how block h changed v's tokens and shares, from its state at
+// the ends of blocks h-1 and h. pre is the state the block started from.
+func (b rateBook) blockMove(v string, h int64) (pre validatorRate, dTokens, dShares decimal.Decimal, ok bool) {
+	pre, ok = b.stateAt(v, h-1)
+	if !ok || pre.Shares.Sign() <= 0 || pre.Tokens.Sign() <= 0 {
+		return pre, decimal.Zero, decimal.Zero, false
+	}
+	post, ok := b.stateAt(v, h)
+	if !ok {
+		return pre, decimal.Zero, decimal.Zero, false
+	}
+	return pre, decimal.NewFromBigInt(post.Tokens, 0).Sub(decimal.NewFromBigInt(pre.Tokens, 0)), post.Shares.Sub(pre.Shares), true
+}
+
+// takenFor is the shares the chain takes from a validator in state r for a
+// request of req tokens, and the tokens it pays for them: req over the rate
+// truncated to 18 places, valued back and rounded down.
+func takenFor(r validatorRate, req decimal.Decimal) (shares, tokens decimal.Decimal) {
+	t := decimal.NewFromBigInt(r.Tokens, 0)
+	shares = shareTrunc(r.Shares.Mul(req).DivRound(t, 40))
+	return shares, chainTokens(shares.Mul(t).DivRound(r.Shares, 40))
+}
+
+// provenTake is the shares one undelegation or redelegation took from v in
+// block h for a request of one of reqs, and the tokens it paid, when the
+// block's change to v proves them: v lost exactly those tokens and those
+// shares, so no other move touched v in the block. A slash in the block, a
+// whole delegation taken, or any other move on v leaves it unproven.
+func (b rateBook) provenTake(v string, h int64, reqs ...decimal.Decimal) (shares, tokens decimal.Decimal, ok bool) {
+	pre, dT, dS, ok := b.blockMove(v, h)
+	if !ok {
+		return decimal.Zero, decimal.Zero, false
+	}
+	for _, req := range reqs {
+		s, p := takenFor(pre, req)
+		if dT.Equal(p.Neg()) && dS.Equal(s.Neg()) {
+			return s, p, true
+		}
+	}
+	return decimal.Zero, decimal.Zero, false
+}
+
+// provenIssue is the shares v issued in block h for tokens delegated to it,
+// when v gained exactly those tokens and the shares the chain issues for
+// them, tokens over the rate truncated to 18 places.
+func (b rateBook) provenIssue(v string, h int64, tokens decimal.Decimal) (decimal.Decimal, bool) {
+	pre, dT, dS, ok := b.blockMove(v, h)
+	if !ok || !dT.Equal(tokens) {
+		return decimal.Zero, false
+	}
+	s := shareTrunc(pre.Shares.Mul(tokens).DivRound(decimal.NewFromBigInt(pre.Tokens, 0), 40))
+	return s, dS.Equal(s)
 }
 
 // requestedShareTokens is the bond tokens an unbond asked for, when the
@@ -919,6 +1007,13 @@ func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledge
 					add(v, lo, hi)
 					continue
 				}
+				// Since Gaia v15 the event names only the tokens paid, so the
+				// request was amt or amt+1. The validator's change in the
+				// block can prove which and the shares taken.
+				if s, _, ok := book.provenTake(v, ev.Height, amt, amt.Add(one)); ok {
+					add(v, s, s)
+					continue
+				}
 				lo, hi, err := book.sharesFor(v, ev.Height, amt, amt.Add(one))
 				if err != nil {
 					return wrap(err)
@@ -960,6 +1055,25 @@ func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledge
 				// The event names the tokens asked for; the destination
 				// receives the source shares' value rounded down.
 				src, dst := rec["source_validator"], rec["destination_validator"]
+				// Each validator's change in the block can prove the shares
+				// taken, the tokens moved and the shares issued for them.
+				if s, p, ok := book.provenTake(src, ev.Height, amt); ok {
+					add(src, s, s)
+					if book.unit[dst] {
+						remove(dst, p, p)
+						continue
+					}
+					if n, ok := book.provenIssue(dst, ev.Height, p); ok {
+						remove(dst, n, n)
+						continue
+					}
+					lo, hi, err := book.sharesFor(dst, ev.Height, p, p)
+					if err != nil {
+						return wrap(err)
+					}
+					remove(dst, lo, hi)
+					continue
+				}
 				lo, hi, err := book.sharesFor(src, ev.Height, amt, amt)
 				if err != nil {
 					return wrap(err)

@@ -473,6 +473,15 @@ func (n *ledgerNode) rateAt(v string, height int64) (validatorRate, error) {
 	return validatorRate{Tokens: tokens, Shares: shares}, nil
 }
 
+// heldRateAt is v's tokens and shares at the end of block height as the node
+// holds them; it never reads an archive.
+func (n *ledgerNode) heldRateAt(v string, height int64) (validatorRate, error) {
+	if a := n.archive; a != nil && a.below(height) {
+		return validatorRate{}, errors.New("below the lowest height the node holds")
+	}
+	return n.rateAt(v, height)
+}
+
 // consensusOperators maps every validator's consensus address to its operator.
 func (n *ledgerNode) consensusOperators(height int64) (map[string]string, error) {
 	out := map[string]string{}
@@ -2115,12 +2124,13 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 	// wallet's delegations either side of its block, where the node or the
 	// archive still holds them; otherwise the dates before it are refused.
 	var delegationsAt func(int64) (map[string]*big.Int, error)
-	var rateAt func(string, int64) (validatorRate, error)
+	var rateAt, stateAt func(string, int64) (validatorRate, error)
 	var onAbsent func(string, int64, shareSpan, bool)
 	if node != nil {
 		budget := newArchiveBudget()
 		delegationsAt = func(h int64) (map[string]*big.Int, error) { return node.delegationsAt(addr, h, budget) }
 		rateAt = func(v string, h int64) (validatorRate, error) { return node.rateAtHeight(v, h, budget) }
+		stateAt = node.heldRateAt
 		if node.archive != nil {
 			onAbsent = node.archive.noteAbsent
 		}
@@ -2203,7 +2213,7 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 	for _, i := range usable {
 		heights = append(heights, targets[i].Height)
 	}
-	held, err := walkBack(ledgerInput{Address: addr, Operator: operator, BondDenom: s.native.Denom, Anchor: anchor, Events: events, Fees: fees, Slashes: slashes, Samples: samples, RateAt: rateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent, TransfersBelow: transfersBelow, RecordsNamedFrom: recordsNamedFrom}, heights)
+	held, err := walkBack(ledgerInput{Address: addr, Operator: operator, BondDenom: s.native.Denom, Anchor: anchor, Events: events, Fees: fees, Slashes: slashes, Samples: samples, RateAt: rateAt, StateAt: stateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent, TransfersBelow: transfersBelow, RecordsNamedFrom: recordsNamedFrom}, heights)
 	if err != nil {
 		var inc ledgerInconsistent
 		if errors.As(err, &inc) {

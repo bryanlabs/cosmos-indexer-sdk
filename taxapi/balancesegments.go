@@ -158,10 +158,11 @@ func (s *Server) segmentedHoldings(chain string, ids []int64, node *ledgerNode, 
 		}
 		// One archive budget for the wallet's settling and rate reads, as
 		// rebuildHoldings has.
-		var rateAt func(string, int64) (validatorRate, error)
+		var rateAt, stateAt func(string, int64) (validatorRate, error)
 		var onAbsent func(string, int64, shareSpan, bool)
 		if node != nil {
 			budget := newArchiveBudget()
+			stateAt = node.heldRateAt
 			w.delegationsAt = func(h int64) (map[string]*big.Int, error) {
 				d, err := node.delegationsAt(w.addr, h, budget)
 				w.noteArchive(err)
@@ -176,7 +177,7 @@ func (s *Server) segmentedHoldings(chain string, ids []int64, node *ledgerNode, 
 				onAbsent = node.archive.noteAbsent
 			}
 		}
-		in := ledgerInput{Address: w.addr, Operator: w.operator, BondDenom: s.native.Denom, Anchor: anchor, Fees: fees, Slashes: slashes.above(w.lowest), FetchSamples: fetch, RateAt: rateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent}
+		in := ledgerInput{Address: w.addr, Operator: w.operator, BondDenom: s.native.Denom, Anchor: anchor, Fees: fees, Slashes: slashes.above(w.lowest), FetchSamples: fetch, RateAt: rateAt, StateAt: stateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent}
 		in.RecordsNamedFrom = shareRecordsNamedFrom(chain)
 		if w.walker, err = newLedgerWalker(in); err != nil {
 			w.walkErr, w.errAt = err, tip.Height
