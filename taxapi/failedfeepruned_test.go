@@ -36,6 +36,8 @@ func failedFeeNode(t *testing.T, h http.HandlerFunc) *ledgerNode {
 func TestLedgerFeesPrunedBlockIsUnknownNotAnOutage(t *testing.T) {
 	node := failedFeeNode(t, cometRPCError("height 30000000 is not available, lowest height is 34418001"))
 	s, m := correctionTestSQL(t, nil)
+	// No fee payer moves: this test is about the node's answer, not the payer.
+	s.feeMovesOff = true
 	m.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"tx_id", "hash", "height", "code", "resolved"}).AddRow(7, "AB", 30000000, 1, false))
 	fees, unknown, err := s.ledgerFees(apiMainnet, []int64{1}, "w", 29999999, 30000000, node)
 	require.NoError(t, err)
@@ -52,6 +54,7 @@ func TestLedgerFeesOtherNode500IsAnOutage(t *testing.T) {
 	} {
 		node := failedFeeNode(t, cometRPCError(data))
 		s, m := correctionTestSQL(t, nil)
+		s.feeMovesOff = true
 		m.ExpectQuery("SELECT").WillReturnRows(sqlmock.NewRows([]string{"tx_id", "hash", "height", "code", "resolved"}).AddRow(7, "AB", 34500000, 1, false))
 		_, unknown, err := s.ledgerFees(apiMainnet, []int64{1}, "w", 34499999, 34500000, node)
 		require.Error(t, err, data)
