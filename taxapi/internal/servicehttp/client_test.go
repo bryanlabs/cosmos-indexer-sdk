@@ -49,3 +49,39 @@ func TestEndpointRejectsInvalidConfiguration(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusErrorKeepsJSONRPCErrorData(t *testing.T) {
+	for _, retry := range []*Retry{nil, {For: time.Millisecond, Max: time.Millisecond, Answer: func(*StatusError) bool { return true }, Logf: func(string, ...any) {}}} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":-1,"error":{"code":-32603,"message":"Internal error","data":"height 5 is not available, lowest height is 9"}}`))
+		}))
+		e, err := New(&http.Client{Timeout: time.Second}, srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if retry != nil {
+			e = e.WithRetry(*retry)
+		}
+		var out struct{}
+		err = e.GetJSON("/block", url.Values{"height": {"5"}}, &out)
+		srv.Close()
+		se, ok := err.(*StatusError)
+		if !ok || se.Code != 500 || se.Data != "height 5 is not available, lowest height is 9" || se.Message != "" {
+			t.Fatalf("retry %v: got %#v", retry != nil, err)
+		}
+		if se.Error() != "service HTTP status 500" {
+			t.Fatalf("error text names the body: %q", se.Error())
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":2,"message":"invalid denom","error":"text"}`))
+	}))
+	defer srv.Close()
+	e, _ := New(&http.Client{Timeout: time.Second}, srv.URL)
+	var out struct{}
+	if se, ok := e.GetJSON("/x", nil, &out).(*StatusError); !ok || se.Message != "invalid denom" || se.Data != "" {
+		t.Fatalf("REST message lost: %#v", se)
+	}
+}

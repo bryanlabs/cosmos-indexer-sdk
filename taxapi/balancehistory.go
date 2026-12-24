@@ -1580,7 +1580,9 @@ ORDER BY height, tx_id`,
 // block results and records them. A block it cannot read leaves its outcomes
 // unknown, except on a balance rebuild's reader, where a read that failed in
 // transport is returned as err so the walk is repeated. outage is the first
-// read that failed because the node could not answer, if any.
+// read that failed because the node could not answer, if any; a block the
+// node has pruned is its lasting answer, not an outage, so those outcomes
+// stay unknown and the wallet's days before them are stored incomplete.
 func (s *Server) resolveFailedFees(chain string, rows []ledgerFeeRow, node *ledgerNode) (out map[uint]string, outage error, err error) {
 	byHeight := map[int64][]ledgerFeeRow{}
 	for _, r := range rows {
@@ -1593,7 +1595,7 @@ func (s *Server) resolveFailedFees(chain string, rows []ledgerFeeRow, node *ledg
 			if s.rebuildStrict != nil && rebuildTransient(err) {
 				return nil, nil, fmt.Errorf("failed transaction fees at height %d: %w", h, err)
 			}
-			if outage == nil && nodeOutage(err) {
+			if outage == nil && nodeOutage(err) && !nodeBlockNotHeld(err) {
 				outage = err
 			}
 			continue

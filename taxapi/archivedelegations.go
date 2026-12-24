@@ -43,6 +43,15 @@ func nodeStateNotHeld(err error) bool {
 	return errors.As(err, &se) && se.Code == 500 && (strings.Contains(se.Message, "no commit info found") || strings.Contains(se.Message, "version does not exist"))
 }
 
+// nodeBlockNotHeld is our node's RPC answering that it no longer keeps the
+// block asked for (pruned): 500 with "height H is not available, lowest
+// height is L". A height above its tip gets another answer ("must be less
+// than or equal to the current blockchain height"), which stays an outage.
+func nodeBlockNotHeld(err error) bool {
+	var se *servicehttp.StatusError
+	return errors.As(err, &se) && se.Code == 500 && strings.Contains(se.Data, "is not available, lowest height is")
+}
+
 // ledgerNodeAnswer is a 5xx from our node that is its own lasting answer.
 func ledgerNodeAnswer(err error) bool { return lostBondDenom(err) || nodeStateNotHeld(err) }
 
