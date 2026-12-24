@@ -361,6 +361,13 @@ func storeSupplyRows(tx *gorm.DB, rows []BalanceSupplyDay) error {
 	return tx.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(rows, 100).Error
 }
 
+// SupplyBackfillWait, when set, runs before each statement of a supply
+// rollup backfill and returns once the next one may start, so a long backfill
+// can sit out the minutes other work needs the database (the hourly top-up).
+// A write the backfill sleeps through is caught as before: the store refuses
+// a moved span or fence, and the second read refuses a row the first missed.
+var SupplyBackfillWait func()
+
 // SupplyRollupBackfill is what a supply rollup backfill read and stored.
 type SupplyRollupBackfill struct {
 	Days, Statements int
@@ -431,6 +438,9 @@ func (s *Server) BackfillSupplyRollup(chain string, pages int64, write bool, log
 		// The rows an append writes meanwhile are of days after the
 		// span, which the reads leave out; any other write moves the fence.
 		for p := int64(0); p < n; p += pages {
+			if SupplyBackfillWait != nil {
+				SupplyBackfillWait()
+			}
 			var rows []BalanceDay
 			start := time.Now()
 			q := fmt.Sprintf("SELECT %s FROM tax_balance_days WHERE ctid >= '(%d,0)'::tid AND ctid < '(%d,0)'::tid AND chain = ? AND day BETWEEN ? AND ?", cols, p, p+pages)

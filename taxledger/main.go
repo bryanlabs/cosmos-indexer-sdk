@@ -157,6 +157,7 @@ func main() {
 	daysSupplyBackfill := flag.Bool("days-supply-backfill", false, "sum the stored days of the built span into the per-day supply rollup; read only unless -days-supply-backfill-write")
 	daysSupplyPages := flag.Int64("days-supply-backfill-pages", 20000, "table pages -days-supply-backfill reads per statement")
 	daysSupplyWrite := flag.Bool("days-supply-backfill-write", false, "store the rollup -days-supply-backfill sums")
+	daysSupplyQuiet := flag.String("days-supply-backfill-quiet", "", "with -days-supply-backfill: UTC minutes FROM-TO of each hour (FROM inclusive, TO exclusive) in which no statement starts, such as 19-40")
 	daysDeferred := flag.Bool("days-deferred", false, "build the deferred heavy wallets over the stored balance build's span")
 	daysSegment := flag.Int64("days-segment", 2000, "blocks read at a time by -days-deferred")
 	daysReaders := flag.Int("days-readers", 1, "segments -days-deferred reads at once, each on its own connection")
@@ -323,6 +324,9 @@ func main() {
 	if *daysSupply && !*daysAppend {
 		log.Fatal("-days-supply-rollup belongs to -days-append")
 	}
+	if *daysSupplyQuiet != "" && !*daysSupplyBackfill {
+		log.Fatal("-days-supply-backfill-quiet needs -days-supply-backfill")
+	}
 	if *daysSupplyWrite && !*daysSupplyBackfill {
 		log.Fatal("-days-supply-backfill-write belongs to -days-supply-backfill")
 	}
@@ -459,6 +463,13 @@ func main() {
 		return
 	}
 	if *daysSupplyBackfill {
+		if *daysSupplyQuiet != "" {
+			from, to, err := quietMinutes(*daysSupplyQuiet)
+			if err != nil {
+				log.Fatalf("-days-supply-backfill-quiet: %v", err)
+			}
+			taxapi.SupplyBackfillWait = func() { waitQuiet(from, to, time.Now, time.Sleep, log.Printf) }
+		}
 		backfillSupply(db, *chain, *daysSupplyPages, *daysSupplyWrite)
 		return
 	}
