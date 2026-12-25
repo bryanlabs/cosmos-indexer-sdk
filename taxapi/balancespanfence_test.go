@@ -5,6 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,6 +131,26 @@ func TestFenceBalanceSpanPostgres(t *testing.T) {
 		require.Empty(t, row.Status, "days after the fence keep their stored rows")
 		require.True(t, sameJSON(liquid(tc.want), row.Holdings))
 	}
+	// Fenced days are served incomplete as stored, never walked back live;
+	// the days after the fence are served from their stored rows.
+	var nodeReads atomic.Int64
+	blockedNode := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nodeReads.Add(1)
+		http.Error(w, "must not walk fenced days", http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(blockedNode.Close)
+	t.Setenv("NODE_REST_API", blockedNode.URL)
+	t.Setenv("NODE_RPC_API", "")
+	served, err := s.historicalBalances(segChain, a, []time.Time{correctionDay(2), correctionDay(3), correctionDay(4), correctionDay(5)}, true)
+	require.NoError(t, err)
+	for _, hb := range served[:3] {
+		require.Equal(t, balanceIncompleteS, hb.Status)
+		require.Equal(t, spanFenceReason(correctionDay(5)), hb.Reason)
+		require.Empty(t, hb.Lines)
+	}
+	require.NotEqual(t, balanceIncompleteS, served[3].Status, "the first kept day is served from its stored row")
+	require.NotEmpty(t, served[3].Lines)
+	require.Zero(t, nodeReads.Load(), "fenced days must not fall back to a live walk")
 	fenced := rollupRows()
 	require.NotEqual(t, preRollup[0].Statuses, fenced[0].Statuses, "the fence changes the fenced days' rollup")
 	backfill()
