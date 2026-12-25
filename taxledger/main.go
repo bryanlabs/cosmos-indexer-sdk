@@ -697,6 +697,7 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalid
 		return f
 	}
 	before, after, rollback := create("before.jsonl"), create("after.jsonl"), create("rollback.sql")
+	files := []*os.File{before, after, rollback}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
 	var r taxapi.BalanceRebuild
@@ -712,7 +713,9 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalid
 	} else if invalidateToText != "" {
 		from, _ := time.Parse(time.DateOnly, invalidateText)
 		to, _ := time.Parse(time.DateOnly, invalidateToText)
-		r, err = srv.FenceBalanceSpanFor(chain, "cosmos", ids, listed, from, to, write, before, after, rollback, expect)
+		rollup := create("rollup.jsonl")
+		files = append(files, rollup)
+		r, err = srv.FenceBalanceSpanFor(chain, "cosmos", ids, listed, from, to, write, before, after, rollback, rollup, expect)
 	} else if invalidateText != "" {
 		from, _ := time.Parse(time.DateOnly, invalidateText)
 		r, err = srv.InvalidateBalanceDaysFor(chain, "cosmos", ids, listed, from, write, before, after, rollback)
@@ -727,13 +730,16 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalid
 		}
 		r, err = srv.RebuildBalanceDaysFrom(chain, "cosmos", node, ids, listed, from, workers, write, before, after, rollback, expect, log.Printf)
 	}
-	for _, f := range []*os.File{before, after, rollback} {
+	for _, f := range files {
 		if cerr := f.Close(); cerr != nil && err == nil {
 			err = cerr
 		}
 	}
 	if err != nil {
 		log.Fatalf("balance rebuild: %v", err)
+	}
+	if invalidateToText != "" {
+		log.Printf("span fence supply rollup: %d days corrected, %d fenced days without a rollup row", r.RollupDays, r.RollupMissing)
 	}
 	log.Printf("balance rebuild: %d addresses, %s to %s, %d rows before, %d after, written=%v", r.Addresses, r.From.Format(time.DateOnly), r.To.Format(time.DateOnly), r.Before, r.After, r.Written)
 }
