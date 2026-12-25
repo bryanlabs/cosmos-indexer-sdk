@@ -1975,6 +1975,10 @@ func (s *Server) historicalBalances(chain, addr string, days []time.Time, amount
 			out[i].Status, out[i].Reason = balanceIncompleteS, balanceReindexReason
 			continue
 		}
+		if ok && spanFenced(row) {
+			out[i].Status, out[i].Reason = balanceIncompleteS, row.Reason
+			continue
+		}
 		ht, err := s.dayEndBlock(ids, d)
 		if err != nil {
 			out[i].Status, out[i].Reason = balanceStatusFor(err)

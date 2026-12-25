@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"sort"
 	"strings"
 	"time"
 
@@ -19,7 +20,18 @@ const spanFenceLock = "UPDATE"
 
 // spanFenceReason is the reason a bounded fence stores on its row.
 func spanFenceReason(next time.Time) string {
-	return "the indexed history does not reconcile with chain state before " + next.Format(apiDateLayout) + "; stored balances from that day on are kept"
+	return spanFenceReasonPrefix + next.Format(apiDateLayout) + "; stored balances from that day on are kept"
+}
+
+// spanFenceReasonPrefix opens the reason of every bounded fence row.
+const spanFenceReasonPrefix = "the indexed history does not reconcile with chain state before "
+
+// spanFenced reports whether row is a bounded fence's. Its days are served
+// incomplete as stored, never walked back live: the walk reads the same
+// indexed history the fence found does not reconcile, and from the tip it
+// can pass the days the fence covers without noticing.
+func spanFenced(row BalanceDay) bool {
+	return row.Status == balanceIncompleteS && strings.HasPrefix(row.Reason, spanFenceReasonPrefix)
 }
 
 // FenceBalanceSpanFor marks the listed wallets incomplete over the days from
@@ -222,19 +234,41 @@ func writeSpanFenceRollback(w io.Writer, chain string, addrs []string, from, to 
 		"THEN RAISE EXCEPTION 'the fenced days changed after this rollback was written; it restores nothing'; END IF; END $fence$;\n",
 		c, in, f, t, len(addrs), c, in, f, t, f, q(balanceIncompleteS), q(reason), c, in, q(balanceReindexPending))
 	b.WriteString(body)
-	values := func(days []BalanceSupplyDay) string {
-		v := make([]string, len(days))
-		for i, r := range days {
-			v[i] = fmt.Sprintf("(DATE %s, %d, %s::jsonb, %s::jsonb, %s::numeric, %s::numeric, %s::numeric, %s::numeric)", q(r.Day.UTC().Format(apiDateLayout)), r.Wallets, q(r.Statuses), q(r.Liquid), q(r.Delegated), q(r.DelegationError), q(r.Unbonding), q(r.UnbondingError))
-		}
-		return strings.Join(v, ",\n")
-	}
-	const cols = "v(day, wallets, statuses, liquid, delegated, delegation_error, unbonding, unbonding_error)"
-	same := "s.chain = %s AND s.day = v.day AND s.wallets = v.wallets AND s.statuses::jsonb = v.statuses AND s.liquid::jsonb = v.liquid AND s.delegated::numeric = v.delegated AND s.delegation_error::numeric = v.delegation_error AND s.unbonding::numeric = v.unbonding AND s.unbonding_error::numeric = v.unbonding_error"
+	// Each corrected day is put back by the fields the fence changed, only
+	// while the day is still the fence's: its computed time and every
+	// changed field as the fence stored them. Any later writer of the day
+	// recomputes it, and then the fenced days' rollup is dropped instead.
 	fmt.Fprintf(&b, "DO $fence$ BEGIN IF to_regclass('tax_balance_supply_days') IS NOT NULL AND to_regclass('tax_balance_supply_fences') IS NOT NULL THEN\n")
 	if len(adjusted) > 0 {
-		fmt.Fprintf(&b, "IF (SELECT count(*) FROM tax_balance_supply_days s JOIN (VALUES\n%s) %s ON "+same+") = %d AND (SELECT count(*) FROM tax_balance_supply_days WHERE chain = %s AND day BETWEEN %s AND %s) = %d THEN\n", values(adjusted), cols, c, len(adjusted), c, f, t, len(adjusted))
-		fmt.Fprintf(&b, "UPDATE tax_balance_supply_days s SET wallets = v.wallets, statuses = v.statuses, liquid = v.liquid, delegated = v.delegated, delegation_error = v.delegation_error, unbonding = v.unbonding, unbonding_error = v.unbonding_error, computed_at = now() FROM (VALUES\n%s) %s WHERE s.chain = %s AND s.day = v.day;\n", values(stored), cols, c)
+		arr := func(keys []string) string {
+			v := make([]string, len(keys))
+			for i, k := range keys {
+				v[i] = q(k)
+			}
+			return "ARRAY[" + strings.Join(v, ",") + "]::text[]"
+		}
+		obj := func(m map[string]string) string {
+			j, _ := json.Marshal(m)
+			return q(string(j)) + "::jsonb"
+		}
+		rows := make([]string, len(adjusted))
+		for i := range adjusted {
+			st, ad := stored[i], adjusted[i]
+			sp, sd, ap, aa, err := liquidChanged(st.Liquid, ad.Liquid)
+			if err != nil {
+				return err
+			}
+			rows[i] = fmt.Sprintf("(DATE %s, %d, %s::jsonb, %s::numeric, %s::numeric, %s::numeric, %s::numeric, %s, %s, %d, %s::jsonb, %s::numeric, %s::numeric, %s::numeric, %s::numeric, %s, %s)",
+				q(ad.Day.UTC().Format(apiDateLayout)), ad.Wallets, q(ad.Statuses), q(ad.Delegated), q(ad.DelegationError), q(ad.Unbonding), q(ad.UnbondingError), obj(ap), arr(aa),
+				st.Wallets, q(st.Statuses), q(st.Delegated), q(st.DelegationError), q(st.Unbonding), q(st.UnbondingError), obj(sp), arr(sd))
+		}
+		values := "(VALUES\n" + strings.Join(rows, ",\n") + ") v(day, aw, ast, ad, ade, au, aue, al, aabsent, sw, sst, sd, sde, su, sue, spatch, sdrop)"
+		at := q(adjusted[0].ComputedAt.UTC().Format("2006-01-02 15:04:05.999999") + "+00")
+		fmt.Fprintf(&b, "IF (SELECT count(*) FROM tax_balance_supply_days s JOIN %s ON s.chain = %s AND s.day = v.day AND s.computed_at = TIMESTAMPTZ %s "+
+			"AND s.wallets = v.aw AND s.statuses = v.ast AND s.delegated = v.ad AND s.delegation_error = v.ade AND s.unbonding = v.au AND s.unbonding_error = v.aue "+
+			"AND s.liquid @> v.al AND NOT (s.liquid ?| v.aabsent)) = %d AND (SELECT count(*) FROM tax_balance_supply_days WHERE chain = %s AND day BETWEEN %s AND %s) = %d THEN\n",
+			values, c, at, len(adjusted), c, f, t, len(adjusted))
+		fmt.Fprintf(&b, "UPDATE tax_balance_supply_days s SET wallets = v.sw, statuses = v.sst, liquid = (s.liquid - v.sdrop) || v.spatch, delegated = v.sd, delegation_error = v.sde, unbonding = v.su, unbonding_error = v.sue, computed_at = now() FROM %s WHERE s.chain = %s AND s.day = v.day;\n", values, c)
 		b.WriteString("ELSE\n")
 	}
 	fmt.Fprintf(&b, "DELETE FROM tax_balance_supply_days WHERE chain = %s AND day BETWEEN %s AND %s;\n", c, f, t)
@@ -288,6 +322,9 @@ func spanFenceRollup(tx *gorm.DB, chain string, addrs []string, start, end time.
 		}
 		byDay[r.Day.UTC().Format(apiDateLayout)] = r
 	}
+	// One computed time, to the microsecond Postgres keeps, names the days
+	// this fence stored, for its rollback.
+	at := time.Now().UTC().Truncate(time.Microsecond)
 	change := newSupplyTotals()
 	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
 		k := d.Format(apiDateLayout)
@@ -311,11 +348,16 @@ func spanFenceRollup(tx *gorm.DB, chain string, addrs []string, start, end time.
 		if err != nil {
 			return nil, nil, 0, err
 		}
+		nr.ComputedAt = at
+		sp, _, ap, _, err := liquidChanged(r.Liquid, nr.Liquid)
+		if err != nil {
+			return nil, nil, 0, err
+		}
 		line, err := json.Marshal(struct {
 			Day    string              `json:"day"`
 			Before spanFenceRollupLine `json:"before"`
 			After  spanFenceRollupLine `json:"after"`
-		}{k, rollupLine(r), rollupLine(nr)})
+		}{k, rollupLine(r, sp), rollupLine(nr, ap)})
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -327,20 +369,66 @@ func spanFenceRollup(tx *gorm.DB, chain string, addrs []string, start, end time.
 	return stored, out, missing, nil
 }
 
-// spanFenceRollupLine is a rollup day's totals, without the time it was
-// computed.
+// spanFenceRollupLine is a rollup day's totals as a fence changed them:
+// every count and amount, and of the liquid amounts only those it changed
+// (a denomination with none is left out).
 type spanFenceRollupLine struct {
-	Wallets         int64           `json:"wallets"`
-	Statuses        json.RawMessage `json:"statuses"`
-	Liquid          json.RawMessage `json:"liquid"`
-	Delegated       string          `json:"delegated"`
-	DelegationError string          `json:"delegation_error"`
-	Unbonding       string          `json:"unbonding"`
-	UnbondingError  string          `json:"unbonding_error"`
+	Wallets         int64             `json:"wallets"`
+	Statuses        json.RawMessage   `json:"statuses"`
+	LiquidChanged   map[string]string `json:"liquid_changed"`
+	Delegated       string            `json:"delegated"`
+	DelegationError string            `json:"delegation_error"`
+	Unbonding       string            `json:"unbonding"`
+	UnbondingError  string            `json:"unbonding_error"`
 }
 
-func rollupLine(r BalanceSupplyDay) spanFenceRollupLine {
-	return spanFenceRollupLine{r.Wallets, json.RawMessage(r.Statuses), json.RawMessage(r.Liquid), r.Delegated, r.DelegationError, r.Unbonding, r.UnbondingError}
+func rollupLine(r BalanceSupplyDay, liquid map[string]string) spanFenceRollupLine {
+	return spanFenceRollupLine{r.Wallets, json.RawMessage(r.Statuses), liquid, r.Delegated, r.DelegationError, r.Unbonding, r.UnbondingError}
+}
+
+// liquidChanged compares two rollup liquid maps by the denominations whose
+// amounts differ: of those, a's amounts and the ones a lacks, then b's
+// amounts and the ones b lacks.
+func liquidChanged(a, b string) (aHas map[string]string, aLacks []string, bHas map[string]string, bLacks []string, err error) {
+	var am, bm map[string]string
+	if err := json.Unmarshal([]byte(a), &am); err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("supply rollup liquid: %w", err)
+	}
+	if err := json.Unmarshal([]byte(b), &bm); err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("supply rollup liquid: %w", err)
+	}
+	aHas, bHas = map[string]string{}, map[string]string{}
+	aLacks, bLacks = []string{}, []string{}
+	keys := map[string]bool{}
+	for k := range am {
+		keys[k] = true
+	}
+	for k := range bm {
+		keys[k] = true
+	}
+	sorted := make([]string, 0, len(keys))
+	for k := range keys {
+		sorted = append(sorted, k)
+	}
+	sort.Strings(sorted)
+	for _, k := range sorted {
+		av, aok := am[k]
+		bv, bok := bm[k]
+		if aok == bok && av == bv {
+			continue
+		}
+		if aok {
+			aHas[k] = av
+		} else {
+			aLacks = append(aLacks, k)
+		}
+		if bok {
+			bHas[k] = bv
+		} else {
+			bLacks = append(bLacks, k)
+		}
+	}
+	return aHas, aLacks, bHas, bLacks, nil
 }
 
 // negated is t with every count and amount of the opposite sign.
