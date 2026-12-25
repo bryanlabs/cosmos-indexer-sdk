@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"gorm.io/gorm"
@@ -131,7 +132,7 @@ func (s *Server) FenceBalanceSpanFor(chain, prefix string, ids []int64, listed [
 		if _, err := after.Write(afterBuf.Bytes()); err != nil {
 			return err
 		}
-		if err := writeRollback(rollback, chain, addrs, start, end, old); err != nil {
+		if err := writeSpanFenceRollback(rollback, chain, addrs, start, end, spanFenceReason(next), old); err != nil {
 			return err
 		}
 		for _, w := range []io.Writer{before, after, rollback} {
@@ -166,4 +167,42 @@ func (s *Server) FenceBalanceSpanFor(chain, prefix string, ids []int64, listed [
 	}
 	out.Written = write && err == nil
 	return out, err
+}
+
+// writeSpanFenceRollback writes a script that restores the rows a bounded
+// fence replaced. It holds the build row as the fence did, refuses to run
+// once the fence rows are not exactly what the fence stored (a later rebuild
+// or invalidation owns those days then), drops the restored days' supply
+// rollup and moves the build on, so no rollup or prepared rebuild built over
+// the fence outlives it.
+func writeSpanFenceRollback(w io.Writer, chain string, addrs []string, from, to time.Time, reason string, rows []BalanceDay) error {
+	var restore strings.Builder
+	if err := writeRollback(&restore, chain, addrs, from, to, rows); err != nil {
+		return err
+	}
+	body := strings.TrimSuffix(strings.TrimPrefix(restore.String(), "BEGIN;\n"), "COMMIT;\n")
+	q := func(v string) string { return "'" + strings.ReplaceAll(v, "'", "''") + "'" }
+	list := make([]string, len(addrs))
+	for i, a := range addrs {
+		list[i] = q(a)
+	}
+	in := strings.Join(list, ",")
+	c, f, t := q(chain), q(from.Format(apiDateLayout)), q(to.Format(apiDateLayout))
+	var b strings.Builder
+	b.WriteString("BEGIN;\n")
+	fmt.Fprintf(&b, "SELECT 1 FROM tax_balance_builds WHERE chain = %s FOR UPDATE;\n", c)
+	fmt.Fprintf(&b, "DO $fence$ BEGIN IF (SELECT count(*) FROM tax_balance_days WHERE chain = %s AND address IN (%s) AND day BETWEEN %s AND %s) <> %d "+
+		"OR EXISTS (SELECT 1 FROM tax_balance_days WHERE chain = %s AND address IN (%s) AND day BETWEEN %s AND %s AND (day <> %s OR status <> %s OR reason <> %s)) "+
+		"OR EXISTS (SELECT 1 FROM tax_balance_days WHERE chain = %s AND address IN (%s) AND status = %s) "+
+		"THEN RAISE EXCEPTION 'the fenced days changed after this rollback was written; it restores nothing'; END IF; END $fence$;\n",
+		c, in, f, t, len(addrs), c, in, f, t, f, q(balanceIncompleteS), q(reason), c, in, q(balanceReindexPending))
+	b.WriteString(body)
+	fmt.Fprintf(&b, "DO $fence$ BEGIN IF to_regclass('tax_balance_supply_days') IS NOT NULL AND to_regclass('tax_balance_supply_fences') IS NOT NULL THEN "+
+		"DELETE FROM tax_balance_supply_days WHERE chain = %s AND day BETWEEN %s AND %s; "+
+		"INSERT INTO tax_balance_supply_fences (chain, changed_at) VALUES (%s, now()) ON CONFLICT (chain) DO UPDATE SET changed_at = EXCLUDED.changed_at; "+
+		"END IF; END $fence$;\n", c, f, t, c)
+	fmt.Fprintf(&b, "UPDATE tax_balance_builds SET updated_at = now() WHERE chain = %s;\n", c)
+	b.WriteString("COMMIT;\n")
+	_, err := io.WriteString(w, b.String())
+	return err
 }

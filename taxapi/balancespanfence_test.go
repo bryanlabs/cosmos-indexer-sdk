@@ -113,6 +113,19 @@ func TestFenceBalanceSpanPostgres(t *testing.T) {
 	require.NoError(t, db.Model(&BalanceSupplyFence{}).Where("chain = ?", segChain).Count(&fences).Error)
 	require.Equal(t, int64(1), fences)
 
+	// A rollback refuses once the fenced days are no longer the fence's.
+	require.NoError(t, db.Model(&BalanceDay{}).Where("chain = ? AND address = ? AND day = ?", segChain, b, from).Update("reason", "a later walk").Error)
+	require.ErrorContains(t, db.Exec(rollback.String()).Error, "restores nothing")
+	require.NoError(t, db.Exec("ROLLBACK").Error)
+	require.Equal(t, int64(2), rollupDays(), "a refused rollback changes nothing")
+	require.NoError(t, db.Model(&BalanceDay{}).Where("chain = ? AND address = ? AND day = ?", segChain, b, from).Update("reason", spanFenceReason(correctionDay(5))).Error)
+	require.NoError(t, db.Exec("INSERT INTO tax_balance_supply_days (chain, day, wallets) VALUES (?, ?, 3)", segChain, correctionDay(3)).Error)
+	mark := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	require.NoError(t, db.Model(&BalanceSupplyFence{}).Where("chain = ?", segChain).Update("changed_at", mark).Error)
 	require.NoError(t, db.Exec(rollback.String()).Error)
 	require.Equal(t, initial, snapshot(), "the rollback script restores every replaced row")
+	require.Equal(t, int64(2), rollupDays(), "a rollup built over the fence is dropped with it")
+	var moved BalanceSupplyFence
+	require.NoError(t, db.Where("chain = ?", segChain).Take(&moved).Error)
+	require.True(t, moved.ChangedAt.After(mark), "the rollback moves the supply fence on")
 }
