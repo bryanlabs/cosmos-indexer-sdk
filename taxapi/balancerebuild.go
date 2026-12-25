@@ -31,6 +31,9 @@ type BalanceRebuild struct {
 	Before    int
 	After     int
 	Written   bool
+	// RollupDays and RollupMissing are, for a bounded fence, the supply
+	// rollup days it corrected and the fenced days that had none.
+	RollupDays, RollupMissing int
 }
 
 // RebuildExpect pins the rows a rebuild may store to a walk checked before

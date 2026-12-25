@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 func TestFenceBalanceSpanPostgres(t *testing.T) {
@@ -16,7 +17,7 @@ func TestFenceBalanceSpanPostgres(t *testing.T) {
 	db, s := sc.s.db, sc.s
 	from, to := correctionDay(2), correctionDay(6)
 	a, b, other := testAddress(t, 51), testAddress(t, 52), testAddress(t, 53)
-	require.NoError(t, db.Create(&BalanceBuild{Chain: segChain, FromDay: &from, ToDay: &to}).Error)
+	require.NoError(t, db.Create(&BalanceBuild{Chain: segChain, FromDay: &from, ToDay: &to, UpdatedAt: time.Now().UTC()}).Error)
 	liquid := func(n string) string { return `{"liquid":{"uatom":"` + n + `"}}` }
 	require.NoError(t, db.Create([]BalanceDay{
 		{Chain: segChain, Address: a, Day: correctionDay(2), Holdings: liquid("10")},
@@ -28,9 +29,25 @@ func TestFenceBalanceSpanPostgres(t *testing.T) {
 		{Chain: segChain, Address: b, Day: correctionDay(5), Holdings: liquid("7")},
 		{Chain: segChain, Address: other, Day: correctionDay(2), Holdings: liquid("9")},
 	}).Error)
-	for d := 2; d <= 6; d++ {
-		require.NoError(t, db.Exec("INSERT INTO tax_balance_supply_days (chain, day, wallets) VALUES (?, ?, 3)", segChain, correctionDay(d)).Error)
+	backfill := func() {
+		require.NoError(t, db.Where("chain = ?", segChain).Delete(&BalanceSupplyDay{}).Error)
+		_, err := s.BackfillSupplyRollup(segChain, 1000, true, t.Logf)
+		require.NoError(t, err)
 	}
+	rollupRows := func() []BalanceSupplyDay {
+		var rows []BalanceSupplyDay
+		require.NoError(t, db.Where("chain = ?", segChain).Order("day").Find(&rows).Error)
+		return rows
+	}
+	sameRollups := func(want, got []BalanceSupplyDay, msg string) {
+		require.Len(t, got, len(want), msg)
+		for i := range want {
+			sameRollup(t, want[i], got[i])
+		}
+	}
+	backfill()
+	preRollup := rollupRows()
+	require.Len(t, preRollup, 5)
 	snapshot := func() []BalanceDay {
 		var rows []BalanceDay
 		require.NoError(t, db.Order("chain, address, day").Find(&rows).Error)
@@ -43,14 +60,20 @@ func TestFenceBalanceSpanPostgres(t *testing.T) {
 	}
 	initial := snapshot()
 	listed := []string{a, b}
+	var rollup bytes.Buffer
 	fence := func(end time.Time, write bool, expect RebuildExpect, before, after, rollback io.Writer) (BalanceRebuild, error) {
-		return s.FenceBalanceSpanFor(segChain, "cosmos", nil, listed, correctionDay(1), end, write, before, after, rollback, expect)
+		rollup.Reset()
+		return s.FenceBalanceSpanFor(segChain, "cosmos", nil, listed, correctionDay(1), end, write, before, after, rollback, &rollup, expect)
 	}
 
 	var before, after, rollback bytes.Buffer
 	r, err := fence(correctionDay(4), false, RebuildExpect{}, &before, &after, &rollback)
 	require.NoError(t, err)
 	require.False(t, r.Written)
+	require.Equal(t, 3, r.RollupDays)
+	require.Zero(t, r.RollupMissing)
+	require.Equal(t, 3, bytes.Count(rollup.Bytes(), []byte("\n")), "one line per corrected rollup day")
+	sameRollups(preRollup, rollupRows(), "a dry run leaves the rollup")
 	require.True(t, from.Equal(r.From), "a fence predating the span starts at the span")
 	require.Equal(t, 4, r.Before, "only rows inside the fenced days are replaced")
 	require.Equal(t, 2, r.After)
@@ -105,10 +128,10 @@ func TestFenceBalanceSpanPostgres(t *testing.T) {
 		require.Empty(t, row.Status, "days after the fence keep their stored rows")
 		require.True(t, sameJSON(liquid(tc.want), row.Holdings))
 	}
-	var fenced []time.Time
-	require.NoError(t, db.Model(&BalanceSupplyDay{}).Where("chain = ?", segChain).Order("day").Pluck("day", &fenced).Error)
-	require.Len(t, fenced, 2, "only the fenced days lose their rollup")
-	require.True(t, correctionDay(5).Equal(fenced[0].UTC()))
+	fenced := rollupRows()
+	require.NotEqual(t, preRollup[0].Statuses, fenced[0].Statuses, "the fence changes the fenced days' rollup")
+	backfill()
+	sameRollups(rollupRows(), fenced, "the corrected rollup equals a backfill of the fenced rows")
 	var fences int64
 	require.NoError(t, db.Model(&BalanceSupplyFence{}).Where("chain = ?", segChain).Count(&fences).Error)
 	require.Equal(t, int64(1), fences)
@@ -117,15 +140,30 @@ func TestFenceBalanceSpanPostgres(t *testing.T) {
 	require.NoError(t, db.Model(&BalanceDay{}).Where("chain = ? AND address = ? AND day = ?", segChain, b, from).Update("reason", "a later walk").Error)
 	require.ErrorContains(t, db.Exec(rollback.String()).Error, "restores nothing")
 	require.NoError(t, db.Exec("ROLLBACK").Error)
-	require.Equal(t, int64(2), rollupDays(), "a refused rollback changes nothing")
+	require.Equal(t, int64(5), rollupDays(), "a refused rollback changes nothing")
 	require.NoError(t, db.Model(&BalanceDay{}).Where("chain = ? AND address = ? AND day = ?", segChain, b, from).Update("reason", spanFenceReason(correctionDay(5))).Error)
-	require.NoError(t, db.Exec("INSERT INTO tax_balance_supply_days (chain, day, wallets) VALUES (?, ?, 3)", segChain, correctionDay(3)).Error)
+	// A fenced rollup day changed since the fence: the rollback drops the
+	// fenced days' rollup rather than put back totals it cannot vouch for.
+	require.NoError(t, db.Model(&BalanceSupplyDay{}).Where("chain = ? AND day = ?", segChain, correctionDay(3)).Update("wallets", gorm.Expr("wallets + 1")).Error)
 	mark := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	require.NoError(t, db.Model(&BalanceSupplyFence{}).Where("chain = ?", segChain).Update("changed_at", mark).Error)
 	require.NoError(t, db.Exec(rollback.String()).Error)
 	require.Equal(t, initial, snapshot(), "the rollback script restores every replaced row")
-	require.Equal(t, int64(2), rollupDays(), "a rollup built over the fence is dropped with it")
+	left := rollupRows()
+	require.Len(t, left, 2, "a rollup changed over the fence is dropped with it")
+	require.True(t, correctionDay(5).Equal(left[0].Day.UTC()))
 	var moved BalanceSupplyFence
 	require.NoError(t, db.Where("chain = ?", segChain).Take(&moved).Error)
 	require.True(t, moved.ChangedAt.After(mark), "the rollback moves the supply fence on")
+
+	// Untouched since the fence, the rollback puts the rollup back as it was.
+	backfill()
+	sameRollups(preRollup, rollupRows(), "a backfill of the restored rows")
+	var rollback2 bytes.Buffer
+	_, err = fence(correctionDay(4), true, expect, io.Discard, io.Discard, &rollback2)
+	require.NoError(t, err)
+	require.Equal(t, 3, bytes.Count(rollup.Bytes(), []byte("\n")))
+	require.NoError(t, db.Exec(rollback2.String()).Error)
+	require.Equal(t, initial, snapshot())
+	sameRollups(preRollup, rollupRows(), "the rollback restores the fenced days' rollup")
 }
