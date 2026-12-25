@@ -155,6 +155,7 @@ func main() {
 	daysRebuildTimeout := flag.Duration("days-rebuild-statement-timeout", time.Minute, "per-statement database limit for -days-rebuild and -days-invalidate-from")
 	daysRebuildFrom := flag.String("days-rebuild-from", "", "first corrected UTC day for -days-rebuild; preserves all earlier rows")
 	daysInvalidateFrom := flag.String("days-invalidate-from", "", "with -days-rebuild: fence these touched wallets from this UTC day before reindexing, rather than rebuilding; -days-rebuild-write applies it")
+	daysInvalidateTo := flag.String("days-invalidate-to", "", "with -days-invalidate-from: the last UTC day fenced; the listed wallets are stored incomplete over those days only and every row after them is kept (each wallet needs a stored row on the next day); -days-rebuild-write applies it with both expect digests")
 	daysRebuildSHA := flag.String("days-rebuild-sha256", "", "exact digest of -days-rebuild")
 	daysRebuildOut := flag.String("days-rebuild-out", "", "new directory for the rebuild's before.jsonl, after.jsonl and rollback.sql")
 	daysRebuildWrite := flag.Bool("days-rebuild-write", false, "replace the rows; without it the rebuild only writes its files")
@@ -251,7 +252,7 @@ func main() {
 		log.Fatal("commission wallet prefetch requires private versioned commission collection")
 	}
 	otherOp := *flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *feeFix != ""
-	if err := validateBalanceRebuildFlags(*daysRebuild, *daysRebuildFrom, *daysInvalidateFrom, otherOp || *recheck || *repeated || *daysDeferred || *daysAppendDry != "" || *apply || *backup != "", *daysRebuildBefore, *daysRebuildAfter); err != nil {
+	if err := validateBalanceRebuildFlags(*daysRebuild, *daysRebuildFrom, *daysInvalidateFrom, *daysInvalidateTo, otherOp || *recheck || *repeated || *daysDeferred || *daysAppendDry != "" || *apply || *backup != "", *daysRebuildBefore, *daysRebuildAfter); err != nil {
 		log.Fatal(err)
 	}
 	if *feeFix != "" && (*flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *daysRebuild != "" || *daysDeferred) {
@@ -502,7 +503,7 @@ func main() {
 		return
 	}
 	if *daysRebuild != "" {
-		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysRebuildFrom, *daysInvalidateFrom, *daysWorkers, *daysRebuildWrite, *daysSeed, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter})
+		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysRebuildFrom, *daysInvalidateFrom, *daysInvalidateTo, *daysWorkers, *daysRebuildWrite, *daysSeed, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter})
 		return
 	}
 	if *daysDeferred {
@@ -653,7 +654,7 @@ func walkBackDryRun(db *gorm.DB, chain, fromText, toText, walletsPath, dir strin
 	}
 }
 
-func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalidateText string, workers int, write, seed bool, expect taxapi.RebuildExpect) {
+func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalidateText, invalidateToText string, workers int, write, seed bool, expect taxapi.RebuildExpect) {
 	raw, err := os.ReadFile(idsPath)
 	if err != nil {
 		log.Fatal(err)
@@ -708,6 +709,10 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalid
 			log.Fatal(nerr)
 		}
 		r, err = srv.SeedBalanceDaysFor(chain, "cosmos", node, listed, workers, write, before, after, rollback, expect, log.Printf)
+	} else if invalidateToText != "" {
+		from, _ := time.Parse(time.DateOnly, invalidateText)
+		to, _ := time.Parse(time.DateOnly, invalidateToText)
+		r, err = srv.FenceBalanceSpanFor(chain, "cosmos", ids, listed, from, to, write, before, after, rollback, expect)
 	} else if invalidateText != "" {
 		from, _ := time.Parse(time.DateOnly, invalidateText)
 		r, err = srv.InvalidateBalanceDaysFor(chain, "cosmos", ids, listed, from, write, before, after, rollback)
