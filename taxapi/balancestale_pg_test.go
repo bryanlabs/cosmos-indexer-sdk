@@ -347,7 +347,7 @@ func TestStaleHoldsPostgres(t *testing.T) {
 		require.Equal(t, staleHeldBusy, q.Held)
 	}
 	require.NoError(t, sc.run())
-	require.True(t, sc.said("2 addresses with changed history are held"))
+	require.True(t, sc.said("2 held: 2 ("+staleHeldBusy+")"))
 	require.Equal(t, before, sc.versions())
 
 	require.NoError(t, sc.db.Exec("INSERT INTO tax_balance_deferred VALUES (?, ?, 1, now())", segChain, a).Error)
@@ -635,6 +635,12 @@ func TestStaleHoldsExactDayTurnedIncompletePostgres(t *testing.T) {
 	q := sc.queued()
 	require.Len(t, q, 1)
 	require.Equal(t, staleHeldWorse, q[0].Held)
+
+	// The next runs leave it to a person.
+	require.NoError(t, sc.runThrough(correctionDay(6)))
+	require.False(t, sc.said("queued addresses walked"))
+	require.True(t, sc.said("1 held: 1 ("+staleHeldWorse+")"))
+	require.Equal(t, q, sc.queued())
 	sc.rollupHolds()
 }
 

@@ -2260,6 +2260,19 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 	return out, tip.Height, nil
 }
 
+// How the reason of a day refused for a gap in the index ends: unlike every
+// other reason it goes away by itself once the blocks are indexed.
+const (
+	gapNotIndexed  = " are not indexed yet, so the balance cannot be rebuilt exactly"
+	gapMissingTxes = " are missing transactions in the index, so the balance cannot be rebuilt exactly"
+)
+
+// indexGap reports a day that is only refused until the index is complete.
+func indexGap(d BalanceDay) bool {
+	return d.Status == balanceNotReached || d.Status == balanceIncompleteS &&
+		(strings.HasSuffix(d.Reason, gapNotIndexed) || strings.HasSuffix(d.Reason, gapMissingTxes))
+}
+
 // ledgerTargets gives each target the status the index alone decides (not
 // reached, fee grants unscanned, blocks or transactions missing, before coin
 // events) and lists the rest, which a walk from tip can answer, with the
@@ -2329,14 +2342,14 @@ func (s *Server) ledgerTargets(chain string, ids []int64, addr string, targets [
 			}
 			if missing > 0 {
 				out[i].Status = balanceIncompleteS
-				out[i].Reason = fmt.Sprintf("%d blocks between this date (height %d) and the index tip (height %d) are not indexed yet, so the balance cannot be rebuilt exactly", missing, t.Height, tip.Height)
+				out[i].Reason = fmt.Sprintf("%d blocks between this date (height %d) and the index tip (height %d)"+gapNotIndexed, missing, t.Height, tip.Height)
 				continue
 			}
 		}
 		// holes is ascending, so the first above the target is the lowest.
 		if k := sort.Search(len(holes), func(k int) bool { return holes[k] > t.Height }); k < len(holes) {
 			out[i].Status = balanceIncompleteS
-			out[i].Reason = fmt.Sprintf("%d blocks between this date and the index tip, the first at height %d, are missing transactions in the index, so the balance cannot be rebuilt exactly", len(holes)-k, holes[k])
+			out[i].Reason = fmt.Sprintf("%d blocks between this date and the index tip, the first at height %d,"+gapMissingTxes, len(holes)-k, holes[k])
 			continue
 		}
 		if reason := preCoinEventsReason(chain, t.Height); reason != "" && !transfers {
