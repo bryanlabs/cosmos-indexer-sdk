@@ -287,17 +287,16 @@ func TestStaleReadSurvivesKilledRunPostgres(t *testing.T) {
 	require.NoError(t, sc.s.appendNewDays(segChain, "cosmos", sc.node, correctionDay(6), 1, t.Logf))
 	sc.to = correctionDay(6)
 
-	// Indexed between the append and the retry.
+	// Indexed between the append and the retry: one of a day stored before
+	// it, and one of the new day, which only the run after the retry reads.
 	sc.lateTransfer(188, a, b, 0)
+	sc.lateTransfer(229, sc.wallets[1], sc.wallets[3], 0)
 	require.NoError(t, sc.run())
 	require.True(t, sc.said("naming 2 addresses"))
 	sc.settled(a, b)
 
-	// The next run reads on from before the append, so nothing between the
-	// two is lost.
-	sc.lateTransfer(229, a, b, 0)
 	require.NoError(t, sc.run())
-	require.True(t, sc.said("naming 2 addresses"))
+	require.True(t, sc.said("naming 4 addresses"), "read on from before the append")
 	require.NoError(t, sc.run())
 	require.True(t, sc.said("naming 0 addresses"))
 }
