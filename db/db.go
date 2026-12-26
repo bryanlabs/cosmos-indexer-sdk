@@ -42,16 +42,13 @@ func PostgresDbConnect(host string, port string, database string, user string, p
 
 func bulkEvidence() bool { return os.Getenv("REPORT_EVIDENCE_BULK") == "on" }
 
-// nameBulkBlock records in the report evidence journal which block this
-// transaction of a bulk writer changes. The journal's own row for the
-// transaction is one global mark that names none, which is enough to redo a
-// report but not to find the accounts whose stored balance days changed.
-func nameBulkBlock(tx *gorm.DB, block uint) error {
-	if !bulkEvidence() {
-		return nil
-	}
-	var installed bool
-	if err := tx.Raw("SELECT to_regclass('report_evidence_log') IS NOT NULL").Scan(&installed).Error; err != nil || !installed {
+// nameBlock records in the report evidence journal which block this
+// transaction changes. The journal has no trigger on block events, and its
+// row for a bulk writer is one global mark that names no block: enough to
+// redo a report, not to find the accounts whose stored balance days changed.
+func nameBlock(tx *gorm.DB, block uint) error {
+	var writable bool
+	if err := tx.Raw("SELECT coalesce(has_table_privilege(to_regclass('report_evidence_log'), 'INSERT'), false)").Scan(&writable).Error; err != nil || !writable {
 		return err
 	}
 	return tx.Exec("INSERT INTO report_evidence_log (xid, block_id) VALUES (pg_current_xact_id(), ?) ON CONFLICT DO NOTHING", block).Error
@@ -367,7 +364,7 @@ func indexBlockData(db *gorm.DB, block models.Block, txs []TxDBWrapper, indexerC
 			config.Log.Error("Error getting/creating block DB object.", err)
 			return err
 		}
-		if err := nameBulkBlock(dbTransaction, block.ID); err != nil {
+		if err := nameBlock(dbTransaction, block.ID); err != nil {
 			return err
 		}
 

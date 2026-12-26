@@ -176,6 +176,9 @@ func (s *Server) FenceBalanceSpanFor(chain, prefix string, ids []int64, listed [
 		if !write {
 			return nil
 		}
+		if err := refuseSupplyBackfill(tx, chain); err != nil {
+			return err
+		}
 		if err := tx.Where("chain = ? AND address IN ? AND day BETWEEN ? AND ?", chain, addrs, start.Format(apiDateLayout), end.Format(apiDateLayout)).Delete(&BalanceDay{}).Error; err != nil {
 			return err
 		}

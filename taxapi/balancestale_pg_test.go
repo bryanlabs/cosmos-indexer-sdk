@@ -37,7 +37,7 @@ func newStaleScenario(t *testing.T) *staleScenario {
 	} {
 		require.NoError(t, sc.db.Exec(sql).Error, sql)
 	}
-	require.NoError(t, sc.db.AutoMigrate(&BalanceStale{}, &BalanceStaleCursor{}, &BalanceAppended{}))
+	require.NoError(t, sc.db.AutoMigrate(&BalanceStale{}, &BalanceStaleCursor{}, &BalanceHold{}, &BalanceAppended{}))
 	trust := staleJournalTrust
 	t.Cleanup(func() { staleJournalTrust = trust })
 	staleJournalTrust = func(*gorm.DB) (evidenceTrust, error) {
@@ -55,7 +55,7 @@ func (sc *staleScenario) build(more ...string) {
 		_, err := sc.s.buildWalletDays(segChain, sc.ids, sc.node, a, days, ends, nil)
 		require.NoError(sc.t, err)
 	}
-	b := BalanceBuild{Chain: segChain, FromDay: &sc.from, ToDay: &sc.to, UpdatedAt: time.Now().UTC().Truncate(time.Microsecond)}
+	b := BalanceBuild{Chain: segChain, FromDay: &sc.from, ToDay: &sc.to, UpdatedAt: sc.to.AddDate(0, 0, 1)}
 	require.NoError(sc.t, sc.db.Create(&b).Error)
 	_, err := sc.s.BackfillSupplyRollup(segChain, 1000, true, sc.t.Logf)
 	require.NoError(sc.t, err)
@@ -469,7 +469,7 @@ func TestStaleReadsRealJournalPostgres(t *testing.T) {
 		require.NoError(t, h.db.AutoMigrate(m))
 	}
 	read := func(snap string) staleFound {
-		found, err := h.server.staleChanges(apiMainnet, "cosmos", []int64{1}, snap, 100, 300)
+		found, err := h.server.staleChanges(apiMainnet, "cosmos", []int64{1}, snap, staleSpan{floor: 100, settled: 300, ceil: 300})
 		require.NoError(t, err)
 		return found
 	}
@@ -504,6 +504,6 @@ func TestStaleReadsRealJournalPostgres(t *testing.T) {
 	require.Empty(t, found.accounts)
 
 	h.exec("UPDATE report_evidence_state SET trusted = false")
-	_, err := h.server.staleChanges(apiMainnet, "cosmos", []int64{1}, snap, 100, 300)
+	_, err := h.server.staleChanges(apiMainnet, "cosmos", []int64{1}, snap, staleSpan{floor: 100, settled: 300, ceil: 300})
 	require.True(t, staleUnread(err))
 }

@@ -47,9 +47,16 @@ func TestIndexBlockEventsReusesStoredTypesAndKeysPostgres(t *testing.T) {
 			storedKey: {Key: storedKey}, newKey: {Key: newKey},
 		},
 	}
+	require.NoError(t, database.Exec("CREATE TEMP TABLE report_evidence_log (xid xid8 NOT NULL, block_id bigint, logged_at timestamptz NOT NULL DEFAULT clock_timestamp())").Error)
+	require.NoError(t, database.Exec("CREATE UNIQUE INDEX ON report_evidence_log (xid, block_id) NULLS NOT DISTINCT").Error)
 	_, err := IndexBlockEvents(database, false, wrapper, "test")
 	require.NoError(t, err)
 
+	// The journal has no trigger on block events, so the writer names their
+	// block, also when the block itself was indexed before.
+	var named []uint
+	require.NoError(t, database.Raw("SELECT block_id FROM report_evidence_log").Scan(&named).Error)
+	require.Equal(t, []uint{block.ID}, named)
 	require.Equal(t, int64(2), publicationCount(t, database, "block_event_types"))
 	require.Equal(t, int64(2), publicationCount(t, database, "block_event_attribute_keys"))
 	var mismatched int64

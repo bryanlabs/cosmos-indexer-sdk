@@ -418,9 +418,11 @@ acceptance evidence: `taxapi/BALANCE-DAYS.md`.
   stored (the evidence journal, plus the fee, grant, payer-move, inclusion
   and hole tables by row transaction id), queues the accounts named in
   `tax_balance_stale`, and after the append rebuilds them over the whole span
-  while `-days-stale-budget` lasts, writing only days that differ. A bulk
-  writer (`REPORT_EVIDENCE_BULK=on`) must name its blocks in
-  `report_evidence_log`; the indexer does. Detail: `BALANCE-DAYS.md`.
+  while `-days-stale-budget` lasts, writing only days that differ. Every
+  writer of index rows must name its blocks in `report_evidence_log`; the
+  indexer does. Accounts in `tax_balance_holds` are never rebuilt this way.
+  Set `-days-stale-budget=0` on the hourly job while a one-off job writes;
+  do not suspend it. Detail: `BALANCE-DAYS.md`.
 - Dry run, read only: `-days-append-dry-run=<new dir>` plans the next
   append, writes `plan.txt`, `selected.txt`, `skipped.txt` and
   `results.jsonl`, and rebuilds `-days-append-dry-run-sample` wallets of
