@@ -134,6 +134,9 @@ func (s *Server) reviewEvidenceInSnapshot(chain string, addresses []string, ev *
 	for _, exact := range moved {
 		writeFinancialFingerprintRow(h, "fee_move", exact)
 	}
+	if err := s.writeFeeGrantFingerprint(h, chain, addresses, ev); err != nil {
+		return "", err
+	}
 	// Block event rows are derived at read time, so hash what they derive to.
 	var blockRows hash.Hash
 	if ev != nil {
@@ -152,6 +155,51 @@ func (s *Server) reviewEvidenceInSnapshot(chain string, addresses []string, ev *
 		return "", err
 	}
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+// writeFeeGrantFingerprint hashes the fees a fee grant paid that are stored
+// against an account other than the granter. walletFees reads them at the
+// granter, so they change both wallets' fees. The granter's digest has nothing
+// else of them, so the whole fee and its outcome are hashed, and their blocks
+// and times join the evidence check. A fee stored at its granter is already
+// hashed as one, and wallets with none of these keep their digests.
+func (s *Server) writeFeeGrantFingerprint(h hash.Hash, chain string, addresses []string, ev *evidenceCollector) error {
+	const row = `SELECT g.tx_id, f.id AS fee_id, t.block_id, b.time_stamp AS ts,
+ jsonb_build_array(g.granter, a.address, f.amount::text, d.base, t.hash, t.code, o.charged, b.time_stamp, c.chain_id)::text AS exact
+ FROM `
+	const rest = ` JOIN addresses a ON a.id = f.payer_address_id
+ JOIN denoms d ON d.id = f.denomination_id
+ JOIN txes t ON t.id = f.tx_id
+ JOIN blocks b ON b.id = t.block_id
+ JOIN chains c ON c.id = b.chain_id
+ LEFT JOIN tax_failed_tx_fees o ON o.tx_id = f.tx_id
+ WHERE c.chain_id IN @chains AND a.address <> g.granter AND `
+	grants := s.feeGrantsRel()
+	// UNION keeps a fee between two of the report's wallets to one row.
+	rows, err := s.db.Raw(`SELECT block_id, ts, exact FROM (`+
+		row+grants+` g JOIN fees f ON f.tx_id = g.tx_id`+rest+`g.granter IN @addrs
+ UNION `+
+		row+`fees f JOIN `+grants+` g ON g.tx_id = f.tx_id`+rest+`f.payer_address_id IN (SELECT id FROM addresses WHERE address IN @addrs)
+ ) granted ORDER BY tx_id, fee_id`,
+		map[string]any{evChains: chainIDs(chain), "addrs": addresses}).Rows()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var block int64
+		var at time.Time
+		var exact string
+		if err := rows.Scan(&block, &at, &exact); err != nil {
+			return err
+		}
+		writeFinancialFingerprintRow(h, "fee_grant", exact)
+		if ev != nil {
+			ev.blocks[block] = struct{}{}
+			ev.time(at)
+		}
+	}
+	return rows.Err()
 }
 
 // writeBlockEventFingerprint hashes the block event rows into h and, when
