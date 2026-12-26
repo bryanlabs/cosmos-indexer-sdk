@@ -155,6 +155,7 @@ func main() {
 	daysRebuildTimeout := flag.Duration("days-rebuild-statement-timeout", time.Minute, "per-statement database limit for -days-rebuild and -days-invalidate-from")
 	daysRebuildFrom := flag.String("days-rebuild-from", "", "first corrected UTC day for -days-rebuild; preserves all earlier rows")
 	daysInvalidateFrom := flag.String("days-invalidate-from", "", "with -days-rebuild: fence these touched wallets from this UTC day before reindexing, rather than rebuilding; -days-rebuild-write applies it")
+	daysInvalidateCarry := flag.Bool("days-invalidate-carry", false, "with -days-invalidate-to: give a listed wallet without a stored row on the day after the fence a copy of its row in force there, instead of refusing")
 	daysInvalidateTo := flag.String("days-invalidate-to", "", "with -days-invalidate-from: the last UTC day fenced; the listed wallets are stored incomplete over those days only and every row after them is kept (each wallet needs a stored row on the next day); -days-rebuild-write applies it with both expect digests")
 	daysRebuildSHA := flag.String("days-rebuild-sha256", "", "exact digest of -days-rebuild")
 	daysRebuildOut := flag.String("days-rebuild-out", "", "new directory for the rebuild's before.jsonl, after.jsonl and rollback.sql")
@@ -331,6 +332,9 @@ func main() {
 	if *deriveLabels != "" {
 		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", deriveTimeout.Milliseconds()), "plan_cache_mode=force_custom_plan")
 	}
+	if *daysInvalidateCarry && *daysInvalidateTo == "" {
+		log.Fatal("-days-invalidate-carry requires -days-invalidate-to")
+	}
 	if *daysSeed && (*daysRebuild == "" || *daysRebuildFrom != "" || *daysInvalidateFrom != "") {
 		log.Fatal("-days-seed seeds the whole built span of a -days-rebuild list")
 	}
@@ -503,7 +507,7 @@ func main() {
 		return
 	}
 	if *daysRebuild != "" {
-		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysRebuildFrom, *daysInvalidateFrom, *daysInvalidateTo, *daysWorkers, *daysRebuildWrite, *daysSeed, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter})
+		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysRebuildFrom, *daysInvalidateFrom, *daysInvalidateTo, *daysInvalidateCarry, *daysWorkers, *daysRebuildWrite, *daysSeed, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter})
 		return
 	}
 	if *daysDeferred {
@@ -654,7 +658,7 @@ func walkBackDryRun(db *gorm.DB, chain, fromText, toText, walletsPath, dir strin
 	}
 }
 
-func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalidateText, invalidateToText string, workers int, write, seed bool, expect taxapi.RebuildExpect) {
+func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalidateText, invalidateToText string, carry bool, workers int, write, seed bool, expect taxapi.RebuildExpect) {
 	raw, err := os.ReadFile(idsPath)
 	if err != nil {
 		log.Fatal(err)
@@ -715,7 +719,7 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalid
 		to, _ := time.Parse(time.DateOnly, invalidateToText)
 		rollup := create("rollup.jsonl")
 		files = append(files, rollup)
-		r, err = srv.FenceBalanceSpanFor(chain, "cosmos", ids, listed, from, to, write, before, after, rollback, rollup, expect)
+		r, err = srv.FenceBalanceSpanFor(chain, "cosmos", ids, listed, from, to, carry, write, before, after, rollback, rollup, expect)
 	} else if invalidateText != "" {
 		from, _ := time.Parse(time.DateOnly, invalidateText)
 		r, err = srv.InvalidateBalanceDaysFor(chain, "cosmos", ids, listed, from, write, before, after, rollback)
@@ -739,7 +743,7 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalid
 		log.Fatalf("balance rebuild: %v", err)
 	}
 	if invalidateToText != "" {
-		log.Printf("span fence supply rollup: %d days corrected, %d fenced days without a rollup row", r.RollupDays, r.RollupMissing)
+		log.Printf("span fence supply rollup: %d days corrected, %d fenced days without a rollup row; %d rows carried to the day after", r.RollupDays, r.RollupMissing, r.Carried)
 	}
 	log.Printf("balance rebuild: %d addresses, %s to %s, %d rows before, %d after, written=%v", r.Addresses, r.From.Format(time.DateOnly), r.To.Format(time.DateOnly), r.Before, r.After, r.Written)
 }

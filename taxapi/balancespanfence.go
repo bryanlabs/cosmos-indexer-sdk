@@ -39,8 +39,11 @@ func spanFenced(row BalanceDay) bool {
 // whose later days are anchored to chain state and proven, while their
 // earlier stored days are not: a rebuild walks back from the tip and so
 // replaces the whole suffix, and an invalidation fences it all. Each wallet
-// must already have a stored row on the day after to, so the days that follow
-// keep their own values rather than the fence. Deferred wallets and wallets
+// must have a stored row on the day after to, so the days that follow keep
+// their own values rather than the fence. With carry set, a wallet without
+// one gets it: the row in force on to is copied to the day after, which
+// changes no later day's answer; after ends with those copies and rollback
+// takes them out again. Deferred wallets and wallets
 // with a pending correction are refused. Each fenced day's supply rollup is
 // corrected in place in the same transaction: the listed wallets' rows in
 // force are taken off and the fence rows put on, by the same per-wallet
@@ -49,7 +52,7 @@ func spanFenced(row BalanceDay) bool {
 // before receives the rows replaced, after the fence rows and rollback a
 // script that restores them, and expect pins both digests before anything
 // is stored; rollup receives each corrected rollup day, before and after.
-func (s *Server) FenceBalanceSpanFor(chain, prefix string, ids []int64, listed []string, from, to time.Time, write bool, before, after, rollback, rollup io.Writer, expect RebuildExpect) (BalanceRebuild, error) {
+func (s *Server) FenceBalanceSpanFor(chain, prefix string, ids []int64, listed []string, from, to time.Time, carry, write bool, before, after, rollback, rollup io.Writer, expect RebuildExpect) (BalanceRebuild, error) {
 	var out BalanceRebuild
 	addrs, err := s.resolveBalanceAddresses(chain, prefix, ids, listed, false)
 	if err != nil {
@@ -78,6 +81,13 @@ func (s *Server) FenceBalanceSpanFor(chain, prefix string, ids []int64, listed [
 	ht, err := s.dayEndBlock(chainIDs, first)
 	if err != nil {
 		return out, fmt.Errorf("end of %s: %w", first.Format(apiDateLayout), err)
+	}
+	var nextEnd heightTime
+	if carry {
+		next := to.UTC().Truncate(24*time.Hour).AddDate(0, 0, 1)
+		if nextEnd, err = s.dayEndBlock(chainIDs, next); err != nil {
+			return out, fmt.Errorf("end of %s: %w", next.Format(apiDateLayout), err)
+		}
 	}
 	consensus, err := s.mainnetConsensus(chain)
 	if err != nil {
@@ -122,12 +132,12 @@ func (s *Server) FenceBalanceSpanFor(chain, prefix string, ids []int64, listed [
 		if deferred > 0 {
 			return errors.New("a listed wallet is deferred; its deferred build would publish over the fence")
 		}
-		var kept int64
-		if err := tx.Model(&BalanceDay{}).Where("chain = ? AND address IN ? AND day = ?", chain, addrs, next.Format(apiDateLayout)).Count(&kept).Error; err != nil {
+		var kept []string
+		if err := tx.Model(&BalanceDay{}).Where("chain = ? AND address IN ? AND day = ?", chain, addrs, next.Format(apiDateLayout)).Pluck("address", &kept).Error; err != nil {
 			return err
 		}
-		if kept != int64(len(addrs)) {
-			return fmt.Errorf("%d of %d listed wallets have a stored row on %s; the fence would carry into the days after it", kept, len(addrs), next.Format(apiDateLayout))
+		if len(kept) != len(addrs) && !carry {
+			return fmt.Errorf("%d of %d listed wallets have a stored row on %s; the fence would carry into the days after it", len(kept), len(addrs), next.Format(apiDateLayout))
 		}
 		if !start.Equal(first) {
 			return errors.New("the stored span changed while the fence was prepared")
@@ -141,12 +151,16 @@ func (s *Server) FenceBalanceSpanFor(chain, prefix string, ids []int64, listed [
 		for i, a := range addrs {
 			rows[i] = BalanceDay{Chain: chain, Address: a, Day: start, Height: ht.Height, Status: balanceIncompleteS, Reason: spanFenceReason(next), Holdings: "{}"}
 		}
-		out.Before, out.After = len(old), len(rows)
+		carried, err := carriedRows(addrs, kept, old, next, nextEnd.Height)
+		if err != nil {
+			return err
+		}
+		out.Before, out.After, out.Carried = len(old), len(rows)+len(carried), len(carried)
 		var beforeBuf, afterBuf bytes.Buffer
 		if err := writeDayLines(&beforeBuf, old); err != nil {
 			return err
 		}
-		if err := writeDayLines(&afterBuf, rows); err != nil {
+		if err := writeDayLines(&afterBuf, append(rows[:len(rows):len(rows)], carried...)); err != nil {
 			return err
 		}
 		if _, err := before.Write(beforeBuf.Bytes()); err != nil {
@@ -159,7 +173,7 @@ func (s *Server) FenceBalanceSpanFor(chain, prefix string, ids []int64, listed [
 		if err != nil {
 			return err
 		}
-		if err := writeSpanFenceRollback(rollback, chain, addrs, start, end, spanFenceReason(next), old, stored, adjusted); err != nil {
+		if err := writeSpanFenceRollback(rollback, chain, addrs, start, end, spanFenceReason(next), old, carried, stored, adjusted); err != nil {
 			return err
 		}
 		out.RollupDays, out.RollupMissing = len(adjusted), missing
@@ -181,6 +195,11 @@ func (s *Server) FenceBalanceSpanFor(chain, prefix string, ids []int64, listed [
 		}
 		if err := tx.CreateInBatches(rows, 1000).Error; err != nil {
 			return err
+		}
+		if len(carried) > 0 {
+			if err := tx.CreateInBatches(carried, 1000).Error; err != nil {
+				return err
+			}
 		}
 		if err := storeSupplyRows(tx, adjusted); err != nil {
 			return fmt.Errorf("supply rollup: %w", err)
@@ -205,14 +224,43 @@ func (s *Server) FenceBalanceSpanFor(chain, prefix string, ids []int64, listed [
 	return out, err
 }
 
+// carriedRows is, for each wallet of addrs without a stored row on next, a
+// copy on next of its row in force on the day before, the last of its rows in
+// old. old is ordered by address and day and starts at the span's first day,
+// so a wallet with no row in it has none in force and is refused.
+func carriedRows(addrs, kept []string, old []BalanceDay, next time.Time, height int64) ([]BalanceDay, error) {
+	have := make(map[string]bool, len(kept))
+	for _, a := range kept {
+		have[a] = true
+	}
+	last := make(map[string]BalanceDay, len(addrs))
+	for _, r := range old {
+		last[r.Address] = r
+	}
+	var out []BalanceDay
+	for _, a := range addrs {
+		if have[a] {
+			continue
+		}
+		r, ok := last[a]
+		if !ok {
+			return nil, fmt.Errorf("a listed wallet has no stored row to carry to %s", next.Format(apiDateLayout))
+		}
+		r.Day, r.Height = next, height
+		out = append(out, r)
+	}
+	return out, nil
+}
+
 // writeSpanFenceRollback writes a script that restores the rows a bounded
 // fence replaced. It holds the build row as the fence did and refuses to run
 // once the fence rows are not exactly what the fence stored (a later rebuild
-// or invalidation owns those days then). It puts back the supply rollup days
+// or invalidation owns those days then), nor once a row the fence carried to
+// the day after is not as stored; it deletes those rows. It puts back the supply rollup days
 // the fence corrected when each is still what the fence stored, and drops
 // the fenced days' rollup otherwise, so no rollup built over the fence
 // outlives it. It moves the supply fence and the build on.
-func writeSpanFenceRollback(w io.Writer, chain string, addrs []string, from, to time.Time, reason string, rows []BalanceDay, stored, adjusted []BalanceSupplyDay) error {
+func writeSpanFenceRollback(w io.Writer, chain string, addrs []string, from, to time.Time, reason string, rows, carried []BalanceDay, stored, adjusted []BalanceSupplyDay) error {
 	var restore strings.Builder
 	if err := writeRollback(&restore, chain, addrs, from, to, rows); err != nil {
 		return err
@@ -233,6 +281,16 @@ func writeSpanFenceRollback(w io.Writer, chain string, addrs []string, from, to 
 		"OR EXISTS (SELECT 1 FROM tax_balance_days WHERE chain = %s AND address IN (%s) AND status = %s) "+
 		"THEN RAISE EXCEPTION 'the fenced days changed after this rollback was written; it restores nothing'; END IF; END $fence$;\n",
 		c, in, f, t, len(addrs), c, in, f, t, f, q(balanceIncompleteS), q(reason), c, in, q(balanceReindexPending))
+	if len(carried) > 0 {
+		v := make([]string, len(carried))
+		for i, r := range carried {
+			v[i] = fmt.Sprintf("(%s, DATE %s, %d::bigint, %d::bigint, %s, %s, %s::jsonb)", q(r.Address), q(r.Day.Format(apiDateLayout)), r.Height, r.AnchorHeight, q(r.Status), q(r.Reason), q(r.Holdings))
+		}
+		fmt.Fprintf(&b, "DO $fence$ DECLARE n bigint; BEGIN DELETE FROM tax_balance_days d USING (VALUES\n%s) v(address, day, height, anchor_height, status, reason, holdings) "+
+			"WHERE d.chain = %s AND d.address = v.address AND d.day = v.day AND d.height = v.height AND d.anchor_height = v.anchor_height AND d.status = v.status AND d.reason = v.reason AND d.holdings = v.holdings; "+
+			"GET DIAGNOSTICS n = ROW_COUNT; IF n <> %d THEN RAISE EXCEPTION 'a carried day changed after this rollback was written; it restores nothing'; END IF; END $fence$;\n",
+			strings.Join(v, ",\n"), c, len(carried))
+	}
 	b.WriteString(body)
 	// Each corrected day is put back by the fields the fence changed, only
 	// while the day is still the fence's: its computed time and every

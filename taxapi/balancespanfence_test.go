@@ -66,7 +66,7 @@ func TestFenceBalanceSpanPostgres(t *testing.T) {
 	var rollup bytes.Buffer
 	fence := func(end time.Time, write bool, expect RebuildExpect, before, after, rollback io.Writer) (BalanceRebuild, error) {
 		rollup.Reset()
-		return s.FenceBalanceSpanFor(segChain, "cosmos", nil, listed, correctionDay(1), end, write, before, after, rollback, &rollup, expect)
+		return s.FenceBalanceSpanFor(segChain, "cosmos", nil, listed, correctionDay(1), end, false, write, before, after, rollback, &rollup, expect)
 	}
 
 	var before, after, rollback bytes.Buffer
@@ -189,4 +189,99 @@ func TestFenceBalanceSpanPostgres(t *testing.T) {
 	require.NoError(t, db.Exec(rollback2.String()).Error)
 	require.Equal(t, initial, snapshot())
 	sameRollups(preRollup, rollupRows(), "the rollback restores the fenced days' rollup")
+}
+
+func TestFenceBalanceSpanCarryPostgres(t *testing.T) {
+	sc := newSegScenario(t)
+	db, s := sc.s.db, sc.s
+	from, to := correctionDay(2), correctionDay(6)
+	still, moves, marked, other := testAddress(t, 61), testAddress(t, 62), testAddress(t, 63), testAddress(t, 64)
+	require.NoError(t, db.Create(&BalanceBuild{Chain: segChain, FromDay: &from, ToDay: &to, UpdatedAt: time.Now().UTC()}).Error)
+	liquid := func(n string) string { return `{"liquid":{"uatom":"` + n + `"}}` }
+	require.NoError(t, db.Create([]BalanceDay{
+		{Chain: segChain, Address: still, Day: correctionDay(2), Height: 1, AnchorHeight: 9, Holdings: liquid("10")},
+		{Chain: segChain, Address: still, Day: correctionDay(3), Height: 2, AnchorHeight: 9, Holdings: liquid("11")},
+		{Chain: segChain, Address: moves, Day: correctionDay(2), Holdings: liquid("20")},
+		{Chain: segChain, Address: moves, Day: correctionDay(5), Holdings: liquid("21")},
+		{Chain: segChain, Address: marked, Day: correctionDay(2), Status: balanceIncompleteS, Reason: "earlier walk's reason", Holdings: "{}"},
+		{Chain: segChain, Address: other, Day: correctionDay(2), Holdings: liquid("9")},
+	}).Error)
+	backfill := func() []BalanceSupplyDay {
+		require.NoError(t, db.Where("chain = ?", segChain).Delete(&BalanceSupplyDay{}).Error)
+		_, err := s.BackfillSupplyRollup(segChain, 1000, true, t.Logf)
+		require.NoError(t, err)
+		var rows []BalanceSupplyDay
+		require.NoError(t, db.Where("chain = ?", segChain).Order("day").Find(&rows).Error)
+		return rows
+	}
+	snapshot := func() []BalanceDay {
+		var rows []BalanceDay
+		require.NoError(t, db.Order("chain, address, day").Find(&rows).Error)
+		return rows
+	}
+	preRollup, initial := backfill(), snapshot()
+	listed := []string{still, moves, marked}
+	fence := func(listed []string, carry, write bool, expect RebuildExpect, before, after, rollback io.Writer) (BalanceRebuild, error) {
+		return s.FenceBalanceSpanFor(segChain, "cosmos", nil, listed, from, correctionDay(4), carry, write, before, after, rollback, io.Discard, expect)
+	}
+	_, err := fence(listed, false, false, RebuildExpect{}, io.Discard, io.Discard, io.Discard)
+	require.ErrorContains(t, err, "1 of 3 listed wallets have a stored row")
+	_, err = fence([]string{testAddress(t, 65)}, true, false, RebuildExpect{}, io.Discard, io.Discard, io.Discard)
+	require.Error(t, err, "a wallet with nothing stored has nothing to carry")
+
+	var before, after, rollback bytes.Buffer
+	r, err := fence(listed, true, false, RebuildExpect{}, &before, &after, &rollback)
+	require.NoError(t, err)
+	require.Equal(t, 2, r.Carried)
+	require.Equal(t, 5, r.After)
+	require.Equal(t, initial, snapshot(), "a dry run changes nothing")
+	sum := func(p []byte) string { h := sha256.Sum256(p); return hex.EncodeToString(h[:]) }
+	expect := RebuildExpect{Before: sum(before.Bytes()), After: sum(withoutAnchors(after.Bytes()))}
+	r, err = fence(listed, true, true, expect, io.Discard, io.Discard, io.Discard)
+	require.NoError(t, err)
+	require.True(t, r.Written)
+
+	build, err := s.balanceBuild(segChain)
+	require.NoError(t, err)
+	end, err := s.dayEndBlock(sc.ids, correctionDay(5))
+	require.NoError(t, err)
+	inForce := func(a string, d int) BalanceDay {
+		row, found, err := s.storedBalanceDay(build, a, correctionDay(d))
+		require.NoError(t, err)
+		require.True(t, found)
+		return row
+	}
+	for _, w := range listed {
+		for d := 2; d <= 4; d++ {
+			require.True(t, spanFenced(inForce(w, d)), "every day through the fence's end is refused")
+		}
+	}
+	for d := 5; d <= 6; d++ {
+		row := inForce(still, d)
+		require.Empty(t, row.Status)
+		require.True(t, sameJSON(liquid("11"), row.Holdings), "the day after keeps the holdings that were in force")
+		require.Equal(t, end.Height, row.Height)
+		require.Equal(t, int64(9), row.AnchorHeight)
+		require.True(t, sameJSON(liquid("21"), inForce(moves, d).Holdings))
+		require.Equal(t, "earlier walk's reason", inForce(marked, d).Reason, "a marked wallet stays marked, by its own reason")
+	}
+	var fenced []BalanceSupplyDay
+	require.NoError(t, db.Where("chain = ?", segChain).Order("day").Find(&fenced).Error)
+	for i := 3; i < 5; i++ {
+		sameRollup(t, preRollup[i], fenced[i])
+	}
+	want := backfill()
+	require.Len(t, fenced, len(want))
+	for i := range want {
+		sameRollup(t, want[i], fenced[i])
+	}
+
+	// A carried row that changed since belongs to a later writer.
+	carried := db.Model(&BalanceDay{}).Where("chain = ? AND address = ? AND day = ?", segChain, still, correctionDay(5))
+	require.NoError(t, carried.Session(&gorm.Session{}).Update("anchor_height", 10).Error)
+	require.ErrorContains(t, db.Exec(rollback.String()).Error, "restores nothing")
+	require.NoError(t, db.Exec("ROLLBACK").Error)
+	require.NoError(t, carried.Session(&gorm.Session{}).Update("anchor_height", 9).Error)
+	require.NoError(t, db.Exec(rollback.String()).Error)
+	require.Equal(t, initial, snapshot(), "the rollback restores the days and takes the carried rows out")
 }
