@@ -29,7 +29,7 @@ func PostgresDbConnect(host string, port string, database string, user string, p
 	// so the report evidence journal marks its writes global in one row per
 	// transaction instead of tracing them row by row. The live indexer
 	// leaves it unset.
-	if os.Getenv("REPORT_EVIDENCE_BULK") == "on" {
+	if bulkEvidence() {
 		dsn += " report_evidence.bulk=on"
 	}
 	gormLogLevel := logger.Silent
@@ -38,6 +38,23 @@ func PostgresDbConnect(host string, port string, database string, user string, p
 		gormLogLevel = logger.Info
 	}
 	return gorm.Open(postgres.Open(dsn), &gorm.Config{Logger: logger.Default.LogMode(gormLogLevel)})
+}
+
+func bulkEvidence() bool { return os.Getenv("REPORT_EVIDENCE_BULK") == "on" }
+
+// nameBulkBlock records in the report evidence journal which block this
+// transaction of a bulk writer changes. The journal's own row for the
+// transaction is one global mark that names none, which is enough to redo a
+// report but not to find the accounts whose stored balance days changed.
+func nameBulkBlock(tx *gorm.DB, block uint) error {
+	if !bulkEvidence() {
+		return nil
+	}
+	var installed bool
+	if err := tx.Raw("SELECT to_regclass('report_evidence_log') IS NOT NULL").Scan(&installed).Error; err != nil || !installed {
+		return err
+	}
+	return tx.Exec("INSERT INTO report_evidence_log (xid, block_id) VALUES (pg_current_xact_id(), ?) ON CONFLICT DO NOTHING", block).Error
 }
 
 // MigrateModels runs the gorm automigrations with all the db models. This will migrate as needed and do nothing if nothing has changed.
@@ -348,6 +365,9 @@ func indexBlockData(db *gorm.DB, block models.Block, txs []TxDBWrapper, indexerC
 			Assign(models.Block{TxIndexed: true, TimeStamp: block.TimeStamp}).
 			FirstOrCreate(&block).Error; err != nil {
 			config.Log.Error("Error getting/creating block DB object.", err)
+			return err
+		}
+		if err := nameBulkBlock(dbTransaction, block.ID); err != nil {
 			return err
 		}
 

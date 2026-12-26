@@ -79,6 +79,8 @@ type Server struct {
 	consensus *consensusAccounts
 	// supplyRollup has the daily append store the per-day supply rollup.
 	supplyRollup bool
+	// stale, when set, replaces DefaultStaleOptions.
+	stale *StaleOptions
 
 	attestOnce sync.Once
 	attest     *attestationCache

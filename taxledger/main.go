@@ -32,6 +32,10 @@
 // -days-rebuild-statement-timeout; -days-supply-backfill-write stores it.
 // -days-append -days-supply-rollup then adds each appended day to it.
 //
+// -days-append also rebuilds the accounts whose history changed at a day
+// already stored, within -days-stale-budget of its start; -days-stale-baseline
+// sets the point changes are followed from.
+//
 // With -days-unseeded it lists, read only, the accounts a holder list or a
 // range of newly indexed blocks names that have no stored day at all, and
 // -days-rebuild with -days-seed builds those over the whole built span.
@@ -162,6 +166,10 @@ func main() {
 	daysRebuildBefore := flag.String("days-rebuild-expect-before-sha256", "", "with -days-rebuild, store nothing unless the before.jsonl it writes has this digest")
 	daysRebuildAfter := flag.String("days-rebuild-expect-after-sha256", "", "with -days-rebuild, store nothing unless the after.jsonl it writes, anchor_height fields removed, has this digest")
 	daysSupply := flag.Bool("days-supply-rollup", false, "with -days-append: also store the per-day supply rollup of the appended days (tax_balance_supply_days)")
+	daysStaleBudget := flag.Duration("days-stale-budget", taxapi.DefaultStaleOptions.Budget, "with -days-append: how long after its start the run may still begin rebuilding an account whose history changed at a day already stored; negative sets no limit, 0 only queues")
+	daysStaleRows := flag.Int("days-stale-rows", taxapi.DefaultStaleOptions.Rows, "with -days-append: hold a queued account that names more event rows than this instead of rebuilding it; negative sets no limit")
+	daysStaleHeld := flag.Bool("days-stale-held", false, "with -days-append: also try the queued accounts an earlier run held")
+	daysStaleBaseline := flag.Bool("days-stale-baseline", false, "follow index changes to stored days from now on and clear the count of unnamed ones; changes before now are not looked for, so rebuild their accounts first")
 	daysSupplyBackfill := flag.Bool("days-supply-backfill", false, "sum the stored days of the built span into the per-day supply rollup; read only unless -days-supply-backfill-write")
 	daysSupplyPages := flag.Int64("days-supply-backfill-pages", 20000, "table pages -days-supply-backfill reads per statement")
 	daysSupplyWrite := flag.Bool("days-supply-backfill-write", false, "store the rollup -days-supply-backfill sums")
@@ -340,6 +348,12 @@ func main() {
 	if *daysUnseeded != "" {
 		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", daysRebuildTimeout.Milliseconds()))
 	}
+	if *daysStaleHeld && !*daysAppend {
+		log.Fatal("-days-stale-held belongs to -days-append")
+	}
+	if *daysStaleBaseline && *daysAppend {
+		log.Fatal("-days-stale-baseline runs on its own, not with -days-append")
+	}
 	if *daysSupply && !*daysAppend {
 		log.Fatal("-days-supply-rollup belongs to -days-append")
 	}
@@ -491,7 +505,16 @@ func main() {
 		return
 	}
 	if *daysAppend {
-		appendDays(db, *chain, *daysWorkers, *daysSupply)
+		appendDays(db, *chain, *daysWorkers, *daysSupply, taxapi.StaleOptions{Budget: *daysStaleBudget, Rows: *daysStaleRows, Held: *daysStaleHeld})
+		return
+	}
+	if *daysStaleBaseline {
+		if err := taxapi.BalanceHistoryMigrate(db); err != nil {
+			log.Fatalf("migrate: %v", err)
+		}
+		if err := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset).StaleBaseline(*chain, log.Printf); err != nil {
+			log.Fatalf("balance days: %v", err)
+		}
 		return
 	}
 	if *daysSupplyBackfill {
@@ -815,7 +838,7 @@ func useAbsent(srv *taxapi.Server) {
 	log.Printf("absent proofs: %d validator heights", len(absent))
 }
 
-func appendDays(db *gorm.DB, chain string, workers int, supply bool) {
+func appendDays(db *gorm.DB, chain string, workers int, supply bool, stale taxapi.StaleOptions) {
 	if err := taxapi.BalanceHistoryMigrate(db); err != nil {
 		log.Fatalf("migrate: %v", err)
 	}
@@ -826,6 +849,7 @@ func appendDays(db *gorm.DB, chain string, workers int, supply bool) {
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
 	srv.SetSupplyRollup(supply)
+	srv.SetStaleOptions(stale)
 	through := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -1)
 	if err := srv.AppendBalanceDays(chain, "cosmos", node, through, workers, log.Printf); err != nil {
 		log.Fatalf("balance days: %v", err)
