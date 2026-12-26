@@ -1,6 +1,7 @@
 package poolpayout
 
 import (
+	"math"
 	"math/rand"
 	"strings"
 	"testing"
@@ -62,7 +63,9 @@ func TestReplayRefundsDust(t *testing.T) {
 	require.Equal(t, []string{kindEscrow, kindEscrow, kindRefund, kindPayout, kindEscrow, kindRefund, kindCommunity}, kinds)
 	second := r.Slots[5].Events[4]
 	require.Equal(t, []Attr{{"batch_index", "101"}, {"msg_index", "1002"}}, second.Attrs[1:3])
-	require.Equal(t, "failure", second.Attrs[6].Value)
+	require.Equal(t, []Attr{{tax.AttributeAttempt, "2"}, {"success", "failure"}}, second.Attrs[6:8])
+	first := r.Slots[2].Events[4]
+	require.Equal(t, Attr{"success", "failure"}, first.Attrs[6], "the first attempt is not numbered")
 }
 
 // A refunded holder left alone with the last pool coins is paid everything on
@@ -102,6 +105,24 @@ func TestReplaySlotsAreWhole(t *testing.T) {
 			require.True(t, named)
 		}
 	}
+}
+
+// The second attempt ran after every pool's first, so its events come after them.
+func TestReplayNumbersTheSecondAttemptAfterEveryPool(t *testing.T) {
+	last, second := uint64(0), uint64(math.MaxUint64)
+	for _, id := range []int{1, 15, maxPoolID} {
+		p := testPool(t, id, 5_000_000, 1000, 900)
+		for _, s := range replayPool(p, []*Holder{testHolder(t, 1, true, map[string]int64{p.Denom: 3}), testHolder(t, 2, true, map[string]int64{p.Denom: 4_999_997})}).Slots[:5] {
+			again := s.Kind == kindEscrow && s.Events[0].Index >= maxPoolID*poolSpan
+			if again {
+				second = min(second, s.Events[0].Index)
+			} else {
+				last = max(last, s.Events[len(s.Events)-1].Index)
+			}
+		}
+	}
+	require.Less(t, last, second)
+	require.NotEqual(t, uint64(math.MaxUint64), second)
 }
 
 // The rounding rule holds whatever the holdings are, and the pool adds up.

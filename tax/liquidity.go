@@ -48,6 +48,9 @@ const (
 	// because the chain moved the coins without emitting it. Its value names
 	// the cause.
 	AttributeReconstructed = "reconstructed"
+	// AttributeAttempt is 2 on a rebuilt withdrawal the upgrade paid on its
+	// second attempt, after every pool's first batch. It is absent on the rest.
+	AttributeAttempt = "attempt"
 	// ReconstructedGaiaV11ForcedWithdrawal is the Gaia v11 upgrade at
 	// cosmoshub-4 16596000. Its liquidity migration withdrew every pool coin
 	// inside a cache context, and SDK 0.45 drops a cache context's events.
@@ -378,6 +381,9 @@ func liquidityBlockEvents(events []BlockEvent, owner string, addIn, addOut func(
 		}
 		if v := a[AttributeReconstructed]; v != "" {
 			kv[AttributeReconstructed] = v
+		}
+		if v := a[AttributeAttempt]; v != "" {
+			kv[AttributeAttempt] = v
 		}
 		var given, got []blockCoin
 		switch kind {

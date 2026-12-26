@@ -74,7 +74,9 @@ import (
 //     transaction with no stored position, or two with the same position,
 //     run anywhere among the others. Rows of no transaction run anywhere
 //     among the transactions, and the begin-block and end-block rows of one
-//     phase run in any order among themselves.
+//     phase run in any order among themselves, but for the withdrawals of the
+//     Gaia v11 upgrade, whose order their pool, message and attempt give
+//     (beginBlockOrder).
 //   - Same-time rows across wallets. Rows of every wallet of a component at
 //     one block time and chain are one block, whichever wallet read them.
 //     Their order against each other is fixed only by the stored positions
@@ -202,7 +204,8 @@ func freeNode(kids []*orderNode) *orderNode { return rankedNode(nil, kids) }
 //   - blocks of two chains of one era at one block time run in either
 //     order: no chain fact orders them;
 //   - a block runs its begin-block rows, then its transactions, then its
-//     end-block rows; rows of one phase of no transaction run in any order;
+//     end-block rows; rows of one phase of no transaction run in any order,
+//     but for the Gaia v11 upgrade's withdrawals (beginBlockOrder);
 //   - each transaction runs whole. Transactions with a stored position keep
 //     their order, and every other one, a row of no transaction among the
 //     transactions and the rows of a message of no transaction, runs
@@ -356,7 +359,58 @@ func blockOrder(rows []Row, idx []int) *orderNode {
 		free = append(free, messageOrder(rows, msgs[id]))
 	}
 	free = append(free, events(rows, loose)...)
-	return chainNode(freeNode(events(rows, begin)), rankedNode(groups, free), freeNode(events(rows, end)))
+	return chainNode(beginBlockOrder(rows, begin), rankedNode(groups, free), freeNode(events(rows, end)))
+}
+
+// beginBlockOrder is the piece of a block's begin-block rows (chainOrders).
+// The withdrawals of the Gaia v11 upgrade keep the order the liquidity module
+// paid them in: every pool's first batch by pool, then the batches of its
+// second attempt, each by message. The rows of one withdrawal are one payment
+// and run in any order, and every other row runs anywhere among them.
+func beginBlockOrder(rows []Row, idx []int) *orderNode {
+	type placed struct {
+		place [4]int
+		node  *orderNode
+	}
+	var paid []placed
+	var free []*orderNode
+	for _, e := range events(rows, idx) {
+		if place, ok := forcedWithdrawalPlace(rows[e.rows[0]]); ok {
+			paid = append(paid, placed{place, e})
+		} else {
+			free = append(free, e)
+		}
+	}
+	sort.SliceStable(paid, func(a, b int) bool { return placeBefore(paid[a].place, paid[b].place) })
+	var groups [][]*orderNode
+	for j, p := range paid {
+		if j > 0 && paid[j-1].place == p.place {
+			groups[len(groups)-1] = append(groups[len(groups)-1], p.node)
+			continue
+		}
+		groups = append(groups, []*orderNode{p.node})
+	}
+	return rankedNode(groups, free)
+}
+
+// forcedWithdrawalPlace is where among the upgrade's withdrawals r's ran:
+// attempt, pool and message.
+func forcedWithdrawalPlace(r Row) (place [4]int, ok bool) {
+	if r.RewardTrigger != tax.TriggerGravityDEXForcedWithdraw {
+		return place, false
+	}
+	for i, key := range []string{tax.AttributeAttempt, "pool_id", attrMsgIndex} {
+		v := detailValue(r.Detail, key)
+		if key == tax.AttributeAttempt && v == "" {
+			v = "1"
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return place, false
+		}
+		place[i] = n
+	}
+	return place, true
 }
 
 // txOrder is the piece of one transaction's rows (chainOrders).

@@ -55,6 +55,7 @@ type PoolResult struct {
 	// Failures say why the pool is refused; empty means it adds up.
 	Failures []string
 
+	slots     [2]int
 	held      sdkmath.Int
 	burned    map[string]sdkmath.Int
 	received  map[string]map[string]sdkmath.Int
@@ -89,10 +90,14 @@ type withdrawal struct {
 //
 // The module ran the holders across all pools at once. No pool's figures
 // depend on another's, so each is replayed alone and its events are numbered
-// in its own range, where they stay whatever becomes of the other pools.
+// in its own ranges, where they stay whatever becomes of the other pools. The
+// second attempt's ranges follow every pool's first, so the payments keep the
+// order the module made them in.
 func replayPool(p *Pool, holders []*Holder) *PoolResult {
-	r := &PoolResult{Pool: p, held: sdkmath.ZeroInt(), burned: map[string]sdkmath.Int{},
-		received: map[string]map[string]sdkmath.Int{}, community: map[string]sdkmath.Int{}}
+	r := &PoolResult{
+		Pool: p, held: sdkmath.ZeroInt(), burned: map[string]sdkmath.Int{},
+		received: map[string]map[string]sdkmath.Int{}, community: map[string]sdkmath.Int{},
+	}
 	supply, batch, msg := p.SupplyBefore, p.BatchIndex, p.MsgIndex
 	reserves := map[string]sdkmath.Int{}
 	denoms := p.denoms()
@@ -135,7 +140,7 @@ func replayPool(p *Pool, holders []*Holder) *PoolResult {
 			if !amount.IsPositive() || depleted() || amount.GT(supply) {
 				continue
 			}
-			r.add(h.Address, kindEscrow, send(h.Address, escrowAccount, coin(amount, p.Denom))...)
+			r.add(pass, h.Address, kindEscrow, send(h.Address, escrowAccount, coin(amount, p.Denom))...)
 			held[h] = sdkmath.ZeroInt()
 			queue = append(queue, withdrawal{msg, h, amount})
 			msg++
@@ -152,11 +157,20 @@ func replayPool(p *Pool, holders []*Holder) *PoolResult {
 					ok = ok && paid[d].IsPositive()
 				}
 			}
-			result := []Attr{{"pool_id", strconv.Itoa(p.ID)}, {"batch_index", strconv.FormatInt(batch, 10)}, {"msg_index", strconv.FormatInt(w.msg, 10)},
-				{"withdrawer", w.holder.Address}, {"pool_coin_denom", p.Denom}, {"pool_coin_amount", w.amount.String()}}
+			result := []Attr{
+				{"pool_id", strconv.Itoa(p.ID)},
+				{"batch_index", strconv.FormatInt(batch, 10)},
+				{"msg_index", strconv.FormatInt(w.msg, 10)},
+				{"withdrawer", w.holder.Address},
+				{"pool_coin_denom", p.Denom},
+				{"pool_coin_amount", w.amount.String()},
+			}
+			if pass > 0 {
+				result = append(result, Attr{tax.AttributeAttempt, strconv.Itoa(pass + 1)})
+			}
 			if !ok {
 				events := send(escrowAccount, w.holder.Address, coin(w.amount, p.Denom))
-				r.add(w.holder.Address, kindRefund, append(events, event("withdraw_from_pool", append(result, Attr{"success", "failure"})...))...)
+				r.add(pass, w.holder.Address, kindRefund, append(events, event("withdraw_from_pool", append(result, Attr{"success", "failure"})...))...)
 				held[w.holder] = w.amount
 				r.Refunded++
 				continue
@@ -165,7 +179,7 @@ func replayPool(p *Pool, holders []*Holder) *PoolResult {
 			if !last {
 				fee = coins(map[string]sdkmath.Int{denoms[0]: sdkmath.ZeroInt(), denoms[1]: sdkmath.ZeroInt()})
 			}
-			r.add(w.holder.Address, kindPayout,
+			r.add(pass, w.holder.Address, kindPayout,
 				event("coin_spent", Attr{attributeSpenderName, p.Reserve}, Attr{attributeAmountName, got}),
 				event("message", Attr{attributeSenderName, p.Reserve}),
 				event("coin_received", Attr{"receiver", w.holder.Address}, Attr{attributeAmountName, got}),
@@ -191,7 +205,7 @@ func replayPool(p *Pool, holders []*Holder) *PoolResult {
 		}
 	}
 	if len(r.community) > 0 {
-		r.add("", kindCommunity, send(p.Reserve, distributionAccount, coins(r.community))...)
+		r.add(1, "", kindCommunity, send(p.Reserve, distributionAccount, coins(r.community))...)
 	}
 	r.prove(supply)
 	return r
@@ -244,13 +258,14 @@ func (r *PoolResult) prove(supplyLeft sdkmath.Int) {
 			fail("reserve coin %d: the remainder is outside the rounding rule", i+1)
 		}
 	}
-	if uint64(len(r.Slots))*slotSize > poolSpan {
+	if uint64(max(r.slots[0], r.slots[1]))*slotSize > poolSpan {
 		fail("too many movements for the pool's index range")
 	}
 }
 
-func (r *PoolResult) add(owner, kind string, events ...Event) {
-	first := tax.GaiaV11ForcedWithdrawal.Emitted + uint64(r.Pool.ID-1)*poolSpan + uint64(len(r.Slots))*slotSize
+func (r *PoolResult) add(pass int, owner, kind string, events ...Event) {
+	first := tax.GaiaV11ForcedWithdrawal.Emitted + uint64(pass*maxPoolID+r.Pool.ID-1)*poolSpan + uint64(r.slots[pass])*slotSize
+	r.slots[pass]++
 	for i := range events {
 		events[i].Index = first + uint64(i)
 	}

@@ -66,8 +66,9 @@ func main() {
 	flag.DurationVar(&o.settle, "settle", 65*time.Minute, "longest wait for reports being built when the run commits; one untouched for an hour is not waited for")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, o); err != nil {
+	err := run(ctx, o)
+	stop()
+	if err != nil {
 		log.Fatalf("pool payout: %v", err)
 	}
 }

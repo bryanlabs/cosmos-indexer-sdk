@@ -397,7 +397,7 @@ func TestRefusedPoolStoresNothingPostgres(t *testing.T) {
 	_, _, err := Apply(t.Context(), db, plan, rollbackPath(t, "1"))
 	require.NoError(t, err)
 	for index := range content(t, db) {
-		require.Less(t, index, tax.GaiaV11ForcedWithdrawal.Emitted+2*poolSpan)
+		require.Less(t, (index-tax.GaiaV11ForcedWithdrawal.Emitted)/poolSpan%maxPoolID, uint64(2))
 	}
 }
 

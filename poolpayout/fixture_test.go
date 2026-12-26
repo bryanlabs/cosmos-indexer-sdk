@@ -28,9 +28,11 @@ func testAddress(t testing.TB, n int) string {
 
 func testPool(t testing.TB, id int, supply, atom, other int64) *Pool {
 	n := sdkmath.NewInt
-	return &Pool{ID: id, Denom: fmt.Sprintf("pool%064X", id), Reserve: testAddress(t, 60000+id),
+	return &Pool{
+		ID: id, Denom: fmt.Sprintf("pool%064X", id), Reserve: testAddress(t, 60000+id),
 		Reserves: map[string]sdkmath.Int{testAtom: n(atom), testOther: n(other)}, ReservesAfter: map[string]sdkmath.Int{},
-		SupplyBefore: n(supply), SupplyAfter: n(0), BatchIndex: 100, MsgIndex: 1000}
+		SupplyBefore: n(supply), SupplyAfter: n(0), BatchIndex: 100, MsgIndex: 1000,
+	}
 }
 
 func testHolder(t testing.TB, n int, signed bool, held map[string]int64) *Holder {
@@ -43,8 +45,10 @@ func testHolder(t testing.TB, n int, signed bool, held map[string]int64) *Holder
 
 // testInputs gives the pools the after state their own replay produces.
 func testInputs(pools []*Pool, holders []*Holder) *Inputs {
-	in := &Inputs{Pools: pools, Holders: holders, After: map[string]map[string]sdkmath.Int{}, Delta: map[string]map[string]sdkmath.Int{},
-		Digests: map[string]string{"pools": "p", "holders": "h"}}
+	in := &Inputs{
+		Pools: pools, Holders: holders, After: map[string]map[string]sdkmath.Int{}, Delta: map[string]map[string]sdkmath.Int{},
+		Digests: map[string]string{"pools": "p", "holders": "h"},
+	}
 	for _, h := range holders {
 		in.After[h.Address] = map[string]sdkmath.Int{}
 		for d, v := range h.Bal {
