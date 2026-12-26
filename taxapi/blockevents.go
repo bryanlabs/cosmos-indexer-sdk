@@ -2,6 +2,7 @@ package taxapi
 
 import (
 	"encoding/json"
+	"slices"
 	"sort"
 	"time"
 
@@ -92,11 +93,104 @@ func (s *Server) blockEventRows(chain, addr string, start, end time.Time) ([]tax
 			blockIDs = append(blockIDs, l.BlockID)
 		}
 	}
-	attrs, err := s.blockLifecycleAttrs(blockIDs)
+	attrs, err := s.walletLifecycleAttrs(chain, addr, blockIDs)
 	if err != nil {
 		return nil, err
 	}
-	return classifyBlockAttrs(attrs, seen, addr, deposits), nil
+	return tax.ApplyPoolPayoutTreatment(classifyBlockAttrs(attrs, seen, addr, deposits), s.poolPayoutTreatment), nil
+}
+
+// walletLifecycleAttrs is blockLifecycleAttrs without the other wallets'
+// rebuilt events: a rebuilt block (tax.ReconstructedBlocks) holds every payout
+// of an upgrade, about half a million attributes, so of those it reads only
+// the slots that name addr. The events the chain returned are always read whole.
+func (s *Server) walletLifecycleAttrs(chain, addr string, ids []uint) ([]blockEventAttrRow, error) {
+	var rebuiltID uint
+	var rebuilt tax.ReconstructedBlock
+	var before, after []uint
+	for _, b := range tax.ReconstructedBlocks {
+		var found []uint
+		if err := s.db.Table("blocks b").Select("b.id").Joins("JOIN chains c ON c.id = b.chain_id").
+			Where("c.chain_id IN ? AND c.chain_id = ? AND b.height = ?", chainIDs(chain), b.ChainID, b.Height).Scan(&found).Error; err != nil {
+			return nil, err
+		}
+		if len(found) == 1 && slices.Contains(ids, found[0]) {
+			rebuiltID, rebuilt = found[0], b
+		}
+	}
+	if rebuiltID == 0 {
+		return s.blockLifecycleAttrs(ids)
+	}
+	for _, id := range ids {
+		if id < rebuiltID {
+			before = append(before, id)
+		} else if id > rebuiltID {
+			after = append(after, id)
+		}
+	}
+	attrs, err := s.blockLifecycleAttrs(before)
+	if err != nil {
+		return nil, err
+	}
+	part, err := s.rebuiltBlockAttrs(rebuiltID, rebuilt, addr)
+	if err != nil {
+		return nil, err
+	}
+	attrs = append(attrs, part...)
+	if part, err = s.blockLifecycleAttrs(after); err != nil {
+		return nil, err
+	}
+	return append(attrs, part...), nil
+}
+
+// rebuiltBlockAttrs reads block id's attributes in lifecycle, event and
+// attribute order: the events the chain returned, and the slots naming addr.
+func (s *Server) rebuiltBlockAttrs(id uint, b tax.ReconstructedBlock, addr string) ([]blockEventAttrRow, error) {
+	var named []uint64
+	if err := s.db.Table("block_event_attributes a").Select("DISTINCT be.index").
+		Joins("JOIN block_events be ON be.id = a.block_event_id").
+		Where("left(a.value, 100) = left(?, 100) AND a.value = ?", addr, addr).
+		Where("be.block_id = ? AND be.lifecycle_position = ? AND be.index >= ?", id, models.BeginBlockEvent, b.Emitted).
+		Order("be.index").Scan(&named).Error; err != nil {
+		return nil, err
+	}
+	var indexes []uint64
+	for _, n := range named {
+		if start := b.SlotStart(n); len(indexes) == 0 || indexes[len(indexes)-1] < start {
+			for k := range uint64(tax.ReconstructedSlotSize) {
+				indexes = append(indexes, start+k)
+			}
+		}
+	}
+	var attrs []blockEventAttrRow
+	read := func(where string, args ...any) error {
+		var part []blockEventAttrRow
+		err := s.lifecycleAttrs().Where("be.block_id = ?", id).Where(where, args...).Scan(&part).Error
+		attrs = append(attrs, part...)
+		return err
+	}
+	if err := read("be.lifecycle_position = ? AND be.index < ?", models.BeginBlockEvent, b.Emitted); err != nil {
+		return nil, err
+	}
+	if err := inChunks(indexes, func(chunk []uint64) error {
+		return read("be.lifecycle_position = ? AND be.index IN ?", models.BeginBlockEvent, chunk)
+	}); err != nil {
+		return nil, err
+	}
+	err := read("be.lifecycle_position <> ?", models.BeginBlockEvent)
+	return attrs, err
+}
+
+// lifecycleAttrs selects block event attributes in block, lifecycle, event and
+// attribute order.
+func (s *Server) lifecycleAttrs() *gorm.DB {
+	return s.db.Table("block_events be").
+		Select("be.id AS event_id, be.block_id, be.lifecycle_position, b.height, b.time_stamp, t.type, k.key, a.value").
+		Joins("JOIN blocks b ON b.id = be.block_id").
+		Joins("JOIN block_event_types t ON t.id = be.block_event_type_id").
+		Joins("LEFT JOIN block_event_attributes a ON a.block_event_id = be.id").
+		Joins("LEFT JOIN block_event_attribute_keys k ON k.id = a.block_event_attribute_key_id").
+		Order("be.block_id, be.lifecycle_position, be.index, a.index")
 }
 
 // blockLifecycleAttrs reads every block event attribute of the blocks ids, in
@@ -116,15 +210,7 @@ func (s *Server) blockLifecycleAttrs(ids []uint) ([]blockEventAttrRow, error) {
 	var attrs []blockEventAttrRow
 	err := inChunks(blockIDs, func(chunk []uint) error {
 		var part []blockEventAttrRow
-		if err := s.db.Table("block_events be").
-			Select("be.id AS event_id, be.block_id, be.lifecycle_position, b.height, b.time_stamp, t.type, k.key, a.value").
-			Joins("JOIN blocks b ON b.id = be.block_id").
-			Joins("JOIN block_event_types t ON t.id = be.block_event_type_id").
-			Joins("LEFT JOIN block_event_attributes a ON a.block_event_id = be.id").
-			Joins("LEFT JOIN block_event_attribute_keys k ON k.id = a.block_event_attribute_key_id").
-			Where("be.block_id IN ?", chunk).
-			Order("be.block_id, be.lifecycle_position, be.index, a.index").
-			Scan(&part).Error; err != nil {
+		if err := s.lifecycleAttrs().Where("be.block_id IN ?", chunk).Scan(&part).Error; err != nil {
 			return err
 		}
 		attrs = append(attrs, part...)

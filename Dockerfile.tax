@@ -8,6 +8,7 @@
 #   taxevidence  - installs, prunes or drops the report evidence journal and its triggers (one-off Jobs)
 #   taxcoverage  - keeps the /coverage rollup current (CronJob)
 #   taxstaking   - seeds and extends the /tax/staking day tables from our node (CronJob)
+#   taxpoolpayout - stores the coins the Gaia v11 upgrade paid for pool coins, or removes them (one-off Jobs)
 #   taxsanctions - downloads the sanctions lists and keeps the report screen current (CronJob)
 #
 # Both are pure-Go static binaries (CGO off): wasmvm is only an indirect dep and is
@@ -32,6 +33,7 @@ RUN --mount=type=cache,target=/go/pkg/mod,id=cosmos-tax-sdk-go-mod \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxstaking ./taxstaking && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxcommissionexport ./taxcommissionexport && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxsanctions ./taxsanctions && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxpoolpayout ./taxpoolpayout && \
     CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/taxflowcompare ./taxflowcompare
 
 FROM build AS test
@@ -60,6 +62,7 @@ COPY --from=build /out/taxcoverage /usr/local/bin/taxcoverage
 COPY --from=build /out/taxstaking /usr/local/bin/taxstaking
 COPY --from=build /out/taxcommissionexport /usr/local/bin/taxcommissionexport
 COPY --from=build /out/taxsanctions /usr/local/bin/taxsanctions
+COPY --from=build /out/taxpoolpayout /usr/local/bin/taxpoolpayout
 COPY --from=build /out/taxflowcompare /usr/local/bin/taxflowcompare
 USER tax
 # Default entrypoint is the API; the indexer Deployment overrides command.

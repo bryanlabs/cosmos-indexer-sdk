@@ -22,6 +22,7 @@ import (
 
 	indexerDB "github.com/DefiantLabs/cosmos-indexer/db"
 	"github.com/DefiantLabs/cosmos-indexer/db/models"
+	"github.com/DefiantLabs/cosmos-indexer/tax"
 	"github.com/DefiantLabs/cosmos-indexer/taxapi"
 )
 
@@ -159,6 +160,14 @@ func main() {
 		reportRows = v
 	}
 	srv.SetReportRowCap(reportRows)
+	// TAX_POOL_PAYOUT_TREATMENT is how reports treat the coins the Gaia v11
+	// upgrade paid for Gravity DEX pool coins. Only taxable_swap, the default,
+	// is built; anything else is refused rather than read as the default.
+	treatment, ok := tax.ParsePoolPayoutTreatment(os.Getenv("TAX_POOL_PAYOUT_TREATMENT"))
+	if !ok {
+		log.Fatalf("TAX_POOL_PAYOUT_TREATMENT must be %s", tax.PoolPayoutTaxableSwap)
+	}
+	srv.SetPoolPayoutTreatment(treatment)
 	// Balance history reads what the serving node no longer holds from the
 	// archive RPC in LEDGER_ARCHIVE_PROBE, the archive Secret's probe.toml, at
 	// LEDGER_ARCHIVE_RPS calls a second (LEDGER_ARCHIVE_BURST at once). Either

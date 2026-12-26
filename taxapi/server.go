@@ -172,7 +172,15 @@ type Server struct {
 	// flowShared, when set, shares commission trace index reads across the
 	// traces of one process.
 	flowShared *CommissionSharedHistory
+
+	// poolPayoutTreatment is how reports treat the Gaia v11 pool payout.
+	poolPayoutTreatment tax.PoolPayoutTreatment
 }
+
+// SetPoolPayoutTreatment sets how reports treat the coins the Gaia v11 upgrade
+// paid for pool coins. Unset is tax.PoolPayoutTaxableSwap. Another treatment
+// changes what cached reports say, so it must also enter their report keys.
+func (s *Server) SetPoolPayoutTreatment(t tax.PoolPayoutTreatment) { s.poolPayoutTreatment = t }
 
 func NewServer(db *gorm.DB, oracle *Oracle, native NativeAsset) *Server {
 	return &Server{db: db, oracle: oracle, native: native, consensus: &consensusAccounts{}, covRollup: newCoverageRollup(db), staking: newStakingTables(db), unbonding: newUnbondingCalendarFromEnv(), earlyHub: earlyHubLedgerFromEnv(), feeMovesSeen: new(atomic.Bool)}
