@@ -143,6 +143,10 @@ type Server struct {
 	// preview, set only on a repair run's own Server, stands in for the
 	// inclusion and clearance tables.
 	preview *inclusionPreview
+	// failedFeePreview, set only on a rebuild that stores nothing, stands in
+	// for the recorded outcomes of these failed transactions, so a planned
+	// correction's days can be checked before the correction is stored.
+	failedFeePreview map[uint]string
 	// feeMovesOff reads every fee at its stored payer, ignoring
 	// tax_fee_payer_moves (commission flows); feeMovePreview, set only by a
 	// read-only check, stands in for that table.

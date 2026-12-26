@@ -299,3 +299,28 @@ func failedFeeStaleSQL(wallets []string) string {
 
 // failedFeeBeforeWrite runs, in tests, between the read and the write.
 var failedFeeBeforeWrite func(*gorm.DB)
+
+// UseFailedFeePreview reads a planned correction's after.jsonl and has s take
+// those outcomes in place of the recorded ones, in memory only. A rebuild
+// that would store its days refuses to run with it.
+func (s *Server) UseFailedFeePreview(after []byte) (int, error) {
+	out := map[uint]string{}
+	for n, line := range strings.Split(strings.TrimSpace(string(after)), "\n") {
+		var l failedFeeLine
+		if err := json.Unmarshal([]byte(line), &l); err != nil {
+			return 0, fmt.Errorf("line %d: %w", n+1, err)
+		}
+		if l.TxID == 0 || l.Charged == "" {
+			return 0, fmt.Errorf("line %d names no transaction or no charge", n+1)
+		}
+		if _, ok := out[l.TxID]; ok {
+			return 0, fmt.Errorf("line %d repeats a transaction", n+1)
+		}
+		if _, err := ledgerCoins(l.Charged, s.native.Denom); err != nil {
+			return 0, fmt.Errorf("line %d: %w", n+1, err)
+		}
+		out[l.TxID] = l.Charged
+	}
+	s.failedFeePreview = out
+	return len(out), nil
+}

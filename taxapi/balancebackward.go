@@ -518,7 +518,7 @@ func (s *Server) walletReader(db *gorm.DB) *Server {
 		statementMaxRows: s.statementMaxRows, statementTimeout: s.statementTimeout, statementSummaryOff: s.statementSummaryOff,
 		legacy: s.legacy, legacySchema: s.legacySchema, covRollup: s.covRollup,
 		staking: s.staking, unbonding: s.unbonding, earlyHub: s.earlyHub,
-		rebuildStrict: s.rebuildStrict, preview: s.preview, blockReads: s.blockReads,
+		rebuildStrict: s.rebuildStrict, preview: s.preview, failedFeePreview: s.failedFeePreview, blockReads: s.blockReads,
 		segmentReaders: s.segmentReaders, earlyMessages: s.earlyMessages, stakeChunk: s.stakeChunk,
 		backWalletLimit: s.backWalletLimit, flowShared: s.flowShared,
 		feeMovesOff: s.feeMovesOff, feeMovePreview: s.feeMovePreview, feeMovesSeen: s.feeMovesSeen,

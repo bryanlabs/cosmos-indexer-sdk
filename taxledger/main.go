@@ -158,6 +158,8 @@ func main() {
 	daysInvalidateTo := flag.String("days-invalidate-to", "", "with -days-invalidate-from: the last UTC day fenced; the listed wallets are stored incomplete over those days only and every row after them is kept (each wallet needs a stored row on the next day); -days-rebuild-write applies it with both expect digests")
 	daysRebuildSHA := flag.String("days-rebuild-sha256", "", "exact digest of -days-rebuild")
 	daysRebuildOut := flag.String("days-rebuild-out", "", "new directory for the rebuild's before.jsonl, after.jsonl and rollback.sql")
+	daysRebuildFees := flag.String("days-rebuild-failed-fees", "", "with -days-rebuild and no write, take these planned failed-fee outcomes (a correction's after.jsonl) in place of the recorded ones")
+	daysRebuildFeesSHA := flag.String("days-rebuild-failed-fees-sha256", "", "exact digest of -days-rebuild-failed-fees")
 	daysRebuildWrite := flag.Bool("days-rebuild-write", false, "replace the rows; without it the rebuild only writes its files")
 	daysRebuildBefore := flag.String("days-rebuild-expect-before-sha256", "", "with -days-rebuild, store nothing unless the before.jsonl it writes has this digest")
 	daysRebuildAfter := flag.String("days-rebuild-expect-after-sha256", "", "with -days-rebuild, store nothing unless the after.jsonl it writes, anchor_height fields removed, has this digest")
@@ -256,6 +258,9 @@ func main() {
 	otherOp := *flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *feeFix != "" || *feeAudit != ""
 	if err := validateBalanceRebuildFlags(*daysRebuild, *daysRebuildFrom, *daysInvalidateFrom, *daysInvalidateTo, otherOp || *recheck || *repeated || *daysDeferred || *daysAppendDry != "" || *apply || *backup != "", *daysRebuildBefore, *daysRebuildAfter); err != nil {
 		log.Fatal(err)
+	}
+	if (*daysRebuildFees != "" || *daysRebuildFeesSHA != "") && (*daysRebuild == "" || *daysRebuildWrite || *daysSeed || *daysInvalidateFrom != "") {
+		log.Fatal("-days-rebuild-failed-fees only goes with a -days-rebuild that stores nothing")
 	}
 	if *feeFix != "" && (*flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *feeAudit != "" || *daysRebuild != "" || *daysDeferred) {
 		log.Fatal("-failed-fees-correct cannot be combined with another ledger operation")
@@ -505,6 +510,7 @@ func main() {
 		return
 	}
 	if *daysRebuild != "" {
+		plannedFees = readPlannedFees(*daysRebuildFees, *daysRebuildFeesSHA)
 		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysRebuildFrom, *daysInvalidateFrom, *daysInvalidateTo, *daysWorkers, *daysRebuildWrite, *daysSeed, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter})
 		return
 	}
@@ -721,6 +727,13 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalid
 	files := []*os.File{before, after, rollback}
 	srv := taxapi.NewServer(db, nil, taxapi.DefaultNativeAsset)
 	useAbsent(srv)
+	if plannedFees != nil {
+		n, err := srv.UseFailedFeePreview(plannedFees)
+		if err != nil {
+			log.Fatalf("-days-rebuild-failed-fees: %v", err)
+		}
+		log.Printf("balance rebuild: %d planned failed-fee outcomes stand in for the recorded ones; nothing is stored", n)
+	}
 	var r taxapi.BalanceRebuild
 	if seed && len(ids) > 0 {
 		log.Fatal("-days-seed lists account addresses, not address ids")
@@ -819,6 +832,24 @@ func correctFailedFees(idsPath, wantSHA, outDir string, write bool, expect taxap
 		log.Fatal(err)
 	}
 	log.Printf("failed-fee correction: %d listed, %d corrected, %d wallets to walk again, %d ready reports marked stale, written=%v", r.Listed, r.Corrected, r.Wallets, r.StaleMarked, r.Written)
+}
+
+// plannedFees is a planned failed-fee correction's after.jsonl a dry
+// rebuild takes in place of the recorded outcomes.
+var plannedFees []byte
+
+func readPlannedFees(path, wantSHA string) []byte {
+	if path == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if sum := fmt.Sprintf("%x", sha256.Sum256(raw)); wantSHA == "" || sum != wantSHA {
+		log.Fatalf("-days-rebuild-failed-fees digest %s does not match -days-rebuild-failed-fees-sha256", sum)
+	}
+	return raw
 }
 
 var absentPath, absentSHA string

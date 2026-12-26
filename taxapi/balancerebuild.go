@@ -117,6 +117,9 @@ func (s *Server) SeedBalanceDaysFor(chain, prefix string, node *ledgerNode, list
 }
 
 func (s *Server) rebuildBalanceDays(chain, prefix string, node *ledgerNode, addrs []string, fromDay time.Time, workers int, write bool, before, after, rollback io.Writer, expect RebuildExpect, logf func(string, ...any)) (BalanceRebuild, error) {
+	if write && s.failedFeePreview != nil {
+		return BalanceRebuild{}, errors.New("a rebuild from planned failed-fee outcomes cannot store its days")
+	}
 	var out BalanceRebuild
 	build, err := s.balanceBuild(chain)
 	if err != nil {
