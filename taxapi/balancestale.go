@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/DefiantLabs/cosmos-indexer/db/models"
+	"github.com/DefiantLabs/cosmos-indexer/tax"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -92,6 +95,7 @@ type staleFound struct {
 	meta     string
 	blocks   int
 	txes     int
+	rebuilt  int
 	unnamed  int64
 	accounts map[string]bool
 }
@@ -185,6 +189,9 @@ func (s *Server) markStale(chain, prefix string, logf func(string, ...any)) erro
 		return err
 	}
 	logf("balance days: %d blocks and %d transactions of stored days changed since the last run, naming %d addresses, read in %s", found.blocks, found.txes, len(addrs), time.Since(start).Round(time.Millisecond))
+	if found.rebuilt > 0 {
+		logf("balance days: %d of the changed blocks hold events rebuilt from archive balances; accounts only those name are not queued, their loader's own rebuild owns them", found.rebuilt)
+	}
 	if cur.Unnamed > 0 {
 		logf("balance days: WARNING: %d index changes since %s name no block, so the stored days they changed are not known; rebuild those accounts, then clear this with -days-stale-baseline", cur.Unnamed, cur.UnnamedSince.UTC().Format(time.RFC3339))
 	}
@@ -327,7 +334,17 @@ WHERE a.chain = @chain AND a.height > @floor AND a.height <= @ceil AND (`+fmt.Sp
 			}
 		}
 		add(direct)
-		return s.staleNames(tx, prefix, moves, mp, blockIDs, txIDs, add)
+		rebuilt, err := rebuiltBlocks(tx, chain)
+		if err != nil {
+			return err
+		}
+		for id := range rebuilt {
+			if !blockIDs[strconv.FormatInt(id, 10)] {
+				delete(rebuilt, id)
+			}
+		}
+		out.rebuilt = len(rebuilt)
+		return s.staleNames(tx, prefix, moves, mp, blockIDs, txIDs, rebuilt, add)
 	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	return out, err
 }
@@ -449,9 +466,31 @@ func staleLookups(tx *gorm.DB) error {
 	return tx.Exec("SET LOCAL enable_seqscan = off; SET LOCAL enable_hashjoin = off; SET LOCAL enable_mergejoin = off").Error
 }
 
+// rebuiltBlocks is the chain's blocks whose events may include rebuilt ones,
+// by row id.
+func rebuiltBlocks(tx *gorm.DB, chain string) (map[int64]tax.ReconstructedBlock, error) {
+	out := map[int64]tax.ReconstructedBlock{}
+	for _, b := range tax.ReconstructedBlocks {
+		if !slices.Contains(chainIDs(chain), b.ChainID) {
+			continue
+		}
+		var ids []int64
+		if err := tx.Raw("SELECT b.id FROM blocks b JOIN chains c ON c.id = b.chain_id WHERE c.chain_id = ? AND b.height = ?", b.ChainID, b.Height).Scan(&ids).Error; err != nil {
+			return nil, fmt.Errorf("rebuilt blocks: %w", err)
+		}
+		for _, id := range ids {
+			out[id] = b
+		}
+	}
+	return out, nil
+}
+
 // staleNames gives add every address the changed blocks and transactions
-// name, by the rules the append names the accounts of its own days with.
-func (s *Server) staleNames(tx *gorm.DB, prefix, moves string, mp map[string]any, blocks, txes map[string]bool, add func([]string)) error {
+// name, by the rules the append names the accounts of its own days with. Of a
+// block in rebuilt it reads only the events the chain returned: the others
+// name every account an upgrade paid, so one late row of that block would
+// queue them all, and loading them has its own rebuild and holds.
+func (s *Server) staleNames(tx *gorm.DB, prefix, moves string, mp map[string]any, blocks, txes map[string]bool, rebuilt map[int64]tax.ReconstructedBlock, add func([]string)) error {
 	if len(blocks)+len(txes) == 0 {
 		return nil
 	}
@@ -459,8 +498,21 @@ func (s *Server) staleNames(tx *gorm.DB, prefix, moves string, mp map[string]any
 		return err
 	}
 	rel, rp := s.effectiveRel()
+	whole := map[string]bool{}
+	for b := range blocks {
+		whole[b] = true
+	}
+	for id, b := range rebuilt {
+		delete(whole, strconv.FormatInt(id, 10))
+		var named []string
+		if err := tx.Raw(`SELECT DISTINCT a.value FROM block_events be JOIN block_event_attributes a ON a.block_event_id = be.id
+WHERE be.block_id = ? AND NOT (be.lifecycle_position = ? AND be.index >= ?) AND a.value LIKE ?`, id, models.BeginBlockEvent, b.Emitted, prefix+"%").Scan(&named).Error; err != nil {
+			return fmt.Errorf("addresses of a rebuilt block: %w", err)
+		}
+		add(named)
+	}
 	for _, part := range staleParts(blocks) {
-		p := withParams(rp, map[string]any{"block_ids": part, qpPattern: prefix + "%"})
+		p := withParams(rp, map[string]any{"block_ids": part})
 		var in []int64
 		if err := tx.Raw(`SELECT x.id FROM unnest(CAST(@block_ids AS bigint[])) k(id) JOIN txes x ON x.block_id = k.id
 UNION SELECT p.tx_id FROM `+rel+` p WHERE p.block_id = ANY(CAST(@block_ids AS bigint[]))`, p).Scan(&in).Error; err != nil {
@@ -469,6 +521,9 @@ UNION SELECT p.tx_id FROM `+rel+` p WHERE p.block_id = ANY(CAST(@block_ids AS bi
 		for _, id := range in {
 			txes[strconv.FormatInt(id, 10)] = true
 		}
+	}
+	for _, part := range staleParts(whole) {
+		p := map[string]any{"block_ids": part, qpPattern: prefix + "%"}
 		var named []string
 		if err := tx.Raw(`SELECT DISTINCT a.value FROM unnest(CAST(@block_ids AS bigint[])) k(id) JOIN block_events be ON be.block_id = k.id
 JOIN block_event_attributes a ON a.block_event_id = be.id WHERE a.value LIKE @pattern`, p).Scan(&named).Error; err != nil {

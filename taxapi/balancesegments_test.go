@@ -300,7 +300,7 @@ func newSegScenario(t *testing.T) *segScenario {
 		"CREATE TEMP TABLE message_event_types (id bigint, type text)",
 		"CREATE TEMP TABLE message_event_attribute_keys (id bigint, key text)",
 		"ALTER TABLE message_event_attributes ADD COLUMN message_event_attribute_key_id bigint, ADD COLUMN index bigint",
-		"CREATE TEMP TABLE block_events (id bigint, block_id bigint, block_event_type_id bigint, lifecycle_position bigint)",
+		"CREATE TEMP TABLE block_events (id bigint, block_id bigint, block_event_type_id bigint, lifecycle_position bigint, index bigint NOT NULL DEFAULT 0)",
 		"CREATE TEMP TABLE fees (tx_id bigint, denomination_id bigint, amount numeric, payer_address_id bigint)",
 		"CREATE TEMP TABLE denoms (id bigint, base text)",
 		"CREATE TEMP TABLE tax_failed_tx_fees (tx_id bigint, charged text)",

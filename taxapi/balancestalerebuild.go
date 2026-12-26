@@ -3,6 +3,7 @@ package taxapi
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"regexp"
 	"sync"
 	"sync/atomic"
@@ -44,6 +45,7 @@ const (
 	staleHeldDeferred = "waits for the deferred build"
 	staleHeldFenced   = "has days fenced against a rebuild"
 	staleHeldWorse    = "an exact stored day would become incomplete"
+	staleHeldRounded  = "an exact stored value would become a rounded one"
 	staleHeldFailed   = "its rebuild failed repeatedly"
 	staleHeldClass    = "is a validator's consensus account"
 	staleHeldKept     = "is held permanently by an operator"
@@ -466,7 +468,8 @@ func (c staleChange) size() int { return len(c.put) + len(c.drop) }
 // row is one day's holdings, in force until the next, so equal days are left
 // as they are. An account with no stored row that never held anything stays
 // without one. A walk that would turn an exact stored day incomplete is not
-// stored: a person decides that.
+// stored: a person decides that. Nor does a walk's rounding reach a figure
+// stored without it: see keepExact.
 func staleDiff(prior *BalanceDay, old, rows []BalanceDay, held string) (staleChange, error) {
 	c := staleChange{rows: rows, held: held}
 	if held != "" {
@@ -499,6 +502,15 @@ func staleDiff(prior *BalanceDay, old, rows []BalanceDay, held string) (staleCha
 			}
 			c.rows = trimmed
 		}
+	}
+	rounded := false
+	var err error
+	if c.rows, rounded, err = keepExact(prior, old, c.rows); err != nil {
+		return c, err
+	}
+	if rounded {
+		c.held = staleHeldRounded
+		return c, nil
 	}
 	same := func(a, b BalanceDay) bool {
 		return a.Status == b.Status && a.Reason == b.Reason && sameJSON(a.Holdings, b.Holdings)
@@ -539,6 +551,115 @@ func staleDiff(prior *BalanceDay, old, rows []BalanceDay, held string) (staleCha
 		}
 	}
 	return c, nil
+}
+
+// keepExact is rows with every staked and unbonding figure that old stores at
+// least as exactly put back. A walk starts at the newest block, so an
+// undelegation made after a day was stored, whose tokens the chain rounded
+// down, gives that day's figure a rounding bound it was stored without. Where
+// the two agree within the walk's bound the stored figure and its own bound
+// stand. Where a figure stored without a bound is contradicted by one that has
+// a bound, held is true: a rounded figure may not replace it.
+func keepExact(prior *BalanceDay, old, rows []BalanceDay) (out []BalanceDay, held bool, err error) {
+	var was, is, last *BalanceDay
+	was, is, last = prior, prior, prior
+	kept := false
+	for i, j := 0, 0; i < len(old) || j < len(rows); {
+		takeOld := i < len(old) && (j >= len(rows) || !rows[j].Day.Before(old[i].Day))
+		takeNew := j < len(rows) && (i >= len(old) || !old[i].Day.Before(rows[j].Day))
+		var at BalanceDay
+		if takeOld {
+			was, at = &old[i], old[i]
+			i++
+		}
+		if takeNew {
+			is, at = &rows[j], rows[j]
+			j++
+		}
+		if is == nil {
+			continue
+		}
+		day := *is
+		day.Day, day.Height = at.Day, at.Height
+		if was != nil && was.Status == "" && is.Status == "" {
+			text, bad, err := mergeExact(*was, *is)
+			if err != nil || bad {
+				return rows, bad, err
+			}
+			if text != "" {
+				day.Holdings, kept = text, true
+			}
+		}
+		if last == nil || last.Status != day.Status || last.Reason != day.Reason || !sameJSON(last.Holdings, day.Holdings) {
+			out = append(out, day)
+			last = &day
+		}
+	}
+	if !kept {
+		return rows, false, nil
+	}
+	return out, false, nil
+}
+
+// mergeExact is walk's holdings with the figures stored holds at least as
+// exactly put back, or "" when there is none to put back. bad is a figure
+// stored without a rounding bound that the walk contradicts with one.
+func mergeExact(stored, walk BalanceDay) (text string, bad bool, err error) {
+	if sameJSON(stored.Holdings, walk.Holdings) {
+		return "", false, nil
+	}
+	is, err := decodeHoldings(walk.Height, walk.Holdings)
+	if err != nil {
+		return "", false, fmt.Errorf("walked holdings: %w", err)
+	}
+	if len(is.DelegationError)+len(is.UnbondingError) == 0 {
+		return "", false, nil
+	}
+	was, err := decodeHoldings(stored.Height, stored.Holdings)
+	if err != nil {
+		return "", false, fmt.Errorf("stored holdings: %w", err)
+	}
+	num := func(m map[string]*big.Int, k string) *big.Int {
+		if v := m[k]; v != nil {
+			return v
+		}
+		return new(big.Int)
+	}
+	put := func(to, from map[string]*big.Int, k string) {
+		if v, ok := from[k]; ok {
+			to[k] = v
+		} else {
+			delete(to, k)
+		}
+	}
+	kept := false
+	for _, f := range []struct{ was, wasBound, is, isBound map[string]*big.Int }{
+		{was.Delegations, was.DelegationError, is.Delegations, is.DelegationError},
+		{was.Unbonding, was.UnbondingError, is.Unbonding, is.UnbondingError},
+	} {
+		for k, bound := range f.isBound {
+			before := num(f.wasBound, k)
+			if bound.Sign() <= 0 || bound.Cmp(before) < 0 {
+				continue
+			}
+			off := new(big.Int).Sub(num(f.is, k), num(f.was, k))
+			switch {
+			case off.CmpAbs(bound) <= 0:
+				if off.Sign() != 0 || bound.Cmp(before) != 0 {
+					put(f.is, f.was, k)
+					put(f.isBound, f.wasBound, k)
+					kept = true
+				}
+			case before.Sign() == 0:
+				return "", true, nil
+			}
+		}
+	}
+	if !kept {
+		return "", false, nil
+	}
+	text, err = encodeHoldings(is)
+	return text, false, err
 }
 
 // correctSupplyRollup takes gone off and puts put on the stored supply

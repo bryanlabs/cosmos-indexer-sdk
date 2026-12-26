@@ -414,12 +414,15 @@ func (s *Server) resolveBalanceAddresses(chain, prefix string, ids []int64, list
 		addrs = append(addrs, a)
 	}
 	if requireStored && len(listed) > 0 {
-		var stored []string
-		if err := s.db.Model(&BalanceDay{}).Distinct("address").Where("chain = ? AND address IN ?", chain, listed).Pluck("address", &stored).Error; err != nil {
+		// One row of each is enough: a long list of accounts with years of
+		// days would otherwise read all of them.
+		var stored int
+		if err := s.db.Raw(`SELECT count(*) FROM unnest(CAST(? AS text[])) k(address)
+CROSS JOIN LATERAL (SELECT 1 FROM tax_balance_days d WHERE d.chain = ? AND d.address = k.address LIMIT 1) x`, "{"+strings.Join(listed, ",")+"}", chain).Scan(&stored).Error; err != nil {
 			return nil, err
 		}
-		if len(stored) != len(listed) {
-			return nil, fmt.Errorf("%d of %d listed addresses have stored days", len(stored), len(listed))
+		if stored != len(listed) {
+			return nil, fmt.Errorf("%d of %d listed addresses have stored days", stored, len(listed))
 		}
 	}
 	sort.Strings(addrs)

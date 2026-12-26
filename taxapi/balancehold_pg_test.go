@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cosmos/cosmos-sdk/types/bech32"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
@@ -447,4 +448,48 @@ func TestStaleMarksEffectiveInclusionPostgres(t *testing.T) {
 	require.NoError(t, sc.db.Exec("INSERT INTO tax_tx_inclusions (tx_id, chain, height, tx_index, hash, block_id, code, effective, recorded_at) SELECT x.id, ?, h.height, 0, 'INC', h.height, 0, h.effective, now() FROM (SELECT max(id) AS id FROM txes WHERE block_id = 141) x, (VALUES (141, false), (186, true)) h(height, effective)", segChain).Error)
 	require.NoError(t, sc.s.markStale(segChain, "cosmos", t.Logf))
 	require.Len(t, sc.queued(), 2)
+}
+
+// A list the size of an upgrade's payouts is held in one call and costs a run
+// no walk: each queued account is looked up by key.
+func TestHoldLongListPostgres(t *testing.T) {
+	sc, a, b := movedScenario(t)
+	const n = 12000
+	list := make([]string, n)
+	days := make([]BalanceDay, n)
+	for i := range list {
+		sum := sha256.Sum256([]byte{byte(i), byte(i >> 8), 'h'})
+		addr, err := bech32.ConvertAndEncode("cosmos", sum[:20])
+		require.NoError(t, err)
+		list[i] = addr
+		days[i] = BalanceDay{Chain: segChain, Address: addr, Day: sc.from, Height: 171, AnchorHeight: 250, Holdings: `{"liquid":{"uatom":"3"}}`}
+	}
+	require.NoError(t, sc.db.CreateInBatches(days, 1000).Error)
+	before := sc.versionsOf(list[0])
+	took := func(what string, f func()) {
+		start := time.Now()
+		f()
+		t.Logf("%s: %s", what, time.Since(start).Round(time.Millisecond))
+	}
+	took("hold", func() {
+		set, err := sc.s.HoldBalanceDays(segChain, "cosmos", append(list[:n:n], a), holdReason, holdSetBy)
+		require.NoError(t, err)
+		require.Equal(t, BalanceHoldResult{Listed: n + 1, Changed: n + 1}, set)
+	})
+	sc.lateTransfer(186, a, b, 40)
+	took("queue all", func() {
+		require.NoError(t, sc.db.Transaction(func(tx *gorm.DB) error { return queueStale(tx, segChain, list, time.Now()) }))
+	})
+	sc.s.SetStaleOptions(everything)
+	took("run", func() { require.NoError(t, sc.run()) })
+	require.True(t, sc.said("1 of 1 queued addresses walked, 1 rebuilt"), "only the account that is not held")
+	var kept int64
+	require.NoError(t, sc.db.Model(&BalanceStale{}).Where("held = ?", staleHeldKept).Count(&kept).Error)
+	require.EqualValues(t, n+1, kept)
+	require.Equal(t, before, sc.versionsOf(list[0]))
+	took("release", func() {
+		set, err := sc.s.ReleaseBalanceDays(segChain, "cosmos", list)
+		require.NoError(t, err)
+		require.Equal(t, BalanceHoldResult{Listed: n, Changed: n}, set)
+	})
 }
