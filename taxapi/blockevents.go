@@ -29,6 +29,7 @@ type blockLifecycle struct {
 
 type blockEventAttrRow struct {
 	EventID           uint
+	EventIndex        uint64
 	BlockID           uint
 	LifecyclePosition models.BlockLifecyclePosition
 	Height            int64
@@ -185,7 +186,7 @@ func (s *Server) rebuiltBlockAttrs(id uint, b tax.ReconstructedBlock, addr strin
 // attribute order.
 func (s *Server) lifecycleAttrs() *gorm.DB {
 	return s.db.Table("block_events be").
-		Select("be.id AS event_id, be.block_id, be.lifecycle_position, b.height, b.time_stamp, t.type, k.key, a.value").
+		Select("be.id AS event_id, be.index AS event_index, be.block_id, be.lifecycle_position, b.height, b.time_stamp, t.type, k.key, a.value").
 		Joins("JOIN blocks b ON b.id = be.block_id").
 		Joins("JOIN block_event_types t ON t.id = be.block_event_type_id").
 		Joins("LEFT JOIN block_event_attributes a ON a.block_event_id = be.id").
@@ -220,7 +221,9 @@ func (s *Server) blockLifecycleAttrs(ids []uint) ([]blockEventAttrRow, error) {
 }
 
 // classifyBlockAttrs groups ordered attribute rows into lifecycles and
-// classifies the ones in want.
+// classifies the ones in want. A rebuilt event goes by its place in the block
+// (tax.RebuiltEventID), not the id its row was given when it was loaded, so
+// rows order and read the same however a load was split or repeated.
 func classifyBlockAttrs(attrs []blockEventAttrRow, want map[blockLifecycle]bool, addr string, deposits []tax.GovDeposit) []tax.TaxableEvent {
 	var out []tax.TaxableEvent
 	var current blockLifecycle
@@ -239,7 +242,7 @@ func classifyBlockAttrs(attrs []blockEventAttrRow, want map[blockLifecycle]bool,
 			}
 			current = l
 		}
-		if len(events) == 0 || events[len(events)-1].ID != a.EventID {
+		if len(events) == 0 || attrs[i-1].EventID != a.EventID {
 			phase := tax.BlockPhaseBegin
 			if a.LifecyclePosition == models.EndBlockEvent {
 				phase = tax.BlockPhaseEnd
@@ -249,6 +252,9 @@ func classifyBlockAttrs(attrs []blockEventAttrRow, want map[blockLifecycle]bool,
 		if a.Key != nil && a.Value != nil {
 			e := &events[len(events)-1]
 			e.Attributes = append(e.Attributes, txlog.Attribute{Key: *a.Key, Value: *a.Value})
+			if *a.Key == tax.AttributeReconstructed {
+				e.ID = tax.RebuiltEventID(a.EventIndex)
+			}
 		}
 	}
 	if len(attrs) > 0 {

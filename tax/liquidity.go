@@ -348,11 +348,13 @@ func liquidityCreatePoolEvents(log *txlog.LogMessage, m *MsgLiquidityCreatePool)
 // they get no row: liquidityEscrowReturns counts them as classified.
 //
 // The Gaia v11 forced withdrawal escrowed the pool coins in the same block
-// lifecycle that paid them out, so its pool coins out are reported through
-// addOut and the owner's escrow debit is not left for review.
+// lifecycle that paid them out or gave them back, so both are reported through
+// addOut and the owner's escrow debit is not left for review. Coins given back
+// count only as far as the escrow did return them.
 func liquidityBlockEvents(events []BlockEvent, owner string, addIn, addOut func(string, sdkmath.Int)) []TaxableEvent {
 	var out []TaxableEvent
 	escrowed := map[string]sdkmath.Int{}
+	refused := map[string]sdkmath.Int{}
 	for _, e := range events {
 		a := blockAttrs(e)
 		var who, kind, trigger string
@@ -369,7 +371,13 @@ func liquidityBlockEvents(events []BlockEvent, owner string, addIn, addOut func(
 		default:
 			continue
 		}
-		if who != owner || a[attributeSuccess] != liquiditySuccess {
+		if who != owner {
+			continue
+		}
+		if a[attributeSuccess] != liquiditySuccess {
+			if kind == liquidityKindForcedWithdraw {
+				refused[a["pool_coin_denom"]] = addInt(refused[a["pool_coin_denom"]], intAttr(a["pool_coin_amount"]))
+			}
 			continue
 		}
 		kv := map[string]string{
@@ -425,6 +433,9 @@ func liquidityBlockEvents(events []BlockEvent, owner string, addIn, addOut func(
 		}
 		if amount.IsPositive() {
 			addIn(denom, amount)
+			if v, ok := refused[denom]; ok {
+				addOut(denom, sdkmath.MinInt(v, amount))
+			}
 		}
 	}
 	return out

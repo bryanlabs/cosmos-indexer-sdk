@@ -33,6 +33,14 @@ func (b ReconstructedBlock) SlotStart(index uint64) uint64 {
 	return b.Emitted + (index-b.Emitted)/ReconstructedSlotSize*ReconstructedSlotSize
 }
 
+// rebuiltEventIDs is above every id the database gives a block event.
+const rebuiltEventIDs = 1 << 40
+
+// RebuiltEventID is the id reports know the rebuilt event at index by. It
+// follows the ids of the events the chain returned and rises in the order the
+// module ran, which the ids of rows loaded in several runs need not do.
+func RebuiltEventID(index uint64) uint { return uint(rebuiltEventIDs + index) }
+
 // PoolPayoutTreatment is how a report treats the coins the Gaia v11 upgrade
 // paid for a wallet's pool coins. The stored events say only what moved, so a
 // treatment is a reading of them and changing it reloads nothing.

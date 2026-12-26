@@ -272,6 +272,48 @@ func TestBlockGravityDEXForcedWithdrawUncoveredDebit(t *testing.T) {
 	}
 }
 
+// forcedRefundEvents is one attempt the migration gave back: the pool coins
+// escrowed and, when returned is set, sent home with a failure result.
+func forcedRefundEvents(id uint, returned bool) []BlockEvent {
+	r := ReconstructedGaiaV11ForcedWithdrawal
+	coins := "1200" + liqPoolCoin
+	events := []BlockEvent{
+		blockEvent(id, BlockPhaseBegin, "coin_spent", attributeSpender, blockOwner, "amount", coins, AttributeReconstructed, r),
+		blockEvent(id+1, BlockPhaseBegin, "coin_received", "receiver", liquidityEscrowAddress, "amount", coins, AttributeReconstructed, r),
+	}
+	if returned {
+		events = append(events,
+			blockEvent(id+2, BlockPhaseBegin, "coin_spent", attributeSpender, liquidityEscrowAddress, "amount", coins, AttributeReconstructed, r),
+			blockEvent(id+3, BlockPhaseBegin, "coin_received", "receiver", blockOwner, "amount", coins, AttributeReconstructed, r))
+	}
+	return append(events, blockEvent(id+4, BlockPhaseBegin, "withdraw_from_pool", "pool_id", "1", "batch_index", "1", "msg_index", "1",
+		"withdrawer", blockOwner, "pool_coin_denom", liqPoolCoin, "pool_coin_amount", "1200", "success", "failure", AttributeReconstructed, r))
+}
+
+// A forced withdrawal the pool could not pay gave the pool coins back in the
+// same lifecycle: no row, and neither side of the escrow is left for review.
+func TestBlockGravityDEXForcedWithdrawRefund(t *testing.T) {
+	twice := append(forcedRefundEvents(1, true), forcedRefundEvents(6, true)...)
+	if rows := ClassifyBlockLifecycle(twice, blockOwner, nil); len(rows) != 0 {
+		t.Fatalf("rows %+v", rows)
+	}
+	thenPaid := append(forcedRefundEvents(21, true), forcedWithdrawEvents("1200", "1200")...)
+	rows := ClassifyBlockLifecycle(thenPaid, blockOwner, nil)
+	if len(rows) != 3 {
+		t.Fatalf("rows %+v", rows)
+	}
+	for _, r := range rows {
+		if r.Category != string(CategorySwap) || blockDetail(t, r)["review_required"] != "" {
+			t.Fatalf("row %+v", r)
+		}
+	}
+	// A failure whose coins never came back is still a loss to review.
+	row := onlyRow(t, ClassifyBlockLifecycle(forcedRefundEvents(1, false), blockOwner, nil))
+	if row.FromAddr != blockOwner || row.Amount != "1200" || blockDetail(t, row)["review_reason"] != ReviewUnclassifiedBlockMovement {
+		t.Fatalf("review %+v", row)
+	}
+}
+
 // An unmatched order's escrow comes back with a failure event: no swap rows,
 // and the return is not left for review.
 func TestBlockGravityDEXUnmatchedSwapRefund(t *testing.T) {
