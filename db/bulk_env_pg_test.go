@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // A bulk Job's sessions carry report_evidence.bulk=on; others do not.
@@ -25,4 +26,32 @@ func TestReportEvidenceBulkSettingPostgres(t *testing.T) {
 	require.Equal(t, "", show())
 	t.Setenv("REPORT_EVIDENCE_BULK", "on")
 	require.Equal(t, "on", show())
+}
+
+// A bulk writer names each block it indexes in the evidence journal, so the
+// balance top-up can find the accounts; other writers leave that to the
+// journal's triggers.
+func TestBulkIndexNamesBlockPostgres(t *testing.T) {
+	database := publicationDatabase(t)
+	named := func() (n int64) {
+		require.NoError(t, database.Raw("SELECT count(*) FROM report_evidence_log").Scan(&n).Error)
+		return n
+	}
+	name := func(block uint) error {
+		return database.Transaction(func(tx *gorm.DB) error { return nameBulkBlock(tx, block) })
+	}
+	t.Setenv("REPORT_EVIDENCE_BULK", "on")
+	require.NoError(t, name(7), "no journal installed")
+	require.NoError(t, database.Exec("CREATE TEMP TABLE report_evidence_log (xid xid8 NOT NULL, block_id bigint, logged_at timestamptz NOT NULL DEFAULT clock_timestamp())").Error)
+	require.NoError(t, database.Exec("CREATE UNIQUE INDEX ON report_evidence_log (xid, block_id) NULLS NOT DISTINCT").Error)
+	block, txs, conf, trackers := publicationInput("bulk-names-block", &publicationParser{})
+	indexed, _, err := IndexBlockData(database, block, txs, conf, trackers)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, named())
+	var got uint
+	require.NoError(t, database.Raw("SELECT block_id FROM report_evidence_log").Scan(&got).Error)
+	require.Equal(t, indexed.ID, got)
+	t.Setenv("REPORT_EVIDENCE_BULK", "")
+	require.NoError(t, name(8))
+	require.EqualValues(t, 1, named())
 }

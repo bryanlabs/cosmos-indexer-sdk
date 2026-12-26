@@ -46,6 +46,9 @@ func IndexBlockEvents(db *gorm.DB, dryRun bool, blockDBWrapper *BlockDBWrapper, 
 			config.Log.Error("Error getting/creating block DB object.", err)
 			return err
 		}
+		if err := nameBulkBlock(dbTransaction, blockDBWrapper.Block.ID); err != nil {
+			return err
+		}
 
 		// Upserting a known type locks its row until commit, so only unseen
 		// types reach the database, in a stable order so parallel indexers
