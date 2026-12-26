@@ -11,14 +11,23 @@
 //	-undo FILE     remove exactly what the run that wrote FILE added
 //
 // Selection: -pool N, -limit N (the first N accounts of the pool, or of all),
-// -accounts FILE, or -all. An account is always stored whole.
+// -accounts FILE, or -all. An account is always stored whole, and runs can be
+// made in any order: the last one leaves what a single -all leaves.
+//
+// A wallet in a saved or shared report, a period close, a scheduled close or an
+// entity, of any period, is left out. The site's accounts database says which;
+// without it only -no-db runs. -allow-protected lists the ones to store all the
+// same. -undo removes nothing once one of its wallets has become protected,
+// unless -undo-protected.
 //
 // Output is counts and digests, never an address or an amount. Env: DB_HOST
-// DB_PORT DB_NAME DB_USER DB_PASS.
+// DB_PORT DB_NAME DB_USER DB_PASS, and ACCOUNTS_DB_HOST ACCOUNTS_DB_PORT
+// ACCOUNTS_DB_NAME ACCOUNTS_DB_USER ACCOUNTS_DB_PASS for the site's.
 package main
 
 import (
 	"context"
+	"database/sql"
 	"flag"
 	"fmt"
 	"log"
@@ -38,21 +47,22 @@ func env(k, d string) string {
 }
 
 type options struct {
-	files                                       poolpayout.InputFiles
-	protected, accounts, digest, rollback, undo string
-	pool, limit                                 int
-	all, noDB, write, keepStale                 bool
-	settle                                      time.Duration
+	files                                      poolpayout.InputFiles
+	holders, after                             string
+	allow, accounts, digest, rollback, undo    string
+	pool, limit                                int
+	all, noDB, write, keepStale, undoProtected bool
+	settle                                     time.Duration
 }
 
 func main() {
 	var o options
 	flag.StringVar(&o.files.Pools, "pools", "", "pools file: supplies and reserves at 16595999 and 16596000")
 	flag.StringVar(&o.files.Indexes, "indexes", "", "each pool's next batch and message index")
-	flag.StringVar(&o.files.Holders, "holders", "", "balances, sequence and public key at 16595999, one account a line")
-	flag.StringVar(&o.files.After, "after", "", "balances at 16596000, one account a line")
+	flag.StringVar(&o.holders, "holders", "", "comma-separated files of balances, sequence and public key at 16595999, one account a line, and of addresses that must be among them")
+	flag.StringVar(&o.after, "after", "", "comma-separated files of balances at 16596000, one account a line")
 	flag.StringVar(&o.files.Delta, "delta", "", "what the block's own transactions and events moved")
-	flag.StringVar(&o.protected, "protected", "", "accounts in a saved, shared or scheduled report or a close, one a line; required, may be empty")
+	flag.StringVar(&o.allow, "allow-protected", "", "file of protected wallets to store all the same, one a line")
 	flag.IntVar(&o.pool, "pool", 0, "only accounts holding this pool's coin")
 	flag.IntVar(&o.limit, "limit", 0, "only the first N accounts")
 	flag.StringVar(&o.accounts, "accounts", "", "only the accounts in this file")
@@ -63,6 +73,7 @@ func main() {
 	flag.StringVar(&o.rollback, "rollback", "", "new rollback file (-write)")
 	flag.StringVar(&o.undo, "undo", "", "rollback file of the run to remove")
 	flag.BoolVar(&o.keepStale, "keep-reports-stale", false, "leave the reports a removed run marked stale as they are (-undo)")
+	flag.BoolVar(&o.undoProtected, "undo-protected", false, "remove the rows of wallets that have become protected too (-undo)")
 	flag.DurationVar(&o.settle, "settle", 65*time.Minute, "longest wait for reports being built when the run commits; one untouched for an hour is not waited for")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -83,16 +94,27 @@ func run(ctx context.Context, o options) error {
 	if o.write && (o.noDB || o.digest == "" || o.rollback == "") {
 		return fmt.Errorf("-write needs a database, -digest and -rollback")
 	}
+	o.files.Holders, o.files.After = paths(o.holders), paths(o.after)
 	in, err := poolpayout.ReadInputs(o.files)
 	if err != nil {
 		return err
 	}
-	if o.protected == "" {
-		return fmt.Errorf("-protected is required")
+	var allowed map[string]bool
+	if o.allow != "" {
+		if allowed, _, err = poolpayout.ReadAddresses(o.allow); err != nil {
+			return fmt.Errorf("allowed accounts: %w", err)
+		}
 	}
-	protected, protectedDigest, err := poolpayout.ReadAddresses(o.protected)
-	if err != nil {
-		return fmt.Errorf("protected accounts: %w", err)
+	var site *sql.DB
+	var protection *poolpayout.Protection
+	if !o.noDB {
+		if site, err = connectAccounts(); err != nil {
+			return err
+		}
+		defer site.Close()
+		if protection, err = poolpayout.LookupProtected(ctx, site, allowed); err != nil {
+			return err
+		}
 	}
 	sel := poolpayout.Selection{Pool: o.pool, Limit: o.limit}
 	if o.accounts != "" {
@@ -100,9 +122,9 @@ func run(ctx context.Context, o options) error {
 			return fmt.Errorf("accounts: %w", err)
 		}
 	}
-	plan, err := poolpayout.BuildPlan(in, sel, protected, protectedDigest)
+	plan, err := poolpayout.BuildPlan(in, sel, protection)
 	if plan != nil {
-		printPlan(plan)
+		printPlan(plan, protection)
 	}
 	if err != nil {
 		return err
@@ -127,7 +149,7 @@ func run(ctx context.Context, o options) error {
 		return nil
 	}
 	start := time.Now()
-	_, rb, err := poolpayout.Apply(ctx, db, plan, o.rollback)
+	_, rb, err := poolpayout.Apply(ctx, db, site, plan, o.rollback)
 	if err != nil {
 		return err
 	}
@@ -136,5 +158,5 @@ func run(ctx context.Context, o options) error {
 		return nil
 	}
 	fmt.Printf("write: %d events, %d rows, %d reports marked stale, %s\n", len(rb.Events), rb.Rows, len(rb.Reports), time.Since(start).Round(time.Millisecond))
-	return settle(ctx, db, poolpayout.PlanAccounts(plan), o.settle)
+	return settle(ctx, db, rb.Accounts(), nil, o.settle)
 }

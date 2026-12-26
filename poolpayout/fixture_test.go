@@ -1,7 +1,6 @@
 package poolpayout
 
 import (
-	"encoding/json"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -110,14 +109,18 @@ func randomInputs(t testing.TB, r *rand.Rand, n int) *Inputs {
 	return testInputs([]*Pool{p}, holders)
 }
 
+// protecting is what a lookup that found these wallets returns.
+func protecting(accounts ...string) *Protection {
+	p := &Protection{accounts: map[string]bool{}}
+	for _, a := range accounts {
+		p.accounts[a] = true
+	}
+	return p
+}
+
 func mustPlan(t testing.TB, in *Inputs, sel Selection, protected ...string) *Plan {
 	t.Helper()
-	set := map[string]bool{}
-	for _, a := range protected {
-		set[a] = true
-	}
-	data, _ := json.Marshal(protected)
-	plan, err := BuildPlan(in, sel, set, sha(data))
+	plan, err := BuildPlan(in, sel, protecting(protected...))
 	if err != nil {
 		t.Fatal(err)
 	}

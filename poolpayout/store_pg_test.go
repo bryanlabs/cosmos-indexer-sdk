@@ -152,12 +152,13 @@ func TestDryRunWritesNothingPostgres(t *testing.T) {
 func TestRungsRepeatAndRollBackByteForBytePostgres(t *testing.T) {
 	in := smallInputs(t)
 	_, db := storeDB(t, in)
+	site := siteDB(t)
 	states := []map[string]string{dump(t, db)}
 	var files []string
 	for i, sel := range []Selection{{Pool: 2, Limit: 1}, {Pool: 2}, {}} {
 		plan := mustPlan(t, in, sel)
 		file := rollbackPath(t, fmt.Sprint(i))
-		st, rb, err := Apply(t.Context(), db, plan, file)
+		st, rb, err := Apply(t.Context(), db, site, plan, file)
 		require.NoError(t, err)
 		require.NotNil(t, rb)
 		require.Len(t, rb.Events, st.Missing)
@@ -168,7 +169,7 @@ func TestRungsRepeatAndRollBackByteForBytePostgres(t *testing.T) {
 		states, files = append(states, now), append(files, file)
 
 		again := rollbackPath(t, "again")
-		st, rb, err = Apply(t.Context(), db, plan, again)
+		st, rb, err = Apply(t.Context(), db, site, plan, again)
 		require.NoError(t, err)
 		require.Nil(t, rb)
 		require.Zero(t, st.Missing)
@@ -190,18 +191,18 @@ func TestRungsRepeatAndRollBackByteForBytePostgres(t *testing.T) {
 		require.NoError(t, err)
 		require.NotContains(t, string(data), "cosmos1")
 		rb := mustRollback(t, files[i])
-		done, err := Undo(t.Context(), db, rb, false)
+		done, err := Undo(t.Context(), db, site, rb, UndoOptions{})
 		require.NoError(t, err)
 		require.Equal(t, rb.Rows, done.Rows)
-		n, err := RemoveLookups(t.Context(), db, rb)
+		n, _, err := RemoveLookups(t.Context(), db, rb)
 		require.NoError(t, err)
 		require.Equal(t, len(rb.Types)+len(rb.Keys), n)
 		require.Equal(t, states[i], dump(t, db), "after undoing run %d", i)
 
-		done, err = Undo(t.Context(), db, rb, false)
+		done, err = Undo(t.Context(), db, site, rb, UndoOptions{})
 		require.NoError(t, err)
 		require.True(t, done.AlreadyGone)
-		n, err = RemoveLookups(t.Context(), db, rb)
+		n, _, err = RemoveLookups(t.Context(), db, rb)
 		require.NoError(t, err)
 		require.Zero(t, n)
 	}
@@ -214,35 +215,84 @@ func mustRollback(t *testing.T, path string) *Rollback {
 	return rb
 }
 
-// A run undone while a later one stands takes only its own rows; the lookup
-// rows the later one uses stay and are reported.
+// A run undone while a later one stands takes only its own rows. The lookup
+// rows the later one uses stay and are named, and go when the undo is repeated
+// after the later run's.
 func TestUndoOlderRunKeepsNewerPostgres(t *testing.T) {
 	in := smallInputs(t)
 	_, db := storeDB(t, in)
+	site := siteDB(t)
+	before := dump(t, db)
 	first, second := rollbackPath(t, "1"), rollbackPath(t, "2")
-	_, _, err := Apply(t.Context(), db, mustPlan(t, in, Selection{Pool: 2, Limit: 1}), first)
+	_, _, err := Apply(t.Context(), db, site, mustPlan(t, in, Selection{Pool: 2, Limit: 1}), first)
 	require.NoError(t, err)
-	_, later, err := Apply(t.Context(), db, mustPlan(t, in, Selection{}), second)
+	_, later, err := Apply(t.Context(), db, site, mustPlan(t, in, Selection{}), second)
 	require.NoError(t, err)
-	_, err = Undo(t.Context(), db, mustRollback(t, first), false)
+	_, err = Undo(t.Context(), db, site, mustRollback(t, first), UndoOptions{})
 	require.NoError(t, err)
 	require.Len(t, content(t, db), len(later.Events))
-	_, err = RemoveLookups(t.Context(), db, mustRollback(t, first))
-	require.ErrorContains(t, err, "is still used")
-	_, rb, err := Apply(t.Context(), db, mustPlan(t, in, Selection{}), rollbackPath(t, "3"))
+	added := len(mustRollback(t, first).Types) + len(mustRollback(t, first).Keys)
+	require.Positive(t, added)
+	removed, used, err := RemoveLookups(t.Context(), db, mustRollback(t, first))
+	require.NoError(t, err)
+	require.Contains(t, used, "key reconstructed")
+	require.Equal(t, added, removed+len(used))
+	_, rb, err := Apply(t.Context(), db, site, mustPlan(t, in, Selection{}), rollbackPath(t, "3"))
 	require.NoError(t, err)
 	require.Len(t, rb.Events, 22, "the one account's four movements return")
+
+	for _, r := range []*Rollback{rb, later, mustRollback(t, first)} {
+		_, err = Undo(t.Context(), db, site, r, UndoOptions{})
+		require.NoError(t, err)
+		_, used, err = RemoveLookups(t.Context(), db, r)
+		require.NoError(t, err)
+	}
+	require.Empty(t, used)
+	require.Equal(t, before, dump(t, db))
+}
+
+// A report of two wallets, each stored by its own run, was made without either
+// one's rows. Undoing one run must not bring it back while the other stands.
+func TestUndoLeavesReportsALaterRunChangedPostgres(t *testing.T) {
+	in := smallInputs(t)
+	_, db := storeDB(t, in)
+	site := siteDB(t)
+	before := dump(t, db)["report_jobs"]
+	only := func(h *Holder) Selection { return Selection{Accounts: map[string]bool{h.Address: true}} }
+	var runs []*Rollback
+	for _, h := range []*Holder{in.Holders[1], in.Holders[6]} {
+		_, rb, err := Apply(t.Context(), db, site, mustPlan(t, in, only(h)), rollbackPath(t, "1"))
+		require.NoError(t, err)
+		require.Equal(t, []string{h.Address}, rb.Accounts())
+		runs = append(runs, rb)
+	}
+	require.Len(t, runs[0].Reports, 1)
+	require.Empty(t, runs[1].Reports, "it is stale already")
+	both := dump(t, db)["report_jobs"]
+	done, err := Undo(t.Context(), db, site, runs[0], UndoOptions{})
+	require.NoError(t, err)
+	require.Empty(t, done.Restored)
+	require.Equal(t, both, dump(t, db)["report_jobs"])
+
+	_, rb, err := Apply(t.Context(), db, site, mustPlan(t, in, only(in.Holders[1])), rollbackPath(t, "2"))
+	require.NoError(t, err)
+	_, err = Undo(t.Context(), db, site, rb, UndoOptions{})
+	require.NoError(t, err)
+	_, err = Undo(t.Context(), db, site, runs[1], UndoOptions{})
+	require.NoError(t, err)
+	require.NotEqual(t, before, dump(t, db)["report_jobs"], "out of order it stays stale, which is safe")
 }
 
 // A run that cannot keep its rollback file, or fails any check, stores nothing.
 func TestFailedRunStoresNothingPostgres(t *testing.T) {
 	in := smallInputs(t)
 	_, db := storeDB(t, in)
+	site := siteDB(t)
 	plan := mustPlan(t, in, Selection{})
 	before := dump(t, db)
 	existing := rollbackPath(t, "old")
 	require.NoError(t, os.WriteFile(existing, []byte("keep"), 0o600))
-	_, _, err := Apply(t.Context(), db, plan, existing)
+	_, _, err := Apply(t.Context(), db, site, plan, existing)
 	require.ErrorContains(t, err, "rollback file")
 	require.Equal(t, before, dump(t, db))
 	kept, err := os.ReadFile(existing)
@@ -251,7 +301,7 @@ func TestFailedRunStoresNothingPostgres(t *testing.T) {
 
 	_, err = db.Exec("UPDATE blocks SET block_events_indexed = false WHERE id = $1", testBlockID)
 	require.NoError(t, err)
-	_, _, err = Apply(t.Context(), db, plan, rollbackPath(t, "n"))
+	_, _, err = Apply(t.Context(), db, site, plan, rollbackPath(t, "n"))
 	require.ErrorContains(t, err, "not indexed")
 	_, err = db.Exec("UPDATE blocks SET block_events_indexed = true WHERE id = $1", testBlockID)
 	require.NoError(t, err)
@@ -263,17 +313,18 @@ func TestFailedRunStoresNothingPostgres(t *testing.T) {
 func TestForeignAndChangedRowsAreRefusedPostgres(t *testing.T) {
 	in := smallInputs(t)
 	_, db := storeDB(t, in)
+	site := siteDB(t)
 	file := rollbackPath(t, "1")
-	_, rb, err := Apply(t.Context(), db, mustPlan(t, in, Selection{Pool: 2}), file)
+	_, rb, err := Apply(t.Context(), db, site, mustPlan(t, in, Selection{Pool: 2}), file)
 	require.NoError(t, err)
 	_, err = db.Exec("UPDATE block_event_attributes SET value = '1uatom' WHERE id = (SELECT min(id) FROM block_event_attributes WHERE block_event_id = $1)", rb.Events[0])
 	require.NoError(t, err)
 	before := dump(t, db)
 	_, err = Check(t.Context(), db, mustPlan(t, in, Selection{}))
 	require.ErrorContains(t, err, "do not give")
-	_, _, err = Apply(t.Context(), db, mustPlan(t, in, Selection{}), rollbackPath(t, "2"))
+	_, _, err = Apply(t.Context(), db, site, mustPlan(t, in, Selection{}), rollbackPath(t, "2"))
 	require.ErrorContains(t, err, "do not give")
-	_, err = Undo(t.Context(), db, rb, false)
+	_, err = Undo(t.Context(), db, site, rb, UndoOptions{})
 	require.ErrorContains(t, err, "nothing removed")
 	require.Equal(t, before, dump(t, db))
 }
@@ -284,6 +335,7 @@ func TestForeignAndChangedRowsAreRefusedPostgres(t *testing.T) {
 func TestOnlyAffectedReadyReportsAreMarkedStalePostgres(t *testing.T) {
 	in := smallInputs(t)
 	_, db := storeDB(t, in)
+	site := siteDB(t)
 	state := func() (out []string) {
 		rows, err := db.Query("SELECT (computed_through = 'epoch')::text || ' ' || (to_jsonb(r) - 'computed_through')::text FROM report_jobs r ORDER BY id")
 		require.NoError(t, err)
@@ -296,7 +348,7 @@ func TestOnlyAffectedReadyReportsAreMarkedStalePostgres(t *testing.T) {
 		return out
 	}
 	before := state()
-	_, rb, err := Apply(t.Context(), db, mustPlan(t, in, Selection{}), rollbackPath(t, "1"))
+	_, rb, err := Apply(t.Context(), db, site, mustPlan(t, in, Selection{}), rollbackPath(t, "1"))
 	require.NoError(t, err)
 	require.Len(t, rb.Reports, 2)
 	after := state()
@@ -312,10 +364,10 @@ func TestOnlyAffectedReadyReportsAreMarkedStalePostgres(t *testing.T) {
 	// back its old time, but have it rebuilt again.
 	_, err = db.Exec("UPDATE report_jobs SET computed_through = now(), updated_at = now(), csv = 'with the payout' WHERE id = 1")
 	require.NoError(t, err)
-	done, err := Undo(t.Context(), db, rb, false)
+	done, err := Undo(t.Context(), db, site, rb, UndoOptions{})
 	require.NoError(t, err)
 	require.EqualValues(t, 1, done.Marked)
-	require.EqualValues(t, 1, done.Restored)
+	require.Equal(t, []int64{2}, done.Restored)
 	last := state()
 	require.True(t, strings.HasPrefix(last[0], "true "))
 	require.Equal(t, before[1:], last[1:])
@@ -326,12 +378,13 @@ func TestOnlyAffectedReadyReportsAreMarkedStalePostgres(t *testing.T) {
 func TestReportsBuiltAcrossARunAreMarkedStalePostgres(t *testing.T) {
 	in := smallInputs(t)
 	_, db := storeDB(t, in)
+	site := siteDB(t)
 	plan := mustPlan(t, in, Selection{})
 	_, err := db.Exec("UPDATE report_jobs SET status = 'pending', updated_at = now() WHERE id IN (1, 2)")
 	require.NoError(t, err)
 	_, err = db.Exec("INSERT INTO report_jobs (id, key, addresses, status, updated_at) VALUES (5, 'abandoned', $1, 'pending', now() - interval '2 hours')", in.Holders[0].Address)
 	require.NoError(t, err)
-	_, rb, err := Apply(t.Context(), db, plan, rollbackPath(t, "1"))
+	_, rb, err := Apply(t.Context(), db, site, plan, rollbackPath(t, "1"))
 	require.NoError(t, err)
 	require.Empty(t, rb.Reports)
 	committed := time.Now()
@@ -344,7 +397,7 @@ func TestReportsBuiltAcrossARunAreMarkedStalePostgres(t *testing.T) {
 	}()
 	var marked, pending int
 	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); {
-		n, p, err := SettleReports(t.Context(), db, PlanAccounts(plan), committed, 100*time.Millisecond)
+		n, p, err := SettleReports(t.Context(), db, rb.Accounts(), nil, committed, 100*time.Millisecond)
 		require.NoError(t, err)
 		marked, pending = marked+n, p
 		if p == 0 {
@@ -364,7 +417,8 @@ func TestReportsBuiltAcrossARunAreMarkedStalePostgres(t *testing.T) {
 func TestReindexKeepsRebuiltEventsPostgres(t *testing.T) {
 	in := smallInputs(t)
 	database, db := storeDB(t, in)
-	_, _, err := Apply(t.Context(), db, mustPlan(t, in, Selection{}), rollbackPath(t, "1"))
+	site := siteDB(t)
+	_, _, err := Apply(t.Context(), db, site, mustPlan(t, in, Selection{}), rollbackPath(t, "1"))
 	require.NoError(t, err)
 	before := content(t, db)
 	var block models.Block
@@ -392,9 +446,10 @@ func TestRefusedPoolStoresNothingPostgres(t *testing.T) {
 	in := smallInputs(t)
 	in.Pools[2].SupplyBefore = in.Pools[2].SupplyBefore.Add(sdkmath.NewInt(1))
 	_, db := storeDB(t, in)
+	site := siteDB(t)
 	plan := mustPlan(t, in, Selection{})
 	require.Equal(t, 2, plan.RefusedPool)
-	_, _, err := Apply(t.Context(), db, plan, rollbackPath(t, "1"))
+	_, _, err := Apply(t.Context(), db, site, plan, rollbackPath(t, "1"))
 	require.NoError(t, err)
 	for index := range content(t, db) {
 		require.Less(t, (index-tax.GaiaV11ForcedWithdrawal.Emitted)/poolSpan%maxPoolID, uint64(2))
@@ -404,6 +459,7 @@ func TestRefusedPoolStoresNothingPostgres(t *testing.T) {
 func TestTwoRunsAtOncePostgres(t *testing.T) {
 	in := smallInputs(t)
 	_, db := storeDB(t, in)
+	site := siteDB(t)
 	other, err := sql.Open("pgx", os.Getenv("COSMOS_TAX_TEST_DSN"))
 	require.NoError(t, err)
 	defer other.Close()
@@ -411,6 +467,6 @@ func TestTwoRunsAtOncePostgres(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = tx.Rollback() }()
 	require.NoError(t, lock(t.Context(), tx))
-	_, _, err = Apply(t.Context(), db, mustPlan(t, in, Selection{}), rollbackPath(t, "1"))
+	_, _, err = Apply(t.Context(), db, site, mustPlan(t, in, Selection{}), rollbackPath(t, "1"))
 	require.EqualError(t, err, "another run is in progress")
 }

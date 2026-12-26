@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sort"
@@ -17,6 +18,8 @@ import (
 
 	sdkmath "cosmossdk.io/math"
 	"github.com/cosmos/cosmos-sdk/types/bech32"
+
+	"github.com/DefiantLabs/cosmos-indexer/tax"
 )
 
 // Pool is one Gravity DEX pool as archive state shows it on both sides of the
@@ -56,8 +59,19 @@ type Inputs struct {
 	Digests map[string]string
 }
 
-// InputFiles are the paths ReadInputs reads.
-type InputFiles struct{ Holders, Pools, Indexes, After, Delta string }
+// InputFiles are the paths ReadInputs reads. Holders and After can each be
+// split over several files.
+//
+// A holders line is a JSON record of an account's balances ("bal"), of its
+// sequence and public key ("seq", "pk"), or of both, or a bare address: an
+// account some list says held a pool coin. Lines of one account add up, and an
+// account a list names without a balance record is an error, so a list that was
+// never read cannot be left out unnoticed. A record that names its height
+// ("h") counts only for that height, so one file can hold both.
+type InputFiles struct {
+	Holders, After        []string
+	Pools, Indexes, Delta string
+}
 
 type poolJSON struct {
 	ID            json.Number       `json:"id"`
@@ -76,6 +90,7 @@ type indexJSON struct {
 
 type balanceJSON struct {
 	Address string            `json:"a"`
+	Height  *int64            `json:"h"`
 	Bal     map[string]string `json:"bal"`
 	Seq     *uint64           `json:"seq"`
 	PubKey  *bool             `json:"pk"`
@@ -102,31 +117,49 @@ func ReadInputs(f InputFiles) (*Inputs, error) {
 		return nil, err
 	}
 	var pools []poolJSON
-	if err := json.Unmarshal(data, &pools); err != nil {
-		return nil, fmt.Errorf("pools: %w", err)
+	if json.Unmarshal(data, &pools) != nil {
+		return nil, fmt.Errorf("pools: %w", errNotJSON)
 	}
 	if data, err = read("indexes", f.Indexes); err != nil {
 		return nil, err
 	}
 	indexes := map[string]indexJSON{}
-	if err := json.Unmarshal(data, &indexes); err != nil {
-		return nil, fmt.Errorf("indexes: %w", err)
+	if json.Unmarshal(data, &indexes) != nil {
+		return nil, fmt.Errorf("indexes: %w", errNotJSON)
 	}
 	if in.Pools, err = parsePools(pools, indexes); err != nil {
 		return nil, err
 	}
 
-	if data, err = read("holders", f.Holders); err != nil {
+	readAll := func(name string, paths []string) ([][]byte, error) {
+		if len(paths) == 0 {
+			return nil, fmt.Errorf("the %s file is required", name)
+		}
+		var files [][]byte
+		for i, path := range paths {
+			label := name
+			if i > 0 {
+				label = fmt.Sprintf("%s file %d", name, i+1)
+			}
+			data, err := read(label, path)
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, data)
+		}
+		return files, nil
+	}
+	files, err := readAll("holders", f.Holders)
+	if err != nil {
 		return nil, err
 	}
-	if in.Holders, err = parseHolders(data, in.Pools); err != nil {
+	if in.Holders, err = parseHolders(files, in.Pools); err != nil {
 		return nil, err
 	}
-
-	if data, err = read("after", f.After); err != nil {
+	if files, err = readAll("after", f.After); err != nil {
 		return nil, err
 	}
-	if in.After, err = parseAfter(data); err != nil {
+	if in.After, err = parseAfter(files); err != nil {
 		return nil, err
 	}
 	if data, err = read("delta", f.Delta); err != nil {
@@ -135,8 +168,8 @@ func ReadInputs(f InputFiles) (*Inputs, error) {
 	var delta struct {
 		Delta map[string]map[string]json.Number `json:"delta"`
 	}
-	if err := json.Unmarshal(data, &delta); err != nil {
-		return nil, fmt.Errorf("delta: %w", err)
+	if json.Unmarshal(data, &delta) != nil {
+		return nil, fmt.Errorf("delta: %w", errNotJSON)
 	}
 	in.Delta = map[string]map[string]sdkmath.Int{}
 	for addr, moved := range delta.Delta {
@@ -152,13 +185,16 @@ func ReadInputs(f InputFiles) (*Inputs, error) {
 	return in, nil
 }
 
+// errNotJSON stands for a decoder's error, which can quote the file.
+var errNotJSON = errors.New("not the JSON it should be")
+
 func parsePools(pools []poolJSON, indexes map[string]indexJSON) ([]*Pool, error) {
 	var out []*Pool
 	seen := map[string]bool{}
-	for _, j := range pools {
+	for i, j := range pools {
 		id, err := j.ID.Int64()
 		if err != nil || id < 1 || id > maxPoolID {
-			return nil, fmt.Errorf("pools: bad pool id %q", j.ID)
+			return nil, fmt.Errorf("pools: entry %d has a bad pool id", i+1)
 		}
 		p := &Pool{ID: int(id), Denom: j.Denom, Reserve: j.Reserve}
 		idx := indexes[j.ID.String()]
@@ -202,45 +238,85 @@ func parsePools(pools []poolJSON, indexes map[string]indexJSON) ([]*Pool, error)
 
 // parseHolders keeps the accounts that hold a pool coin, in bank store order:
 // by address length, then address bytes.
-func parseHolders(data []byte, pools []*Pool) ([]*Holder, error) {
+func parseHolders(files [][]byte, pools []*Pool) ([]*Holder, error) {
 	poolCoin := map[string]bool{}
 	for _, p := range pools {
 		poolCoin[p.Denom] = true
 	}
-	var out []*Holder
-	seen := map[string]bool{}
-	err := eachLine(data, func(n int, r balanceJSON) error {
-		if seen[r.Address] {
-			return fmt.Errorf("holders: line %d repeats an account", n)
+	type account struct {
+		bal map[string]sdkmath.Int
+		seq *uint64
+		pk  *bool
+	}
+	accounts := map[string]*account{}
+	err := eachLine("holders", files, beforeHeight, func(r balanceJSON) error {
+		a := accounts[r.Address]
+		if a == nil {
+			a = &account{}
+			accounts[r.Address] = a
 		}
-		seen[r.Address] = true
-		h := &Holder{Address: r.Address}
-		var err error
-		if h.Bal, err = parseAmounts(r.Bal); err != nil {
-			return fmt.Errorf("holders: line %d: %w", n, err)
-		}
-		holds := false
-		for d, v := range h.Bal {
-			if strings.HasPrefix(d, "pool") && !poolCoin[d] {
-				return fmt.Errorf("holders: line %d holds a pool coin of no listed pool", n)
+		if r.Bal != nil {
+			bal, err := parseAmounts(r.Bal)
+			if err != nil {
+				return err
 			}
-			holds = holds || poolCoin[d] && v.IsPositive()
+			for d := range bal {
+				if strings.HasPrefix(d, "pool") && !poolCoin[d] {
+					return fmt.Errorf("holds a pool coin of no listed pool")
+				}
+			}
+			if a.bal != nil && !sameAmounts(a.bal, bal) {
+				return fmt.Errorf("gives an account other balances than an earlier line")
+			}
+			a.bal = bal
 		}
-		if !holds {
-			return nil
+		if r.Seq != nil {
+			if a.seq != nil && *a.seq != *r.Seq {
+				return fmt.Errorf("gives an account another sequence than an earlier line")
+			}
+			a.seq = r.Seq
 		}
-		if r.Seq == nil || (*r.Seq == 0 && r.PubKey == nil) {
-			return fmt.Errorf("holders: line %d does not say whether the account had signed", n)
+		if r.PubKey != nil {
+			if a.pk != nil && *a.pk != *r.PubKey {
+				return fmt.Errorf("gives an account another public key state than an earlier line")
+			}
+			a.pk = r.PubKey
 		}
-		h.Signed = *r.Seq != 0 || r.PubKey != nil && *r.PubKey
-		if _, h.key, err = bech32.DecodeAndConvert(r.Address); err != nil {
-			return fmt.Errorf("holders: line %d: not an address", n)
-		}
-		out = append(out, h)
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	var out []*Holder
+	unread, unsaid := 0, 0
+	for _, addr := range sortedKeys(accounts) {
+		a := accounts[addr]
+		if a.bal == nil {
+			unread++
+			continue
+		}
+		holds := false
+		for d, v := range a.bal {
+			holds = holds || poolCoin[d] && v.IsPositive()
+		}
+		if !holds {
+			continue
+		}
+		if a.seq == nil || *a.seq == 0 && a.pk == nil {
+			unsaid++
+			continue
+		}
+		h := &Holder{Address: addr, Signed: *a.seq != 0 || a.pk != nil && *a.pk, Bal: a.bal}
+		if _, h.key, err = bech32.DecodeAndConvert(addr); err != nil {
+			return nil, fmt.Errorf("holders: an account is not an address")
+		}
+		out = append(out, h)
+	}
+	if unread > 0 {
+		return nil, fmt.Errorf("holders: %d accounts have no balance at %d", unread, beforeHeight)
+	}
+	if unsaid > 0 {
+		return nil, fmt.Errorf("holders: nothing says whether %d accounts with a pool coin had signed", unsaid)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		a, b := out[i].key, out[j].key
@@ -252,20 +328,37 @@ func parseHolders(data []byte, pools []*Pool) ([]*Holder, error) {
 	return out, nil
 }
 
-func parseAfter(data []byte) (map[string]map[string]sdkmath.Int, error) {
+func parseAfter(files [][]byte) (map[string]map[string]sdkmath.Int, error) {
 	out := map[string]map[string]sdkmath.Int{}
-	err := eachLine(data, func(n int, r balanceJSON) error {
-		if _, ok := out[r.Address]; ok {
-			return fmt.Errorf("after: line %d repeats an account", n)
+	err := eachLine("after", files, tax.GaiaV11ForcedWithdrawal.Height, func(r balanceJSON) error {
+		if r.Bal == nil {
+			return nil
 		}
 		bal, err := parseAmounts(r.Bal)
 		if err != nil {
-			return fmt.Errorf("after: line %d: %w", n, err)
+			return err
+		}
+		if have, ok := out[r.Address]; ok && !sameAmounts(have, bal) {
+			return fmt.Errorf("gives an account other balances than an earlier line")
 		}
 		out[r.Address] = bal
 		return nil
 	})
 	return out, err
+}
+
+// sameAmounts compares balances; a coin left out is a zero.
+func sameAmounts(a, b map[string]sdkmath.Int) bool {
+	covers := func(a, b map[string]sdkmath.Int) bool {
+		for d, v := range a {
+			w, ok := b[d]
+			if ok && !v.Equal(w) || !ok && !v.IsZero() {
+				return false
+			}
+		}
+		return true
+	}
+	return covers(a, b) && covers(b, a)
 }
 
 // ReadAddresses reads one address per line. A missing file is an error; an
@@ -288,23 +381,51 @@ func ReadAddresses(path string) (map[string]bool, string, error) {
 	return out, sha(data), nil
 }
 
-func eachLine(data []byte, f func(n int, r balanceJSON) error) error {
-	sc := bufio.NewScanner(bytes.NewReader(data))
-	sc.Buffer(nil, 16<<20)
-	for n := 1; sc.Scan(); n++ {
-		if len(bytes.TrimSpace(sc.Bytes())) == 0 {
-			continue
+// beforeHeight is the block before the upgrade.
+var beforeHeight = tax.GaiaV11ForcedWithdrawal.Height - 1
+
+// eachLine calls f with each line for the height. A bare address is a record
+// with nothing but the account. Errors name the file and line, never what the
+// line says.
+func eachLine(name string, files [][]byte, height int64, f func(r balanceJSON) error) error {
+	for i, data := range files {
+		at := func(n int, err error) error { return fmt.Errorf("%s: file %d line %d %w", name, i+1, n, err) }
+		sc := bufio.NewScanner(bytes.NewReader(data))
+		sc.Buffer(nil, 16<<20)
+		n := 0
+		for sc.Scan() {
+			n++
+			line := bytes.TrimSpace(sc.Bytes())
+			if len(line) == 0 {
+				continue
+			}
+			var r balanceJSON
+			if line[0] != '{' {
+				r.Address = strings.ToLower(string(line))
+				if _, _, err := bech32.DecodeAndConvert(r.Address); err != nil {
+					return at(n, errNotRecord)
+				}
+			} else if json.Unmarshal(line, &r) != nil || r.Address == "" || r.Bal == nil && r.Seq == nil && r.PubKey == nil {
+				return at(n, errNotRecord)
+			}
+			if r.Height != nil && *r.Height != height {
+				if *r.Height != beforeHeight && *r.Height != tax.GaiaV11ForcedWithdrawal.Height {
+					return at(n, errors.New("is for another block"))
+				}
+				continue
+			}
+			if err := f(r); err != nil {
+				return at(n, err)
+			}
 		}
-		var r balanceJSON
-		if err := json.Unmarshal(sc.Bytes(), &r); err != nil || r.Address == "" || r.Bal == nil {
-			return fmt.Errorf("line %d is not a balance record", n)
-		}
-		if err := f(n, r); err != nil {
-			return err
+		if sc.Err() != nil {
+			return at(n+1, errNotRecord)
 		}
 	}
-	return sc.Err()
+	return nil
 }
+
+var errNotRecord = errors.New("is not a balance record or an address")
 
 func parseAmount(s string) (sdkmath.Int, bool) {
 	v, ok := sdkmath.NewIntFromString(s)

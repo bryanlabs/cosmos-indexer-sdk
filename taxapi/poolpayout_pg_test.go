@@ -70,7 +70,7 @@ func payoutInputs(t testing.TB, pools []*poolpayout.Pool, holders []*poolpayout.
 			}
 		}
 	}
-	first, err := poolpayout.BuildPlan(in, poolpayout.Selection{}, nil, "")
+	first, err := poolpayout.BuildPlan(in, poolpayout.Selection{}, nil)
 	require.NoError(t, err)
 	for _, r := range first.Pools {
 		for _, s := range r.Slots {
@@ -129,9 +129,12 @@ type payoutFixture struct {
 	db  *sql.DB
 	in  *poolpayout.Inputs
 	dir string
+	// site is the site's accounts database, with nothing in it.
+	site *sql.DB
 	// holder is in pools 1 and 2 and sends coins to its own wallet second,
-	// which is in pool 1. dust is refunded. outsider holds no pool coin.
-	holder, second, dust, outsider string
+	// which is in pool 1. dust is refunded on both attempts, retried on the
+	// first and paid on the second. outsider holds no pool coin.
+	holder, second, dust, retried, outsider string
 }
 
 func newPayoutFixture(t *testing.T) *payoutFixture {
@@ -139,7 +142,7 @@ func newPayoutFixture(t *testing.T) *payoutFixture {
 	if os.Getenv("COSMOS_TAX_TEST_ISOLATED_DSN") == "" {
 		t.Skip("set COSMOS_TAX_TEST_ISOLATED_DSN to a disposable loopback PostgreSQL server")
 	}
-	f := &payoutFixture{dir: t.TempDir(), holder: testAddress(t, 1), second: testAddress(t, 2), dust: testAddress(t, 3), outsider: testAddress(t, 9)}
+	f := &payoutFixture{dir: t.TempDir(), holder: testAddress(t, 1), second: testAddress(t, 2), dust: testAddress(t, 3), retried: testAddress(t, 8), outsider: testAddress(t, 9)}
 	held := func(addr string, signed bool, coins map[string]int64) *poolpayout.Holder {
 		h := &poolpayout.Holder{Address: addr, Signed: signed, Bal: map[string]sdkmath.Int{apiUatom: sdkmath.NewInt(7)}}
 		for d, v := range coins {
@@ -147,11 +150,12 @@ func newPayoutFixture(t *testing.T) *payoutFixture {
 		}
 		return h
 	}
-	one, two, three := payoutPoolCoin(1), payoutPoolCoin(2), payoutPoolCoin(3)
+	one, two, three, four := payoutPoolCoin(1), payoutPoolCoin(2), payoutPoolCoin(3), payoutPoolCoin(4)
 	f.in = payoutInputs(t, []*poolpayout.Pool{
 		payoutTestPool(t, 1, apiUatom, payoutOther, 30_000_000, 60_000_000),
 		payoutTestPool(t, 2, apiUatom, payoutUnpriced, 5_000_000, 9_000_000),
 		payoutTestPool(t, 3, apiUatom, payoutOther, 1000, 900),
+		payoutTestPool(t, 4, apiUatom, payoutOther, 1000, 900),
 	}, []*poolpayout.Holder{
 		held(f.holder, true, map[string]int64{one: 1_000_000, two: 400}),
 		held(f.second, true, map[string]int64{one: 1_500_000}),
@@ -160,6 +164,8 @@ func newPayoutFixture(t *testing.T) *payoutFixture {
 		held(f.dust, true, map[string]int64{three: 3}),
 		held(testAddress(t, 6), true, map[string]int64{three: 4_999_987}),
 		held(testAddress(t, 7), false, map[string]int64{three: 10}),
+		held(f.retried, true, map[string]int64{four: 3}),
+		held(testAddress(t, 10), true, map[string]int64{four: 4_999_997}),
 	})
 
 	database := isolatedAPIFixtureDB(t)
@@ -225,23 +231,56 @@ func newPayoutFixture(t *testing.T) *payoutFixture {
 	}
 	f.db, err = database.DB()
 	require.NoError(t, err)
+	f.site = payoutSite(t)
 	return f
 }
 
-// load stores the payouts of every holder but the protected ones.
-func (f *payoutFixture) load(t *testing.T, protected ...string) *poolpayout.Rollback {
+// payoutSite is the site's accounts database in a schema of its own.
+func payoutSite(t *testing.T) *sql.DB {
 	t.Helper()
-	set := map[string]bool{}
-	for _, a := range protected {
-		set[a] = true
+	schema := fmt.Sprintf("payout_site_%d", time.Now().UnixNano())
+	at, err := url.Parse(os.Getenv("COSMOS_TAX_TEST_ISOLATED_DSN"))
+	require.NoError(t, err)
+	q := at.Query()
+	q.Set("search_path", schema)
+	at.RawQuery = q.Encode()
+	db, err := sql.Open("pgx", at.String())
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, _ = db.Exec("DROP SCHEMA " + schema + " CASCADE")
+		_ = db.Close()
+	})
+	ddl, err := os.ReadFile(filepath.Join("..", "poolpayout", "testdata", "site.sql"))
+	require.NoError(t, err)
+	for _, q := range []string{"CREATE SCHEMA " + schema, string(ddl)} {
+		_, err = db.Exec(q)
+		require.NoError(t, err)
 	}
-	plan, err := poolpayout.BuildPlan(f.in, poolpayout.Selection{}, set, "protected")
+	return db
+}
+
+// plan is what the tool plans once it has looked up who is protected, but for
+// the wallets allowed names.
+func (f *payoutFixture) plan(t *testing.T, sel poolpayout.Selection, allowed ...string) *poolpayout.Plan {
+	t.Helper()
+	allow := map[string]bool{}
+	for _, a := range allowed {
+		allow[a] = true
+	}
+	protection, err := poolpayout.LookupProtected(t.Context(), f.site, allow)
+	require.NoError(t, err)
+	plan, err := poolpayout.BuildPlan(f.in, sel, protection)
 	require.NoError(t, err)
 	for _, r := range plan.Pools {
 		require.True(t, r.OK(), r.Failures)
 	}
-	require.Equal(t, len(protected), plan.Protected)
-	_, rb, err := poolpayout.Apply(t.Context(), f.db, plan, filepath.Join(f.dir, "rollback.json"))
+	return plan
+}
+
+// load stores the payouts of every holder the site does not protect.
+func (f *payoutFixture) load(t *testing.T, allowed ...string) *poolpayout.Rollback {
+	t.Helper()
+	_, rb, err := poolpayout.Apply(t.Context(), f.db, f.site, f.plan(t, poolpayout.Selection{}, allowed...), filepath.Join(t.TempDir(), "rollback.json"))
 	require.NoError(t, err)
 	require.NotNil(t, rb)
 	return rb
@@ -249,7 +288,7 @@ func (f *payoutFixture) load(t *testing.T, protected ...string) *poolpayout.Roll
 
 func (f *payoutFixture) undo(t *testing.T, rb *poolpayout.Rollback) {
 	t.Helper()
-	_, err := poolpayout.Undo(t.Context(), f.db, rb, false)
+	_, err := poolpayout.Undo(t.Context(), f.db, f.site, rb, poolpayout.UndoOptions{Protected: true})
 	require.NoError(t, err)
 }
 
@@ -340,7 +379,7 @@ func TestPoolPayoutReportBeforeAndAfterPostgres(t *testing.T) {
 	before := f.get(t, "/events", f.holder, from, to)
 	require.Equal(t, 2, strings.Count(strings.TrimSpace(before), "\n")+1, "no row that day but the header")
 	require.Empty(t, f.payoutRows(t, f.holder))
-	f.load(t)
+	rb := f.load(t)
 
 	rows := f.payoutRows(t, f.holder)
 	require.Len(t, rows, 6)
@@ -400,88 +439,255 @@ func TestPoolPayoutReportBeforeAndAfterPostgres(t *testing.T) {
 	lots := Build8949(append(reportRows, Row{Time: payoutTime.AddDate(0, 1, 0), Direction: apiOut, Category: apiSwap, Asset: "UST", Symbol: "UST", Denom: payoutOther, Amount: d(20), ValueUSD: d(15)}))
 	sold := lots[len(lots)-1]
 	require.True(t, sold.CostBasis.Equal(d(10)) && !sold.BasisUnknown, "%+v", sold)
-	f.undo(t, mustRollback(t, f))
+	f.undo(t, rb)
 	require.Equal(t, before, f.get(t, "/events", f.holder, from, to))
 }
 
-func mustRollback(t *testing.T, f *payoutFixture) *poolpayout.Rollback {
-	t.Helper()
-	rb, err := poolpayout.ReadRollback(filepath.Join(f.dir, "rollback.json"))
+// The upgrade escrowed a wallet's pool coins and gave them back when the pool
+// could not pay both reserve coins for them. Nothing left the wallet, so its
+// reports are the ones from before the load, with nothing left for review.
+func TestPoolPayoutRefundedWalletReportsPostgres(t *testing.T) {
+	f := newPayoutFixture(t)
+	refunds := map[string]int{}
+	plan, err := poolpayout.BuildPlan(f.in, poolpayout.Selection{}, nil)
 	require.NoError(t, err)
-	return rb
-}
-
-// siteTables stands in for the site's own database, which the load has no
-// connection to: were the tables beside the index they would still be left alone.
-func (f *payoutFixture) siteTables(t *testing.T) []string {
-	t.Helper()
-	names := []string{"site_closed_periods", "site_saved_reports", "site_shared_reports", "site_close_journals", "site_scheduled_closes"}
-	for _, name := range names {
-		require.NoError(t, f.s.db.Exec("CREATE TABLE "+name+" (id int, addresses text, body text, updated_at timestamptz)").Error)
-		for i, addr := range []string{f.holder, f.second, f.outsider} {
-			require.NoError(t, f.s.db.Exec("INSERT INTO "+name+" VALUES (?, ?, 'as served', '2023-09-01T00:00:00Z')", i, addr).Error)
-		}
+	for _, s := range plan.Slots {
+		refunds[s.Owner+" "+s.Kind]++
 	}
-	return names
-}
+	require.Equal(t, 2, refunds[f.dust+" refund"])
+	require.Zero(t, refunds[f.dust+" payout"])
+	require.Equal(t, 1, refunds[f.retried+" refund"])
+	require.Equal(t, 1, refunds[f.retried+" payout"])
 
-func TestPoolPayoutLeavesClosedPeriodsPostgres(t *testing.T) {
-	f := newPayoutFixture(t)
-	names := f.siteTables(t)
-	tables := f.tables(t, names...)
-	// A period closed before the payout, for every wallet; one that covers
-	// it, for a wallet whose close is on the protected list.
-	outputs := func() map[string]map[string]string {
-		return map[string]map[string]string{
-			"holder":    f.outputs(t, f.holder, "2023-01-01", "2023-08-01"),
-			"second":    f.outputs(t, f.second, "2023-01-01", "2023-08-01"),
-			"outsider":  f.outputs(t, f.outsider, "2023-01-01", "2024-01-01"),
-			"protected": f.outputs(t, f.second, "2023-01-01", "2024-01-01"),
+	years := func(addr string) map[string]string { return f.outputs(t, addr, "2023-01-01", "2024-01-01") }
+	before := years(f.dust)
+	f.load(t)
+	require.Equal(t, before, years(f.dust))
+	require.Empty(t, f.payoutRows(t, f.dust))
+
+	rows := f.payoutRows(t, f.retried)
+	var got []string
+	for _, r := range rows {
+		require.Equal(t, tax.TriggerGravityDEXForcedWithdraw, r.RewardTrigger)
+		side := "in"
+		if r.FromAddr == f.retried {
+			side = "out"
 		}
+		got = append(got, side+" "+r.Amount+r.Denom)
 	}
-	before := outputs()
-	require.Contains(t, before["holder"]["/journal"], "2023-05-01")
-	f.load(t, f.second)
-	require.Equal(t, before, outputs())
-	require.Equal(t, tables, f.tables(t, names...))
-	require.NotEmpty(t, f.payoutRows(t, f.holder))
-	require.Empty(t, f.payoutRows(t, f.second))
+	sort.Strings(got)
+	require.Equal(t, []string{"in 1" + payoutOther, "in 1" + apiUatom, "out 3" + payoutPoolCoin(4)}, got)
+	require.NotContains(t, years(f.retried)["/events"], tax.ReviewUnclassifiedBlockMovement)
 }
 
-func TestPoolPayoutLeavesSavedAndSharedReportsPostgres(t *testing.T) {
+// A load made in rungs ends where one load of everyone does: the same rows in
+// the same order and the same reports, whatever ids the rows took. The rungs
+// here store the wallets out of the order the upgrade paid them in.
+func TestPoolPayoutRungsMatchOneLoadPostgres(t *testing.T) {
 	f := newPayoutFixture(t)
-	f.siteTables(t)
-	before := f.tables(t, "site_saved_reports", "site_shared_reports")
-	rb := f.load(t)
-	require.Equal(t, before, f.tables(t, "site_saved_reports", "site_shared_reports"))
+	wallets := []string{f.holder, f.second}
+	own := []string{apiOwnTransfers, ownTransfersAuto, apiWallets, strings.Join(wallets, ",")}
+	stored := func() []string {
+		var rows []string
+		require.NoError(t, f.s.db.Raw(`SELECT concat_ws('|', be.index, be.lifecycle_position, t.type, a.index, k.key, a.value) FROM block_events be
+ JOIN block_event_types t ON t.id = be.block_event_type_id JOIN block_event_attributes a ON a.block_event_id = be.id
+ JOIN block_event_attribute_keys k ON k.id = a.block_event_attribute_key_id WHERE be.block_id = ? ORDER BY be.lifecycle_position, be.index, a.index`, payoutBlockID).Scan(&rows).Error)
+		return rows
+	}
+	type state struct {
+		stored  []string
+		rows    map[string][]tax.TaxableEvent
+		reports map[string]map[string]string
+		joint   []Row
+	}
+	read := func() state {
+		st := state{stored: stored(), rows: map[string][]tax.TaxableEvent{}, reports: map[string]map[string]string{}}
+		for _, h := range f.in.Holders {
+			st.rows[h.Address] = f.payoutRows(t, h.Address)
+			st.reports[h.Address] = f.outputs(t, h.Address, "2023-01-01", "2024-01-01")
+		}
+		st.reports["own"] = f.outputs(t, f.holder, "2023-01-01", "2024-01-01", own...)
+		in, err := f.s.readReportInput(apiMainnet, wallets, time.Time{}, payoutTime.AddDate(1, 0, 0), false)
+		require.NoError(t, err)
+		rows, err := f.s.reviewedInputRows(apiMainnet, wallets, in, nil, true)
+		require.NoError(t, err)
+		st.joint = MarkOwnTransfers(rows, wallets)
+		return st
+	}
+	run := func(name string, sel poolpayout.Selection) *poolpayout.Rollback {
+		plan := f.plan(t, sel)
+		_, rb, err := poolpayout.Apply(t.Context(), f.db, f.site, plan, filepath.Join(f.dir, name))
+		require.NoError(t, err)
+		require.NotNil(t, rb)
+		return rb
+	}
+	only := func(addrs ...string) poolpayout.Selection {
+		sel := poolpayout.Selection{Accounts: map[string]bool{}}
+		for _, a := range addrs {
+			sel.Accounts[a] = true
+		}
+		return sel
+	}
+
+	untouched := read()
+	rb := run("one-load", poolpayout.Selection{})
+	want := read()
+	require.NotEqual(t, untouched.reports, want.reports)
 	f.undo(t, rb)
-	require.Equal(t, before, f.tables(t, "site_saved_reports", "site_shared_reports"))
+	require.Equal(t, untouched, read())
+
+	for name, rungs := range map[string][]poolpayout.Selection{
+		"by count":         {{Limit: 1}, {Limit: 3}, {}},
+		"last paid first":  {only(testAddress(t, 10)), only(f.second, f.retried), {}},
+		"one pool at last": {only(f.retried), only(f.second), {Pool: 1}, {}},
+	} {
+		var done []*poolpayout.Rollback
+		for i, sel := range rungs {
+			done = append(done, run(fmt.Sprintf("%s-%d", name, i), sel))
+		}
+		require.Equal(t, want, read(), name)
+		for i := len(done) - 1; i >= 0; i-- {
+			f.undo(t, done[i])
+		}
+		require.Equal(t, untouched, read(), name)
+	}
 }
 
+// siteRows is every row of the site's accounts database as Postgres prints it.
+func (f *payoutFixture) siteRows(t *testing.T) map[string][]string {
+	t.Helper()
+	out := map[string][]string{}
+	for _, table := range []string{"saved_reports", "tax_entities", "saved_report_closes", "tax_report_shares", "tax_close_schedules", "tax_close_package_runs"} {
+		rows, err := f.site.Query("SELECT t::text FROM " + table + " t ORDER BY 1")
+		require.NoError(t, err)
+		for rows.Next() {
+			var s string
+			require.NoError(t, rows.Scan(&s))
+			out[table] = append(out[table], s)
+		}
+		require.NoError(t, rows.Err())
+		require.NoError(t, rows.Close())
+	}
+	return out
+}
+
+// leavesAlone checks that a load leaves the wallets the site's records name
+// exactly as they were: no stored row, the same reports of the closed or saved
+// period and of every other, and the records themselves unchanged. That it can
+// fail is part of the test: allowing the same wallets changes both reports.
+func (f *payoutFixture) leavesAlone(t *testing.T, start, end string, wallets ...string) {
+	t.Helper()
+	records := f.siteRows(t)
+	reports := func(w string) []map[string]string {
+		return []map[string]string{f.outputs(t, w, start, end), f.outputs(t, w, "2023-01-01", "2024-01-01")}
+	}
+	before := map[string][]map[string]string{}
+	for _, w := range wallets {
+		before[w] = reports(w)
+	}
+	rb := f.load(t)
+	require.NotEmpty(t, rb.Events, "the other holders are stored")
+	for _, w := range wallets {
+		require.NotContains(t, rb.Accounts(), w)
+		require.Empty(t, f.payoutRows(t, w))
+		require.Equal(t, before[w], reports(w))
+	}
+	require.Equal(t, records, f.siteRows(t))
+	f.undo(t, rb)
+
+	rb = f.load(t, wallets...)
+	for _, w := range wallets {
+		require.Contains(t, rb.Accounts(), w)
+		require.NotEqual(t, before[w][1], reports(w)[1], "the load would have changed this wallet's reports")
+	}
+	require.Equal(t, records, f.siteRows(t))
+	f.undo(t, rb)
+}
+
+func (f *payoutFixture) siteExec(t *testing.T, q string, args ...any) {
+	t.Helper()
+	_, err := f.site.Exec(q, args...)
+	require.NoError(t, err)
+}
+
+const siteReport = "INSERT INTO saved_reports (id, email, name, chain, addresses, start_date, end_date) VALUES ($1, 'e', 'r' || $1::int, 'cosmoshub', string_to_array($2, ','), $3, $4)"
+
+func siteWallets(key string, wallets ...string) string {
+	data, _ := json.Marshal(map[string]any{key: wallets})
+	return string(data)
+}
+
+func TestPoolPayoutLeavesSavedReportsPostgres(t *testing.T) {
+	f := newPayoutFixture(t)
+	f.siteExec(t, siteReport, 1, f.holder+","+f.second, "2023-01-01", "2023-12-31")
+	f.leavesAlone(t, "2023-01-01", "2024-01-01", f.holder, f.second)
+}
+
+// A shared report is a snapshot, which can name a wallet its report no longer
+// lists.
+func TestPoolPayoutLeavesSharedReportsPostgres(t *testing.T) {
+	f := newPayoutFixture(t)
+	f.siteExec(t, siteReport, 1, f.outsider, "2023-01-01", "2023-12-31")
+	f.siteExec(t, "INSERT INTO tax_report_shares (report_id, email, token_hash, snapshot) VALUES (1, 'e', 'h', $1)", siteWallets("wallets", f.holder))
+	f.leavesAlone(t, "2023-01-01", "2024-01-01", f.holder)
+}
+
+func TestPoolPayoutLeavesEntitiesPostgres(t *testing.T) {
+	f := newPayoutFixture(t)
+	f.siteExec(t, "INSERT INTO tax_entities (email, name, type, addresses) VALUES ('e', 'n', 'llc', ARRAY[$1])", f.holder)
+	f.leavesAlone(t, "2023-01-01", "2024-01-01", f.holder)
+}
+
+// A close protects its wallets whatever period it covers: one from before the
+// payout too, since the pool coins were held, and are missed, before it.
+func TestPoolPayoutLeavesClosedPeriodsPostgres(t *testing.T) {
+	for name, period := range map[string][2]string{
+		"before the payout": {"2023-01-01", "2023-08-01"}, "over the payout": {"2023-08-01", "2023-09-01"}, "after the payout": {"2023-09-01", "2023-10-01"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPayoutFixture(t)
+			f.siteExec(t, siteReport, 1, f.outsider, period[0], period[1])
+			f.siteExec(t, "INSERT INTO saved_report_closes (report_id, report_revision, state, closed_by, period_start, period_end, query) VALUES (1, 0, 'active', 'e', $1, $2, $3)",
+				period[0], period[1], siteWallets("addresses", f.holder))
+			f.leavesAlone(t, period[0], period[1], f.holder)
+		})
+	}
+}
+
+// The journal of a closed month is posted already. A holder with no close does
+// gain the swap in the payout month, and in no month before it.
 func TestPoolPayoutLeavesClosedJournalsPostgres(t *testing.T) {
 	f := newPayoutFixture(t)
-	f.siteTables(t)
-	before := f.tables(t, "site_close_journals")
-	month := func(start, end string) string { return f.get(t, "/journal", f.holder, start, end) }
-	closed := []string{month("2023-05-01", "2023-06-01"), month("2023-07-01", "2023-08-01")}
-	payoutMonth := month("2023-08-01", "2023-09-01")
-	f.load(t)
-	require.Equal(t, closed, []string{month("2023-05-01", "2023-06-01"), month("2023-07-01", "2023-08-01")})
-	require.Equal(t, before, f.tables(t, "site_close_journals"))
-	require.NotEqual(t, payoutMonth, month("2023-08-01", "2023-09-01"), "the open payout month does gain the swap")
+	f.siteExec(t, siteReport, 1, f.outsider, "2023-08-01", "2023-09-01")
+	f.siteExec(t, "INSERT INTO saved_report_closes (report_id, report_revision, state, closed_by, query) VALUES (1, 0, 'active', 'e', $1)", siteWallets("addresses", f.second))
+	months := func(addr string) (out []string) {
+		for _, m := range []string{"05", "07", "08", "09"} {
+			start, err := time.Parse(time.DateOnly, "2023-"+m+"-01")
+			require.NoError(t, err)
+			out = append(out, f.get(t, "/journal", addr, "2023-"+m+"-01", start.AddDate(0, 1, 0).Format(time.DateOnly)))
+		}
+		return out
+	}
+	closed, open := months(f.second), months(f.holder)
+	rb := f.load(t)
+	require.Equal(t, closed, months(f.second))
+	after := months(f.holder)
+	require.Equal(t, open[:2], after[:2])
+	require.NotEqual(t, open[2], after[2])
+	f.undo(t, rb)
+	f.load(t, f.second)
+	require.NotEqual(t, closed[2], months(f.second)[2], "the load would have changed the closed month")
 }
 
+// A scheduled close builds packages of its report's and entity's wallets, and
+// one sent keeps the wallets it was for in its manifest.
 func TestPoolPayoutLeavesScheduledClosesPostgres(t *testing.T) {
 	f := newPayoutFixture(t)
-	f.siteTables(t)
-	before := f.tables(t, "site_scheduled_closes")
-	// A scheduled close works on a month after the payout.
-	next := f.outputs(t, f.outsider, "2023-09-01", "2023-10-01")
-	journal := f.get(t, "/income", f.holder, "2023-09-01", "2023-10-01")
-	f.load(t)
-	require.Equal(t, before, f.tables(t, "site_scheduled_closes"))
-	require.Equal(t, next, f.outputs(t, f.outsider, "2023-09-01", "2023-10-01"))
-	require.Equal(t, journal, f.get(t, "/income", f.holder, "2023-09-01", "2023-10-01"))
+	f.siteExec(t, siteReport, 1, f.second, "2023-09-01", "2023-10-01")
+	f.siteExec(t, siteReport, 2, f.outsider, "2023-09-01", "2023-10-01")
+	f.siteExec(t, "INSERT INTO tax_close_schedules (id, user_id, report_id, next_run_at) VALUES (1, 'u', 1, now())")
+	f.siteExec(t, "INSERT INTO tax_close_package_runs (schedule_id, report_id, period_start, period_end, manifest) VALUES (1, 2, '2023-09-01', '2023-09-30', $1)", siteWallets("wallets", f.holder))
+	f.leavesAlone(t, "2023-09-01", "2023-10-01", f.holder, f.second)
 }
 
 // The upgrade paid a wallet once for each pool it was in, all in one block. An

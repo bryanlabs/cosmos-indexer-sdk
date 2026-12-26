@@ -43,8 +43,7 @@ func TestPoolPayoutFullSizePostgres(t *testing.T) {
 		}
 	}
 	f.in = payoutInputs(t, pools, holders)
-	plan, err := poolpayout.BuildPlan(f.in, poolpayout.Selection{}, nil, "")
-	require.NoError(t, err)
+	plan := f.plan(t, poolpayout.Selection{})
 	events, attributes := plan.Events()
 
 	size := func() (bytes int64) {
@@ -53,7 +52,7 @@ func TestPoolPayoutFullSizePostgres(t *testing.T) {
 	}
 	empty := f.tables(t, "block_events", "block_event_attributes")
 	before, start := size(), time.Now()
-	_, rb, err := poolpayout.Apply(t.Context(), f.db, plan, filepath.Join(f.dir, "full.json"))
+	_, rb, err := poolpayout.Apply(t.Context(), f.db, f.site, plan, filepath.Join(f.dir, "full.json"))
 	require.NoError(t, err)
 	took := time.Since(start)
 	saved, err := os.Stat(filepath.Join(f.dir, "full.json"))

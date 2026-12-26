@@ -164,7 +164,7 @@ func TestPoolThatDoesNotAddUpIsRefused(t *testing.T) {
 			for _, s := range plan.Slots {
 				require.GreaterOrEqual(t, s.Events[0].Index, tax.GaiaV11ForcedWithdrawal.Emitted+poolSpan)
 			}
-			_, err := BuildPlan(in, Selection{Pool: 1}, nil, "")
+			_, err := BuildPlan(in, Selection{Pool: 1}, nil)
 			require.EqualError(t, err, "pool 1 does not add up")
 		})
 	}

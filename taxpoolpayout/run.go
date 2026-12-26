@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
+	"net/url"
 	"strings"
 	"time"
 
@@ -20,6 +22,29 @@ func connect() (*sql.DB, error) {
 	return db.DB()
 }
 
+// connectAccounts opens the site's accounts database, where saved reports,
+// closes and entities are. It has no default: a wrong one protects nobody.
+func connectAccounts() (*sql.DB, error) {
+	host, name, user := env("ACCOUNTS_DB_HOST", ""), env("ACCOUNTS_DB_NAME", ""), env("ACCOUNTS_DB_USER", "")
+	if host == "" || name == "" || user == "" {
+		return nil, fmt.Errorf("set ACCOUNTS_DB_HOST, ACCOUNTS_DB_NAME and ACCOUNTS_DB_USER to the site's accounts database, which says which wallets are protected")
+	}
+	at := url.URL{
+		Scheme: "postgres", User: url.UserPassword(user, env("ACCOUNTS_DB_PASS", "")), Host: net.JoinHostPort(host, env("ACCOUNTS_DB_PORT", "5432")),
+		Path: "/" + name, RawQuery: url.Values{"sslmode": {"disable"}, "search_path": {env("ACCOUNTS_DB_SCHEMA", "public")}}.Encode(),
+	}
+	return sql.Open("pgx", at.String())
+}
+
+func paths(list string) (out []string) {
+	for _, p := range strings.Split(list, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func undo(ctx context.Context, o options) error {
 	rb, err := poolpayout.ReadRollback(o.undo)
 	if err != nil {
@@ -29,28 +54,38 @@ func undo(ctx context.Context, o options) error {
 	if err != nil {
 		return err
 	}
-	done, err := poolpayout.Undo(ctx, db, rb, o.keepStale)
+	var site *sql.DB
+	if !o.undoProtected {
+		if site, err = connectAccounts(); err != nil {
+			return err
+		}
+		defer site.Close()
+	}
+	done, err := poolpayout.Undo(ctx, db, site, rb, poolpayout.UndoOptions{KeepStale: o.keepStale, Protected: o.undoProtected})
 	if err != nil {
 		return err
 	}
 	if done.AlreadyGone {
 		fmt.Println("undo: none of the run's rows are stored")
 	} else {
-		fmt.Printf("undo: %d events, %d rows removed, %d reports restored, %d reports marked stale\n", done.Events, done.Rows, done.Restored, done.Marked)
-		if err := settle(ctx, db, done.Accounts, o.settle); err != nil {
+		fmt.Printf("undo: %d events, %d rows removed, %d reports restored, %d reports marked stale\n", done.Events, done.Rows, len(done.Restored), done.Marked)
+		if err := settle(ctx, db, done.Accounts, done.Restored, o.settle); err != nil {
 			return err
 		}
 	}
-	removed, err := poolpayout.RemoveLookups(ctx, db, rb)
+	removed, used, err := poolpayout.RemoveLookups(ctx, db, rb)
 	if err != nil {
 		return err
 	}
 	fmt.Printf("undo: %d of %d added event types and attribute keys removed\n", removed, len(rb.Types)+len(rb.Keys))
+	if len(used) > 0 {
+		fmt.Printf("undo: %d of them are still used, by a later run: %s. After undoing that run, repeat this undo to remove them\n", len(used), strings.Join(used, ", "))
+	}
 	return nil
 }
 
-func settle(ctx context.Context, db *sql.DB, accounts []string, wait time.Duration) error {
-	marked, pending, err := poolpayout.SettleReports(ctx, db, accounts, time.Now().Add(time.Minute), wait)
+func settle(ctx context.Context, db *sql.DB, accounts []string, restored []int64, wait time.Duration) error {
+	marked, pending, err := poolpayout.SettleReports(ctx, db, accounts, restored, time.Now().Add(time.Minute), wait)
 	if err != nil {
 		return err
 	}
@@ -61,7 +96,7 @@ func settle(ctx context.Context, db *sql.DB, accounts []string, wait time.Durati
 	return nil
 }
 
-func printPlan(p *poolpayout.Plan) {
+func printPlan(p *poolpayout.Plan, protection *poolpayout.Protection) {
 	for _, r := range p.Pools {
 		state := "adds up"
 		if !r.OK() {
@@ -73,6 +108,11 @@ func printPlan(p *poolpayout.Plan) {
 	events, attrs := p.Events()
 	fmt.Printf("selected: %d accounts, %d movements, %d events, %d attributes\n", len(p.Accounts), len(p.Slots), events, attrs)
 	fmt.Printf("left out: %d protected, %d with a refused pool's coins, %d not selected\n", p.Protected, p.RefusedPool, p.Unselected)
+	if protection == nil {
+		fmt.Println("protected wallets: NOT LOOKED UP; this plan cannot be written")
+	} else {
+		fmt.Printf("protected wallets on the site: %s; %d of the selected accounts are protected and allowed\n", protection.Summary(), p.Allowed)
+	}
 	fmt.Printf("plan digest: %s\n", p.Digest)
 }
 

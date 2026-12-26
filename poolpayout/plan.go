@@ -38,8 +38,13 @@ type Plan struct {
 	Protected, RefusedPool, Unselected int
 	// PoolDigests is each accepted pool's events digest over all its slots.
 	PoolDigests map[int]string
-	// Digest pins the inputs, the selection and every event to store.
+	// Digest pins the inputs, the selection, the protected holders and every
+	// event to store.
 	Digest string
+	// Allowed counts the selected accounts that are protected and that the
+	// operator listed to be stored all the same.
+	Allowed    int
+	protection *Protection
 }
 
 // Events counts the plan's events and attributes.
@@ -54,10 +59,10 @@ func (p *Plan) Events() (events, attrs int) {
 }
 
 // BuildPlan replays and proves every pool, then selects what to store.
-// protected accounts (named in a saved, shared or scheduled report, or in a
-// close) are never stored; protectedDigest is their list's sha256.
-func BuildPlan(in *Inputs, sel Selection, protected map[string]bool, protectedDigest string) (*Plan, error) {
-	p := &Plan{Known: map[uint64]Event{}, PoolDigests: map[int]string{}}
+// Accounts protection protects are never selected. A plan built without one is
+// for reading only: Apply refuses it.
+func BuildPlan(in *Inputs, sel Selection, protection *Protection) (*Plan, error) {
+	p := &Plan{Known: map[uint64]Event{}, PoolDigests: map[int]string{}, protection: protection}
 	byID := map[int]*PoolResult{}
 	for _, pool := range in.Pools {
 		r := replayPool(pool, in.Holders)
@@ -95,7 +100,7 @@ func BuildPlan(in *Inputs, sel Selection, protected map[string]bool, protectedDi
 			continue
 		}
 		switch {
-		case protected[h.Address]:
+		case protection != nil && protection.Protects(h.Address):
 			p.Protected++
 		case refused[h.Address]:
 			p.RefusedPool++
@@ -128,6 +133,11 @@ func BuildPlan(in *Inputs, sel Selection, protected map[string]bool, protectedDi
 			}
 		}
 		p.PoolDigests[r.Pool.ID] = hex.EncodeToString(h.Sum(nil))
+	}
+	protectedDigest := "not looked up"
+	if protection != nil {
+		protectedDigest = protection.digest(in.Holders)
+		_, p.Allowed = protection.Count(p.Accounts)
 	}
 	p.Digest = p.digest(in, sel, protectedDigest)
 	return p, nil

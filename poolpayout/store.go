@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"time"
 
@@ -62,7 +63,13 @@ type Rollback struct {
 	Keys       []Lookup  `json:"keys,omitempty"`
 	Reports    []Report  `json:"reports,omitempty"`
 	WrittenAt  time.Time `json:"written_at"`
+	// accounts are the ones the run stored rows of. They are not in the file.
+	accounts []string
 }
+
+// Accounts are the accounts the run stored rows of. A rollback read from its
+// file has none.
+func (rb *Rollback) Accounts() []string { return rb.accounts }
 
 // Lookup is an event type or attribute key row a run added.
 type Lookup struct {
@@ -233,9 +240,16 @@ func Check(ctx context.Context, db *sql.DB, plan *Plan) (Status, error) {
 // reports of their accounts stale, and checks both before committing. The
 // rollback file is written, synced and read back before the commit. With
 // nothing missing it writes nothing and no file.
-func Apply(ctx context.Context, db *sql.DB, plan *Plan, rollbackPath string) (Status, *Rollback, error) {
+//
+// It looks the accounts up in the site's accounts database once more right
+// before the commit, and stores nothing when one has become protected since
+// the plan was built.
+func Apply(ctx context.Context, db, site *sql.DB, plan *Plan, rollbackPath string) (Status, *Rollback, error) {
 	var st Status
 	var rb *Rollback
+	if plan.protection == nil {
+		return st, nil, fmt.Errorf("the plan was built without looking up protected wallets")
+	}
 	err := inTx(ctx, db, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(tx *sql.Tx) error {
 		if err := lock(ctx, tx); err != nil {
 			return err
@@ -260,11 +274,11 @@ func Apply(ctx context.Context, db *sql.DB, plan *Plan, rollbackPath string) (St
 		if len(missing) == 0 {
 			return nil
 		}
-		out := &Rollback{Format: rollbackFormat, Plan: plan.Digest, Height: tax.GaiaV11ForcedWithdrawal.Height, BlockID: block, OwnDigest: st.OwnDigest, WrittenAt: time.Now().UTC()}
+		out := &Rollback{accounts: owners(missing), Format: rollbackFormat, Plan: plan.Digest, Height: tax.GaiaV11ForcedWithdrawal.Height, BlockID: block, OwnDigest: st.OwnDigest, WrittenAt: time.Now().UTC()}
 		if err := insertSlots(ctx, tx, block, missing, out); err != nil {
 			return err
 		}
-		if out.Reports, err = markStale(ctx, tx, owners(missing)); err != nil {
+		if out.Reports, err = markStale(ctx, tx, out.accounts); err != nil {
 			return err
 		}
 		st.Reports = len(out.Reports)
@@ -288,6 +302,9 @@ func Apply(ctx context.Context, db *sql.DB, plan *Plan, rollbackPath string) (St
 		}
 		if out.Rows, out.RowsDigest, err = rowsDigest(ctx, tx, out.Events); err != nil {
 			return err
+		}
+		if err := guard(ctx, site, plan.protection.allowed, out.accounts); err != nil {
+			return fmt.Errorf("nothing written: %w", err)
 		}
 		if err := writeRollback(rollbackPath, out); err != nil {
 			return fmt.Errorf("rollback file: %w", err)
@@ -454,16 +471,17 @@ UPDATE report_jobs r SET computed_through = $3 FROM hit WHERE r.id = hit.id RETU
 // meanwhile: it may have read the rows from before the run. A pending report
 // untouched for an hour is one its builder abandoned and is not waited for.
 // computed_through is when a build started, so committed may be a little late
-// (clocks differ) but never early.
-func SettleReports(ctx context.Context, db *sql.DB, accounts []string, committed time.Time, wait time.Duration) (marked, pending int, err error) {
+// (clocks differ) but never early. restored are the reports an undo put back:
+// they are from before the run and stay as they are.
+func SettleReports(ctx context.Context, db *sql.DB, accounts []string, restored []int64, committed time.Time, wait time.Duration) (marked, pending int, err error) {
 	deadline := time.Now().Add(wait)
 	for {
 		err = inTx(ctx, db, nil, func(tx *sql.Tx) error {
 			if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM report_jobs WHERE updated_at > now() - interval '1 hour' AND "+affectedReports, reportPending, accounts).Scan(&pending); err != nil {
 				return err
 			}
-			res, err := tx.ExecContext(ctx, "UPDATE report_jobs SET computed_through = $3 WHERE computed_through > $3 AND computed_through <= $4 AND "+affectedReports,
-				reportReady, accounts, staleReport, committed)
+			res, err := tx.ExecContext(ctx, "UPDATE report_jobs SET computed_through = $3 WHERE computed_through > $3 AND computed_through <= $4 AND NOT id = ANY($5::bigint[]) AND "+affectedReports,
+				reportReady, accounts, staleReport, committed, append([]int64{}, restored...))
 			if err != nil {
 				return err
 			}
@@ -481,9 +499,6 @@ func SettleReports(ctx context.Context, db *sql.DB, accounts []string, committed
 		}
 	}
 }
-
-// PlanAccounts are the accounts whose reports a run of the plan can change.
-func PlanAccounts(plan *Plan) []string { return owners(plan.Slots) }
 
 // rowsDigest digests the events' rows and their attributes' exactly as stored,
 // a chunk of events at a time.
@@ -505,22 +520,37 @@ func rowsDigest(ctx context.Context, tx *sql.Tx, events []int64) (int64, string,
 	return total, sha([]byte(all)), nil
 }
 
+// UndoOptions change what Undo does by default.
+type UndoOptions struct {
+	// KeepStale leaves the reports the run marked stale as they are, for when
+	// something else may have changed their wallets since.
+	KeepStale bool
+	// Protected removes the rows of protected wallets too, without looking
+	// them up.
+	Protected bool
+}
+
 // Undone is what Undo did.
 type Undone struct {
 	Events, Rows int64
-	// Restored reports are back as they were before the run; Marked ones were
-	// rebuilt after it, so they are marked stale.
-	Restored, Marked int64
+	// Restored are the reports back as they were before the run. Marked counts
+	// the ones rebuilt after it, which are marked stale.
+	Restored []int64
+	Marked   int64
 	// AlreadyGone is set when none of the run's rows were stored.
 	AlreadyGone bool
 	Accounts    []string
 }
 
 // Undo removes exactly the rows one run added, after checking they are still
-// what it stored, and puts the reports it marked back as they were. With
-// keepStale the marked reports stay stale, for when something else may have
-// changed their wallets since. The lookup rows go last (RemoveLookups).
-func Undo(ctx context.Context, db *sql.DB, rb *Rollback, keepStale bool) (Undone, error) {
+// what it stored, and puts the reports it marked back as they were, except one
+// that also covers a wallet whose rows a later run stored and that stands. The
+// lookup rows go last (RemoveLookups).
+//
+// A wallet can have been saved or closed since the run, with its rows in the
+// figures. Undo looks that up in the site's accounts database and removes
+// nothing then, unless o.Protected.
+func Undo(ctx context.Context, db, site *sql.DB, rb *Rollback, o UndoOptions) (Undone, error) {
 	var out Undone
 	err := inTx(ctx, db, &sql.TxOptions{Isolation: sql.LevelRepeatableRead}, func(tx *sql.Tx) error {
 		if err := lock(ctx, tx); err != nil {
@@ -544,9 +574,13 @@ func Undo(ctx context.Context, db *sql.DB, rb *Rollback, keepStale bool) (Undone
 		if n != rb.Rows || digest != rb.RowsDigest {
 			return fmt.Errorf("the stored rows are not the ones this run added; nothing removed")
 		}
-		if out.Accounts, err = queryStrings(ctx, tx, `SELECT DISTINCT a.value FROM block_events be JOIN block_event_attributes a ON a.block_event_id = be.id
- JOIN block_event_attribute_keys k ON k.id = a.block_event_attribute_key_id WHERE be.id = ANY($1::bigint[]) AND k.key = 'withdrawer' ORDER BY 1`, rb.Events); err != nil {
+		if out.Accounts, err = queryStrings(ctx, tx, paidQuery+"be.id = ANY($1::bigint[]) ORDER BY 1", rb.Events); err != nil {
 			return err
+		}
+		if !o.Protected {
+			if err := guard(ctx, site, nil, out.Accounts); err != nil {
+				return fmt.Errorf("nothing removed: %w", err)
+			}
 		}
 		res, err := tx.ExecContext(ctx, "DELETE FROM block_event_attributes WHERE block_event_id = ANY($1::bigint[])", rb.Events)
 		if err != nil {
@@ -568,7 +602,7 @@ func Undo(ctx context.Context, db *sql.DB, rb *Rollback, keepStale bool) (Undone
 			return err
 		}
 		out.Marked, _ = res.RowsAffected()
-		if keepStale || len(rb.Reports) == 0 {
+		if o.KeepStale || len(rb.Reports) == 0 {
 			return nil
 		}
 		ids := make([]int64, len(rb.Reports))
@@ -576,36 +610,76 @@ func Undo(ctx context.Context, db *sql.DB, rb *Rollback, keepStale bool) (Undone
 		for i, r := range rb.Reports {
 			ids[i], through[i], updated[i] = r.ID, r.ComputedThrough, r.UpdatedAt
 		}
-		if res, err = tx.ExecContext(ctx, `UPDATE report_jobs r SET computed_through = v.through::timestamptz
- FROM unnest($1::bigint[], $2::text[], $3::text[]) AS v(id, through, updated)
- WHERE r.id = v.id AND r.status = $4 AND r.computed_through = $5 AND coalesce(r.updated_at::text, '') = v.updated`,
-			ids, through, updated, reportReady, staleReport); err != nil {
+		later, err := accountsPaidLater(ctx, tx, block, rb.Events)
+		if err != nil {
 			return err
 		}
-		out.Restored, _ = res.RowsAffected()
-		return nil
+		restored, err := tx.QueryContext(ctx, `UPDATE report_jobs r SET computed_through = v.through::timestamptz
+ FROM unnest($1::bigint[], $2::text[], $3::text[]) AS v(id, through, updated)
+ WHERE r.id = v.id AND r.status = $4 AND r.computed_through = $5 AND coalesce(r.updated_at::text, '') = v.updated
+ AND NOT string_to_array(r.addresses, ',') && $6::text[] RETURNING r.id`,
+			ids, through, updated, reportReady, staleReport, append([]string{}, later...))
+		if err != nil {
+			return err
+		}
+		defer restored.Close()
+		for restored.Next() {
+			var id int64
+			if err := restored.Scan(&id); err != nil {
+				return err
+			}
+			out.Restored = append(out.Restored, id)
+		}
+		return restored.Err()
 	})
 	return out, err
 }
 
+const paidQuery = `SELECT DISTINCT a.value FROM block_events be JOIN block_event_attributes a ON a.block_event_id = be.id
+ JOIN block_event_attribute_keys k ON k.id = a.block_event_attribute_key_id WHERE k.key = 'withdrawer' AND `
+
+// accountsPaidLater are the accounts a run made after the one with these events
+// stores rows of. A report from before this run is from before those rows too,
+// while one that an earlier run's rows were already in was made with them. Runs
+// hold the lock, so a later one's rows have the higher ids.
+func accountsPaidLater(ctx context.Context, tx *sql.Tx, block int64, events []int64) ([]string, error) {
+	return queryStrings(ctx, tx, paidQuery+"be.block_id = $1 AND be.lifecycle_position = 0 AND be.index >= $2 AND be.id > $3",
+		block, int64(tax.GaiaV11ForcedWithdrawal.Emitted), slices.Max(events))
+}
+
+// foreignKeyViolation is the SQLSTATE of a delete something still refers to.
+const foreignKeyViolation = "23503"
+
 // RemoveLookups deletes the event types and attribute keys a run added, now
 // that nothing names them. Postgres checks the foreign key by reading the
 // whole attribute table (7.6 GB in production), so it runs after the rows are
-// already gone. A row something else has since used stays and is an error.
-func RemoveLookups(ctx context.Context, db *sql.DB, rb *Rollback) (removed int, err error) {
+// already gone. A row something else uses, such as a later run, stays and is
+// named in used; undoing this run once more after that one removes it.
+func RemoveLookups(ctx context.Context, db *sql.DB, rb *Rollback) (removed int, used []string, err error) {
 	err = inTx(ctx, db, nil, func(tx *sql.Tx) error {
 		if err := lock(ctx, tx); err != nil {
 			return err
 		}
-		removed = 0
+		removed, used = 0, nil
 		for _, l := range []struct {
 			table, column string
 			rows          []Lookup
 		}{{"block_event_attribute_keys", "key", rb.Keys}, {"block_event_types", "type", rb.Types}} {
 			for _, r := range l.rows {
+				if _, err := tx.ExecContext(ctx, "SAVEPOINT lookup"); err != nil {
+					return err
+				}
 				res, err := tx.ExecContext(ctx, "DELETE FROM "+l.table+" WHERE id = $1 AND "+l.column+" = $2", r.ID, r.Name)
+				var state interface{ SQLState() string }
+				if errors.As(err, &state) && state.SQLState() == foreignKeyViolation {
+					if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT lookup"); err != nil {
+						return err
+					}
+					used = append(used, l.column+" "+r.Name)
+					continue
+				}
 				if err != nil {
-					return fmt.Errorf("%s %s is still used: %w", l.column, r.Name, err)
+					return err
 				}
 				n, _ := res.RowsAffected()
 				removed += int(n)
@@ -613,7 +687,7 @@ func RemoveLookups(ctx context.Context, db *sql.DB, rb *Rollback) (removed int, 
 		}
 		return nil
 	})
-	return removed, err
+	return removed, used, err
 }
 
 func queryStrings(ctx context.Context, tx *sql.Tx, q string, args ...any) ([]string, error) {
@@ -703,7 +777,7 @@ func ReadRollback(path string) (*Rollback, error) {
 	}
 	var rb Rollback
 	if err := json.Unmarshal(data, &rb); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("not a rollback file of this tool")
 	}
 	if rb.Format != rollbackFormat || rb.Height != tax.GaiaV11ForcedWithdrawal.Height || len(rb.Events) == 0 || rb.RowsDigest == "" {
 		return nil, fmt.Errorf("not a rollback file of this tool")
