@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -515,6 +516,16 @@ func (s *Server) recordBackScan(chain string, blocks []backBlock, prev, from int
 		if len(grants) > 0 {
 			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(grants, 500).Error; err != nil {
 				return err
+			}
+			// A grant moves its fee from the stored payer to the granter.
+			for part := range slices.Chunk(grants, 500) {
+				ids := make([]uint, len(part))
+				for i, g := range part {
+					ids[i] = g.TxID
+				}
+				if err := markFeeReportsStale(tx, ids); err != nil {
+					return err
+				}
 			}
 		}
 		if err := recordFailedTxFees(tx, fees, 500); err != nil {

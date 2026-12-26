@@ -48,7 +48,7 @@ func TestReportFeesSkipUnchargedFailedTxsPostgres(t *testing.T) {
 	})
 	require.NoError(t, database.Exec("SET search_path = "+schema).Error)
 	require.NoError(t, dbpkg.MigrateModels(database))
-	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &FailedTxFee{}))
+	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &FailedTxFee{}, &FeeGrantUse{}))
 
 	wallet := "cosmos1unchargedfeefixturewallet"
 	for _, q := range []string{
@@ -391,8 +391,8 @@ func TestRecordBackScanFeeOutcomesAndSpanGuardPostgres(t *testing.T) {
 		"INSERT INTO chains(id,chain_id) VALUES (1,'cosmoshub-4')",
 		"INSERT INTO denoms(id,base) VALUES (1,'uatom')",
 		"INSERT INTO blocks(id,chain_id,proposer_cons_address_id,height,time_stamp,tx_indexed) VALUES (1,1,1,6000000,'2021-05-01T12:00:00Z',true)",
-		"INSERT INTO txes(id,block_id,hash,code) VALUES (1,1,'OWNTX',32),(2,1,'GRANTEDTX',5),(3,1,'OTHERFAILTX',32)",
-		"INSERT INTO fees(tx_id,amount,denomination_id,payer_address_id) VALUES (1,100,1,1),(2,200,1,1),(3,300,1,3)",
+		"INSERT INTO txes(id,block_id,hash,code) VALUES (1,1,'OWNTX',32),(2,1,'GRANTEDTX',5),(3,1,'OTHERFAILTX',32),(4,1,'GRANTEDOKTX',0)",
+		"INSERT INTO fees(tx_id,amount,denomination_id,payer_address_id) VALUES (1,100,1,1),(2,200,1,1),(3,300,1,3),(4,400,1,1)",
 		"INSERT INTO tax_ledger_scans(chain,fee_grants_from,fee_grants_to) VALUES ('" + apiMainnet + "',6000100,7000000)",
 	} {
 		require.NoError(t, database.Exec(q).Error, q)
@@ -435,4 +435,11 @@ func TestRecordBackScanFeeOutcomesAndSpanGuardPostgres(t *testing.T) {
 	var kept []FailedTxFee
 	require.NoError(t, database.Order("tx_id").Find(&kept).Error)
 	require.Equal(t, []FailedTxFee{{TxID: 1, Charged: ""}, {TxID: 2, Charged: "200uatom"}}, kept)
+
+	// A grant on a transaction that succeeded has no fee outcome, and still
+	// moves its fee from the stored payer to the granter.
+	granted := []backBlock{{height: 5999999, grants: []FeeGrantUse{{TxID: 4, Granter: granter}}}}
+	_, err = s.recordBackScan(apiMainnet, granted, 6000000, 5999999)
+	require.NoError(t, err)
+	require.Equal(t, map[string]bool{"payer": true, "granter": true, "other": false}, stale())
 }

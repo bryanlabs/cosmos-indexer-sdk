@@ -53,14 +53,6 @@ func recordFailedTxFees(db *gorm.DB, fees []FailedTxFee, batch int) error {
 	if len(fees) == 0 {
 		return nil
 	}
-	movesTable, err := feeMovesTablePresent(db)
-	if err != nil {
-		return err
-	}
-	movedPayers := ""
-	if movesTable {
-		movedPayers = "\n UNION SELECT a.address FROM tax_fee_payer_moves mv JOIN addresses a ON a.id = mv.payer_id WHERE mv.tx_id IN @added"
-	}
 	for len(fees) > 0 {
 		n := min(batch, len(fees))
 		part := fees[:n]
@@ -79,16 +71,30 @@ func recordFailedTxFees(db *gorm.DB, fees []FailedTxFee, batch int) error {
 		if len(added) == 0 {
 			continue
 		}
-		if err := db.Model(&ReportJob{}).
-			Where("status = ? AND computed_through > ?", ReportJobReady, staleReportTime).
-			Where(`string_to_array(addresses, ',') && ARRAY(
- SELECT a.address FROM fees f JOIN addresses a ON a.id = f.payer_address_id WHERE f.tx_id IN @added`+movedPayers+`
- UNION SELECT g.granter FROM tax_fee_grants g WHERE g.tx_id IN @added)`, map[string]any{"added": added}).
-			Update("computed_through", staleReportTime).Error; err != nil {
+		if err := markFeeReportsStale(db, added); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// markFeeReportsStale marks stale the ready reports of every wallet stored,
+// moved or granted as the payer of these transactions' fees.
+func markFeeReportsStale(db *gorm.DB, txs []uint) error {
+	movesTable, err := feeMovesTablePresent(db)
+	if err != nil {
+		return err
+	}
+	movedPayers := ""
+	if movesTable {
+		movedPayers = "\n UNION SELECT a.address FROM tax_fee_payer_moves mv JOIN addresses a ON a.id = mv.payer_id WHERE mv.tx_id IN @added"
+	}
+	return db.Model(&ReportJob{}).
+		Where("status = ? AND computed_through > ?", ReportJobReady, staleReportTime).
+		Where(`string_to_array(addresses, ',') && ARRAY(
+ SELECT a.address FROM fees f JOIN addresses a ON a.id = f.payer_address_id WHERE f.tx_id IN @added`+movedPayers+`
+ UNION SELECT g.granter FROM tax_fee_grants g WHERE g.tx_id IN @added)`, map[string]any{"added": txs}).
+		Update("computed_through", staleReportTime).Error
 }
 
 // FeeGrantUse records a transaction whose fee a fee grant paid. The ante
