@@ -404,7 +404,9 @@ JOIN block_event_attribute_keys k ON k.id = a.block_event_attribute_key_id WHERE
 }
 
 // feesSQL reads the fees the account $1 paid. A fee grant charges the granter,
-// though the index may store the signer as the payer.
+// though the index may store the signer as the payer. A failed transaction
+// recorded as charged nothing paid no fee, unless its decoded messages show
+// that the same bytes ran in another block (taxapi's feeChargedCondition).
 const feesSQL = `SELECT f.amount::text, d.base FROM (
  SELECT tx_id, amount, denomination_id FROM fees
  WHERE payer_address_id = (SELECT id FROM addresses WHERE address = $1)
@@ -412,7 +414,9 @@ const feesSQL = `SELECT f.amount::text, d.base FROM (
  UNION ALL SELECT fees.tx_id, fees.amount, fees.denomination_id FROM tax_fee_grants g JOIN fees ON fees.tx_id = g.tx_id
  WHERE g.granter = $1) f JOIN txes t ON t.id = f.tx_id JOIN blocks b ON b.id = t.block_id
 JOIN denoms d ON d.id = f.denomination_id
-WHERE b.chain_id = $2 AND b.height > $3 AND b.height <= $4`
+WHERE b.chain_id = $2 AND b.height > $3 AND b.height <= $4
+AND (t.code = 0 OR NOT EXISTS (SELECT 1 FROM tax_failed_tx_fees u WHERE u.tx_id = f.tx_id AND u.charged = '')
+ OR EXISTS (SELECT 1 FROM messages ran WHERE ran.tx_id = f.tx_id AND NOT ran.opaque))`
 
 func (t *tool) fees(ctx context.Context, addr string, lo, hi int64) (map[string]*big.Int, int, error) {
 	out := map[string]*big.Int{}
