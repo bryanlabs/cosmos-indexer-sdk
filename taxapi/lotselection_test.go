@@ -403,7 +403,7 @@ func TestLotMethodOutputShape(t *testing.T) {
 	}{
 		{reportJobOptions{}, []string{ownWalletA}, ""},
 		{reportJobOptions{lots: hifo}, []string{ownWalletA}, "|lots:hifo:2026-01-01"},
-		{reportJobOptions{ownTransfers: true, lots: hifo}, ownTwoWallets(), "|own:auto|match:5|lots:hifo:2026-01-01"},
+		{reportJobOptions{ownTransfers: true, lots: hifo}, ownTwoWallets(), "|own:auto|match:6|lots:hifo:2026-01-01"},
 	} {
 		if got := c.opts.keySuffix(c.addr); got != c.want {
 			t.Errorf("key suffix %q, want %q", got, c.want)

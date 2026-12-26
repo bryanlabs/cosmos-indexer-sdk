@@ -87,7 +87,7 @@ func TestChunkedWalletReadsMatchOneRead(t *testing.T) {
 		}
 		var want []blockEventAttrRow
 		if err := db.Table("block_events be").
-			Select("be.id AS event_id, be.block_id, be.lifecycle_position, b.height, b.time_stamp, t.type, k.key, a.value").
+			Select("be.id AS event_id, be.index AS event_index, be.block_id, be.lifecycle_position, b.height, b.time_stamp, t.type, k.key, a.value").
 			Joins("JOIN blocks b ON b.id = be.block_id").
 			Joins("JOIN block_event_types t ON t.id = be.block_event_type_id").
 			Joins("LEFT JOIN block_event_attributes a ON a.block_event_id = be.id").
