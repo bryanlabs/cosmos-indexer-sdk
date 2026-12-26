@@ -395,8 +395,51 @@ type SupplyRollupBackfill struct {
 // row's holdings, added on its day and taken off on that next day. With
 // write it stores the days under the build lock, unless the second read
 // met a row the first did not, or stored days were rewritten, or the
-// built span moved since it started.
+// built span moved since it started. While a backfill that writes runs, the
+// hourly rebuild of changed history waits and a one-off correction refuses:
+// either would move the fence and void its reads.
 func (s *Server) BackfillSupplyRollup(chain string, pages int64, write bool, logf func(string, ...any)) (SupplyRollupBackfill, error) {
+	if !write {
+		return s.backfillSupplyRollup(chain, pages, false, logf)
+	}
+	var out SupplyRollupBackfill
+	err := s.db.Connection(func(conn *gorm.DB) (err error) {
+		conn = conn.Session(&gorm.Session{NewDB: true})
+		if err := conn.Exec("SELECT pg_advisory_lock(?, hashtext(?))", supplyBackfillLock, chain).Error; err != nil {
+			return fmt.Errorf("supply backfill lock: %w", err)
+		}
+		defer conn.Exec("SELECT pg_advisory_unlock(?, hashtext(?))", supplyBackfillLock, chain)
+		own := NewServer(conn, s.oracle, s.native)
+		out, err = own.backfillSupplyRollup(chain, pages, true, logf)
+		return err
+	})
+	return out, err
+}
+
+// supplyBackfillLock is the advisory lock class, with the chain as its key,
+// a supply backfill holds for its session. A transaction that corrects
+// stored rollup days in place takes it shared.
+const supplyBackfillLock = 80901
+
+// supplyBackfillRuns reports whether a supply backfill is running, and
+// keeps one from starting until the transaction tx ends.
+func supplyBackfillRuns(tx *gorm.DB, chain string) (bool, error) {
+	var free bool
+	err := tx.Raw("SELECT pg_try_advisory_xact_lock_shared(?, hashtext(?))", supplyBackfillLock, chain).Scan(&free).Error
+	return !free, err
+}
+
+// refuseSupplyBackfill refuses a one-off correction of stored days while a
+// supply backfill runs, which it would void.
+func refuseSupplyBackfill(tx *gorm.DB, chain string) error {
+	busy, err := supplyBackfillRuns(tx, chain)
+	if err == nil && busy {
+		err = errStaleBackfill
+	}
+	return err
+}
+
+func (s *Server) backfillSupplyRollup(chain string, pages int64, write bool, logf func(string, ...any)) (SupplyRollupBackfill, error) {
 	var out SupplyRollupBackfill
 	if pages < 1 {
 		return out, errors.New("pages must be positive")

@@ -46,7 +46,7 @@ func IndexBlockEvents(db *gorm.DB, dryRun bool, blockDBWrapper *BlockDBWrapper, 
 			config.Log.Error("Error getting/creating block DB object.", err)
 			return err
 		}
-		if err := nameBulkBlock(dbTransaction, blockDBWrapper.Block.ID); err != nil {
+		if err := nameBlock(dbTransaction, blockDBWrapper.Block.ID); err != nil {
 			return err
 		}
 

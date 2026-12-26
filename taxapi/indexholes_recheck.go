@@ -176,6 +176,9 @@ WHERE b.chain_id IN ? AND b.height = ?`, ids, h).Scan(&index).Error; err != nil 
 			if !opts.Apply {
 				return nil
 			}
+			if err := queueDroppedHole(tx, change); err != nil {
+				return err
+			}
 			if err := tx.Where("chain = ? AND height = ?", chain, h).Delete(&IndexHoleAddress{}).Error; err != nil {
 				return err
 			}
