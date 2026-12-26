@@ -386,9 +386,9 @@ func TestEighteenthPositionBackfillChangesTheFingerprint(t *testing.T) {
 				classification = q
 			}
 		})
-		// Six reads before the classification, and the check for the fee
+		// Seven reads before the classification, and the check for the fee
 		// payer move table, which this mock does not have.
-		for j := 0; j < 7; j++ {
+		for j := 0; j < 8; j++ {
 			m.ExpectQuery(".*").WillReturnRows(sqlmock.NewRows([]string{"exact", "timestamp"}))
 		}
 		m.ExpectQuery("wallet_t").WillReturnRows(sqlmock.NewRows([]string{"kind", "exact"}).

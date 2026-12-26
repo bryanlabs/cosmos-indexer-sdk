@@ -306,10 +306,11 @@ func TestEffectiveWalletFeesPostgres(t *testing.T) {
 			})
 		}
 	})
-	t.Run("legacy_public_declared_payer_fees_unchanged", func(t *testing.T) {
+	t.Run("public_declared_fees_charge_the_granter", func(t *testing.T) {
 		// Partial-day bounds avoid exercising the independent legacy day-boundary
 		// optimization. Compare against the exact public query, which since
 		// ca83b57 leaves out failed transactions recorded as charged nothing.
+		// A granted fee is its granter's, not its stored payer's.
 		lo, hi := parse("2026-01-02T00:00:01Z"), parse("2026-01-06T23:59:59Z")
 		declared := func(address string, charged bool) []feeRec {
 			var rows []feeRec
@@ -320,8 +321,9 @@ func TestEffectiveWalletFeesPostgres(t *testing.T) {
 				Joins("JOIN txes ON txes.id=fees.tx_id").
 				Joins("JOIN blocks ON blocks.id=txes.block_id").
 				Joins("JOIN chains ON chains.id=blocks.chain_id").
+				Joins("LEFT JOIN tax_fee_grants g ON g.tx_id=fees.tx_id").
 				Where("chains.chain_id IN ?", chainIDs(apiMainnet)).
-				Where("addresses.address=? AND blocks.time_stamp>=? AND blocks.time_stamp<?", address, lo, hi)
+				Where("COALESCE(g.granter,addresses.address)=? AND blocks.time_stamp>=? AND blocks.time_stamp<?", address, lo, hi)
 			if charged {
 				q = q.Where(feeChargedCondition)
 			}
@@ -342,7 +344,7 @@ func TestEffectiveWalletFeesPostgres(t *testing.T) {
 			for _, fee := range got {
 				require.NotEqual(t, "failed-nocharge", fee.Hash, "a failed transaction recorded as charged nothing must not be a public fee")
 			}
-			// Every other declared payer fee still matches exactly.
+			// Every other declared fee still matches exactly.
 			var others []feeRec
 			for _, fee := range declared(address, false) {
 				if fee.Hash != "failed-nocharge" {
