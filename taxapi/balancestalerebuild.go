@@ -1,0 +1,531 @@
+package taxapi
+
+import (
+	"fmt"
+	"regexp"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// StaleOptions bounds the rebuild of queued accounts within one append run.
+type StaleOptions struct {
+	// Budget is how long after the run began a rebuild may still start;
+	// zero rebuilds none, and a negative one sets no limit.
+	Budget time.Duration
+	// Rows is the most event rows an account may name to be rebuilt here;
+	// a negative one sets no limit.
+	Rows int
+	// Held also tries the accounts an earlier run held.
+	Held bool
+}
+
+// DefaultStaleOptions keeps an hourly run inside its hour: an account's
+// whole stored span is walked, which takes seconds for an ordinary account
+// and hours for the busiest.
+var DefaultStaleOptions = StaleOptions{Budget: 50 * time.Minute, Rows: 20000}
+
+// SetStaleOptions replaces the bounds of the rebuild of queued accounts.
+func (s *Server) SetStaleOptions(o StaleOptions) { s.stale = &o }
+
+const (
+	// staleStoreBatch is how many walked accounts one transaction stores:
+	// each rewrites the supply rollup of the days it changes once.
+	staleStoreBatch = 100
+	// staleTries is how often an account's rebuild may fail before it is
+	// held.
+	staleTries = 3
+
+	staleHeldBusy     = "names too many rows for the hourly run"
+	staleHeldDeferred = "waits for the deferred build"
+	staleHeldFenced   = "has days fenced against a rebuild"
+	staleHeldWorse    = "an exact stored day would become incomplete"
+	staleHeldFailed   = "its rebuild failed repeatedly"
+	staleHeldClass    = "is a validator's consensus account"
+)
+
+// staleWalk is one queued account and the rows its history now shows, or
+// why it is held.
+type staleWalk struct {
+	mark BalanceStale
+	rows []BalanceDay
+	held string
+}
+
+// staleAccounts finds the account and operator addresses in an error, which
+// the run's log does not carry.
+var staleAccounts = regexp.MustCompile(`\b[a-z]+1[02-9ac-hj-np-z]{38,}\b`)
+
+type staleStored struct {
+	rebuilt, same, first, held int
+	days                       int
+}
+
+// rebuildStale walks queued accounts back over the stored span and stores
+// the days that differ, until the run's budget ends. What is left stays
+// queued for the next run.
+func (s *Server) rebuildStale(chain string, node *ledgerNode, workers int, began time.Time, logf func(string, ...any)) error {
+	if ok, err := staleTables(s.db); err != nil || !ok {
+		return err
+	}
+	opts := DefaultStaleOptions
+	if s.stale != nil {
+		opts = *s.stale
+	}
+	var queue []BalanceStale
+	q := s.db.Where("chain = ?", chain)
+	if !opts.Held {
+		q = q.Where("held = ''")
+	}
+	if err := q.Order("marked_at, address").Find(&queue).Error; err != nil {
+		return err
+	}
+	var held int64
+	if err := s.db.Model(&BalanceStale{}).Where("chain = ? AND held <> ''", chain).Count(&held).Error; err != nil {
+		return err
+	}
+	if len(queue) == 0 {
+		if held > 0 {
+			logf("balance days: %d addresses with changed history are held for -days-rebuild", held)
+		}
+		return nil
+	}
+	over := func() bool { return opts.Budget >= 0 && time.Since(began) >= opts.Budget }
+	if over() {
+		logf("balance days: %d addresses with changed history wait for the next run, this one has no time left", len(queue))
+		return nil
+	}
+	run, err := s.staleRun(chain, node, opts)
+	if err != nil {
+		return err
+	}
+	if run == nil {
+		logf("balance days: %d addresses with changed history wait for the unfinished build", len(queue))
+		return nil
+	}
+
+	var mu sync.Mutex
+	var got staleStored
+	var firstErr error
+	var batch []staleWalk
+	var failed, walked int
+	stop := make(chan struct{})
+	quit := make(chan struct{})
+	defer close(quit)
+	frozen := rebuildFreezes(quit)
+	// store runs under mu: the build row serializes stores anyway.
+	store := func() {
+		if len(batch) == 0 || firstErr != nil {
+			return
+		}
+		n, err := run.store(batch)
+		batch = batch[:0]
+		if err != nil {
+			firstErr = err
+			close(stop)
+			return
+		}
+		got.rebuilt += n.rebuilt
+		got.same += n.same
+		got.first += n.first
+		got.held += n.held
+		got.days += n.days
+	}
+	work := make(chan BalanceStale)
+	var wg sync.WaitGroup
+	for w := 0; w < max(workers, 1); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for m := range work {
+				select {
+				case <-stop:
+					continue
+				default:
+				}
+				if over() {
+					continue
+				}
+				r, err := run.walk(m, frozen, stop, logf)
+				mu.Lock()
+				walked++
+				if err != nil {
+					failed++
+					logf("balance days: an address with changed history was not rebuilt (try %d): %s", m.Tries+1, staleAccounts.ReplaceAllString(err.Error(), "an account"))
+					if err := run.failed(m); err != nil && firstErr == nil {
+						firstErr = err
+						close(stop)
+					}
+				} else if batch = append(batch, r); len(batch) >= staleStoreBatch {
+					store()
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, m := range queue {
+		work <- m
+	}
+	close(work)
+	wg.Wait()
+	store()
+	if firstErr != nil {
+		return fmt.Errorf("rebuild of changed history: %w", firstErr)
+	}
+	logf("balance days: changed history: %d of %d queued addresses walked, %d rebuilt (%d stored for the first time), %d unchanged, %d days written, %d held, %d failed, %d left for the next run",
+		walked, len(queue), got.rebuilt, got.first, got.same, got.days, got.held, failed, len(queue)-walked)
+	return nil
+}
+
+// staleRun is one run's fixed inputs to the rebuild of queued accounts.
+type staleRun struct {
+	s         *Server
+	reader    *Server
+	chain     string
+	node      *ledgerNode
+	opts      StaleOptions
+	ids       []int64
+	build     BalanceBuild
+	days      []time.Time
+	ends      []heightTime
+	consensus map[string]bool
+}
+
+// staleRun reads the span the queued accounts are walked over; it is nil
+// while a build or append is unfinished, which would move the span.
+func (s *Server) staleRun(chain string, node *ledgerNode, opts StaleOptions) (*staleRun, error) {
+	build, err := s.balanceBuild(chain)
+	if err != nil {
+		return nil, err
+	}
+	if build == nil || rebuildableBuild(*build) != nil {
+		return nil, nil
+	}
+	r := &staleRun{s: s, chain: chain, node: node, opts: opts, build: *build}
+	if r.ids, err = s.chainRowIDs(chain); err != nil {
+		return nil, err
+	}
+	if r.days, r.ends, err = s.spanBefore(r.ids, *build, build.ToDay.AddDate(0, 0, 1)); err != nil {
+		return nil, err
+	}
+	if r.consensus, err = s.mainnetConsensus(chain); err != nil {
+		return nil, err
+	}
+	r.reader = s.balanceReader()
+	r.reader.rebuildStrict = &rebuildStrict{}
+	r.reader.rebuildStrict.tipFloor.Store(r.ends[len(r.ends)-1].Height)
+	return r, nil
+}
+
+// walk rebuilds one account's rows without storing them. A read the node
+// failed to serve is tried again rather than taken for an unknown day.
+func (r *staleRun) walk(m BalanceStale, frozen *atomic.Int64, stop <-chan struct{}, logf func(string, ...any)) (staleWalk, error) {
+	out := staleWalk{mark: m}
+	if r.opts.Rows >= 0 && filteredModuleAccount(r.chain, m.Address) == "" && !r.consensus[m.Address] {
+		n, err := r.reader.walletRows(m.Address, r.opts.Rows)
+		if err != nil {
+			return out, err
+		}
+		if n > int64(r.opts.Rows) {
+			out.held = staleHeldBusy
+			return out, nil
+		}
+	}
+	rows, err := rebuildWalk(func() ([]BalanceDay, error) {
+		wn := *r.node
+		wn.transient = new(atomic.Int64)
+		rows, deferRows, err := r.reader.walletDayChange(r.chain, r.ids, &wn, m.Address, r.days, r.ends)
+		if err != nil {
+			return nil, err
+		}
+		if deferRows > 0 {
+			out.held = staleHeldDeferred
+			return nil, nil
+		}
+		if wn.transient.Load() > 0 {
+			return nil, walkInterrupted{wn.transient.Load()}
+		}
+		return rows, nil
+	}, frozen, stop, func(format string, a ...any) { logf("balance days: an address with changed history "+format, a...) })
+	out.rows = rows
+	return out, err
+}
+
+// failed counts a failed rebuild, and holds the account after staleTries.
+func (r *staleRun) failed(m BalanceStale) error {
+	up := map[string]any{"tries": m.Tries + 1}
+	if m.Tries+1 >= staleTries {
+		up["held"] = staleHeldFailed
+	}
+	return r.s.db.Model(&BalanceStale{}).Where("chain = ? AND address = ? AND marked_at = ?", r.chain, m.Address, m.MarkedAt).Updates(up).Error
+}
+
+// store writes a batch of walked accounts in one transaction under the
+// build row's lock: for each, only the stored days that differ, the supply
+// rollup of the days they change corrected in place, and the queue entry
+// cleared. An account whose days must not be replaced is held instead.
+func (r *staleRun) store(batch []staleWalk) (staleStored, error) {
+	var n staleStored
+	stamp := time.Now().UTC().Truncate(time.Microsecond)
+	err := r.s.db.Transaction(func(tx *gorm.DB) error {
+		n = staleStored{}
+		var b BalanceBuild
+		if err := buildFields(tx).Clauses(clause.Locking{Strength: spanFenceLock}).Where("chain = ?", r.chain).Take(&b).Error; err != nil {
+			return err
+		}
+		if err := rebuildableBuild(b); err != nil {
+			return err
+		}
+		// Another writer of stored days since the walks began owns them.
+		if !b.FromDay.Equal(*r.build.FromDay) || !b.ToDay.Equal(*r.build.ToDay) || !b.UpdatedAt.Equal(r.build.UpdatedAt) {
+			return fmt.Errorf("stored days were rewritten during the walk-back")
+		}
+		if err := refusePendingReindex(tx, r.chain); err != nil {
+			return err
+		}
+		addrs := make([]string, len(batch))
+		for i, w := range batch {
+			addrs[i] = w.mark.Address
+		}
+		from, to := r.days[0], r.days[len(r.days)-1]
+		prior, window, err := walletsInForce(tx, r.chain, addrs, from, to)
+		if err != nil {
+			return err
+		}
+		var deferred []string
+		if err := tx.Model(&BalanceDeferred{}).Where("chain = ? AND address IN ?", r.chain, addrs).Pluck("address", &deferred).Error; err != nil {
+			return err
+		}
+		waits := map[string]bool{}
+		for _, a := range deferred {
+			waits[a] = true
+		}
+		gone, put := map[string]*supplyTotals{}, map[string]*supplyTotals{}
+		first := time.Time{}
+		for _, w := range batch {
+			a := w.mark.Address
+			if waits[a] && w.held == "" {
+				w.held = staleHeldDeferred
+			}
+			change, err := staleDiff(prior[a], window[a], w.rows, w.held)
+			if err != nil {
+				return err
+			}
+			if change.held == "" && change.size() > 0 && r.consensus[a] {
+				change.held = staleHeldClass
+			}
+			mark := tx.Model(&BalanceStale{}).Where("chain = ? AND address = ? AND marked_at = ?", r.chain, a, w.mark.MarkedAt)
+			if change.held != "" {
+				n.held++
+				if err := mark.Update("held", change.held).Error; err != nil {
+					return err
+				}
+				continue
+			}
+			if err := mark.Delete(&BalanceStale{}).Error; err != nil {
+				return err
+			}
+			if change.size() == 0 {
+				n.same++
+				continue
+			}
+			n.rebuilt++
+			n.days += change.size()
+			if prior[a] == nil && len(window[a]) == 0 {
+				n.first++
+			}
+			if len(change.drop) > 0 {
+				if err := tx.Where("chain = ? AND address = ? AND day IN ?", r.chain, a, change.drop).Delete(&BalanceDay{}).Error; err != nil {
+					return err
+				}
+			}
+			if len(change.put) > 0 {
+				if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(change.put, 1000).Error; err != nil {
+					return err
+				}
+			}
+			if err := supplyDeltas(r.chain, r.consensus[a], prior[a], window[a], gone); err != nil {
+				return err
+			}
+			if err := supplyDeltas(r.chain, r.consensus[a], prior[a], change.rows, put); err != nil {
+				return err
+			}
+			if first.IsZero() || change.first.Before(first) {
+				first = change.first
+			}
+		}
+		if n.rebuilt == 0 {
+			return nil
+		}
+		if err := correctSupplyRollup(tx, r.chain, first, to, gone, put); err != nil {
+			return err
+		}
+		return tx.Model(&BalanceBuild{}).Where("chain = ?", r.chain).Update("updated_at", stamp).Error
+	})
+	if err == nil && n.rebuilt > 0 {
+		r.build.UpdatedAt = stamp
+	}
+	return n, err
+}
+
+// staleChange is what turns an account's stored rows into rows.
+type staleChange struct {
+	rows  []BalanceDay
+	put   []BalanceDay
+	drop  []string
+	first time.Time
+	held  string
+}
+
+func (c staleChange) size() int { return len(c.put) + len(c.drop) }
+
+// staleDiff compares an account's stored rows of the span with the rows a
+// walk over the whole span found, prior being the row in force before it. A
+// row is one day's holdings, in force until the next, so equal days are left
+// as they are. An account with no stored row that never held anything stays
+// without one. A walk that would turn an exact stored day incomplete is not
+// stored: a person decides that.
+func staleDiff(prior *BalanceDay, old, rows []BalanceDay, held string) (staleChange, error) {
+	c := staleChange{rows: rows, held: held}
+	if held != "" {
+		return c, nil
+	}
+	for _, r := range old {
+		if spanFenced(r) || r.Status == balanceReindexPending {
+			c.held = staleHeldFenced
+			return c, nil
+		}
+	}
+	if prior == nil && len(rows) > 0 {
+		empty, err := emptyHoldings(rows[0])
+		if err != nil {
+			return c, err
+		}
+		if empty && len(old) == 0 && len(rows) == 1 {
+			c.rows = nil
+			return c, nil
+		}
+		// An account first stored part way through the span reads as
+		// holding nothing before; the walk says so with a row on the
+		// span's first day, which it does not need while that still holds.
+		if empty && len(old) > 0 && rows[0].Day.Before(old[0].Day) && (len(rows) == 1 || !rows[1].Day.Before(old[0].Day)) {
+			trimmed := append([]BalanceDay(nil), rows...)
+			if len(rows) > 1 && rows[1].Day.Equal(old[0].Day) {
+				trimmed = trimmed[1:]
+			} else {
+				trimmed[0].Day, trimmed[0].Height, trimmed[0].AnchorHeight = old[0].Day, old[0].Height, old[0].AnchorHeight
+			}
+			c.rows = trimmed
+		}
+	}
+	same := func(a, b BalanceDay) bool {
+		return a.Status == b.Status && a.Reason == b.Reason && sameJSON(a.Holdings, b.Holdings)
+	}
+	note := func(d time.Time) {
+		if c.first.IsZero() || d.Before(c.first) {
+			c.first = d
+		}
+	}
+	was, is := prior, prior
+	for i, j := 0, 0; i < len(old) || j < len(c.rows); {
+		takeOld := i < len(old) && (j >= len(c.rows) || !c.rows[j].Day.Before(old[i].Day))
+		takeNew := j < len(c.rows) && (i >= len(old) || !old[i].Day.Before(c.rows[j].Day))
+		switch {
+		case takeOld && takeNew:
+			if !same(old[i], c.rows[j]) {
+				c.put = append(c.put, c.rows[j])
+				note(c.rows[j].Day)
+			}
+		case takeOld:
+			c.drop = append(c.drop, old[i].Day.Format(apiDateLayout))
+			note(old[i].Day)
+		case takeNew:
+			c.put = append(c.put, c.rows[j])
+			note(c.rows[j].Day)
+		}
+		if takeOld {
+			was = &old[i]
+			i++
+		}
+		if takeNew {
+			is = &c.rows[j]
+			j++
+		}
+		if was != nil && is != nil && was.Status == "" && is.Status != "" {
+			c.held = staleHeldWorse
+			return c, nil
+		}
+	}
+	return c, nil
+}
+
+// correctSupplyRollup takes gone off and puts put on the stored supply
+// rollup of each day from first to last, inside the transaction that changed
+// those days, and moves the fence so a backfill that read them before stores
+// nothing. A day with no rollup is left without one. A day keeps the
+// consensus set it was summed with: the caller changes no consensus account,
+// and any other account is classed alike under every set.
+func correctSupplyRollup(tx *gorm.DB, chain string, first, last time.Time, gone, put map[string]*supplyTotals) error {
+	exists, err := supplyRollupTables(tx)
+	if err != nil || !exists {
+		return err
+	}
+	var stored []BalanceSupplyDay
+	if err := tx.Where("chain = ? AND day BETWEEN ? AND ?", chain, first.Format(apiDateLayout), last.Format(apiDateLayout)).Order("day").Find(&stored).Error; err != nil {
+		return fmt.Errorf("supply rollup: %w", err)
+	}
+	byDay := make(map[string]BalanceSupplyDay, len(stored))
+	for _, r := range stored {
+		byDay[r.Day.UTC().Format(apiDateLayout)] = r
+	}
+	change := newSupplyTotals()
+	var out []BalanceSupplyDay
+	for d := first; !d.After(last); d = d.AddDate(0, 0, 1) {
+		k := d.Format(apiDateLayout)
+		if dt := gone[k]; dt != nil {
+			change.plus(dt.negated())
+		}
+		if dt := put[k]; dt != nil {
+			change.plus(dt)
+		}
+		cur, ok := byDay[k]
+		if !ok || change.zero() {
+			continue
+		}
+		total, err := totalsOf(cur)
+		if err != nil {
+			return fmt.Errorf("supply rollup %s: %w", k, err)
+		}
+		total.plus(change)
+		r, err := total.row(chain, d, cur.ConsensusSHA)
+		if err != nil {
+			return err
+		}
+		out = append(out, r)
+	}
+	if err := storeSupplyRows(tx, out); err != nil {
+		return fmt.Errorf("supply rollup: %w", err)
+	}
+	return tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&BalanceSupplyFence{Chain: chain, ChangedAt: time.Now().UTC()}).Error
+}
+
+// zero reports whether t changes nothing.
+func (t *supplyTotals) zero() bool {
+	if t.wallets != 0 || t.delegated.Sign() != 0 || t.delErr.Sign() != 0 || t.unbonding.Sign() != 0 || t.unbErr.Sign() != 0 {
+		return false
+	}
+	for _, v := range t.statuses {
+		if v != 0 {
+			return false
+		}
+	}
+	for _, v := range t.liquid {
+		if v.Sign() != 0 {
+			return false
+		}
+	}
+	return true
+}

@@ -176,7 +176,7 @@ func (ValidatorRateSample) TableName() string { return "tax_validator_rates" }
 // The index scan and explicit hole recheck read a block's source transactions
 // to verify membership, which a stored transaction count cannot establish.
 func BalanceHistoryMigrate(db *gorm.DB) error {
-	if err := db.AutoMigrate(&FailedTxFee{}, &FeeGrantUse{}, &FeePayerMove{}, &LedgerScan{}, &ValidatorConsensus{}, &IndexHole{}, &IndexHoleAddress{}, &ValidatorRateSample{}, &BalanceDay{}, &BalanceBuild{}, &BalanceDeferred{}, &BalanceAppended{}, &BalanceSupplyDay{}, &BalanceSupplyFence{}, &BalanceBackBuild{}, &BalanceBackBuilt{}, &BalanceBackTail{}); err != nil {
+	if err := db.AutoMigrate(&FailedTxFee{}, &FeeGrantUse{}, &FeePayerMove{}, &LedgerScan{}, &ValidatorConsensus{}, &IndexHole{}, &IndexHoleAddress{}, &ValidatorRateSample{}, &BalanceDay{}, &BalanceBuild{}, &BalanceDeferred{}, &BalanceAppended{}, &BalanceSupplyDay{}, &BalanceSupplyFence{}, &BalanceBackBuild{}, &BalanceBackBuilt{}, &BalanceBackTail{}, &BalanceStale{}, &BalanceStaleCursor{}); err != nil {
 		return err
 	}
 	if err := inclusionsMigrate(db); err != nil {

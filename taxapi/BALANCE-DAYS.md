@@ -43,6 +43,46 @@ new change rows, not that a small difference is rounded away. Wallet rows and
 append resume markers commit together. A below-day-end node cannot record a
 completed wallet. Old `not_reached` rows are redone despite resume markers.
 
+## Changes to days already stored
+
+The selection above looks at the heights of the days being added. A row
+written later at an older height (an index hole filled, a late message, a
+corrected failed-transaction charge, a grant or payer found later) is outside
+it, so every run also follows changes by when they were written.
+
+- `tax_balance_stale_cursors` keeps the database snapshot of the last read.
+  The next run takes every change that snapshot could not see: blocks and
+  addresses from `report_evidence_log` and `report_evidence_link`, and, by the
+  row's own transaction id, rows of `tax_failed_tx_fees`, `tax_fee_grants`,
+  `tax_fee_payer_moves`, `tax_tx_inclusions`, `tax_index_hole_addresses` and
+  `tax_index_hole_clearances`.
+- A change counts when its height is above the end of the first stored day and
+  at or below the end of the last. The accounts it names, plus those it was
+  taken off, go to `tax_balance_stale`; the queue and the cursor move in one
+  transaction.
+- After the append, queued accounts are walked over the whole span, oldest
+  mark first, while the run is younger than `-days-stale-budget` (50m). Only
+  days that differ are written, the supply rollup is corrected in the same
+  transaction, and an account with no stored day gets one only if it held
+  something. The rest waits for the next run.
+- An account is held, its days untouched and the reason in `held`, when it
+  names more than `-days-stale-rows` (20,000) event rows, is deferred, has
+  days fenced or pending a reindex, is a validator's consensus account, failed
+  three times, or would turn an exact day incomplete. The log counts held
+  accounts every run. Use `-days-rebuild`, or `-days-append -days-stale-held`
+  with a higher `-days-stale-rows`; a new change also retries it.
+- The first run only records where to start. Changes before it are not looked
+  for.
+- A run exits with an error, after appending, when changes were lost to it
+  (journal missing, untrusted, reinstalled or pruned past the cursor, a
+  restored database). A change that names no block is counted and warned about
+  every run. Both end with `-days-stale-baseline`, once the accounts changed
+  meanwhile are rebuilt.
+- Not followed: a deleted row names its block but not its own accounts, unless
+  the block still names them; a change of recorded validator rates.
+- A `-days-rebuild` prepared before a run that rewrote days refuses to write.
+  Suspend the CronJob for it, as for the append itself.
+
 ## Correct a reindexed range
 
 The indexer supports `base.reindex`, a height-input file and

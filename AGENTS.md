@@ -413,6 +413,14 @@ acceptance evidence: `taxapi/BALANCE-DAYS.md`.
   commit in one transaction, so a run killed part way resumes with every
   recorded wallet fully written. A resume skips recorded wallets except
   those whose window reads as `not_reached`.
+- Late changes (`balancestale.go`, `balancestalerebuild.go`): each run first
+  reads what changed in the index since the last run at heights already
+  stored (the evidence journal, plus the fee, grant, payer-move, inclusion
+  and hole tables by row transaction id), queues the accounts named in
+  `tax_balance_stale`, and after the append rebuilds them over the whole span
+  while `-days-stale-budget` lasts, writing only days that differ. A bulk
+  writer (`REPORT_EVIDENCE_BULK=on`) must name its blocks in
+  `report_evidence_log`; the indexer does. Detail: `BALANCE-DAYS.md`.
 - Dry run, read only: `-days-append-dry-run=<new dir>` plans the next
   append, writes `plan.txt`, `selected.txt`, `skipped.txt` and
   `results.jsonl`, and rebuilds `-days-append-dry-run-sample` wallets of
