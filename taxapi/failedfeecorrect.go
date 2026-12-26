@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"gorm.io/gorm"
 )
@@ -300,6 +301,37 @@ func failedFeeStaleSQL(wallets []string) string {
 // failedFeeBeforeWrite runs, in tests, between the read and the write.
 var failedFeeBeforeWrite func(*gorm.DB)
 
+// failedFeePlan is a planned correction's outcomes and which of them a walk
+// has met, so a run can show that its plan took part.
+type failedFeePlan struct {
+	charged map[uint]string
+	mu      sync.Mutex
+	used    map[uint]bool
+}
+
+func (p *failedFeePlan) take(tx uint) (string, bool) {
+	if p == nil {
+		return "", false
+	}
+	charged, ok := p.charged[tx]
+	if ok {
+		p.mu.Lock()
+		p.used[tx] = true
+		p.mu.Unlock()
+	}
+	return charged, ok
+}
+
+// FailedFeePreviewUsed counts the planned outcomes a walk has met.
+func (s *Server) FailedFeePreviewUsed() int {
+	if s.failedFeePreview == nil {
+		return 0
+	}
+	s.failedFeePreview.mu.Lock()
+	defer s.failedFeePreview.mu.Unlock()
+	return len(s.failedFeePreview.used)
+}
+
 // UseFailedFeePreview reads a planned correction's after.jsonl and has s take
 // those outcomes in place of the recorded ones, in memory only. A rebuild
 // that would store its days refuses to run with it.
@@ -321,6 +353,6 @@ func (s *Server) UseFailedFeePreview(after []byte) (int, error) {
 		}
 		out[l.TxID] = l.Charged
 	}
-	s.failedFeePreview = out
+	s.failedFeePreview = &failedFeePlan{charged: out, used: map[uint]bool{}}
 	return len(out), nil
 }

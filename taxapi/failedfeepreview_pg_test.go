@@ -71,10 +71,12 @@ func TestFailedFeePreviewChargesTheGranterPostgres(t *testing.T) {
 	require.Equal(t, 2, n)
 	require.Zero(t, paid(recorded, signer))
 	require.Zero(t, paid(recorded, granter))
-	for _, s := range []*Server{planned, planned.walletReader(database)} {
+	for _, s := range []*Server{planned, planned.walletReader(database), planned.balanceReader(), planned.balanceReader().walletReader(database)} {
 		require.Equal(t, int64(300), paid(s, signer))
 		require.Equal(t, int64(900), paid(s, granter))
 	}
+	require.Equal(t, 2, planned.FailedFeePreviewUsed())
+	require.Zero(t, recorded.FailedFeePreviewUsed())
 	var stored int64
 	require.NoError(t, database.Raw("SELECT count(*) FROM tax_failed_tx_fees WHERE charged <> ''").Scan(&stored).Error)
 	require.Zero(t, stored)

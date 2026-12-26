@@ -775,6 +775,9 @@ func rebuildDays(db *gorm.DB, chain, idsPath, wantSHA, outDir, fromText, invalid
 	if invalidateToText != "" {
 		log.Printf("span fence supply rollup: %d days corrected, %d fenced days without a rollup row", r.RollupDays, r.RollupMissing)
 	}
+	if plannedFees != nil {
+		log.Printf("balance rebuild: %d planned failed-fee outcomes used by the walks", srv.FailedFeePreviewUsed())
+	}
 	log.Printf("balance rebuild: %d addresses, %s to %s, %d rows before, %d after, written=%v", r.Addresses, r.From.Format(time.DateOnly), r.To.Format(time.DateOnly), r.Before, r.After, r.Written)
 }
 

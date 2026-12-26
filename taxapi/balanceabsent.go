@@ -53,10 +53,12 @@ func LoadAbsentProofs(path, expected string) (map[AbsentAt]bool, error) {
 func (s *Server) UseAbsentProofs(absent map[AbsentAt]bool) { s.ledgerAbsent = absent }
 
 // balanceReader is the read-only server rebuild workers walk with. It keeps
-// the proved validator absences, which a fresh server would drop.
+// the proved validator absences and a planned fee correction, which a fresh
+// server would drop.
 func (s *Server) balanceReader() *Server {
 	reader := NewServer(s.db, s.oracle, s.native)
 	reader.readOnlyLedger = true
 	reader.ledgerAbsent = s.ledgerAbsent
+	reader.failedFeePreview = s.failedFeePreview
 	return reader
 }

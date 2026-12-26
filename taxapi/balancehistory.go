@@ -1542,7 +1542,7 @@ ORDER BY height, tx_id`,
 			out = append(out, ledgerFee{Height: r.Height, Coins: sdk.NewCoins(sdk.NewCoin(r.Denom, sdk.NewIntFromBigInt(amt)))})
 			continue
 		}
-		if charged, ok := s.failedFeePreview[r.TxID]; ok {
+		if charged, ok := s.failedFeePreview.take(r.TxID); ok {
 			r.Resolved, r.Charged = true, charged
 		}
 		failed[r.TxID] = r
