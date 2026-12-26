@@ -67,7 +67,7 @@ func TestCorrectFailedTxFeesPostgres(t *testing.T) {
 		"CREATE TEMP TABLE blocks (id bigint, chain_id bigint, height bigint)",
 		tempTxesTable,
 		"CREATE TEMP TABLE tax_failed_tx_fees (tx_id bigint PRIMARY KEY, charged text)",
-		"CREATE TEMP TABLE tax_fee_grants (tx_id bigint PRIMARY KEY, granter text)",
+		emptyFeeGrantsTable,
 		"CREATE TEMP TABLE addresses (id bigint, address text)",
 		"CREATE TEMP TABLE fees (tx_id bigint, payer_address_id bigint)",
 		"CREATE TEMP TABLE tx_signer_addresses (tx_id bigint, address_id bigint)",

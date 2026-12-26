@@ -174,6 +174,11 @@ func taxEventsScope(db *gorm.DB, chain string) *gorm.DB {
 // Errors without wallet attribution do not poison every wallet on the chain.
 // Exact retained signer, payer, classified-leg or ordered-event evidence links
 // a transaction to a requested wallet, including authz granters and recipients.
+// A granter that only paid the fee under a fee grant is not linked by it: the
+// transaction's messages are the signer's, and none of them reaches the
+// granter's report unless they name it. What does is the fee, which walletFees
+// flags when its outcome is unknown and writeFeeGrantFingerprint hashes with
+// its transaction, outcome, block and time.
 // No address substring search, moniker inference or unsupported-type tax guess.
 // The set is found from the addresses, one index lookup per kind of evidence,
 // so a full-history scope costs the wallet's history rather than a pass over

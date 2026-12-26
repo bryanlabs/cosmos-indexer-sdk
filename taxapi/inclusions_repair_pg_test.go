@@ -195,7 +195,7 @@ func newInclusionFixture(t *testing.T) inclusionFixture {
 		tempAddressesTable,
 		tempDenomsTable,
 		"CREATE TEMP TABLE fees (tx_id bigint, denomination_id bigint, amount numeric, payer_address_id bigint)",
-		"CREATE TEMP TABLE tax_fee_grants (tx_id bigint PRIMARY KEY, granter text)",
+		emptyFeeGrantsTable,
 		"CREATE TEMP TABLE tax_failed_tx_fees (tx_id bigint PRIMARY KEY, charged text)",
 		tempHolesKeyed,
 		tempHoleAddrsKeyed,

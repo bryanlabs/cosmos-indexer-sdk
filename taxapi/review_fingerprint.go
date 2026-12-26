@@ -161,36 +161,32 @@ func (s *Server) reviewEvidenceInSnapshot(chain string, addresses []string, ev *
 // against an account other than the granter. walletFees reads them at the
 // granter, so they change both wallets' fees. The granter's digest has nothing
 // else of them, so the whole fee and its outcome are hashed, and their blocks
-// and times join the evidence check. A fee stored at its granter is already
-// hashed as one, and wallets with none of these keep their digests.
+// and times join the evidence check. The stored payer's digest already has the
+// fee, its transaction and its block, so only the granter is added. A fee
+// stored at its granter is already hashed as one, and wallets with none of
+// these keep their digests.
 func (s *Server) writeFeeGrantFingerprint(h hash.Hash, chain string, addresses []string, ev *evidenceCollector) error {
-	const row = `SELECT g.tx_id, f.id AS fee_id, t.block_id, b.time_stamp AS ts,
- jsonb_build_array(g.granter, a.address, f.amount::text, d.base, t.hash, t.code, o.charged, b.time_stamp, c.chain_id)::text AS exact
- FROM `
-	const rest = ` JOIN addresses a ON a.id = f.payer_address_id
+	grants := s.feeGrantsRel()
+	rows, err := s.db.Raw(`SELECT t.block_id, b.time_stamp,
+ jsonb_build_array(g.granter, f.id, f.payer_address_id, f.amount::text, d.base, t.hash, t.code, o.charged, b.time_stamp, c.chain_id)::text
+ FROM `+grants+` g JOIN fees f ON f.tx_id = g.tx_id
+ LEFT JOIN addresses ga ON ga.address = g.granter
  JOIN denoms d ON d.id = f.denomination_id
  JOIN txes t ON t.id = f.tx_id
  JOIN blocks b ON b.id = t.block_id
  JOIN chains c ON c.id = b.chain_id
  LEFT JOIN tax_failed_tx_fees o ON o.tx_id = f.tx_id
- WHERE c.chain_id IN @chains AND a.address <> g.granter AND `
-	grants := s.feeGrantsRel()
-	// UNION keeps a fee between two of the report's wallets to one row.
-	rows, err := s.db.Raw(`SELECT block_id, ts, exact FROM (`+
-		row+grants+` g JOIN fees f ON f.tx_id = g.tx_id`+rest+`g.granter IN @addrs
- UNION `+
-		row+`fees f JOIN `+grants+` g ON g.tx_id = f.tx_id`+rest+`f.payer_address_id IN (SELECT id FROM addresses WHERE address IN @addrs)
- ) granted ORDER BY tx_id, fee_id`,
-		map[string]any{evChains: chainIDs(chain), "addrs": addresses}).Rows()
+ WHERE g.granter IN @addrs AND f.payer_address_id IS DISTINCT FROM ga.id AND c.chain_id IN @chains
+ ORDER BY f.id`, map[string]any{evChains: chainIDs(chain), "addrs": addresses}).Rows()
 	if err != nil {
 		return err
 	}
-	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var block int64
 		var at time.Time
 		var exact string
 		if err := rows.Scan(&block, &at, &exact); err != nil {
+			_ = rows.Close()
 			return err
 		}
 		writeFinancialFingerprintRow(h, "fee_grant", exact)
@@ -198,6 +194,27 @@ func (s *Server) writeFeeGrantFingerprint(h hash.Hash, chain string, addresses [
 			ev.blocks[block] = struct{}{}
 			ev.time(at)
 		}
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return err
+	}
+	rows, err = s.db.Raw(`SELECT jsonb_build_array(f.id, g.granter)::text
+ FROM fees f JOIN addresses a ON a.id = f.payer_address_id
+ JOIN `+grants+` g ON g.tx_id = f.tx_id
+ WHERE a.address IN @addrs AND g.granter <> a.address
+ ORDER BY f.id`, map[string]any{"addrs": addresses}).Rows()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var exact string
+		if err := rows.Scan(&exact); err != nil {
+			return err
+		}
+		writeFinancialFingerprintRow(h, "fee_granted", exact)
 	}
 	return rows.Err()
 }

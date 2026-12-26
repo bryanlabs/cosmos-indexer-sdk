@@ -99,7 +99,7 @@ func TestExtendLedgerScanBackPreEventsPostgres(t *testing.T) {
 		tempInclusionsTable,
 		tempClearancesTable,
 		"CREATE TEMP TABLE tax_failed_tx_fees (tx_id bigint PRIMARY KEY, charged text)",
-		"CREATE TEMP TABLE tax_fee_grants (tx_id bigint PRIMARY KEY, granter text)",
+		emptyFeeGrantsTable,
 		"CREATE TEMP TABLE tax_ledger_scans (chain text PRIMARY KEY, fee_grants_from bigint, fee_grants_to bigint)",
 		"CREATE TEMP TABLE addresses (id bigint, address text)",
 		"CREATE TEMP TABLE fees (tx_id bigint, payer_address_id bigint)",

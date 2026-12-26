@@ -15,6 +15,9 @@ import (
 	"gorm.io/gorm/logger"
 )
 
+// emptyFeeGrantsTable is the grant table for fixtures that read wallet fees.
+const emptyFeeGrantsTable = "CREATE TEMP TABLE tax_fee_grants (tx_id bigint PRIMARY KEY, granter text)"
+
 const (
 	grantSigner   = "cosmos1grantreportsigner"
 	grantGranter  = "cosmos1grantreportgranter"
@@ -84,7 +87,20 @@ func grantReportFees(t *testing.T, s *Server, addrs ...string) (out [][]string) 
 // A fee another account's fee grant paid belongs on the granter's report and
 // never on the signer's, even when the index stores the signer as payer.
 func TestReportChargesGrantedFeesToTheGranterPostgres(t *testing.T) {
-	s := NewServer(feeGrantReportDB(t), nil, DefaultNativeAsset)
+	db := feeGrantReportDB(t)
+	// The fees are the same read from the wallet and from the period.
+	for _, most := range []int64{indexedFees, 1, -1} {
+		t.Run(fmt.Sprint(most), func(t *testing.T) {
+			was := indexedFees
+			t.Cleanup(func() { indexedFees = was })
+			indexedFees = most
+			requireGrantedFeesAtGranter(t, NewServer(db, nil, DefaultNativeAsset))
+		})
+	}
+}
+
+func requireGrantedFeesAtGranter(t *testing.T, s *Server) {
+	t.Helper()
 	granted := []string{"GRANTEDOK", "GRANTEDFAILED", "STOREDUNDERGRANTER", "GRANTEDANDMOVED"}
 	require.Equal(t, [][]string{{"OWNOK"}}, grantReportFees(t, s, grantSigner))
 	require.Equal(t, [][]string{granted}, grantReportFees(t, s, grantGranter))
@@ -148,4 +164,52 @@ func TestReviewFingerprintGrantedFeesPostgres(t *testing.T) {
 	}
 	require.NoError(t, db.Exec("DELETE FROM tax_fee_grants").Error)
 	require.Equal(t, stored, digests(), "a grant whose fee is stored under the granter adds nothing")
+}
+
+// Readiness and the classification digest link a transaction to its signer,
+// not to the granter that paid its fee: an undecoded message there is a gap in
+// the signer's report and changes no figure of the granter's. An unknown fee
+// outcome is a gap in the granter's, and in nobody else's.
+func TestGrantedTransactionGapsStayWithWhoseReportTheyChangePostgres(t *testing.T) {
+	db := feeGrantReportDB(t)
+	s := NewServer(db, nil, DefaultNativeAsset)
+	start, end := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	digest := func(addr string) string {
+		d, err := s.currentReviewFingerprint(apiMainnet, []string{addr}, time.Time{}, time.Time{})
+		require.NoError(t, err)
+		return d
+	}
+	signer, granter, before := digest(grantSigner), digest(grantGranter), grantReportFees(t, s, grantGranter)
+	for _, q := range []string{
+		"INSERT INTO tx_signer_addresses(tx_id,address_id) VALUES (1,1)",
+		"INSERT INTO message_types(id,message_type) VALUES (1,'/unreviewed.Msg')",
+		"INSERT INTO messages(id,tx_id,message_type_id,message_index,opaque) VALUES (1,1,1,0,true)",
+	} {
+		require.NoError(t, db.Exec(q).Error, q)
+	}
+	opaque := func(addr string) int64 {
+		r, err := s.classificationReadiness(apiMainnet, []string{addr}, start, end)
+		require.NoError(t, err)
+		return r.OpaqueMessages
+	}
+	require.EqualValues(t, 1, opaque(grantSigner))
+	require.Zero(t, opaque(grantGranter))
+	require.NotEqual(t, signer, digest(grantSigner))
+	require.Equal(t, granter, digest(grantGranter))
+	require.Equal(t, before, grantReportFees(t, s, grantGranter))
+
+	require.NoError(t, db.Exec("DELETE FROM tax_failed_tx_fees WHERE tx_id = 2").Error)
+	unknown := func(addr string) (n int) {
+		fees, err := s.walletFees(apiMainnet, addr, start, end)
+		require.NoError(t, err)
+		for _, f := range fees {
+			if f.OutcomeUnknown {
+				n++
+			}
+		}
+		return n
+	}
+	require.Equal(t, 1, unknown(grantGranter))
+	require.Zero(t, unknown(grantSigner))
+	require.NotEqual(t, granter, digest(grantGranter))
 }

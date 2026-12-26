@@ -2,6 +2,7 @@ package taxapi
 
 import (
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -90,31 +91,71 @@ func (s *Server) walletFees(chain, addr string, start, end time.Time) ([]feeRec,
 			}
 		}
 	}
-	// A fee in tax_fee_payer_moves is its true payer's: it leaves the stored
-	// payer's fees and joins the true payer's. A fee grant decides before
-	// either.
-	ungranted := `
- AND NOT EXISTS (SELECT 1 FROM ` + grants + ` g WHERE g.tx_id = fees.tx_id)`
-	const projection = `SELECT fees.id AS fee_id, fees.amount::text AS amount, denoms.base AS denom, blocks.time_stamp AS ts, txes.hash AS hash, ` + feeOutcomeUnknownColumn
-	const joins = `
- JOIN denoms ON denoms.id = fees.denomination_id
- JOIN txes ON txes.id = fees.tx_id
+	own, err := s.ownFees(moves, grants, end.Sub(start), args)
+	if err != nil {
+		return nil, err
+	}
+	// The outcome checks run on the period's fees outside the OFFSET 0 fence.
+	// Inside it their subqueries keep Postgres from joining in parallel, and
+	// one process then hashes every transaction for a heavy payer. denoms is
+	// LEFT JOINed because an inner join on it is estimated to drop most fees.
+	fenced := func(check string) string { return strings.ReplaceAll(check, "txes.", "fees.") }
+	query := `SELECT fees.id AS fee_id, fees.amount, denoms.base AS denom, fees.ts, fees.hash, ` + fenced(feeOutcomeUnknownColumn) + `
+ FROM (SELECT own.id, own.tx_id, own.amount::text AS amount, own.denomination_id, blocks.time_stamp AS ts, txes.hash, txes.code
+ FROM (` + own + `) own
+ JOIN txes ON txes.id = own.tx_id
  JOIN blocks ON blocks.id = txes.block_id
  JOIN chains ON chains.id = blocks.chain_id
- WHERE chains.chain_id IN @chains AND blocks.time_stamp >= @start AND blocks.time_stamp < @end AND ` + feeChargedCondition
-	query := `SELECT * FROM (` + projection + ` FROM fees` + joins + bounds + `
- AND fees.payer_address_id = @payer
- AND NOT EXISTS (SELECT 1 FROM ` + moves + ` mx WHERE mx.tx_id = fees.tx_id AND mx.indexed_payer_id = fees.payer_address_id)` + ungranted + `
- UNION ALL ` + projection + ` FROM ` + moves + ` mv
- JOIN fees ON fees.tx_id = mv.tx_id AND fees.payer_address_id = mv.indexed_payer_id` + joins + bounds + `
- AND mv.payer_id = @payer` + ungranted + `
- UNION ALL ` + projection + ` FROM ` + grants + ` fg
- JOIN fees ON fees.tx_id = fg.tx_id` + joins + bounds + `
- AND fg.granter = @addr
- ) attributed ORDER BY ts, fee_id`
+ WHERE own.denomination_id IS NOT NULL AND chains.chain_id IN @chains
+ AND blocks.time_stamp >= @start AND blocks.time_stamp < @end` + bounds + ` OFFSET 0) fees
+ LEFT JOIN denoms ON denoms.id = fees.denomination_id
+ WHERE ` + fenced(feeChargedCondition) + `
+ ORDER BY ts, fee_id`
 	var fees []feeRec
-	err := s.db.Raw(query, args).Scan(&fees).Error
+	err = s.db.Raw(query, args).Scan(&fees).Error
 	return fees, err
+}
+
+// indexedFees is the most fee rows a wallet is stored as the payer or granter
+// of for walletFees to start from them. A wallet with more has the period's
+// fees read once instead, which grows with the period, so in a short one that
+// is the faster read sooner.
+var indexedFees int64 = 600000
+
+const (
+	shortPeriod     = 92 * 24 * time.Hour
+	shortPeriodFees = 50000
+)
+
+// ownFees is the relation of the wallet's fee rows for walletFees, adding its
+// parameters to args. A fee grant decides whose a fee is before anything else.
+// Without one, a fee in tax_fee_payer_moves is its true payer's: it leaves the
+// stored payer's fees and joins the true payer's.
+func (s *Server) ownFees(moves, grants string, period time.Duration, args map[string]any) (string, error) {
+	const row = `SELECT f.id, f.tx_id, f.amount, f.denomination_id FROM `
+	most := indexedFees
+	if period <= shortPeriod {
+		most = min(most, shortPeriodFees)
+	}
+	args["most"] = most + 1
+	var stored int64
+	if err := s.db.Raw(`SELECT (SELECT count(*) FROM (SELECT 1 FROM fees WHERE payer_address_id = @payer LIMIT @most) p)
+ + (SELECT count(*) FROM (SELECT 1 FROM `+grants+` g WHERE g.granter = @addr LIMIT @most) g)`, args).Scan(&stored).Error; err != nil {
+		return "", err
+	}
+	if stored > most {
+		return row + `fees f
+ LEFT JOIN ` + grants + ` g ON g.tx_id = f.tx_id
+ LEFT JOIN ` + moves + ` mx ON mx.tx_id = f.tx_id AND mx.indexed_payer_id = f.payer_address_id
+ WHERE CASE WHEN g.tx_id IS NULL THEN COALESCE(mx.payer_id, f.payer_address_id) = @payer ELSE g.granter = @addr END`, nil
+	}
+	ungranted := `NOT EXISTS (SELECT 1 FROM ` + grants + ` g WHERE g.tx_id = f.tx_id)`
+	return row + `fees f WHERE f.payer_address_id = @payer AND ` + ungranted + `
+ AND NOT EXISTS (SELECT 1 FROM ` + moves + ` mx WHERE mx.tx_id = f.tx_id AND mx.indexed_payer_id = f.payer_address_id)
+ UNION ALL ` + row + moves + ` mv
+ JOIN fees f ON f.tx_id = mv.tx_id AND f.payer_address_id = mv.indexed_payer_id
+ WHERE mv.payer_id = @payer AND ` + ungranted + `
+ UNION ALL ` + row + grants + ` g JOIN fees f ON f.tx_id = g.tx_id WHERE g.granter = @addr`, nil
 }
 
 // feeGrantsRel is the relation (tx_id, granter) of the fees a fee grant paid.
