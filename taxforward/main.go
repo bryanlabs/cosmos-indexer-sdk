@@ -403,6 +403,17 @@ JOIN block_event_attribute_keys k ON k.id = a.block_event_attribute_key_id WHERE
 	return out, nil
 }
 
+// feesSQL reads the fees the account $1 paid. A fee grant charges the granter,
+// though the index may store the signer as the payer.
+const feesSQL = `SELECT f.amount::text, d.base FROM (
+ SELECT tx_id, amount, denomination_id FROM fees
+ WHERE payer_address_id = (SELECT id FROM addresses WHERE address = $1)
+ AND NOT EXISTS (SELECT 1 FROM tax_fee_grants g WHERE g.tx_id = fees.tx_id)
+ UNION ALL SELECT fees.tx_id, fees.amount, fees.denomination_id FROM tax_fee_grants g JOIN fees ON fees.tx_id = g.tx_id
+ WHERE g.granter = $1) f JOIN txes t ON t.id = f.tx_id JOIN blocks b ON b.id = t.block_id
+JOIN denoms d ON d.id = f.denomination_id
+WHERE b.chain_id = $2 AND b.height > $3 AND b.height <= $4`
+
 func (t *tool) fees(ctx context.Context, addr string, lo, hi int64) (map[string]*big.Int, int, error) {
 	out := map[string]*big.Int{}
 	n := 0
@@ -421,9 +432,7 @@ func (t *tool) fees(ctx context.Context, addr string, lo, hi int64) (map[string]
 		out[denom].Add(out[denom], v)
 		n++
 		return nil
-	}, `SELECT f.amount::text, d.base FROM fees f JOIN txes t ON t.id = f.tx_id JOIN blocks b ON b.id = t.block_id
-JOIN denoms d ON d.id = f.denomination_id
-WHERE f.payer_address_id = (SELECT id FROM addresses WHERE address = $1) AND b.chain_id = $2 AND b.height > $3 AND b.height <= $4`,
+	}, feesSQL,
 		addr, t.chainID, lo, hi)
 	return out, n, err
 }
