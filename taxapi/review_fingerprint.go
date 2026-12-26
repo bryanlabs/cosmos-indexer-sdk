@@ -134,7 +134,7 @@ func (s *Server) reviewEvidenceInSnapshot(chain string, addresses []string, ev *
 	for _, exact := range moved {
 		writeFinancialFingerprintRow(h, "fee_move", exact)
 	}
-	if err := s.writeFeeGrantFingerprint(h, chain, addresses, ev); err != nil {
+	if err := s.writeFeeGrantFingerprint(h, chain, addresses, moves, mp, ev); err != nil {
 		return "", err
 	}
 	// Block event rows are derived at read time, so hash what they derive to.
@@ -160,15 +160,18 @@ func (s *Server) reviewEvidenceInSnapshot(chain string, addresses []string, ev *
 // writeFeeGrantFingerprint hashes the fees a fee grant paid that are stored
 // against an account other than the granter. walletFees reads them at the
 // granter, so they change both wallets' fees. The granter's digest has nothing
-// else of them, so the whole fee and its outcome are hashed, and their blocks
+// else of them, so the whole fee, its outcome, whether a failed transaction ran
+// (feeChargedCondition) and its place in the block are hashed, and their blocks
 // and times join the evidence check. The stored payer's digest already has the
-// fee, its transaction and its block, so only the granter is added. A fee
-// stored at its granter is already hashed as one, and wallets with none of
-// these keep their digests.
-func (s *Server) writeFeeGrantFingerprint(h hash.Hash, chain string, addresses []string, ev *evidenceCollector) error {
+// fee, its transaction and its block, so only the granter is added, as it is to
+// the digest of the payer a move had given the fee to. A fee stored at its
+// granter is already hashed as one, and wallets with none of these keep their
+// digests. moves and mp are feeMovesRel's.
+func (s *Server) writeFeeGrantFingerprint(h hash.Hash, chain string, addresses []string, moves string, mp map[string]any, ev *evidenceCollector) error {
 	grants := s.feeGrantsRel()
 	rows, err := s.db.Raw(`SELECT t.block_id, b.time_stamp,
- jsonb_build_array(g.granter, f.id, f.payer_address_id, f.amount::text, d.base, t.hash, t.code, o.charged, b.time_stamp, c.chain_id)::text
+ jsonb_build_array(g.granter, f.id, f.payer_address_id, f.amount::text, d.base, t.hash, t.code, o.charged, b.time_stamp, c.chain_id,
+ t.code <> 0 AND EXISTS (SELECT 1 FROM messages ran WHERE ran.tx_id = t.id AND NOT ran.opaque), p.block_index)::text
  FROM `+grants+` g JOIN fees f ON f.tx_id = g.tx_id
  LEFT JOIN addresses ga ON ga.address = g.granter
  JOIN denoms d ON d.id = f.denomination_id
@@ -176,6 +179,7 @@ func (s *Server) writeFeeGrantFingerprint(h hash.Hash, chain string, addresses [
  JOIN blocks b ON b.id = t.block_id
  JOIN chains c ON c.id = b.chain_id
  LEFT JOIN tax_failed_tx_fees o ON o.tx_id = f.tx_id
+ LEFT JOIN tx_block_positions p ON p.tx_id = t.id
  WHERE g.granter IN @addrs AND f.payer_address_id IS DISTINCT FROM ga.id AND c.chain_id IN @chains
  ORDER BY f.id`, map[string]any{evChains: chainIDs(chain), "addrs": addresses}).Rows()
 	if err != nil {
@@ -200,11 +204,20 @@ func (s *Server) writeFeeGrantFingerprint(h hash.Hash, chain string, addresses [
 	if err != nil {
 		return err
 	}
-	rows, err = s.db.Raw(`SELECT jsonb_build_array(f.id, g.granter)::text
+	granted := `SELECT f.id, g.granter
  FROM fees f JOIN addresses a ON a.id = f.payer_address_id
- JOIN `+grants+` g ON g.tx_id = f.tx_id
- WHERE a.address IN @addrs AND g.granter <> a.address
- ORDER BY f.id`, map[string]any{"addrs": addresses}).Rows()
+ JOIN ` + grants + ` g ON g.tx_id = f.tx_id
+ WHERE a.address IN @addrs AND g.granter <> a.address`
+	if moves != feeMovesEmpty {
+		granted += `
+ UNION ALL SELECT f.id, g.granter
+ FROM ` + moves + ` mv JOIN addresses a ON a.id = mv.payer_id
+ JOIN fees f ON f.tx_id = mv.tx_id AND f.payer_address_id = mv.indexed_payer_id
+ JOIN ` + grants + ` g ON g.tx_id = mv.tx_id
+ WHERE a.address IN @addrs AND g.granter <> a.address`
+	}
+	rows, err = s.db.Raw(`SELECT jsonb_build_array(id, granter)::text FROM (`+granted+`) granted ORDER BY id`,
+		withParams(mp, map[string]any{"addrs": addresses})).Rows()
 	if err != nil {
 		return err
 	}

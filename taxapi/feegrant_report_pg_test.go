@@ -156,14 +156,35 @@ func TestReviewFingerprintGrantedFeesPostgres(t *testing.T) {
 	all := digests()
 	require.NoError(t, db.Exec("DELETE FROM tax_fee_grants WHERE tx_id <> 4").Error)
 	stored := digests()
-	for _, addr := range []string{grantSigner, grantGranter, grantUnlisted} {
+	for _, addr := range []string{grantSigner, grantGranter, grantUnlisted, grantMultisig} {
 		require.NotEqual(t, stored[addr], all[addr], addr)
 	}
-	for _, addr := range []string{grantMultisig, grantBystand} {
-		require.Equal(t, stored[addr], all[addr], addr)
-	}
+	require.Equal(t, stored[grantBystand], all[grantBystand])
 	require.NoError(t, db.Exec("DELETE FROM tax_fee_grants").Error)
 	require.Equal(t, stored, digests(), "a grant whose fee is stored under the granter adds nothing")
+}
+
+// What a granter's fees say changes when a failed transaction's messages are
+// decoded or its place in the block is filled in, so its digest changes too.
+func TestReviewFingerprintFollowsGrantedTransactionReplayPostgres(t *testing.T) {
+	db := feeGrantReportDB(t)
+	s := NewServer(db, nil, DefaultNativeAsset)
+	digest := func(addr string) string {
+		d, err := s.currentReviewFingerprint(apiMainnet, []string{addr}, time.Time{}, time.Time{})
+		require.NoError(t, err)
+		return d
+	}
+	granted := []string{"GRANTEDOK", "GRANTEDFAILED", "STOREDUNDERGRANTER", "GRANTEDANDMOVED"}
+	require.Equal(t, [][]string{granted}, grantReportFees(t, s, grantGranter))
+	before, bystander := digest(grantGranter), digest(grantBystand)
+	require.NoError(t, db.Exec("INSERT INTO message_types(id,message_type) VALUES (1,'/cosmos.bank.v1beta1.MsgSend')").Error)
+	require.NoError(t, db.Exec("INSERT INTO messages(id,tx_id,message_type_id,message_index,opaque) VALUES (1,9,1,0,false)").Error)
+	require.Equal(t, [][]string{append(granted, "GRANTEDUNCHARGED")}, grantReportFees(t, s, grantGranter))
+	ran := digest(grantGranter)
+	require.NotEqual(t, before, ran)
+	require.NoError(t, db.Exec("INSERT INTO tx_block_positions(tx_id,block_index) VALUES (1,4)").Error)
+	require.NotEqual(t, ran, digest(grantGranter))
+	require.Equal(t, bystander, digest(grantBystand))
 }
 
 // Readiness and the classification digest link a transaction to its signer,
