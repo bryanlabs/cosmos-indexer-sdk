@@ -10,12 +10,18 @@ import (
 )
 
 // DefaultReportRowCap is the largest wallet history, in taxable event rows,
-// that a report is built from on request. A report holds its whole input in
-// memory before pricing. Measured on 2026-11-22, the input costs about 1 KB
-// per row (599,936 rows came to 618 MB), and the API pod's limit is 512 MiB,
-// shared with every other request. 250,000 rows is about 250 MB, under half
-// the limit, which leaves room for the priced rows and the CSV built after.
+// that a report is built from on request. A report holds its whole input, its
+// priced rows and its CSV in memory. Fees are not in that count: a report's
+// events and fees together are held to reportRowsPerCap times the cap as they
+// are read. Measured on 2026-12-26 under the API pod's GOMEMLIMIT of 1600 MiB,
+// a report of 250,000 events and 250,000 fees peaked at 1.56 GiB and one of
+// 500,000 fees at 1.48 GiB, inside the pod's 2 GiB; 1,043,063 fees took 2.44.
 const DefaultReportRowCap = 250000
+
+// reportRowsPerCap times the row cap is the most event and fee rows a report
+// reads together. A fee row takes about 60% of the memory of an event row, so
+// a wallet with few events may have more fees than the cap.
+const reportRowsPerCap = 2
 
 // reportRowCapSQL counts a wallet's rows in the period, stopping one past the
 // cap. The OFFSET 0 fence keeps the address indexes in charge, as in
@@ -49,8 +55,9 @@ const reportRowCapSpanSQL = `SELECT min(timestamp) AS first, max(timestamp) AS l
 // 4MB and rechecking every row of each heap page it touches.
 const reportRowCapWorkMem = "64MB"
 
-// reportTooLarge is returned before any report input is read when the
-// wallets have more rows than a report can hold in memory on request.
+// reportTooLarge is returned when the wallets have more rows than a report can
+// hold in memory on request: before any input is read when their events alone
+// pass the cap, and while it is read when their events and fees together do.
 type reportTooLarge struct {
 	Limit int64
 }
@@ -80,6 +87,46 @@ func (s *Server) SetReportRowCap(rows int64) {
 		rows = 0
 	}
 	s.reportRowCap = rows
+}
+
+// reportRowBudget is the rows a report being read may still hold. A nil budget
+// has no limit.
+type reportRowBudget struct {
+	limit, used int64
+}
+
+// newReportRowBudget is a full budget for one report, or for one window of a
+// report read in windows, and nil when the row cap is off.
+func (s *Server) newReportRowBudget() *reportRowBudget {
+	if s.reportRowCap <= 0 {
+		return nil
+	}
+	return &reportRowBudget{limit: s.reportRowCap * reportRowsPerCap}
+}
+
+// take counts rows already read against the budget.
+func (b *reportRowBudget) take(rows int) error {
+	if b == nil {
+		return nil
+	}
+	if b.over(int64(rows)) {
+		return reportTooLarge{Limit: b.limit}
+	}
+	b.used += int64(rows)
+	return nil
+}
+
+// over reports whether rows more would pass the budget.
+func (b *reportRowBudget) over(rows int64) bool {
+	return b != nil && b.used+rows > b.limit
+}
+
+// limitSQL stops a read one row past the budget, enough for take to refuse it.
+func (b *reportRowBudget) limitSQL() string {
+	if b == nil {
+		return ""
+	}
+	return fmt.Sprintf(" LIMIT %d", b.limit-b.used+1)
 }
 
 // checkReportRowCap refuses a report whose wallets together have more rows in

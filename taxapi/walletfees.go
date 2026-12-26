@@ -43,6 +43,9 @@ const feeOutcomeUnknownColumn = `(txes.code <> 0 AND NOT EXISTS (
 // A fee grant charges the granter, but blocks indexed before the indexer read
 // the granter stored the signer as the payer. As in ledgerFees, a fee in
 // tax_fee_grants is only ever its granter's, whichever account is stored.
+//
+// The fees count against the report's row budget: a fee sponsor can have over
+// a million in a year, more than a report can hold.
 func (s *Server) walletFees(chain, addr string, start, end time.Time) ([]feeRec, error) {
 	if s.readOnlyLedger {
 		return s.effectiveWalletFees(chain, addr, start, end)
@@ -91,7 +94,7 @@ func (s *Server) walletFees(chain, addr string, start, end time.Time) ([]feeRec,
 			}
 		}
 	}
-	own, err := s.ownFees(moves, grants, end.Sub(start), args)
+	own, stored, err := s.ownFees(moves, grants, end.Sub(start), args)
 	if err != nil {
 		return nil, err
 	}
@@ -110,10 +113,20 @@ func (s *Server) walletFees(chain, addr string, start, end time.Time) ([]feeRec,
  AND blocks.time_stamp >= @start AND blocks.time_stamp < @end` + bounds + ` OFFSET 0) fees
  LEFT JOIN denoms ON denoms.id = fees.denomination_id
  WHERE ` + fenced(feeChargedCondition) + `
- ORDER BY ts, fee_id`
+ ORDER BY ts, fee_id` + s.rowBudget.limitSQL()
 	var fees []feeRec
-	err = s.db.Raw(query, args).Scan(&fees).Error
-	return fees, err
+	if err := s.db.Raw(query, args).Scan(&fees).Error; err != nil {
+		// Out of time on a wallet with more fees than the report may hold is
+		// the wallet's size, as in readReviewWindows, not an upstream fault.
+		if isReadDeadline(err) && s.rowBudget.over(stored) {
+			return nil, reportTooLarge{Limit: s.rowBudget.limit}
+		}
+		return nil, err
+	}
+	if err := s.rowBudget.take(len(fees)); err != nil {
+		return nil, err
+	}
+	return fees, nil
 }
 
 // indexedFees is the most fee rows a wallet is stored as the payer or granter
@@ -128,10 +141,11 @@ const (
 )
 
 // ownFees is the relation of the wallet's fee rows for walletFees, adding its
-// parameters to args. A fee grant decides whose a fee is before anything else.
+// parameters to args, and the wallet's stored fee rows over all time, counted
+// no further than the choice of relation needs. A fee grant decides whose a fee is before anything else.
 // Without one, a fee in tax_fee_payer_moves is its true payer's: it leaves the
 // stored payer's fees and joins the true payer's.
-func (s *Server) ownFees(moves, grants string, period time.Duration, args map[string]any) (string, error) {
+func (s *Server) ownFees(moves, grants string, period time.Duration, args map[string]any) (string, int64, error) {
 	const row = `SELECT f.id, f.tx_id, f.amount, f.denomination_id FROM `
 	most := indexedFees
 	if period <= shortPeriod {
@@ -141,13 +155,13 @@ func (s *Server) ownFees(moves, grants string, period time.Duration, args map[st
 	var stored int64
 	if err := s.db.Raw(`SELECT (SELECT count(*) FROM (SELECT 1 FROM fees WHERE payer_address_id = @payer LIMIT @most) p)
  + (SELECT count(*) FROM (SELECT 1 FROM `+grants+` g WHERE g.granter = @addr LIMIT @most) g)`, args).Scan(&stored).Error; err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if stored > most {
 		return row + `fees f
  LEFT JOIN ` + grants + ` g ON g.tx_id = f.tx_id
  LEFT JOIN ` + moves + ` mx ON mx.tx_id = f.tx_id AND mx.indexed_payer_id = f.payer_address_id
- WHERE CASE WHEN g.tx_id IS NULL THEN COALESCE(mx.payer_id, f.payer_address_id) = @payer ELSE g.granter = @addr END`, nil
+ WHERE CASE WHEN g.tx_id IS NULL THEN COALESCE(mx.payer_id, f.payer_address_id) = @payer ELSE g.granter = @addr END`, stored, nil
 	}
 	ungranted := `NOT EXISTS (SELECT 1 FROM ` + grants + ` g WHERE g.tx_id = f.tx_id)`
 	return row + `fees f WHERE f.payer_address_id = @payer AND ` + ungranted + `
@@ -155,7 +169,7 @@ func (s *Server) ownFees(moves, grants string, period time.Duration, args map[st
  UNION ALL ` + row + moves + ` mv
  JOIN fees f ON f.tx_id = mv.tx_id AND f.payer_address_id = mv.indexed_payer_id
  WHERE mv.payer_id = @payer AND ` + ungranted + `
- UNION ALL ` + row + grants + ` g JOIN fees f ON f.tx_id = g.tx_id WHERE g.granter = @addr`, nil
+ UNION ALL ` + row + grants + ` g JOIN fees f ON f.tx_id = g.tx_id WHERE g.granter = @addr`, stored, nil
 }
 
 // feeGrantsRel is the relation (tx_id, granter) of the fees a fee grant paid.

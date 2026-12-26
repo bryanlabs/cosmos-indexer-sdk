@@ -316,6 +316,7 @@ func (s *Server) readReviewWindows(chain string, addresses []string, start, end 
 		}
 		review, err = s.reviewedWindows(reader, chain, addresses, windows, decisions, func(window reportWindow) (reportInput, error) {
 			phases := reader.privateReadPhases(addresses, window.Start, window.End, "snapshot")
+			reader.rowBudget = s.newReportRowBudget()
 			input, err := reader.walletInputInSnapshot(chain, addresses, window.Start, window.End, false, eras, phases)
 			var required reportReadinessRequired
 			if errors.As(err, &required) {

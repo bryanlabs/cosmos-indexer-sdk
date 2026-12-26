@@ -58,6 +58,9 @@ type Server struct {
 	// reportRowCap is the largest wallet history a report reads on request;
 	// zero reads every row.
 	reportRowCap int64
+	// rowBudget is, on a read snapshot's reader, the rows the report being
+	// read may still hold.
+	rowBudget *reportRowBudget
 	// reviewWindowsTimeoutOverride, when set, replaces
 	// reportReviewWindowsTimeout.
 	reviewWindowsTimeoutOverride time.Duration
@@ -664,6 +667,9 @@ func (s *Server) loadWalletRows(chain, addr string, start, end time.Time, refund
 	}
 
 	phases.next("fees")
+	if err := s.rowBudget.take(len(events)); err != nil {
+		return walletRows{}, err
+	}
 	fees, err := s.walletFees(chain, addr, start, end)
 	if err != nil {
 		return walletRows{}, err

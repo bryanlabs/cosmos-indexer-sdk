@@ -148,6 +148,8 @@ func (s *Server) readWalletInput(chain string, addresses []string, start, end ti
 		var err error
 		if storedPayers {
 			reader.feeMovesOff = true
+		} else {
+			reader.rowBudget = s.newReportRowBudget()
 		}
 		input, err = reader.walletInputInSnapshot(chain, addresses, start, end, fingerprint, eras, phases)
 		return err
@@ -190,6 +192,9 @@ func (s *Server) walletInputInSnapshot(chain string, addresses []string, start, 
 			phases.next("legacy_rows")
 			events, fees, err := s.legacyWalletRows(eras, addr, start, end)
 			if err != nil {
+				return input, err
+			}
+			if err := s.rowBudget.take(len(events) + len(fees)); err != nil {
 				return input, err
 			}
 			rows = withLegacyRows(rows, events, fees)
