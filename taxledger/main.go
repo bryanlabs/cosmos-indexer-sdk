@@ -211,6 +211,8 @@ func main() {
 	feeFixWrite := flag.Bool("failed-fees-correct-write", false, "update the rows; without it the correction only writes its files")
 	feeFixBefore := flag.String("failed-fees-correct-expect-before-sha256", "", "store nothing unless the correction's before.jsonl has this digest")
 	feeFixAfter := flag.String("failed-fees-correct-expect-after-sha256", "", "store nothing unless the correction's after.jsonl has this digest")
+	feeAudit := flag.String("failed-fees-audit", "", "read only: new private file listing every recorded failed-tx fee outcome from -floor below -failed-fees-audit-to that differs from the cached block its row is dated at")
+	feeAuditTo := flag.Int64("failed-fees-audit-to", 0, "with -failed-fees-audit: the first height not read")
 	recheck := flag.Bool("recheck-holes", false, "recheck recorded index holes against cached blocks (dry run unless --apply)")
 	apply := flag.Bool("apply", false, "apply an index-hole recheck or a ledger scan back, requires --backup")
 	backup := flag.String("backup", "", "new private JSONL backup file on durable storage for an index-hole recheck or a ledger scan back")
@@ -251,11 +253,11 @@ func main() {
 	if *flowsPrefetch != 0 && (!*flows || strings.TrimSpace(*flowsVersion) == "") {
 		log.Fatal("commission wallet prefetch requires private versioned commission collection")
 	}
-	otherOp := *flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *feeFix != ""
+	otherOp := *flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *feeFix != "" || *feeAudit != ""
 	if err := validateBalanceRebuildFlags(*daysRebuild, *daysRebuildFrom, *daysInvalidateFrom, *daysInvalidateTo, otherOp || *recheck || *repeated || *daysDeferred || *daysAppendDry != "" || *apply || *backup != "", *daysRebuildBefore, *daysRebuildAfter); err != nil {
 		log.Fatal(err)
 	}
-	if *feeFix != "" && (*flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *daysRebuild != "" || *daysDeferred) {
+	if *feeFix != "" && (*flows || *daysAppend || *daysFrom != "" || *failedTo > 0 || *deriveLabels != "" || *feeAudit != "" || *daysRebuild != "" || *daysDeferred) {
 		log.Fatal("-failed-fees-correct cannot be combined with another ledger operation")
 	}
 	if *daysAppendDry != "" && (otherOp || *recheck || *repeated || *daysRebuild != "" || *daysDeferred || *apply || *backup != "") {
@@ -537,6 +539,25 @@ func main() {
 		correctFailedFees(*feeFix, *feeFixSHA, *feeFixOut, *feeFixWrite, expect, func(ids []uint, before, after, rollback io.Writer) (taxapi.FailedFeeCorrection, error) {
 			return srv.CorrectFailedTxFees(*chain, node, ids, *feeFixWrite, before, after, rollback, expect, log.Printf)
 		})
+		return
+	}
+	if *feeAudit != "" {
+		if *feeAuditTo <= *floor {
+			log.Fatal("-failed-fees-audit requires -failed-fees-audit-to above -floor")
+		}
+		f, err := os.OpenFile(*feeAudit, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err != nil {
+			log.Fatal(err)
+		}
+		n, err := srv.AuditFailedTxFees(*chain, node, *floor, *feeAuditTo, *chunk, *workers, f, log.Printf)
+		if cerr := f.Close(); cerr != nil && err == nil {
+			err = cerr
+		}
+		if err != nil {
+			log.Fatalf("failed-fee audit: %v", err)
+		}
+		log.Printf("failed-fee audit done: %d rows in %d blocks, %d same, %d missed charges of %d payers by code %v, %d other differences, %d unsettled, %d rows in %d blocks not cached",
+			n.Rows, n.Blocks, n.Same, n.Missed, n.MissedPayers, n.ByCode, n.Other, n.Unsettled, n.NotCachedRows, n.NotCached)
 		return
 	}
 	if *failedTo > 0 {

@@ -3,6 +3,7 @@ package taxapi
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -100,6 +101,17 @@ func TestCorrectFailedTxFeesPostgres(t *testing.T) {
 		r, err := s.CorrectFailedTxFees("mainnet", node, []uint{1, 2, 3, 4, 5, 2}, write, &before, &after, &rollback, expect, t.Logf)
 		return r, rollback.String(), err
 	}
+
+	var differ bytes.Buffer
+	audit, err := s.AuditFailedTxFees("mainnet", node, height-10, height+10, 5, 2, &differ, t.Logf)
+	require.NoError(t, err)
+	require.Equal(t, FailedFeeAudit{Rows: 5, Same: 2, Missed: 2, Other: 1, Blocks: 1, MissedPayers: 2, ByCode: map[int64]int{11: 2}}, audit)
+	require.Contains(t, differ.String(), `{"kind":"missed","tx_id":2,"height":20000000,"code":11,"payer_id":2,"stored":"","chain":"900uatom"}`)
+	require.Equal(t, 3, strings.Count(differ.String(), "\n"))
+	audit, err = s.AuditFailedTxFees("mainnet", &ledgerNode{cache: t.TempDir()}, height, height+1, 5, 2, io.Discard, t.Logf)
+	require.NoError(t, err)
+	require.Equal(t, 5, audit.NotCachedRows)
+	require.Equal(t, original, stored())
 
 	dry, _, err := run(false, RebuildExpect{})
 	require.NoError(t, err)
