@@ -719,6 +719,13 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 			}
 		}
 	}
+	for _, w := range wallets {
+		if got := settleShareRewards(events[w.addr], w.addr, s.native.Denom); len(got) > 0 {
+			events[w.addr] = got
+		} else {
+			delete(events, w.addr)
+		}
+	}
 	for _, ev := range groupLedgerRows(blockRows) {
 		for _, w := range wallets {
 			for _, a := range ev.Attrs {

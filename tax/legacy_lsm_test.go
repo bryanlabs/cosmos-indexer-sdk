@@ -164,3 +164,30 @@ func TestLegacyLSMMixedAuthzWire(t *testing.T) {
 		t.Fatalf("mixed authz: %+v", out)
 	}
 }
+
+// Before SDK 0.47 a WithdrawAll emitted only its reward event: the record
+// withdrawals and the payments to the owner ran in a cached context whose
+// events were dropped. The report reads the reward event itself, so the
+// owner's income is whole, once, with no validator to name. A failed
+// withdrawal is indexed with no events and is not income.
+func TestLegacyLSMRewardWithoutReceipts(t *testing.T) {
+	m := decodeLegacy(t, legacyRegistry(), LegacyTypeURLWithdrawAllTokenizeShareReward, fieldBytes(1, del))
+	log := &txlog.LogMessage{Events: []txlog.LogMessageEvent{
+		ev("message", [2]string{"action", LegacyTypeURLWithdrawAllTokenizeShareReward}),
+		ev("withdraw_tokenize_share_reward", [2]string{attributeWithdrawAddress, del}, [2]string{attributeAmount, "3" + lsmTestIBCDenom + "," + fixtureStakingReward}),
+	}}
+	out := classify(m, log)
+	got := map[string]string{}
+	for _, row := range out {
+		if row.ToAddr != del || row.Category != string(CategoryReward) || row.ValidatorAddress != "" {
+			t.Fatalf("wrong reward: %+v", row)
+		}
+		got[row.Denom] = row.Amount
+	}
+	if len(out) != 2 || got[fixtureNativeDenom] != "350" || got[lsmTestIBCDenom] != "3" {
+		t.Fatalf("rewards = %v", got)
+	}
+	if out := classify(m, &txlog.LogMessage{}); len(out) != 0 {
+		t.Fatalf("a failed withdrawal is income: %+v", out)
+	}
+}

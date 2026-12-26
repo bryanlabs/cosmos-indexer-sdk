@@ -317,6 +317,10 @@ Three rules if you add another:
    on the message at all and come from `withdraw_tokenize_share_reward`. Do not
    attribute the internal module-account withdrawal to the owner or count both
    sides of LSM's module-account hop.
+   Before Gaia v15 (SDK 0.47) `MsgWithdrawAllTokenizeShareRecordReward` emitted
+   that event alone: the payment ran in a cached context whose events were
+   dropped. Balance walks credit it from the reward event only when the same
+   message has no receipt of it (`taxapi/sharerewards.go`).
 3. **Do not treat `ibccallbackerror-` events as committed credits.** Core
    ibc-go v8/v10 re-emits discarded application receive caches with that prefix
    on the type *and* every attribute key. A lower app's `success=true` can precede

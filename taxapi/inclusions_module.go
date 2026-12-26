@@ -89,7 +89,7 @@ func (f coinFlow) addCoinEvent(typ string, attrs [][2]string, addr string) error
 	sign := 1
 	who := attrReceiver
 	switch typ {
-	case eventCoinReceived:
+	case eventCoinReceived, ledgerRewardOnly:
 	case eventCoinSpent:
 		sign, who = -1, attrSpender
 	default:

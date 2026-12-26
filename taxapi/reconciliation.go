@@ -163,7 +163,8 @@ func buildReconciliation(addr, denom string, start, end time.Time, opening, clos
 }
 
 // nativeBankFlows reuses the ledger's effective-inclusion event and fee
-// readers. Only bank events are counted, never a reward plus its bank receipt.
+// readers. Only bank events are counted, never a reward plus its bank receipt,
+// and a share record reward the chain recorded no receipt of.
 func (s *Server) nativeBankFlows(chain, addr string, lo, hi int64) (decimal.Decimal, decimal.Decimal, string, error) {
 	ids, err := s.chainRowIDs(chain)
 	if err != nil {
@@ -200,7 +201,7 @@ func (s *Server) nativeBankFlows(chain, addr string, lo, hi int64) (decimal.Deci
 	}
 	rel, rp := s.effectiveRel()
 	msgSQL, blockSQL, _ := s.ledgerQueries(rel)
-	types := []string{"coin_received", "coin_spent"}
+	types := []string{"coin_received", "coin_spent", ledgerShareReward}
 	if early {
 		types = append(types, "complete_unbonding")
 	}
@@ -212,7 +213,7 @@ func (s *Server) nativeBankFlows(chain, addr string, lo, hi int64) (decimal.Deci
 	if err := s.db.Raw(blockSQL, params).Scan(&blockRows).Error; err != nil {
 		return decimal.Zero, decimal.Zero, "unavailable", err
 	}
-	events := append(groupLedgerRows(msgRows), groupLedgerRows(blockRows)...)
+	events := append(messageLedgerEvents(msgRows, addr, s.native.Denom), groupLedgerRows(blockRows)...)
 	if early {
 		prev, unknown, err := s.prev6Events(ids, addr, lo, hi)
 		if err != nil {
@@ -256,7 +257,7 @@ func bankFlowSums(events []ledgerEvent, fees []ledgerFee, addr, denom string, ea
 		for _, rec := range ev.records() {
 			received, spent := false, false
 			switch ev.Type {
-			case "coin_received":
+			case "coin_received", ledgerRewardOnly:
 				received = rec["receiver"] == addr
 			case "coin_spent":
 				spent = rec["spender"] == addr

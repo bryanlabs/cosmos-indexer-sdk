@@ -915,7 +915,7 @@ func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledge
 	one := decimal.NewFromInt(1)
 	for _, rec := range ev.records() {
 		switch ev.Type {
-		case "coin_received", "coin_spent":
+		case "coin_received", ledgerRewardOnly, "coin_spent":
 			who := rec["receiver"]
 			if ev.Type == "coin_spent" {
 				who = rec["spender"]
@@ -928,10 +928,10 @@ func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledge
 				return fmt.Errorf("%s at height %d: %w", ev.Type, ev.Height, err)
 			}
 			for _, c := range coins {
-				if ev.Type == "coin_received" {
-					subInt(liquid, c.Denom, c.Amount.BigInt())
-				} else {
+				if ev.Type == "coin_spent" {
 					addInt(liquid, c.Denom, c.Amount.BigInt())
+				} else {
+					subInt(liquid, c.Denom, c.Amount.BigInt())
 				}
 			}
 		case "transfer":
@@ -1144,7 +1144,7 @@ func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledge
 func redeemedTokensByEvent(in ledgerInput) map[uint64]*big.Int {
 	byMsg := map[uint64][]ledgerEvent{}
 	for _, ev := range in.Events {
-		if ev.Phase == phaseTx && ev.Msg != 0 {
+		if ev.Phase == phaseTx && ev.Msg != 0 && ev.Type != ledgerRewardOnly {
 			byMsg[ev.Msg] = append(byMsg[ev.Msg], ev)
 		}
 	}

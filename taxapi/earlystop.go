@@ -187,7 +187,7 @@ func (s *Server) unnamedStopAbove(ids []int64, addr, operator string, floor, hi 
 			if err := s.db.Raw(blockQuery, withParams(params, map[string]any{"types": ledgerBlockTypes})).Scan(&blockRows).Error; err != nil {
 				return 0, fmt.Errorf("block events: %w", err)
 			}
-			events := append(groupLedgerRows(msgRows), groupLedgerRows(blockRows)...)
+			events := append(messageLedgerEvents(msgRows, addr, s.native.Denom), groupLedgerRows(blockRows)...)
 			for h, evs := range attributed {
 				if h > bot && h <= top {
 					events = append(events, evs...)

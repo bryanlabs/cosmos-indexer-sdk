@@ -43,6 +43,15 @@ new change rows, not that a small difference is rounded away. Wallet rows and
 append resume markers commit together. A below-day-end node cannot record a
 completed wallet. Old `not_reached` rows are redone despite resume markers.
 
+## Share record rewards paid without a receipt
+
+Before Gaia v15 `MsgWithdrawAllTokenizeShareRecordReward` emitted only
+`withdraw_tokenize_share_reward`, with no `coin_received`. The walk-back, the
+segmented rebuild and the reconciliation credit that amount when the message
+has no receipt of it (`settleShareRewards`), so a message with both is counted
+once. Days stored before this change stay wrong before each such withdrawal
+until those wallets are rebuilt from their first day.
+
 ## Correct a reindexed range
 
 The indexer supports `base.reindex`, a height-input file and

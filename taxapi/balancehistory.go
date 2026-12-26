@@ -839,7 +839,7 @@ type ledgerAttrRow struct {
 }
 
 var (
-	ledgerMessageTypes = []string{"coin_received", "coin_spent", "delegate", "unbond", "redelegate", "cancel_unbonding_delegation", "tokenize_shares", "redeem_shares"}
+	ledgerMessageTypes = []string{"coin_received", "coin_spent", "delegate", "unbond", "redelegate", "cancel_unbonding_delegation", "tokenize_shares", "redeem_shares", ledgerShareReward}
 	ledgerBlockTypes   = []string{"coin_received", "coin_spent", "complete_unbonding"}
 )
 
@@ -888,7 +888,7 @@ func (s *Server) ledgerStakeEvents(ids []int64, addr, operator string, lo, hi in
 	if err != nil {
 		return nil, nil, err
 	}
-	events := append(groupLedgerRows(msgRows), groupLedgerRows(blockRows)...)
+	events := append(messageLedgerEvents(msgRows, addr, s.native.Denom), groupLedgerRows(blockRows)...)
 	records, err := s.shareRecordEventsFor(rel, rp, ids, addr, lo, hi)
 	if err != nil {
 		return nil, nil, err
