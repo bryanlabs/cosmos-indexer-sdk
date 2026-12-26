@@ -91,9 +91,21 @@ it, so every run also follows changes by when they were written.
 - An account is held, its days untouched and the reason in `held`, when it
   names more than `-days-stale-rows` (20,000) event rows, is deferred, has
   days fenced or pending a reindex, is a validator's consensus account, failed
-  three times, or would turn an exact day incomplete. The log counts held
+  three times, would turn an exact day incomplete, or would replace an exact
+  stored figure with a rounded one. The log counts held
   accounts every run. Use `-days-rebuild`, or `-days-append -days-stale-held`
   with a higher `-days-stale-rows`; a new change also retries it.
+- A walk starts at the newest block, so an undelegation made since a day was
+  stored gives that day's stake a rounding bound it was stored without. Where
+  the walk agrees with the stored figure within that bound, the stored figure
+  and its own bound (or none) stay, whatever else of the day changes. Where a
+  figure stored without a bound is contradicted by a rounded one, the account
+  is held.
+- The events `taxpoolpayout` loads into the Gaia v11 upgrade block
+  (`tax.ReconstructedBlocks`) reach no journal table, so loading them queues
+  nobody. A later change of that block queues only the accounts its
+  transactions and the events the chain returned name, never everyone the
+  rebuilt events paid: those have their own rebuild and holds.
 - `tax_balance_holds` keeps an account out of this rebuild for good, whatever
   changes later and also with `-days-stale-held`:
   `-days-hold-add=<file> -days-hold-reason=<why> -days-hold-by=<who>`, with

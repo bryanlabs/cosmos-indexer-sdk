@@ -1,11 +1,14 @@
 package taxapi
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/DefiantLabs/cosmos-indexer/tax"
+	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -433,6 +436,181 @@ func TestStaleDiff(t *testing.T) {
 			require.Len(t, got.drop, c.drop, name)
 		}
 	}
+}
+
+// A walk's rounding never reaches a figure stored without it: the stored
+// figure stands where the walk agrees within its bound, and the account is
+// held where it does not. Liquid balances and figures the walk has exact are
+// taken as walked.
+func TestStaleDiffKeepsExactFigures(t *testing.T) {
+	stake := func(liquid, v, bound string) string {
+		h := storedHoldings{Liquid: map[string]string{apiUatom: liquid}}
+		if v != "" {
+			h.Delegations = map[string]string{"v1": v}
+		}
+		if bound != "" {
+			h.DelegationError = map[string]string{"v1": bound}
+		}
+		b, err := json.Marshal(h)
+		require.NoError(t, err)
+		return string(b)
+	}
+	day := func(n int, holdings string) BalanceDay {
+		return BalanceDay{Day: correctionDay(n), Height: int64(n), AnchorHeight: 7, Holdings: holdings}
+	}
+	unbond := func(v, bound string) string {
+		if bound == "" {
+			return `{"unbonding":{"v1":"` + v + `"}}`
+		}
+		return `{"unbonding":{"v1":"` + v + `"},"unbonding_error":{"v1":"` + bound + `"}}`
+	}
+	for name, c := range map[string]struct {
+		old, rows, put []BalanceDay
+		drop           int
+		held           string
+	}{
+		"bound only":               {old: []BalanceDay{day(2, stake("5", "100", ""))}, rows: []BalanceDay{day(2, stake("5", "100", "1"))}},
+		"rounded within its bound": {old: []BalanceDay{day(2, stake("5", "100", ""))}, rows: []BalanceDay{day(2, stake("5", "99", "1"))}},
+		"liquid moved, stake kept": {
+			old: []BalanceDay{day(2, stake("5", "100", ""))}, rows: []BalanceDay{day(2, stake("6", "99", "1"))},
+			put: []BalanceDay{day(2, stake("6", "100", ""))},
+		},
+		"moved on a later day only": {
+			old: []BalanceDay{day(2, stake("5", "100", ""))}, rows: []BalanceDay{day(2, stake("5", "99", "1")), day(4, stake("6", "99", "1"))},
+			put: []BalanceDay{day(4, stake("6", "100", ""))},
+		},
+		"stored stake changes inside a walked row": {
+			old: []BalanceDay{day(2, stake("5", "100", "")), day(3, stake("5", "101", ""))}, rows: []BalanceDay{day(2, stake("6", "100", "1"))},
+			put: []BalanceDay{day(2, stake("6", "100", "")), day(3, stake("6", "101", ""))},
+		},
+		"no stake stored, bound on nothing": {old: []BalanceDay{day(2, stake("5", "", ""))}, rows: []BalanceDay{day(2, stake("5", "", "1"))}},
+		"contradicted":                      {old: []BalanceDay{day(2, stake("5", "100", ""))}, rows: []BalanceDay{day(2, stake("5", "150", "1"))}, held: staleHeldRounded},
+		"stake found late, rounded":         {old: []BalanceDay{day(2, stake("5", "", ""))}, rows: []BalanceDay{day(2, stake("5", "150", "1"))}, held: staleHeldRounded},
+		"exact change":                      {old: []BalanceDay{day(2, stake("5", "100", ""))}, rows: []BalanceDay{day(2, stake("5", "150", ""))}, put: []BalanceDay{day(2, stake("5", "150", ""))}},
+		"wider bound":                       {old: []BalanceDay{day(2, stake("5", "100", "1"))}, rows: []BalanceDay{day(2, stake("5", "99", "2"))}},
+		"bound stored, figure moved":        {old: []BalanceDay{day(2, stake("5", "100", "1"))}, rows: []BalanceDay{day(2, stake("5", "150", "2"))}, put: []BalanceDay{day(2, stake("5", "150", "2"))}},
+		"bound gone":                        {old: []BalanceDay{day(2, stake("5", "100", "1"))}, rows: []BalanceDay{day(2, stake("5", "100", ""))}, put: []BalanceDay{day(2, stake("5", "100", ""))}},
+		"unbonding within its bound":        {old: []BalanceDay{day(2, unbond("70", ""))}, rows: []BalanceDay{day(2, unbond("69", "1"))}},
+		"unbonding contradicted":            {old: []BalanceDay{day(2, unbond("70", ""))}, rows: []BalanceDay{day(2, unbond("60", "1"))}, held: staleHeldRounded},
+		"never stored":                      {rows: []BalanceDay{day(2, stake("5", "99", "1"))}, put: []BalanceDay{day(2, stake("5", "99", "1"))}},
+	} {
+		got, err := staleDiff(nil, c.old, c.rows, "")
+		require.NoError(t, err, name)
+		require.Equal(t, c.held, got.held, name)
+		if c.held != "" {
+			continue
+		}
+		require.True(t, sameDays(c.put, got.put), "%s: puts %v", name, got.put)
+		require.Len(t, got.drop, c.drop, name)
+	}
+}
+
+// unbondAfter undelegates from the validator whose shares are worth 0.95
+// after the span was stored, so a new walk of the span rounds that stake.
+func (sc *staleScenario) unbondAfter(addr string) string {
+	sc.t.Helper()
+	v := sc.f.validators[1].op
+	done := time.Date(2025, 3, 20, 0, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	sc.f.msg(240, fxe("unbond", "validator", v, "delegator", addr, "amount", "95uatom", "completion_time", done))
+	sc.f.share(addr, v, decimal.NewFromInt(-100))
+	sc.f.unbonding[addr] = append(sc.f.unbonding[addr], segFxUnbonding{v, 240, 95})
+	return v
+}
+
+// The same against the real walk: a late transfer of an account that has
+// undelegated since its days were stored corrects its liquid balance and
+// leaves its stake exact, in the days and in the supply rollup.
+func TestAppendKeepsExactStakePostgres(t *testing.T) {
+	sc := newStaleScenario(t)
+	a, b := sc.wallets[3], testAddress(t, 90)
+	sc.f.move(a, "uatom", -40)
+	sc.f.move(b, "uatom", 40)
+	sc.build(b)
+	before := sc.stored(a)
+	read := func(r BalanceDay) ledgerHoldings {
+		h, err := decodeHoldings(r.Height, r.Holdings)
+		require.NoError(t, err)
+		return h
+	}
+	v := sc.unbondAfter(a)
+	require.Positive(t, read(before[0]).Delegations[v].Sign())
+	require.NotContains(t, read(before[0]).DelegationError, v, "the stake is stored exact")
+	require.Contains(t, read(sc.walked(a)[0]).DelegationError, v, "the new walk rounds it")
+
+	sc.lateTransfer(186, a, b, 40)
+	require.NoError(t, sc.run())
+	require.Empty(t, sc.queued())
+	after := sc.stored(a)
+	first, was := read(after[0]), read(before[0])
+	require.Equal(t, was.Delegations, first.Delegations)
+	require.Equal(t, was.DelegationError, first.DelegationError)
+	require.NotEqual(t, was.Liquid, first.Liquid, "the late transfer is in")
+	require.Equal(t, read(sc.walked(a)[0]).Liquid, first.Liquid)
+	sc.rollupHolds()
+
+	// Nothing but the rounding differs: nothing is written.
+	kept := sc.versions()
+	sc.lateTransfer(187, a, b, 0)
+	require.NoError(t, sc.run())
+	require.Equal(t, kept, sc.versions())
+	require.Empty(t, sc.queued())
+}
+
+// A stake the walk contradicts by more than its rounding is left to a person
+// when it is stored exact.
+func TestAppendHoldsContradictedExactStakePostgres(t *testing.T) {
+	sc := newStaleScenario(t)
+	a := sc.wallets[3]
+	sc.build()
+	v := sc.unbondAfter(a)
+	sc.late(186, func() {
+		sc.f.msg(186, fxe("delegate", "validator", v, "delegator", a, "amount", "950uatom", "new_shares", "1000.000000000000000000"))
+	})
+	before := sc.versions()
+	require.NoError(t, sc.run())
+	require.Equal(t, before, sc.versions())
+	require.Equal(t, staleHeldRounded, sc.held(a))
+}
+
+// The events an upgrade never emitted are rebuilt and loaded by their own
+// tool, whose rows the journal does not show. A later row of that block
+// queues the accounts it and the chain's own events name, not everyone the
+// rebuilt events paid.
+func TestStaleLeavesRebuiltEventsPostgres(t *testing.T) {
+	sc := newStaleScenario(t)
+	was := tax.ReconstructedBlocks
+	t.Cleanup(func() { tax.ReconstructedBlocks = was })
+	tax.ReconstructedBlocks = []tax.ReconstructedBlock{{ChainID: "provider-1", Height: 190, Emitted: 2}}
+	begin, end, late := testAddress(t, 90), testAddress(t, 91), testAddress(t, 92)
+	paid := []string{testAddress(t, 93), testAddress(t, 94), testAddress(t, 95)}
+	sc.f.block(190, 0, fxe("coin_received", "receiver", begin, "amount", "1uatom"), fxe("coin_received", "receiver", begin, "amount", "1uatom"))
+	sc.f.block(190, 2, fxe("coin_received", "receiver", end, "amount", "1uatom"))
+	require.NoError(t, sc.db.Exec("UPDATE block_events SET index = r.n FROM (SELECT id, row_number() OVER (PARTITION BY lifecycle_position ORDER BY id) - 1 AS n FROM block_events WHERE block_id = 190) r WHERE r.id = block_events.id").Error)
+	sc.build()
+
+	load := func() {
+		for i, p := range paid {
+			sc.f.block(190, 0, fxe("coin_received", "receiver", p, "amount", "7uatom"))
+			require.NoError(t, sc.db.Exec("UPDATE block_events SET index = ? WHERE id = (SELECT max(id) FROM block_events)", 2+8*i).Error)
+		}
+	}
+	names := func() (out []string) {
+		require.NoError(t, sc.db.Exec("DELETE FROM tax_balance_stale").Error)
+		require.NoError(t, sc.s.markStale(segChain, "cosmos", func(f string, a ...any) { sc.log = append(sc.log, fmt.Sprintf(f, a...)) }))
+		for _, q := range sc.queued() {
+			out = append(out, q.Address)
+		}
+		return out
+	}
+	load()
+	require.Empty(t, names(), "the loader's rows alone")
+	sc.late(190, func() { sc.f.msg(190, fxe("coin_received", "receiver", late, "amount", "1uatom")) })
+	require.ElementsMatch(t, []string{begin, end, late}, names())
+	require.True(t, sc.said("1 of the changed blocks hold events rebuilt"))
+
+	tax.ReconstructedBlocks[0].Height = 191
+	sc.late(190, func() {})
+	require.ElementsMatch(t, append(paid, begin, end, late), names(), "any other block is read whole")
 }
 
 // A walk of the whole span that cannot settle a day stored as exact is not
