@@ -130,6 +130,11 @@ func (s *Server) rebuildBalanceDays(chain, prefix string, node *ledgerNode, addr
 	if err := rebuildableBuild(*build); err != nil && (write || build.AppendingTo == nil) {
 		return out, err
 	}
+	if write {
+		if err := refuseSupplyBackfill(s.db, chain); err != nil {
+			return out, err
+		}
+	}
 	from, err := balanceRebuildStart(*build, fromDay)
 	if err != nil {
 		return out, err
@@ -284,6 +289,9 @@ func (s *Server) rebuildBalanceDays(chain, prefix string, node *ledgerNode, addr
 			return err
 		}
 		if err := rebuildableBuild(b); err != nil {
+			return err
+		}
+		if err := refuseSupplyBackfill(tx, chain); err != nil {
 			return err
 		}
 		if !b.FromDay.Equal(*build.FromDay) || !b.ToDay.Equal(to) || !b.UpdatedAt.Equal(build.UpdatedAt) {

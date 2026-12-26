@@ -35,6 +35,11 @@
 // -days-append also rebuilds the accounts whose history changed at a day
 // already stored, within -days-stale-budget of its start; -days-stale-baseline
 // sets the point changes are followed from.
+// -days-stale-dry-run counts, read only, what the next run would queue.
+// -days-hold-add keeps the listed accounts out of it until
+// -days-hold-release. Run the hourly job with -days-stale-budget=0 while a
+// one-off job writes, rather than suspending it: it still appends new days
+// and queues changes.
 //
 // With -days-unseeded it lists, read only, the accounts a holder list or a
 // range of newly indexed blocks names that have no stored day at all, and
@@ -166,10 +171,15 @@ func main() {
 	daysRebuildBefore := flag.String("days-rebuild-expect-before-sha256", "", "with -days-rebuild, store nothing unless the before.jsonl it writes has this digest")
 	daysRebuildAfter := flag.String("days-rebuild-expect-after-sha256", "", "with -days-rebuild, store nothing unless the after.jsonl it writes, anchor_height fields removed, has this digest")
 	daysSupply := flag.Bool("days-supply-rollup", false, "with -days-append: also store the per-day supply rollup of the appended days (tax_balance_supply_days)")
-	daysStaleBudget := flag.Duration("days-stale-budget", taxapi.DefaultStaleOptions.Budget, "with -days-append: how long after its start the run may still begin rebuilding an account whose history changed at a day already stored; negative sets no limit, 0 only queues")
+	daysStaleBudget := flag.Duration("days-stale-budget", taxapi.DefaultStaleOptions.Budget, "with -days-append: how long after its start the run may still begin rebuilding an account whose history changed at a day already stored; negative sets no limit, 0 only queues, for as long as a one-off job writes stored days or the supply rollup")
 	daysStaleRows := flag.Int("days-stale-rows", taxapi.DefaultStaleOptions.Rows, "with -days-append: hold a queued account that names more event rows than this instead of rebuilding it; negative sets no limit")
 	daysStaleHeld := flag.Bool("days-stale-held", false, "with -days-append: also try the queued accounts an earlier run held")
 	daysStaleBaseline := flag.Bool("days-stale-baseline", false, "follow index changes to stored days from now on and clear the count of unnamed ones; changes before now are not looked for, so rebuild their accounts first")
+	daysStaleDry := flag.Bool("days-stale-dry-run", false, "read only: print how many accounts the next -days-append would find with changed history at days already stored, and how many it would rebuild or hold by reason; takes -days-stale-rows and -days-stale-held")
+	daysHold := flag.String("days-hold-add", "", "file of account addresses, one per line, whose stored days no -days-append may rebuild until -days-hold-release names them; needs -days-hold-reason and -days-hold-by, prints counts only")
+	daysHoldReason := flag.String("days-hold-reason", "", "why -days-hold-add holds the accounts")
+	daysHoldBy := flag.String("days-hold-by", "", "who holds them")
+	daysHoldRelease := flag.String("days-hold-release", "", "file of held accounts, one per line, to release; one whose history changed meanwhile is rebuilt by the next run")
 	daysSupplyBackfill := flag.Bool("days-supply-backfill", false, "sum the stored days of the built span into the per-day supply rollup; read only unless -days-supply-backfill-write")
 	daysSupplyPages := flag.Int64("days-supply-backfill-pages", 20000, "table pages -days-supply-backfill reads per statement")
 	daysSupplyWrite := flag.Bool("days-supply-backfill-write", false, "store the rollup -days-supply-backfill sums")
@@ -348,8 +358,15 @@ func main() {
 	if *daysUnseeded != "" {
 		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", daysRebuildTimeout.Milliseconds()))
 	}
-	if *daysStaleHeld && !*daysAppend {
-		log.Fatal("-days-stale-held belongs to -days-append")
+	if *daysStaleHeld && !*daysAppend && !*daysStaleDry {
+		log.Fatal("-days-stale-held belongs to -days-append or -days-stale-dry-run")
+	}
+	if err := validateStaleFlags(*daysStaleDry, *daysStaleBaseline, *daysHold, *daysHoldRelease, *daysHoldReason, *daysHoldBy,
+		otherOp || *daysRebuild != "" || *daysDeferred || *daysAppendDry != "" || *daysUnseeded != "" || *daysSupplyBackfill || *recheck || *repeated || *apply || *backup != ""); err != nil {
+		log.Fatal(err)
+	}
+	if *daysStaleDry {
+		runtime = append(runtime, "default_transaction_read_only=on", fmt.Sprintf("statement_timeout=%d", daysRebuildTimeout.Milliseconds()))
 	}
 	if *daysStaleBaseline && *daysAppend {
 		log.Fatal("-days-stale-baseline runs on its own, not with -days-append")
@@ -506,6 +523,14 @@ func main() {
 	}
 	if *daysAppend {
 		appendDays(db, *chain, *daysWorkers, *daysSupply, taxapi.StaleOptions{Budget: *daysStaleBudget, Rows: *daysStaleRows, Held: *daysStaleHeld})
+		return
+	}
+	if *daysStaleDry {
+		dryRunStale(db, *chain, taxapi.StaleOptions{Rows: *daysStaleRows, Held: *daysStaleHeld})
+		return
+	}
+	if *daysHold != "" || *daysHoldRelease != "" {
+		holdDays(db, *chain, *daysHold, *daysHoldRelease, *daysHoldReason, *daysHoldBy)
 		return
 	}
 	if *daysStaleBaseline {

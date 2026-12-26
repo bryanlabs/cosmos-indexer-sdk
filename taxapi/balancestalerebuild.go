@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"sync"
@@ -45,7 +46,19 @@ const (
 	staleHeldWorse    = "an exact stored day would become incomplete"
 	staleHeldFailed   = "its rebuild failed repeatedly"
 	staleHeldClass    = "is a validator's consensus account"
+	staleHeldKept     = "is held permanently by an operator"
 )
+
+var (
+	errStaleMoved    = errors.New("stored days were rewritten during the walk-back")
+	errStaleBackfill = errors.New("a supply backfill is running and this write would void it; write once it is done")
+)
+
+// staleAccountErr is a store that failed over what it wrote rather than over
+// the state of the build, so another account may still be stored.
+type staleAccountErr struct{ error }
+
+func (e staleAccountErr) Unwrap() error { return e.error }
 
 // staleWalk is one queued account and the rows its history now shows, or
 // why it is held.
@@ -77,10 +90,12 @@ func (s *Server) rebuildStale(chain string, node *ledgerNode, workers int, began
 	}
 	var queue []BalanceStale
 	q := s.db.Where("chain = ?", chain)
-	if !opts.Held {
+	if opts.Held {
+		q = q.Where("held <> ?", staleHeldKept)
+	} else {
 		q = q.Where("held = ''")
 	}
-	if err := q.Order("marked_at, address").Find(&queue).Error; err != nil {
+	if err := q.Order("tries, marked_at, address").Find(&queue).Error; err != nil {
 		return err
 	}
 	var held int64
@@ -107,6 +122,13 @@ func (s *Server) rebuildStale(chain string, node *ledgerNode, workers int, began
 		return nil
 	}
 
+	if busy, err := supplyBackfillRuns(s.db, chain); err != nil {
+		return err
+	} else if busy {
+		logf("balance days: %d addresses with changed history wait for the supply backfill", len(queue))
+		return nil
+	}
+
 	var mu sync.Mutex
 	var got staleStored
 	var firstErr error
@@ -116,23 +138,51 @@ func (s *Server) rebuildStale(chain string, node *ledgerNode, workers int, began
 	quit := make(chan struct{})
 	defer close(quit)
 	frozen := rebuildFreezes(quit)
+	fail := func(err error) {
+		if firstErr == nil {
+			firstErr = err
+			close(stop)
+		}
+	}
+	missed := func(m BalanceStale, err error) error {
+		failed++
+		logf("balance days: an address with changed history was not rebuilt (try %d): %s", m.Tries+1, staleAccounts.ReplaceAllString(err.Error(), "an account"))
+		return run.failed(m)
+	}
+	// put stores what it can of accounts: a store that fails over one of
+	// them is tried again in halves until that one is alone.
+	var put func(accounts []staleWalk) error
+	put = func(accounts []staleWalk) error {
+		n, err := run.store(accounts)
+		var own staleAccountErr
+		switch {
+		case err == nil:
+			got.rebuilt += n.rebuilt
+			got.same += n.same
+			got.first += n.first
+			got.held += n.held
+			got.days += n.days
+			return nil
+		case !errors.As(err, &own):
+			return err
+		case len(accounts) == 1:
+			return missed(accounts[0].mark, err)
+		}
+		half := len(accounts) / 2
+		if err := put(accounts[:half]); err != nil {
+			return err
+		}
+		return put(accounts[half:])
+	}
 	// store runs under mu: the build row serializes stores anyway.
 	store := func() {
 		if len(batch) == 0 || firstErr != nil {
 			return
 		}
-		n, err := run.store(batch)
-		batch = batch[:0]
-		if err != nil {
-			firstErr = err
-			close(stop)
-			return
+		if err := put(batch); err != nil {
+			fail(err)
 		}
-		got.rebuilt += n.rebuilt
-		got.same += n.same
-		got.first += n.first
-		got.held += n.held
-		got.days += n.days
+		batch = batch[:0]
 	}
 	work := make(chan BalanceStale)
 	var wg sync.WaitGroup
@@ -153,11 +203,8 @@ func (s *Server) rebuildStale(chain string, node *ledgerNode, workers int, began
 				mu.Lock()
 				walked++
 				if err != nil {
-					failed++
-					logf("balance days: an address with changed history was not rebuilt (try %d): %s", m.Tries+1, staleAccounts.ReplaceAllString(err.Error(), "an account"))
-					if err := run.failed(m); err != nil && firstErr == nil {
-						firstErr = err
-						close(stop)
+					if err := missed(m, err); err != nil {
+						fail(err)
 					}
 				} else if batch = append(batch, r); len(batch) >= staleStoreBatch {
 					store()
@@ -172,6 +219,10 @@ func (s *Server) rebuildStale(chain string, node *ledgerNode, workers int, began
 	close(work)
 	wg.Wait()
 	store()
+	if errors.Is(firstErr, errStaleBackfill) {
+		logf("balance days: a supply backfill started, so the rest of the changed history waits: %d rebuilt, %d days written", got.rebuilt, got.days)
+		return nil
+	}
 	if firstErr != nil {
 		return fmt.Errorf("rebuild of changed history: %w", firstErr)
 	}
@@ -203,6 +254,9 @@ func (s *Server) staleRun(chain string, node *ledgerNode, opts StaleOptions) (*s
 	}
 	if build == nil || rebuildableBuild(*build) != nil {
 		return nil, nil
+	}
+	if back, err := backwardBuild(s.db, chain); err != nil || back != nil {
+		return nil, err
 	}
 	r := &staleRun{s: s, chain: chain, node: node, opts: opts, build: *build}
 	if r.ids, err = s.chainRowIDs(chain); err != nil {
@@ -270,8 +324,14 @@ func (r *staleRun) failed(m BalanceStale) error {
 func (r *staleRun) store(batch []staleWalk) (staleStored, error) {
 	var n staleStored
 	stamp := time.Now().UTC().Truncate(time.Microsecond)
+	own := false
 	err := r.s.db.Transaction(func(tx *gorm.DB) error {
 		n = staleStored{}
+		if busy, err := supplyBackfillRuns(tx, r.chain); err != nil {
+			return err
+		} else if busy {
+			return errStaleBackfill
+		}
 		var b BalanceBuild
 		if err := buildFields(tx).Clauses(clause.Locking{Strength: spanFenceLock}).Where("chain = ?", r.chain).Take(&b).Error; err != nil {
 			return err
@@ -281,7 +341,12 @@ func (r *staleRun) store(batch []staleWalk) (staleStored, error) {
 		}
 		// Another writer of stored days since the walks began owns them.
 		if !b.FromDay.Equal(*r.build.FromDay) || !b.ToDay.Equal(*r.build.ToDay) || !b.UpdatedAt.Equal(r.build.UpdatedAt) {
-			return fmt.Errorf("stored days were rewritten during the walk-back")
+			return errStaleMoved
+		}
+		if back, err := backwardBuild(tx, r.chain); err != nil {
+			return err
+		} else if back != nil {
+			return errStaleMoved
 		}
 		if err := refusePendingReindex(tx, r.chain); err != nil {
 			return err
@@ -299,15 +364,26 @@ func (r *staleRun) store(batch []staleWalk) (staleStored, error) {
 		if err := tx.Model(&BalanceDeferred{}).Where("chain = ? AND address IN ?", r.chain, addrs).Pluck("address", &deferred).Error; err != nil {
 			return err
 		}
-		waits := map[string]bool{}
+		var holds []string
+		if err := tx.Model(&BalanceHold{}).Where("chain = ? AND address IN ?", r.chain, addrs).Pluck("address", &holds).Error; err != nil {
+			return err
+		}
+		waits, kept := map[string]bool{}, map[string]bool{}
 		for _, a := range deferred {
 			waits[a] = true
 		}
+		for _, a := range holds {
+			kept[a] = true
+		}
+		own = true
 		gone, put := map[string]*supplyTotals{}, map[string]*supplyTotals{}
 		first := time.Time{}
 		for _, w := range batch {
 			a := w.mark.Address
-			if waits[a] && w.held == "" {
+			switch {
+			case kept[a]:
+				w.held = staleHeldKept
+			case waits[a] && w.held == "":
 				w.held = staleHeldDeferred
 			}
 			change, err := staleDiff(prior[a], window[a], w.rows, w.held)
@@ -365,6 +441,9 @@ func (r *staleRun) store(batch []staleWalk) (staleStored, error) {
 		}
 		return tx.Model(&BalanceBuild{}).Where("chain = ?", r.chain).Update("updated_at", stamp).Error
 	})
+	if err != nil && own {
+		err = staleAccountErr{err}
+	}
 	if err == nil && n.rebuilt > 0 {
 		r.build.UpdatedAt = stamp
 	}

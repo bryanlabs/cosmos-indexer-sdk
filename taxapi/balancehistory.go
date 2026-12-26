@@ -176,7 +176,7 @@ func (ValidatorRateSample) TableName() string { return "tax_validator_rates" }
 // The index scan and explicit hole recheck read a block's source transactions
 // to verify membership, which a stored transaction count cannot establish.
 func BalanceHistoryMigrate(db *gorm.DB) error {
-	if err := db.AutoMigrate(&FailedTxFee{}, &FeeGrantUse{}, &FeePayerMove{}, &LedgerScan{}, &ValidatorConsensus{}, &IndexHole{}, &IndexHoleAddress{}, &ValidatorRateSample{}, &BalanceDay{}, &BalanceBuild{}, &BalanceDeferred{}, &BalanceAppended{}, &BalanceSupplyDay{}, &BalanceSupplyFence{}, &BalanceBackBuild{}, &BalanceBackBuilt{}, &BalanceBackTail{}, &BalanceStale{}, &BalanceStaleCursor{}); err != nil {
+	if err := db.AutoMigrate(&FailedTxFee{}, &FeeGrantUse{}, &FeePayerMove{}, &LedgerScan{}, &ValidatorConsensus{}, &IndexHole{}, &IndexHoleAddress{}, &ValidatorRateSample{}, &BalanceDay{}, &BalanceBuild{}, &BalanceDeferred{}, &BalanceAppended{}, &BalanceSupplyDay{}, &BalanceSupplyFence{}, &BalanceBackBuild{}, &BalanceBackBuilt{}, &BalanceBackTail{}, &BalanceStale{}, &BalanceStaleCursor{}, &BalanceHold{}); err != nil {
 		return err
 	}
 	if err := inclusionsMigrate(db); err != nil {
@@ -602,12 +602,6 @@ type heightTime struct {
 // be indexed: the balance undoes only the blocks after it.
 func (s *Server) dayEndBlock(ids []int64, day time.Time) (heightTime, error) {
 	cutoff := day.UTC().Truncate(24*time.Hour).AddDate(0, 0, 1)
-	first := func(from int64) (heightTime, bool, error) {
-		var r heightTime
-		res := s.db.Table("blocks").Select("height, time_stamp").
-			Where("chain_id IN ? AND height >= ?", ids, from).Order("height").Limit(1).Scan(&r)
-		return r, res.RowsAffected > 0, res.Error
-	}
 	var tip heightTime
 	if err := s.db.Table("blocks").Select("height, time_stamp").Where("chain_id IN ?", ids).Order("height DESC").Limit(1).Scan(&tip).Error; err != nil {
 		return heightTime{}, err
@@ -615,28 +609,14 @@ func (s *Server) dayEndBlock(ids []int64, day time.Time) (heightTime, error) {
 	if tip.TimeStamp.Before(cutoff) {
 		return heightTime{}, errBalanceNotReached
 	}
-	lo, _, err := first(0)
+	lo, _, err := s.blockFrom(ids, 0)
 	if err != nil {
 		return heightTime{}, err
 	}
 	if !lo.TimeStamp.Before(cutoff) {
 		return heightTime{}, errBalanceBeforeIndex
 	}
-	// Smallest height whose first indexed block is at or after the cutoff.
-	l, r := lo.Height, tip.Height
-	for l < r {
-		mid := l + (r-l)/2
-		b, ok, err := first(mid)
-		if err != nil {
-			return heightTime{}, err
-		}
-		if ok && !b.TimeStamp.Before(cutoff) {
-			r = mid
-		} else {
-			l = mid + 1
-		}
-	}
-	next, ok, err := first(l)
+	next, ok, err := s.firstBlockAt(ids, cutoff, lo.Height, tip.Height)
 	if err != nil {
 		return heightTime{}, fmt.Errorf("day boundary lookup: %w", err)
 	}
@@ -653,6 +633,32 @@ func (s *Server) dayEndBlock(ids []int64, day time.Time) (heightTime, error) {
 		return heightTime{}, balanceIncomplete{fmt.Sprintf("the last block of %s is not in the index yet: index coverage resumes at block %d", day.Format(apiDateLayout), next.Height)}
 	}
 	return h, nil
+}
+
+// blockFrom is the first indexed block at or above height from.
+func (s *Server) blockFrom(ids []int64, from int64) (heightTime, bool, error) {
+	var r heightTime
+	res := s.db.Table("blocks").Select("height, time_stamp").
+		Where("chain_id IN ? AND height >= ?", ids, from).Order("height").Limit(1).Scan(&r)
+	return r, res.RowsAffected > 0, res.Error
+}
+
+// firstBlockAt is the first indexed block at or after cutoff from height l
+// on, looking no further than r; it is not found when the index ends before.
+func (s *Server) firstBlockAt(ids []int64, cutoff time.Time, l, r int64) (heightTime, bool, error) {
+	for l < r {
+		mid := l + (r-l)/2
+		b, ok, err := s.blockFrom(ids, mid)
+		if err != nil {
+			return heightTime{}, false, err
+		}
+		if !ok || !b.TimeStamp.Before(cutoff) {
+			r = mid
+		} else {
+			l = mid + 1
+		}
+	}
+	return s.blockFrom(ids, l)
 }
 
 var (

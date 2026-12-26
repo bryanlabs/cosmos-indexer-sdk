@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -50,6 +51,8 @@ type BalanceStaleCursor struct {
 	// Snapshot is the pg_snapshot the last read ran under.
 	Snapshot string `gorm:"not null"`
 	ReadAt   time.Time
+	// Meta digests the journal's definition at that read.
+	Meta string `gorm:"not null;default:''"`
 	// Unnamed counts changes since UnnamedSince that name no block or
 	// account, so whom they reach is not known.
 	Unnamed      int64 `gorm:"not null;default:0"`
@@ -66,6 +69,9 @@ const (
 	// unjournaled input: more is a rewrite of the table, not a repair.
 	staleSideRows = 500000
 	staleBatch    = 500
+	// staleFirstIndex is how long after its time the live indexer may take
+	// to first store a block; what it stores later counts as a change.
+	staleFirstIndex = "5 minutes"
 )
 
 // staleJournalTrust reads whether the change journal can be relied on.
@@ -83,6 +89,7 @@ func (e errStaleUnread) Error() string {
 // staleFound is what one read of the changes found.
 type staleFound struct {
 	snapshot string
+	meta     string
 	blocks   int
 	txes     int
 	unnamed  int64
@@ -92,7 +99,7 @@ type staleFound struct {
 // staleTables reports whether the queue's tables exist.
 func staleTables(db *gorm.DB) (bool, error) {
 	var ok bool
-	err := db.Raw("SELECT to_regclass('tax_balance_stale') IS NOT NULL AND to_regclass('tax_balance_stale_cursors') IS NOT NULL").Scan(&ok).Error
+	err := db.Raw("SELECT to_regclass('tax_balance_stale') IS NOT NULL AND to_regclass('tax_balance_stale_cursors') IS NOT NULL AND to_regclass('tax_balance_holds') IS NOT NULL").Scan(&ok).Error
 	return ok, err
 }
 
@@ -104,7 +111,11 @@ func (s *Server) StaleBaseline(chain string, logf func(string, ...any)) error {
 	if err := s.db.Raw("SELECT pg_current_snapshot()::text").Scan(&snap).Error; err != nil {
 		return err
 	}
-	c := BalanceStaleCursor{Chain: chain, Snapshot: snap, ReadAt: time.Now().UTC()}
+	trust, err := staleJournalTrust(s.db)
+	if err != nil {
+		return err
+	}
+	c := BalanceStaleCursor{Chain: chain, Snapshot: snap, ReadAt: time.Now().UTC(), Meta: trust.Meta}
 	if err := s.db.Clauses(clause.OnConflict{UpdateAll: true}).Create(&c).Error; err != nil {
 		return err
 	}
@@ -114,22 +125,21 @@ func (s *Server) StaleBaseline(chain string, logf func(string, ...any)) error {
 
 // markStale queues every account whose stored days a change since the last
 // read may have altered, and moves the cursor to this read, in one
-// transaction. Changes above the last stored day are left to the append,
-// which reads those heights as they stand when it adds their day.
+// transaction. Changes no stored day was walked back over are left to the
+// append, which reads those heights as they stand when it adds their day.
 func (s *Server) markStale(chain, prefix string, logf func(string, ...any)) error {
 	if ok, err := staleTables(s.db); err != nil || !ok {
 		return err
 	}
-	build, err := s.balanceBuild(chain)
-	if err != nil || build == nil || build.ToDay == nil {
+	since, err := s.staleSince(chain)
+	if err != nil {
 		return err
 	}
-	var cur BalanceStaleCursor
-	res := s.db.Where("chain = ?", chain).Limit(1).Find(&cur)
-	if res.Error != nil {
-		return res.Error
-	}
-	if res.RowsAffected == 0 {
+	if since == nil {
+		build, err := s.balanceBuild(chain)
+		if err != nil || build == nil || build.ToDay == nil {
+			return err
+		}
 		trust, err := staleJournalTrust(s.db)
 		if err != nil {
 			return err
@@ -140,80 +150,115 @@ func (s *Server) markStale(chain, prefix string, logf func(string, ...any)) erro
 		}
 		return s.StaleBaseline(chain, logf)
 	}
-	ids, err := s.chainRowIDs(chain)
-	if err != nil {
-		return err
-	}
-	// A change at or below the end of the first stored day moves no stored
-	// day: each is walked back from the tip.
-	floor, err := s.dayEndBlock(ids, *build.FromDay)
-	if err != nil {
-		return fmt.Errorf("end of %s: %w", build.FromDay.Format(apiDateLayout), err)
-	}
-	// An append that stopped part way does not rebuild the accounts it
-	// finished, so its days count as stored.
-	last := *build.ToDay
-	if build.AppendingTo != nil && build.AppendingTo.After(last) {
-		last = *build.AppendingTo
-	}
-	ceil, err := s.dayEndBlock(ids, last)
-	if err != nil {
-		return fmt.Errorf("end of %s: %w", last.Format(apiDateLayout), err)
-	}
+	cur := since.cur
 	start := time.Now()
-	found, err := s.staleChanges(chain, prefix, ids, cur.Snapshot, floor.Height, ceil.Height)
+	found, err := s.staleChanges(chain, prefix, since.ids, cur.Snapshot, since.span)
 	if err != nil {
 		return err
+	}
+	if cur.Meta != "" && found.meta != cur.Meta {
+		// Off for a while and on again reads as sound at both ends.
+		logf("balance days: the change journal's definition changed since the last run, so changes made meanwhile may not all be in it")
+		found.unnamed++
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	rows := make([]BalanceStale, 0, len(found.accounts))
+	addrs := make([]string, 0, len(found.accounts))
 	for a := range found.accounts {
-		rows = append(rows, BalanceStale{Chain: chain, Address: a, MarkedAt: now})
-	}
-	cur.Snapshot, cur.ReadAt = found.snapshot, now
-	if found.unnamed > 0 {
-		cur.Unnamed += found.unnamed
-		if cur.UnnamedSince == nil {
-			cur.UnnamedSince = &now
-		}
+		addrs = append(addrs, a)
 	}
 	err = s.db.Transaction(func(tx *gorm.DB) error {
-		if len(rows) > 0 {
-			if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(rows, 1000).Error; err != nil {
+		if err := queueStale(tx, chain, addrs, now); err != nil {
+			return err
+		}
+		if found.unnamed > 0 {
+			if err := countUnnamed(tx, chain, found.unnamed, now); err != nil {
 				return err
 			}
 		}
-		return tx.Save(&cur).Error
+		if err := tx.Model(&BalanceStaleCursor{}).Where("chain = ?", chain).
+			Updates(map[string]any{"snapshot": found.snapshot, "read_at": now, "meta": found.meta}).Error; err != nil {
+			return err
+		}
+		return tx.Where("chain = ?", chain).Take(&cur).Error
 	})
 	if err != nil {
 		return err
 	}
-	logf("balance days: %d blocks and %d transactions of stored days changed since the last run, naming %d addresses, read in %s", found.blocks, found.txes, len(rows), time.Since(start).Round(time.Millisecond))
+	logf("balance days: %d blocks and %d transactions of stored days changed since the last run, naming %d addresses, read in %s", found.blocks, found.txes, len(addrs), time.Since(start).Round(time.Millisecond))
 	if cur.Unnamed > 0 {
 		logf("balance days: WARNING: %d index changes since %s name no block, so the stored days they changed are not known; rebuild those accounts, then clear this with -days-stale-baseline", cur.Unnamed, cur.UnnamedSince.UTC().Format(time.RFC3339))
 	}
 	return nil
 }
 
+// staleBounds is the heights a change must lie at to move a stored day. Each
+// stored day is walked back from the newest block of the moment its walk
+// began, so a later row up to that block can reach it, not only one up to
+// the end of the last day.
+func (s *Server) staleBounds(chain string, ids []int64, build BalanceBuild) (staleSpan, error) {
+	var out staleSpan
+	back, err := backwardBuild(s.db, chain)
+	if err != nil {
+		return out, err
+	}
+	first := *build.FromDay
+	if build.BuildingFrom != nil && build.BuildingFrom.Before(first) {
+		first = *build.BuildingFrom
+	}
+	if back != nil && back.FromDay.Before(first) {
+		first = back.FromDay
+	}
+	floor, err := s.dayEndBlock(ids, first)
+	if err != nil && !errors.Is(err, errBalanceBeforeIndex) {
+		return out, fmt.Errorf("end of %s: %w", first.Format(apiDateLayout), err)
+	}
+	last, err := s.dayEndBlock(ids, *build.ToDay)
+	if err != nil {
+		return out, fmt.Errorf("end of %s: %w", build.ToDay.Format(apiDateLayout), err)
+	}
+	out = staleSpan{floor: floor.Height, settled: last.Height, ceil: last.Height}
+	if back != nil || build.BuildingTo != nil || build.AppendingTo != nil {
+		// It does not build again the accounts it finished, and when each
+		// was walked is not recorded.
+		out.ceil = math.MaxInt64
+		return out, nil
+	}
+	// Every writer of stored days moves the build's time after its walks.
+	next, ok, err := s.firstBlockAt(ids, build.UpdatedAt, last.Height, math.MaxInt64)
+	if err != nil {
+		return out, fmt.Errorf("last walk: %w", err)
+	}
+	if ok {
+		out.ceil = max(out.ceil, next.Height-1)
+	} else {
+		out.ceil = math.MaxInt64
+	}
+	return out, nil
+}
+
 // staleSeen selects, by a row's own transaction id, the rows an input
-// without a journal gained or had rewritten since a snapshot. A deleted row
-// is not seen; only a hole recheck deletes, once the block's own rows, which
-// are journaled, are in place.
-const staleSeen = "NOT pg_visible_in_snapshot(%s.xmin::text::xid8, CAST(@snap AS pg_snapshot))"
+// without a journal gained or had rewritten since a snapshot. A row written
+// inside a savepoint carries the savepoint's id, which the snapshot does not
+// list as running, so the row is not tested against the snapshot itself: any
+// id from the oldest transaction then running on counts, a savepoint's being
+// above its transaction's. Some rows the last read had seen are read again.
+// A deleted row is not seen; a hole recheck, which deletes, queues for
+// itself.
+const staleSeen = "CAST(%s.xmin::text AS bigint) >= CAST(@xmin AS bigint)"
 
 // staleSideTables are the inputs of a balance walk, keyed by transaction,
 // that the change journal does not cover.
 var staleSideTables = []string{FailedTxFee{}.TableName(), FeeGrantUse{}.TableName(), FeePayerMove{}.TableName(), TxInclusion{}.TableName()}
 
-// staleChanges reads what changed since snap at heights above floor up to
-// ceil, under one snapshot of its own.
-func (s *Server) staleChanges(chain, prefix string, ids []int64, snap string, floor, ceil int64) (staleFound, error) {
+// staleChanges reads what changed since snap at the heights of span, under
+// one snapshot of its own.
+func (s *Server) staleChanges(chain, prefix string, ids []int64, snap string, span staleSpan) (staleFound, error) {
 	out := staleFound{accounts: map[string]bool{}}
 	since, err := parsePgSnapshot(snap)
 	if err != nil {
 		return out, errStaleUnread{"the saved snapshot is unreadable"}
 	}
-	params := map[string]any{qpSnap: snap, "xmin": strconv.FormatUint(since.xmin, 10), qpIDs: ids, apiChain: chain, "floor": floor, "ceil": ceil}
+	params := map[string]any{qpSnap: snap, "xmin": strconv.FormatUint(since.xmin, 10), qpIDs: ids, apiChain: chain, "floor": span.floor, "settled": span.settled, "ceil": span.ceil}
 	moves, mp := s.feeMovesRel()
 	err = s.db.Transaction(func(tx *gorm.DB) error {
 		if err := staleReadable(tx, since, &out); err != nil {
@@ -228,7 +273,8 @@ func (s *Server) staleChanges(chain, prefix string, ids []int64, snap string, fl
 		}
 		if err := tx.Raw(`SELECT b.id AS id, l.xid::text AS xid FROM report_evidence_log l JOIN blocks b ON b.id = l.block_id
 WHERE l.xid >= CAST(@xmin AS xid8) AND NOT pg_visible_in_snapshot(l.xid, CAST(@snap AS pg_snapshot))
-  AND b.chain_id IN @ids AND b.height > @floor AND b.height <= @ceil`, params).Scan(&blocks).Error; err != nil {
+  AND b.chain_id IN @ids AND b.height > @floor
+  AND (b.height <= @settled OR (b.height <= @ceil AND l.logged_at > b.time_stamp + interval '`+staleFirstIndex+`'))`, params).Scan(&blocks).Error; err != nil {
 			return fmt.Errorf("changed blocks: %w", err)
 		}
 		blockIDs, xids := map[string]bool{}, map[string]bool{}
@@ -239,6 +285,22 @@ WHERE l.xid >= CAST(@xmin AS xid8) AND NOT pg_visible_in_snapshot(l.xid, CAST(@s
 		txIDs, err := staleSideTxes(tx, params)
 		if err != nil {
 			return err
+		}
+		// A transaction the chain included twice counts at the copy that
+		// took effect, which can lie in the span while its row does not.
+		var moved []struct {
+			ID  int64
+			Xid string
+		}
+		if err := tx.Raw(`SELECT DISTINCT i.tx_id AS id, l.xid::text AS xid FROM report_evidence_log l JOIN txes x ON x.block_id = l.block_id
+JOIN tax_tx_inclusions i ON i.tx_id = x.id AND i.effective
+WHERE l.xid >= CAST(@xmin AS xid8) AND NOT pg_visible_in_snapshot(l.xid, CAST(@snap AS pg_snapshot))
+  AND i.chain = @chain AND i.height > @floor AND i.height <= @settled`, params).Scan(&moved).Error; err != nil {
+			return fmt.Errorf("changed transactions included elsewhere: %w", err)
+		}
+		for _, m := range moved {
+			txIDs[strconv.FormatInt(m.ID, 10)] = true
+			xids[m.Xid] = true
 		}
 		var direct []string
 		if err := tx.Raw(`SELECT DISTINCT a.address FROM tax_index_hole_addresses a
@@ -313,7 +375,7 @@ func staleReadable(tx *gorm.DB, since pgSnapshot, out *staleFound) error {
 		// A row carries the low half of its transaction id.
 		return errStaleUnread{"transaction ids wrapped, so rows of the inputs without a journal cannot be dated"}
 	}
-	out.snapshot = at.Snapshot
+	out.snapshot, out.meta = at.Snapshot, trust.Meta
 	return nil
 }
 
