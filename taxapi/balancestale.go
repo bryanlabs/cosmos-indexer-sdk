@@ -24,7 +24,7 @@ import (
 // every stored day before the change keeps the balance the account had
 // without it. An account first named by such a row has no stored day at all.
 //
-// So each run first asks what changed instead of where: it keeps the
+// So each run also asks what changed instead of where: it keeps the
 // database snapshot it last looked under, and reads the evidence change
 // journal (OPS-817) and the few inputs the journal does not cover for rows
 // that snapshot could not see. Accounts named by a changed row at a height
@@ -60,6 +60,16 @@ type BalanceStaleCursor struct {
 	// account, so whom they reach is not known.
 	Unnamed      int64 `gorm:"not null;default:0"`
 	UnnamedSince *time.Time
+	// ReadTo is the snapshot, and the heights the stored days had, taken by
+	// a run before it appends; empty once that run read the changes. The
+	// read comes after the append, so what it moves the cursor to is this.
+	ReadTo      string `gorm:"not null;default:''"`
+	ReadFloor   int64  `gorm:"not null;default:0"`
+	ReadSettled int64  `gorm:"not null;default:0"`
+	ReadCeil    int64  `gorm:"not null;default:0"`
+	// BudgetFrom is when a run that has not succeeded began, which the
+	// Job's retries of it count their time for rebuilds from.
+	BudgetFrom *time.Time
 }
 
 func (BalanceStaleCursor) TableName() string { return "tax_balance_stale_cursors" }
@@ -127,6 +137,115 @@ func (s *Server) StaleBaseline(chain string, logf func(string, ...any)) error {
 	return nil
 }
 
+// lookStale keeps, before the append, where the read of changes that follows
+// it stands: the heights of the days stored now, and the snapshot the next
+// run reads on from. The append itself reads the blocks of the days it adds,
+// so those are not taken for changes. What a run that ended early kept is
+// used again. follow is false when there is nothing to read yet.
+func (s *Server) lookStale(chain string, logf func(string, ...any)) (follow bool, err error) {
+	if ok, err := staleTables(s.db); err != nil || !ok {
+		return false, err
+	}
+	since, err := s.staleSince(chain)
+	if err != nil {
+		return false, err
+	}
+	if since == nil {
+		return false, s.startStale(chain, logf)
+	}
+	if since.cur.ReadTo != "" {
+		return true, nil
+	}
+	var snap string
+	if err := s.db.Raw("SELECT pg_current_snapshot()::text").Scan(&snap).Error; err != nil {
+		return false, err
+	}
+	return true, s.db.Model(&BalanceStaleCursor{}).Where("chain = ?", chain).
+		Updates(map[string]any{"read_to": snap, "read_floor": since.span.floor, "read_settled": since.span.settled, "read_ceil": since.span.ceil}).Error
+}
+
+// startStale sets the first start on a chain with stored days.
+func (s *Server) startStale(chain string, logf func(string, ...any)) error {
+	build, err := s.balanceBuild(chain)
+	if err != nil || build == nil || build.ToDay == nil {
+		return err
+	}
+	trust, err := staleJournalTrust(s.db)
+	if err != nil {
+		return err
+	}
+	if !trust.Installed {
+		logf("balance days: no change journal is installed, so changes to days already stored are not followed")
+		return nil
+	}
+	return s.StaleBaseline(chain, logf)
+}
+
+// staleRetryWindow is how long after a failed run began another run is taken
+// for the Job's retry of it: just under the hour between two runs.
+const staleRetryWindow = 55 * time.Minute
+
+// staleBudget is when the time for rebuilds began: at now, or at the start
+// of the failed run this one retries, so retries together take one budget
+// and the next day's append is not kept waiting behind them.
+func (s *Server) staleBudget(chain string, now time.Time) (time.Time, error) {
+	if ok, err := staleTables(s.db); err != nil || !ok {
+		return now, err
+	}
+	var cur BalanceStaleCursor
+	if err := s.db.Where("chain = ?", chain).Limit(1).Find(&cur).Error; err != nil {
+		return now, err
+	}
+	if cur.BudgetFrom != nil {
+		if d := now.Sub(*cur.BudgetFrom); d >= 0 && d < staleRetryWindow {
+			return *cur.BudgetFrom, nil
+		}
+	}
+	return now, s.db.Model(&BalanceStaleCursor{}).Where("chain = ?", chain).Update("budget_from", now.UTC()).Error
+}
+
+func (s *Server) staleBudgetDone(chain string) error {
+	if ok, err := staleTables(s.db); err != nil || !ok {
+		return err
+	}
+	return s.db.Model(&BalanceStaleCursor{}).Where("chain = ? AND budget_from IS NOT NULL", chain).Update("budget_from", nil).Error
+}
+
+// logStale counts the queue and what is held, by cause.
+func (s *Server) logStale(chain string, logf func(string, ...any)) {
+	if ok, err := staleTables(s.db); err != nil || !ok {
+		return
+	}
+	var rows []struct {
+		Held    string
+		N, Slow int
+	}
+	var listed int64
+	err := s.db.Raw("SELECT held, count(*) AS n, count(*) FILTER (WHERE tries >= ?) AS slow FROM tax_balance_stale WHERE chain = ? GROUP BY held ORDER BY held", staleTries, chain).Scan(&rows).Error
+	if err == nil {
+		err = s.db.Model(&BalanceHold{}).Where("chain = ?", chain).Count(&listed).Error
+	}
+	if err != nil {
+		logf("balance days: held accounts could not be counted: %v", err)
+		return
+	}
+	waiting, slow, held := 0, 0, 0
+	var why []string
+	for _, r := range rows {
+		if r.Held == "" {
+			waiting, slow = r.N, r.Slow
+			continue
+		}
+		held += r.N
+		why = append(why, fmt.Sprintf("%d (%s)", r.N, r.Held))
+	}
+	line := fmt.Sprintf("balance days: changed history: %d addresses wait their turn (%d after %d or more failed reads), %d held", waiting, slow, staleTries, held)
+	if held > 0 {
+		line += ": " + strings.Join(why, "; ")
+	}
+	logf("%s; %d on the permanent hold list", line, listed)
+}
+
 // markStale queues every account whose stored days a change since the last
 // read may have altered, and moves the cursor to this read, in one
 // transaction. Changes no stored day was walked back over are left to the
@@ -140,19 +259,7 @@ func (s *Server) markStale(chain, prefix string, logf func(string, ...any)) erro
 		return err
 	}
 	if since == nil {
-		build, err := s.balanceBuild(chain)
-		if err != nil || build == nil || build.ToDay == nil {
-			return err
-		}
-		trust, err := staleJournalTrust(s.db)
-		if err != nil {
-			return err
-		}
-		if !trust.Installed {
-			logf("balance days: no change journal is installed, so changes to days already stored are not followed")
-			return nil
-		}
-		return s.StaleBaseline(chain, logf)
+		return s.startStale(chain, logf)
 	}
 	cur := since.cur
 	start := time.Now()
@@ -164,6 +271,9 @@ func (s *Server) markStale(chain, prefix string, logf func(string, ...any)) erro
 		// Off for a while and on again reads as sound at both ends.
 		logf("balance days: the change journal's definition changed since the last run, so changes made meanwhile may not all be in it")
 		found.unnamed++
+	}
+	if cur.ReadTo != "" {
+		found.snapshot = cur.ReadTo
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	addrs := make([]string, 0, len(found.accounts))
@@ -180,7 +290,7 @@ func (s *Server) markStale(chain, prefix string, logf func(string, ...any)) erro
 			}
 		}
 		if err := tx.Model(&BalanceStaleCursor{}).Where("chain = ?", chain).
-			Updates(map[string]any{"snapshot": found.snapshot, "read_at": now, "meta": found.meta}).Error; err != nil {
+			Updates(map[string]any{"snapshot": found.snapshot, "read_at": now, "meta": found.meta, "read_to": ""}).Error; err != nil {
 			return err
 		}
 		return tx.Where("chain = ?", chain).Take(&cur).Error

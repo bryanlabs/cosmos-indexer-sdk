@@ -156,6 +156,10 @@ func (s *Server) staleSince(chain string) (*staleSince, error) {
 	if out.ids, err = s.chainRowIDs(chain); err != nil {
 		return nil, err
 	}
+	if out.cur.ReadTo != "" {
+		out.span = staleSpan{floor: out.cur.ReadFloor, settled: out.cur.ReadSettled, ceil: out.cur.ReadCeil}
+		return &out, nil
+	}
 	out.span, err = s.staleBounds(chain, out.ids, *build)
 	return &out, err
 }

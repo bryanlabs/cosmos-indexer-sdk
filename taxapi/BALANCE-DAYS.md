@@ -83,18 +83,33 @@ it, so every run also follows changes by when they were written.
   no upper limit. The accounts it names, plus those it was
   taken off, go to `tax_balance_stale`; the queue and the cursor move in one
   transaction.
+- New days are appended first. The run only notes the snapshot and the stored
+  heights before that; the changes are read after it, so neither the read nor
+  a rebuild can delay or stop a new day. A run that dies between the two
+  leaves its note, and the next one reads from there.
 - After the append, queued accounts are walked over the whole span, fewest
-  failures first, then oldest mark, while the run is younger than `-days-stale-budget` (50m). Only
+  failures first, then oldest mark, while the run is younger than `-days-stale-budget` (50m).
+  A walk waiting to try its node again gives up at that moment too, uncounted.
+  The Job's own retries of a failed run count from that run's start
+  (`budget_from`, up to 55 minutes back), so together they take one budget. Only
   days that differ are written, the supply rollup is corrected in the same
   transaction, and an account with no stored day gets one only if it held
   something. The rest waits for the next run.
 - An account is held, its days untouched and the reason in `held`, when it
   names more than `-days-stale-rows` (20,000) event rows, is deferred, has
   days fenced or pending a reindex, is a validator's consensus account, failed
-  three times, would turn an exact day incomplete, or would replace an exact
-  stored figure with a rounded one. The log counts held
-  accounts every run. Use `-days-rebuild`, or `-days-append -days-stale-held`
-  with a higher `-days-stale-rows`; a new change also retries it.
+  three times by its own data, would turn an exact day incomplete, or would
+  replace an exact stored figure with a rounded one. A person decides these:
+  use `-days-rebuild`, or `-days-append -days-stale-held` with a higher
+  `-days-stale-rows`; a new change also retries it.
+- Two causes end by themselves and hold nobody for good. A gap in the index
+  (a block not indexed, or a hole that may name the account) above an exact
+  stored day makes the account wait, unwalked and untouched; every run looks
+  again and rebuilds it once the gap is repaired. A node that cannot be read
+  counts a try, which only moves the account back in the queue.
+- The last line of every run, also one that fails, stops early or has nothing
+  queued, counts the accounts that wait and those held, by cause, and the
+  permanent holds below.
 - A walk starts at the newest block, so an undelegation made since a day was
   stored gives that day's stake a rounding bound it was stored without. Where
   the walk agrees with the stored figure within that bound, the stored figure
@@ -121,7 +136,8 @@ it, so every run also follows changes by when they were written.
   goes first and still voids the backfill, so start one after the day's append.
 - While a backward build is unfinished the queue waits.
 - The first run only records where to start. Changes before it are not looked
-  for.
+  for. Load the permanent holds before it: the Job retries a failed run, and
+  the retry already rebuilds what changed since that start.
 - A run exits with an error, after appending, when changes were lost to it
   (journal missing, untrusted, reinstalled or pruned past the cursor, a
   restored database). A change that names no block, or a journal whose
