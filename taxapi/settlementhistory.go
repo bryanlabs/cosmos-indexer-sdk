@@ -127,41 +127,65 @@ func (s *Server) creationEvidence(history []ledgerEvent, markers []string) error
 		for _, e := range events {
 			byMsg[e.Msg] = append(byMsg[e.Msg], e)
 		}
-		for id, es := range byMsg {
-			held := unbondPaid(es)
-			// Some indexes have just the adjacent module debit and credit.
-			count := 0
-			var pair string
-			for i, e := range es {
-				if e.Type == "unbond" {
-					count += len(e.records())
-				}
-				if i == 0 || e.Type != "coin_received" || es[i-1].Type != "coin_spent" {
-					continue
-				}
-				d, r := es[i-1].records(), e.records()
-				if len(d) == 1 && len(r) == 1 && d[0]["spender"] == moduleAccount(stakingtypes.BondedPoolName) && r[0]["receiver"] == moduleAccount(stakingtypes.NotBondedPoolName) {
-					if pair != "" || d[0]["amount"] != r[0]["amount"] {
-						pair = "invalid"
-					} else {
-						pair = r[0]["amount"]
-					}
-				}
-			}
-			if count != 1 {
-				continue
-			}
-			if held == "" {
-				held = pair
-			} else if pair != "" && pair != held {
-				held = "invalid"
-			}
-			if held != "" {
-				for _, i := range targets[id] {
+		for _, id := range chunk {
+			held, ok := creationPrincipal(byMsg[id])
+			for _, i := range targets[id] {
+				if !ok || held != "" && len(targets[id]) != 1 {
+					history[i].Type = "ambiguous_creation"
+				} else {
 					history[i].heldPrincipal = held
 				}
 			}
 		}
 		return nil
 	})
+}
+
+// Only a genuinely absent pool movement permits payout-based rounding.
+// A transfer and its adjacent bank pair can corroborate one another, but
+// neither can override duplicate, incomplete or conflicting evidence.
+func creationPrincipal(es []ledgerEvent) (string, bool) {
+	bonded := moduleAccount(stakingtypes.BondedPoolName)
+	pool := moduleAccount(stakingtypes.NotBondedPoolName)
+	var transfer, debit, credit string
+	var count, spentAt, receivedAt int
+	for i, e := range es {
+		for _, r := range e.records() {
+			amount := r["amount"]
+			switch {
+			case e.Type == "unbond":
+				count++
+			case e.Type == "transfer" && r["sender"] == bonded && r["recipient"] == pool:
+				if transfer != "" || amount == "" {
+					return "", false
+				}
+				transfer = amount
+			case e.Type == "coin_spent" && r["spender"] == bonded:
+				if debit != "" || amount == "" {
+					return "", false
+				}
+				debit, spentAt = amount, i
+			case e.Type == "coin_received" && r["receiver"] == pool:
+				if credit != "" || amount == "" {
+					return "", false
+				}
+				credit, receivedAt = amount, i
+			}
+		}
+	}
+	if count == 0 || debit != credit || bonded == "" || pool == "" {
+		return "", false
+	}
+	if transfer == "" && credit == "" {
+		return "", true
+	}
+	if count != 1 {
+		return "", false
+	}
+	// Older logs group by event type. A unique transfer still proves
+	// principal there, but without it require an ordered adjacent pair.
+	if transfer == "" {
+		return credit, receivedAt == spentAt+1
+	}
+	return transfer, credit == "" || transfer == credit
 }

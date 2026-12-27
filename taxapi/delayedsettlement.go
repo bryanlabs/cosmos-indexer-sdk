@@ -65,17 +65,17 @@ func settlementAt(in ledgerInput, h int64) (map[string]*big.Int, error) {
 
 type claim struct {
 	created, maturity int64
-	due               time.Time
+	due, completion   time.Time
 	net               *big.Int
 	open              bool
 	exact             bool
 }
 type visit struct {
-	height  int64
-	at      time.Time
-	paid    *big.Int
-	empty   int
-	entries []*claim
+	height           int64
+	at               time.Time
+	paid             *big.Int
+	empty, cancelled int
+	entries          []*claim
 }
 
 func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, complete bool) (*big.Int, error) {
@@ -128,7 +128,7 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 				if err != nil {
 					return nil, unknown
 				}
-				entries[e.Height] = append(entries[e.Height], &claim{created: e.Height, due: due.Truncate(time.Microsecond), net: n, exact: e.heldPrincipal != ""})
+				entries[e.Height] = append(entries[e.Height], &claim{created: e.Height, due: due.Truncate(time.Microsecond), completion: due, net: n, exact: e.heldPrincipal != ""})
 			case "cancel_unbonding_delegation":
 				ch, err := strconv.ParseInt(r["creation_height"], 10, 64)
 				if err != nil || ch > e.Height {
@@ -233,6 +233,14 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 				}
 				continue
 			}
+			// A stale queue marker at the original maturity is optional.
+			// Never put a cancelled entry in the live visit or carry it forward.
+			if x.net.Sign() == 0 {
+				if !complete || !previous[q.height].IsZero() && previous[q.height].Before(x.due) {
+					q.cancelled++
+				}
+				continue
+			}
 			if complete && (previous[q.height].IsZero() || !previous[q.height].Before(x.due)) {
 				return nil, unknown
 			}
@@ -242,7 +250,7 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 	var delayed []*claim
 	for i := len(visits) - 1; i >= 0; i-- {
 		q := visits[i]
-		if len(q.entries) == 0 || q.empty > len(q.entries) {
+		if q.empty > len(q.entries)+q.cancelled {
 			return nil, unknown
 		}
 		var live []*claim
@@ -292,8 +300,24 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 				total.Add(total, q.paid)
 			}
 		}
-		if len(live)-paid > q.empty {
-			return nil, unknown
+		if len(live)-paid > q.empty || len(live) > 1 && paid == 0 && len(releases) == 1 {
+			// SDK v0.47.7 UnbondingDelegation.AddEntry coalesces equal
+			// creation heights and completion instants. Only infer that shape
+			// for independently proven inputs. InsertUBDQueue can still emit
+			// one marker per creation. With multiple markers require a sole
+			// exit, otherwise leave separate claims to global allocation.
+			if (q.empty != 1 && q.empty != len(live)) || paid != 0 || len(live) != len(q.entries) {
+				return nil, unknown
+			}
+			merged := *live[0]
+			merged.net = new(big.Int)
+			for _, x := range live {
+				if !x.exact || x.created != merged.created || !x.completion.Equal(merged.completion) {
+					return nil, unknown
+				}
+				merged.net.Add(merged.net, x.net)
+			}
+			live = []*claim{&merged}
 		}
 		for _, x := range live[paid:] {
 			x.maturity = q.height
