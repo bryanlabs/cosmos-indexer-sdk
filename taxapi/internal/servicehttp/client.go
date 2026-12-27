@@ -49,6 +49,14 @@ type Endpoint struct {
 	base   url.URL
 	client http.Client
 	retry  *Retry
+	ctx    context.Context
+}
+
+// WithContext returns a copy of the endpoint whose reads end with ctx.
+func (e *Endpoint) WithContext(ctx context.Context) *Endpoint {
+	c := *e
+	c.ctx = ctx
+	return &c
 }
 
 // Retry keeps a read going through a short outage of the service: a refused
@@ -173,10 +181,14 @@ func (e *Endpoint) GetJSONWithHeaders(path string, query url.Values, headers map
 	target.Path = strings.TrimRight(target.Path, "/") + "/" + strings.TrimLeft(path, "/")
 	target.RawPath = ""
 	target.RawQuery = query.Encode()
+	ctx := e.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var first time.Time
 	wait := time.Second
 	for attempt := 1; ; attempt++ {
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, target.String(), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 		if err != nil {
 			return err
 		}
@@ -209,6 +221,8 @@ func (e *Endpoint) GetJSONWithHeaders(path string, query url.Values, headers map
 				return se
 			}
 			err = se
+		} else if ctx.Err() != nil {
+			return err
 		} else if e.retry == nil || !(Transient(err) || (e.retry.Timeouts && timedOut(err))) {
 			return err
 		}

@@ -84,7 +84,7 @@ func (s *Server) ReleaseBalanceDays(chain, prefix string, listed []string) (Bala
 			return err
 		}
 		return tx.Model(&BalanceStale{}).Where("chain = ? AND address IN ? AND held = ?", chain, addrs, staleHeldKept).
-			Updates(map[string]any{"held": "", "tries": 0}).Error
+			Updates(map[string]any{"held": "", staleTried: 0}).Error
 	})
 	return out, err
 }
@@ -108,8 +108,9 @@ WHERE h.chain = q.chain AND h.address = q.address AND q.chain = ? AND q.held <> 
 }
 
 // queueStale queues addrs for the rebuild of changed history, as changed
-// now, whatever an earlier run held them for; a permanent hold stays. It
-// does nothing before the queue exists.
+// now, whatever an earlier run held them for; a permanent hold stays, and so
+// does what is known of how long the account's walk takes, which one more
+// change does not shorten. It does nothing before the queue exists.
 func queueStale(tx *gorm.DB, chain string, addrs []string, now time.Time) error {
 	if len(addrs) == 0 {
 		return nil
@@ -121,7 +122,11 @@ func queueStale(tx *gorm.DB, chain string, addrs []string, now time.Time) error 
 	for i, a := range addrs {
 		rows[i] = BalanceStale{Chain: chain, Address: a, MarkedAt: now.UTC().Truncate(time.Microsecond)}
 	}
-	if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).CreateInBatches(rows, 1000).Error; err != nil {
+	again := clause.OnConflict{Columns: []clause.Column{{Name: apiChain}, {Name: "address"}}, DoUpdates: clause.Assignments(map[string]any{
+		"marked_at": gorm.Expr("excluded.marked_at"), staleTried: 0,
+		"held": gorm.Expr("CASE WHEN tax_balance_stale.held = ? THEN tax_balance_stale.held ELSE '' END", staleHeldLong),
+	})}
+	if err := tx.Clauses(again).CreateInBatches(rows, 1000).Error; err != nil {
 		return err
 	}
 	return keepHolds(tx, chain)

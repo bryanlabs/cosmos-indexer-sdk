@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/big"
@@ -15,14 +16,18 @@ import (
 
 // StaleOptions bounds the rebuild of queued accounts within one append run.
 type StaleOptions struct {
-	// Budget is how long after the run began a rebuild may still start;
-	// zero rebuilds none, and a negative one sets no limit.
+	// Budget is how long after the run began rebuilds go on: none starts
+	// later, and a walk still going then is cut off. Zero rebuilds none, and
+	// a negative one sets no limit.
 	Budget time.Duration
 	// Rows is the most event rows an account may name to be rebuilt here;
 	// a negative one sets no limit.
 	Rows int
-	// Held also tries the accounts an earlier run held.
+	// Held also tries the accounts an earlier run held, but for those whose
+	// walk is too long for it.
 	Held bool
+	// long rebuilds those alone.
+	long bool
 }
 
 // DefaultStaleOptions keeps an hourly run inside its hour: an account's
@@ -33,6 +38,31 @@ var DefaultStaleOptions = StaleOptions{Budget: 50 * time.Minute, Rows: 20000}
 // SetStaleOptions replaces the bounds of the rebuild of queued accounts.
 func (s *Server) SetStaleOptions(o StaleOptions) { s.stale = &o }
 
+func (s *Server) staleOptions() StaleOptions {
+	if s.stale != nil {
+		return *s.stale
+	}
+	return DefaultStaleOptions
+}
+
+// RebuildStaleLong rebuilds the queued accounts the hourly run gave up on
+// because their walk outlasts it, each with no time limit and stored as soon
+// as it is walked. It appends nothing and reads no changes. A run that writes
+// stored days meanwhile stops it, and the accounts left stay listed.
+func (s *Server) RebuildStaleLong(chain string, node *ledgerNode, workers int, logf func(string, ...any)) (err error) {
+	defer s.staleOutcome(chain, &err, logf)
+	return s.rebuildStale(chain, node, workers, time.Now(), StaleOptions{Budget: -1, Rows: -1, long: true}, logf)
+}
+
+// staleOutcome ends a run's log: the error it failed with, then the counts of
+// the queue, which stay the last line.
+func (s *Server) staleOutcome(chain string, err *error, logf func(string, ...any)) {
+	if *err != nil {
+		logf("balance days: the run failed: %s", staleAccounts.ReplaceAllString((*err).Error(), "an account"))
+	}
+	s.logStale(chain, logf)
+}
+
 const (
 	// staleStoreBatch is how many walked accounts one transaction stores:
 	// each rewrites the supply rollup of the days it changes once.
@@ -40,6 +70,11 @@ const (
 	// staleTries is how often an account's rebuild may fail before it is
 	// held.
 	staleTries = 3
+	// staleTried is the column that counts those failures.
+	staleTried = "tries"
+	// staleCuts is how often a run's end may cut an account's walk off
+	// before the account is left to a job of its own.
+	staleCuts = 2
 
 	staleHeldBusy     = "names too many rows for the hourly run"
 	staleHeldDeferred = "waits for the deferred build"
@@ -50,12 +85,15 @@ const (
 	staleHeldWorse   = "an exact stored day would become incomplete"
 	staleHeldRounded = "an exact stored value would become a rounded one"
 	staleHeldFailed  = "its rebuild failed repeatedly"
+	staleHeldLong    = "takes longer than the hourly run has, rebuild with -days-stale-long"
 	staleHeldClass   = "is a validator's consensus account"
 	staleHeldKept    = "is held permanently by an operator"
 )
 
 var (
-	errStaleMoved    = errors.New("stored days were rewritten during the walk-back")
+	errStaleMoved = errors.New("stored days were rewritten during the walk-back")
+	// errStaleCut is a walk the run's end, or its failure, cut off.
+	errStaleCut      = errors.New("its walk was cut off")
 	errStaleBackfill = errors.New("a supply backfill is running and this write would void it; write once it is done")
 )
 
@@ -66,11 +104,12 @@ type staleAccountErr struct{ error }
 func (e staleAccountErr) Unwrap() error { return e.error }
 
 // staleWalk is one queued account and the rows its history now shows, or
-// why it is held.
+// why it is held; ran is how long a walk the run's end cut off had run.
 type staleWalk struct {
 	mark BalanceStale
 	rows []BalanceDay
 	held string
+	ran  time.Duration
 }
 
 // staleAccounts finds the account and operator addresses in an error, which
@@ -84,23 +123,23 @@ type staleStored struct {
 
 // rebuildStale walks queued accounts back over the stored span and stores
 // the days that differ, until the run's budget ends. What is left stays
-// queued for the next run.
-func (s *Server) rebuildStale(chain string, node *ledgerNode, workers int, began time.Time, logf func(string, ...any)) error {
+// queued for the next run. A walk the end cuts off leaves nothing stored, and
+// its account goes first in the next run, which can give it the whole budget.
+func (s *Server) rebuildStale(chain string, node *ledgerNode, workers int, began time.Time, opts StaleOptions, logf func(string, ...any)) error {
 	if ok, err := staleTables(s.db); err != nil || !ok {
 		return err
 	}
-	opts := DefaultStaleOptions
-	if s.stale != nil {
-		opts = *s.stale
-	}
 	var queue []BalanceStale
 	q := s.db.Where("chain = ?", chain)
-	if opts.Held {
-		q = q.Where("held <> ?", staleHeldKept)
-	} else {
+	switch {
+	case opts.long:
+		q = q.Where("held = ?", staleHeldLong)
+	case opts.Held:
+		q = q.Where("held NOT IN ?", []string{staleHeldKept, staleHeldLong})
+	default:
 		q = q.Where("held IN ('', ?)", staleHeldGap)
 	}
-	if err := q.Order("held <> '', tries, marked_at, address").Find(&queue).Error; err != nil {
+	if err := q.Order("held <> '', cuts = 0, tries, marked_at, address").Find(&queue).Error; err != nil {
 		return err
 	}
 	if len(queue) == 0 {
@@ -138,16 +177,21 @@ func (s *Server) rebuildStale(chain string, node *ledgerNode, workers int, began
 	var got staleStored
 	var firstErr error
 	var batch []staleWalk
-	var failed, walked int
+	var failed, walked, cutOff int
 	stop := make(chan struct{})
 	quit := make(chan struct{})
 	defer close(quit)
 	frozen := rebuildFreezes(quit)
-	cut := sync.OnceFunc(func() { close(stop) })
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cut := sync.OnceFunc(func() { cancel(); close(stop) })
 	if opts.Budget >= 0 {
-		// A walk waiting to try its node again gives up with the budget.
 		end := time.AfterFunc(opts.Budget-time.Since(began), cut)
 		defer end.Stop()
+	}
+	each := staleStoreBatch
+	if opts.long {
+		each = 1
 	}
 	fail := func(err error) {
 		if firstErr == nil {
@@ -211,19 +255,25 @@ func (s *Server) rebuildStale(chain string, node *ledgerNode, workers int, began
 				if over() {
 					continue
 				}
-				r, err := run.walk(m, frozen, stop, logf)
+				r, err := run.walk(ctx, m, frozen, stop, logf)
 				mu.Lock()
-				if err != nil && over() && rebuildTransient(err) {
-					mu.Unlock()
-					continue
-				}
-				walked++
-				if err != nil {
+				switch {
+				case errors.Is(err, errStaleCut) && firstErr != nil:
+				case errors.Is(err, errStaleCut):
+					cutOff++
+					if err := run.cutOff(r, logf); err != nil {
+						fail(err)
+					}
+				case err != nil:
+					walked++
 					if err := missed(m, err); err != nil {
 						fail(err)
 					}
-				} else if batch = append(batch, r); len(batch) >= staleStoreBatch {
-					store()
+				default:
+					walked++
+					if batch = append(batch, r); len(batch) >= each {
+						store()
+					}
 				}
 				mu.Unlock()
 			}
@@ -242,8 +292,8 @@ func (s *Server) rebuildStale(chain string, node *ledgerNode, workers int, began
 	if firstErr != nil {
 		return fmt.Errorf("rebuild of changed history: %w", firstErr)
 	}
-	logf("balance days: changed history: %d of %d queued addresses walked, %d rebuilt (%d stored for the first time), %d unchanged, %d days written, %d held, %d waiting for the index, %d failed, %d left for the next run",
-		walked, len(queue), got.rebuilt, got.first, got.same, got.days, got.held, got.waiting, failed, len(queue)-walked)
+	logf("balance days: changed history: %d of %d queued addresses walked, %d rebuilt (%d stored for the first time), %d unchanged, %d days written, %d held, %d waiting for the index, %d failed, %d cut off by the end of the run, %d left for the next run",
+		walked, len(queue), got.rebuilt, got.first, got.same, got.days, got.held, got.waiting, failed, cutOff, len(queue)-walked-cutOff)
 	return nil
 }
 
@@ -340,9 +390,9 @@ func (s *Server) newestGap(ids []int64, lo, hi int64) (int64, error) {
 // gapped reports whether a gap in the index lies above a stored exact day of
 // an account, or anywhere in the span of one with no stored day, so that a
 // walk could not settle it.
-func (r *staleRun) gapped(addr string) (bool, error) {
+func (r *staleRun) gapped(reader *Server, addr string) (bool, error) {
 	top := r.gap
-	holes, err := r.reader.holeHeights(r.chain, addr, r.ends[0].Height, r.tip)
+	holes, err := reader.holeHeights(r.chain, addr, r.ends[0].Height, r.tip)
 	if err != nil {
 		return false, err
 	}
@@ -353,7 +403,7 @@ func (r *staleRun) gapped(addr string) (bool, error) {
 		return false, nil
 	}
 	var at struct{ Exact, Stored bool }
-	err = r.reader.db.Raw(`SELECT EXISTS (SELECT 1 FROM tax_balance_days WHERE chain = @chain AND address = @addr AND status = '' AND height < @top) AS exact,
+	err = reader.db.Raw(`SELECT EXISTS (SELECT 1 FROM tax_balance_days WHERE chain = @chain AND address = @addr AND status = '' AND height < @top) AS exact,
  EXISTS (SELECT 1 FROM tax_balance_days WHERE chain = @chain AND address = @addr) AS stored`,
 		map[string]any{apiChain: r.chain, qpAddr: addr, "top": top}).Scan(&at).Error
 	return at.Exact || !at.Stored, err
@@ -361,28 +411,50 @@ func (r *staleRun) gapped(addr string) (bool, error) {
 
 // walk rebuilds one account's rows without storing them. A read the node
 // failed to serve is tried again rather than taken for an unknown day.
-func (r *staleRun) walk(m BalanceStale, frozen *atomic.Int64, stop <-chan struct{}, logf func(string, ...any)) (staleWalk, error) {
+//
+// Once ctx ends the walk is errStaleCut, with how long it had run. It is a
+// failed read instead when the node refused it one, or when refusals before
+// it left it less than half the run: that says nothing of the walk's length.
+func (r *staleRun) walk(ctx context.Context, m BalanceStale, frozen *atomic.Int64, stop <-chan struct{}, logf func(string, ...any)) (staleWalk, error) {
 	out := staleWalk{mark: m}
-	if gapped, err := r.gapped(m.Address); err != nil {
-		return out, err
+	reader := r.reader.walletReader(r.reader.db.WithContext(ctx))
+	began := time.Now()
+	ended := func(err error) error {
+		if ctx.Err() != nil {
+			out.ran = time.Since(began)
+			return errStaleCut
+		}
+		return err
+	}
+	if gapped, err := r.gapped(reader, m.Address); err != nil {
+		return out, ended(err)
 	} else if gapped {
 		out.held = staleHeldGap
 		return out, nil
 	}
 	if r.opts.Rows >= 0 && filteredModuleAccount(r.chain, m.Address) == "" && !r.consensus[m.Address] {
-		n, err := r.reader.walletRows(m.Address, r.opts.Rows)
+		n, err := reader.walletRows(m.Address, r.opts.Rows)
 		if err != nil {
-			return out, err
+			return out, ended(err)
 		}
 		if n > int64(r.opts.Rows) {
 			out.held = staleHeldBusy
 			return out, nil
 		}
 	}
+	attempts := int64(0)
 	rows, err := rebuildWalk(func() ([]BalanceDay, error) {
-		wn := *r.node
-		wn.transient = new(atomic.Int64)
-		rows, deferRows, err := r.reader.walletDayChange(r.chain, r.ids, &wn, m.Address, r.days, r.ends)
+		attempts, began = attempts+1, time.Now()
+		wn := r.node.until(ctx)
+		rows, deferRows, err := reader.walletDayChange(r.chain, r.ids, wn, m.Address, r.days, r.ends)
+		if ctx.Err() != nil {
+			// The walk may have gone on without the reads the end refused.
+			cut := ended(nil)
+			if n := wn.transient.Load(); n > 0 || (attempts > 1 && out.ran < r.opts.Budget/2) {
+				return nil, walkInterrupted{max(n, attempts-1)}
+			}
+			return nil, cut
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -403,10 +475,22 @@ func (r *staleRun) walk(m BalanceStale, frozen *atomic.Int64, stop <-chan struct
 // node that could not be read says nothing about the account, which only
 // moves back in the queue.
 func (r *staleRun) failed(m BalanceStale, err error) error {
-	up := map[string]any{"tries": m.Tries + 1}
-	if m.Tries+1 >= staleTries && !rebuildTransient(err) {
+	up := map[string]any{staleTried: m.Tries + 1}
+	if m.Tries+1 >= staleTries && !rebuildTransient(err) && !r.opts.long {
 		up["held"] = staleHeldFailed
 	}
+	return r.s.db.Model(&BalanceStale{}).Where("chain = ? AND address = ? AND marked_at = ?", r.chain, m.Address, m.MarkedAt).Updates(up).Error
+}
+
+// cutOff counts a walk the run's end cut off, and after staleCuts leaves the account to a job of its own. The last of them must have had half
+// the budget or more: one that began late says little about the walk.
+func (r *staleRun) cutOff(w staleWalk, logf func(string, ...any)) error {
+	m := w.mark
+	up := map[string]any{"cuts": m.Cuts + 1}
+	if m.Cuts+1 >= staleCuts && w.ran >= r.opts.Budget/2 {
+		up["held"] = staleHeldLong
+	}
+	logf("balance days: the end of the run cut an address's walk off after %s (cut %d), nothing of it is stored", w.ran.Round(time.Second), m.Cuts+1)
 	return r.s.db.Model(&BalanceStale{}).Where("chain = ? AND address = ? AND marked_at = ?", r.chain, m.Address, m.MarkedAt).Updates(up).Error
 }
 
@@ -490,6 +574,10 @@ func (r *staleRun) store(batch []staleWalk) (staleStored, error) {
 			if change.held != "" {
 				if change.held == staleHeldGap {
 					n.waiting++
+					if r.opts.long {
+						// The repair does not make the walk shorter.
+						continue
+					}
 				} else {
 					n.held++
 				}

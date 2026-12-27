@@ -84,6 +84,8 @@ type segFixture struct {
 	cur     int64
 	history []segFxShare
 	pruned  int64
+	// before, when set, sees each read first and may answer it.
+	before func(http.ResponseWriter, *http.Request) bool
 }
 
 func (f *segFixture) id() int64 { f.next++; return f.next }
@@ -187,6 +189,9 @@ func (f *segFixture) transfer(h int64, from, to string, amt int64, denom string)
 func (f *segFixture) serve() *ledgerNode {
 	t := f.t
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f.before != nil && f.before(w, r) {
+			return
+		}
 		p := r.URL.Path
 		var body any
 		switch {

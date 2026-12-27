@@ -106,7 +106,7 @@ func TestStaleStoreChecksPermanentHoldPostgres(t *testing.T) {
 	require.NoError(t, err)
 	var batch []staleWalk
 	for _, m := range sc.queued() {
-		w, err := run.walk(m, new(atomic.Int64), make(chan struct{}), t.Logf)
+		w, err := run.walk(t.Context(), m, new(atomic.Int64), make(chan struct{}), t.Logf)
 		require.NoError(t, err)
 		batch = append(batch, w)
 	}

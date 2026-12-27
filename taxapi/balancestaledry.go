@@ -61,8 +61,9 @@ func (s *Server) StaleDryRun(chain, prefix string, opts StaleOptions) (StalePlan
 	for _, q := range queue {
 		again := found.accounts[q.Address]
 		delete(found.accounts, q.Address)
-		// A new change clears what an earlier run held the account for.
-		if q.Held != "" && !again && !opts.Held {
+		// A new change clears what an earlier run held the account for,
+		// but does not make its walk shorter.
+		if q.Held == staleHeldLong || (q.Held != "" && !again && !opts.Held) {
 			p.Held[q.Held]++
 			continue
 		}

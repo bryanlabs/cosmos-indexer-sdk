@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,7 +21,10 @@ type staleScenario struct {
 	t        *testing.T
 	db       *gorm.DB
 	from, to time.Time
+	mu       sync.Mutex
 	log      []string
+	// workers is how many accounts a run walks at once, one when unset.
+	workers int
 }
 
 func newStaleScenario(t *testing.T) *staleScenario {
@@ -71,11 +75,15 @@ func (sc *staleScenario) run() error {
 
 func (sc *staleScenario) runThrough(day time.Time) error {
 	sc.log = nil
-	return sc.s.AppendBalanceDays(segChain, "cosmos", sc.node, day, 1, func(f string, a ...any) {
-		line := fmt.Sprintf(f, a...)
-		sc.log = append(sc.log, line)
-		sc.t.Log(line)
-	})
+	return sc.s.AppendBalanceDays(segChain, "cosmos", sc.node, day, max(sc.workers, 1), sc.logf)
+}
+
+func (sc *staleScenario) logf(f string, a ...any) {
+	line := fmt.Sprintf(f, a...)
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	sc.log = append(sc.log, line)
+	sc.t.Log(line)
 }
 
 // late runs insert as one transaction of the indexer that names block h.

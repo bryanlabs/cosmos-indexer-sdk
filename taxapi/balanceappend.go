@@ -56,10 +56,13 @@ var appendRetryWaits = []time.Duration{15 * time.Second, time.Minute, 4 * time.M
 // and those days keep walking back live.
 //
 // Changes to days already stored are read after the append, and the accounts
-// they name are rebuilt last, in what is left of the run (balancestale.go).
+// they name are rebuilt last, in what is left of the run, which also ends the
+// walks still going (balancestale.go).
 // Neither holds back the new days, but a failure of either is the run's error.
-func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, through time.Time, workers int, logf func(string, ...any)) error {
-	defer s.logStale(chain, logf)
+// Its log ends with the counts of the queue, after the error of a run that
+// failed.
+func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, through time.Time, workers int, logf func(string, ...any)) (err error) {
+	defer s.staleOutcome(chain, &err, logf)
 	follow, marked := s.lookStale(chain, logf)
 	began, budget := s.staleBudget(chain, time.Now())
 	appended := s.appendNewDays(chain, prefix, node, through, workers, logf)
@@ -70,9 +73,9 @@ func (s *Server) AppendBalanceDays(chain, prefix string, node *ledgerNode, throu
 		marked = fmt.Errorf("changed history: %w", marked)
 		logf("balance days: %v", marked)
 	}
-	err := errors.Join(marked, budget, appended)
+	err = errors.Join(marked, budget, appended)
 	if appended == nil && budget == nil {
-		err = errors.Join(err, s.rebuildStale(chain, node, workers, began, logf))
+		err = errors.Join(err, s.rebuildStale(chain, node, workers, began, s.staleOptions(), logf))
 	}
 	if err != nil {
 		return err
