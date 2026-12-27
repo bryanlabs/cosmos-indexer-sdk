@@ -150,6 +150,18 @@ func TestUndoneReceiveEvents(t *testing.T) {
 			e[3] = fxe("message", "action", "/cosmos.authz.v1beta1.MsgExec", "module", "ibc_channel")
 			return e
 		}), nil},
+		{"merged contract message that relayed the receive", merged(one, refusedForward2022, func(e []segFxEvent) []segFxEvent {
+			e[3] = fxe("message", "action", "/cosmwasm.wasm.v1.MsgExecuteContract", "module", "ibc_channel", "sender", "R")
+			return e
+		}), nil},
+		{"merged contract message naming the receive too", merged(one, refusedForward2022, func(e []segFxEvent) []segFxEvent {
+			e[3] = fxe("message", "action", "/cosmwasm.wasm.v1.MsgExecuteContract", "action", "/ibc.core.channel.v1.MsgRecvPacket", "module", "ibc_channel")
+			return e
+		}), nil},
+		{"merged, no action", merged(one, refusedForward2022, func(e []segFxEvent) []segFxEvent {
+			e[3] = fxe("message", "module", "ibc_channel")
+			return e
+		}), nil},
 		{"merged, two packets", merged(one, refusedForward2022, func(e []segFxEvent) []segFxEvent {
 			e[4] = fxe("recv_packet", append(packetKV(5), packetKV(6)...)...)
 			e[6] = fxe("write_acknowledgement", append(ackKV(5, refusedForward2022), ackKV(6, acceptedReceive)...)...)

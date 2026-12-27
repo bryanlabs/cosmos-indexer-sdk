@@ -28,10 +28,10 @@ const (
 	ibcRecvPacketEvent      = "recv_packet"
 	ibcWriteAckEvent        = "write_acknowledgement"
 	ibcDiscardedEventPrefix = "ibccallbackerror-"
-	authzExecMessage        = "MsgExec"
-	// undoneReceiveBelow is the first height whose refused receives mark
-	// their discarded events. Every chain the ledger serves ran that ibc-go
-	// release by then, so later messages are not looked up.
+	ibcRecvPacketAction     = "/ibc.core.channel.v1.MsgRecvPacket"
+	// undoneReceiveBelow is the first cosmoshub-4 height whose refused
+	// receives mark their discarded events, so later messages are not looked
+	// up. Testnets upgraded at other heights and are not covered by it.
 	undoneReceiveBelow = hubStakingDelegatorFrom
 )
 
@@ -111,7 +111,8 @@ AND EXISTS (SELECT 1 FROM (SELECT e.id, e.message_event_type_id AS typ FROM mess
   AND a.key = ANY (ARRAY(SELECT id FROM message_event_attribute_keys WHERE key IN ('packet_ack', 'packet_ack_hex')))
   AND (a.value LIKE '%error%' OR lower(a.value) LIKE '%6572726f72%'))`
 
-// messageEventsQuery is every event of the messages @msgs, in chain order.
+// messageEventsQuery is every event of the messages @msgs, in chain order:
+// the indexer inserts a message's events by index, so their ids follow it.
 const messageEventsQuery = `
 SELECT e.id AS event_id, m.id AS message_id, 1 AS phase, t.type, k.key, a.value
 FROM messages m
@@ -130,16 +131,17 @@ ORDER BY m.id, e.id, a.index`
 // write_acknowledgement, so the undone events are those between a packet's
 // receipt and its error acknowledgement. Logs before SDK 0.50 merge a
 // message's events into one per type, sorted by type, which loses that order.
-// A merged message that received one packet did nothing else, so all of it is
-// undone. A merged authz exec, or one that received several packets, may hold
-// committed movements that cannot be told apart, and is left as it was read.
+// A merged MsgRecvPacket did nothing but receive its one packet, so all of it
+// is undone. Any other merged message that received a packet (an authz exec, a
+// contract that relays), or one that received several, may hold committed
+// movements that cannot be told apart, and is left as it was read.
 func undoneReceiveEvents(events []ledgerEvent) []uint64 {
 	type packetAt struct {
 		at     int
 		packet map[string]string
 	}
 	var received, answered []packetAt
-	merged, exec := true, false
+	merged, recvAction, otherAction := true, false, false
 	for i, ev := range events {
 		if strings.HasPrefix(ev.Type, ibcDiscardedEventPrefix) {
 			return nil
@@ -148,8 +150,12 @@ func undoneReceiveEvents(events []ledgerEvent) []uint64 {
 			merged = false
 		}
 		for _, a := range ev.Attrs {
-			if ev.Type == "message" && a.Key == "action" && strings.HasSuffix(a.Value, authzExecMessage) {
-				exec = true
+			if ev.Type == "message" && a.Key == "action" {
+				if a.Value == ibcRecvPacketAction {
+					recvAction = true
+				} else {
+					otherAction = true
+				}
 			}
 		}
 		switch ev.Type {
@@ -165,7 +171,7 @@ func undoneReceiveEvents(events []ledgerEvent) []uint64 {
 	}
 	var undone []uint64
 	if merged {
-		if exec || len(received) != 1 || len(answered) != 1 || !samePacket(received[0].packet, answered[0].packet) || !refusedPacket(answered[0].packet) {
+		if !recvAction || otherAction || len(received) != 1 || len(answered) != 1 || !samePacket(received[0].packet, answered[0].packet) || !refusedPacket(answered[0].packet) {
 			return nil
 		}
 		for _, ev := range events {
