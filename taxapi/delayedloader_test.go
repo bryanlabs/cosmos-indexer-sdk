@@ -27,6 +27,11 @@ func TestDelayedLoadersPostgres(t *testing.T) {
 			t.Fatal("index")
 		}
 	}
+	// Prefix evidence is required even though the walk starts after creation.
+	for i, due := range []string{"2025-03-06T00:30:00Z", "2025-03-06T01:30:00Z", "2025-03-06T05:30:00Z", "2025-03-06T06:30:00Z", "2025-03-06T06:30:00Z"} {
+		amount := []string{"99uatom", "99uatom", "99uatom", "40uatom", "59uatom"}[i]
+		f.msg(int64(201+min(i, 3)), fxe("unbond", "delegator", a, "validator", v, "amount", amount, "completion_time", due))
+	}
 	block(220, marker(""))
 	block(221, marker(""))
 	block(225, credit("99uatom"), spend("99uatom"), credit("99uatom"), marker("99uatom"))

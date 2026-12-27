@@ -3,6 +3,8 @@ package taxapi
 import (
 	"math/big"
 	"sort"
+	"strconv"
+	"time"
 )
 
 type releasePayment struct {
@@ -11,16 +13,12 @@ type releasePayment struct {
 	used   bool
 }
 
-// A pre-v15 request can exceed the eventual payment by one. If two
-// distinct amounts are possible we cannot tell which balance to restore.
+// Work from latest maturity to earliest. Equal payments are interchangeable
+// for one validator: all creation deltas and all exit deltas stay identical.
 func settledPayment(p []releasePayment, maturity int64, net *big.Int) (*big.Int, error) {
 	match := -1
 	for i, r := range p {
-		if r.used || r.height <= maturity || r.amount.Sign() <= 0 {
-			continue
-		}
-		d := new(big.Int).Sub(net, r.amount)
-		if d.Sign() < 0 || d.Cmp(big.NewInt(1)) > 0 {
+		if r.used || r.height <= maturity || r.amount.Sign() <= 0 || !fitsEntry(net, r.amount) {
 			continue
 		}
 		if match >= 0 && p[match].amount.Cmp(r.amount) != 0 {
@@ -36,69 +34,272 @@ func settledPayment(p []releasePayment, maturity int64, net *big.Int) (*big.Int,
 	p[match].used = true
 	return p[match].amount, nil
 }
+func fitsEntry(net, amount *big.Int) bool {
+	d := new(big.Int).Sub(net, amount)
+	return d.Sign() >= 0 && d.Cmp(big.NewInt(1)) <= 0
+}
 
-// An empty completion is not a payment. Check the loaded history even
-// when the requested block falls between maturity and the missing receipt.
-func checkEmptyMaturities(in ledgerInput) error {
-	var markers map[string][]int64
+// A queue visit is not an entitlement. Reconcile affected validators using
+// every creation, cancellation, anchor entry and exit, independent of h.
+// Other validators keep the ordinary completion and slash accounting.
+func settlementAt(in ledgerInput, h int64) (map[string]*big.Int, error) {
+	history := in.Events
+	var top int64
 	for _, e := range in.Events {
-		if e.Type == "complete_unbonding" {
-			for _, r := range e.records() {
-				if r["delegator"] == in.Address && r["amount"] == "" {
-					if markers == nil {
-						markers = map[string][]int64{}
-					}
-					v := r["validator"]
-					markers[v] = append(markers[v], e.Height)
-				}
+		if e.settlement != nil && e.Height > top {
+			top = e.Height
+			history = e.settlement
+		}
+	}
+	out := map[string]*big.Int{}
+	for _, e := range history {
+		if e.Type == "unbacked_completion" && e.Height >= in.TransfersBelow {
+			return nil, ledgerUnknown{"missing ordinary pool payment"}
+		}
+		if e.Type != "complete_unbonding" && e.Type != "delayed_unbonding" {
+			continue
+		}
+		for _, r := range e.records() {
+			if r["delegator"] != in.Address {
+				continue
+			}
+			v := r["validator"]
+			if e.Type == "delayed_unbonding" && (v == "" || top > 0 && out[v] == nil) {
+				return nil, ledgerUnknown{"unsubstantiated pool release"}
+			}
+			if e.Type == "complete_unbonding" && r["amount"] == "" {
+				out[v] = new(big.Int)
 			}
 		}
 	}
-	for v, hs := range markers {
-		var releases, open []int64
-		paid := map[int64]bool{}
-		for _, e := range in.Events {
-			if e.Type == "complete_unbonding" {
-				for _, r := range e.records() {
-					if r["delegator"] == in.Address && r["validator"] == v && r["amount"] != "" {
-						paid[e.Height] = true
-					}
-				}
-			}
-			if e.Type == "delayed_unbonding" {
-				for _, r := range e.records() {
-					if r["validator"] == v && r["delegator"] == in.Address {
-						releases = append(releases, e.Height)
-					}
-				}
-			}
+	for v := range out {
+		n, err := resolveValidator(in, history, v, h, top > 0)
+		if err != nil {
+			return nil, err
 		}
-		for _, a := range in.Anchor.Unbonding {
-			if a.Validator == v {
-				open = append(open, a.CreationHeight)
-			}
+		out[v] = n
+	}
+	return out, nil
+}
+
+type claim struct {
+	created int64
+	due     time.Time
+	net     *big.Int
+	open    bool
+}
+type visit struct {
+	height  int64
+	at      time.Time
+	paid    *big.Int
+	empty   int
+	entries []*claim
+}
+
+func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, complete bool) (*big.Int, error) {
+	unknown := ledgerUnknown{"incomplete or ambiguous unbonding lifecycle"}
+	if v == "" {
+		return nil, unknown
+	}
+	var visits []*visit
+	byHeight := map[int64]*visit{}
+	entries := map[int64][]*claim{}
+	type cancel struct {
+		created, height int64
+		amount          *big.Int
+	}
+	var releases []releasePayment
+	var cancels []cancel
+	total := new(big.Int)
+	previous := map[int64]time.Time{}
+	for _, e := range history {
+		if e.Type == "before_maturity" {
+			previous[e.Height+1] = e.Time
+			continue
 		}
-		sort.Slice(hs, func(i, j int) bool { return hs[i] > hs[j] })
-		sort.Slice(releases, func(i, j int) bool { return releases[i] > releases[j] })
-		sort.Slice(open, func(i, j int) bool { return open[i] > open[j] })
-		for _, h := range hs {
-			// Repeated queue processing in one block can emit a paid
-			// group and then an empty event for the same validator.
-			if paid[h] {
+		for _, r := range e.records() {
+			if r["delegator"] != in.Address || r["validator"] != v {
 				continue
 			}
-			for len(open) > 0 && open[0] >= h {
-				open = open[1:]
+			cs, err := ledgerCoins(r["amount"], in.BondDenom)
+			if err != nil {
+				return nil, unknown
 			}
-			if len(open) > 0 {
-				open = open[1:]
-				continue
+			n := bondAmount(cs, in.BondDenom)
+			if !(e.Type == "complete_unbonding" && r["amount"] == "") && (len(cs) != 1 || n.Sign() <= 0) {
+				return nil, unknown
 			}
-			if len(releases) == 0 || releases[0] <= h {
-				return ledgerUnknown{"empty unbonding maturity without settlement evidence"}
+			switch e.Type {
+			case "unbond":
+				due, err := time.Parse(time.RFC3339Nano, r["completion_time"])
+				if err != nil {
+					return nil, unknown
+				}
+				entries[e.Height] = append(entries[e.Height], &claim{created: e.Height, due: due.Truncate(time.Microsecond), net: n})
+			case "cancel_unbonding_delegation":
+				ch, err := strconv.ParseInt(r["creation_height"], 10, 64)
+				if err != nil || ch > e.Height {
+					return nil, unknown
+				}
+				cancels = append(cancels, cancel{ch, e.Height, n})
+			case "complete_unbonding":
+				q := byHeight[e.Height]
+				if q == nil {
+					q = &visit{height: e.Height, at: e.Time, paid: new(big.Int)}
+					byHeight[e.Height] = q
+					visits = append(visits, q)
+				}
+				if n.Sign() == 0 {
+					q.empty++
+				} else {
+					q.paid.Add(q.paid, n)
+				}
+			case "delayed_unbonding":
+				releases = append(releases, releasePayment{e.Height, n, false})
 			}
-			releases = releases[1:]
 		}
 	}
-	return nil
+	// A manually batched walker can receive a pre-attributed exit before its
+	// creation batch. SQL callers always supply the prefix for empty markers.
+	if !complete && len(entries) == 0 && len(visits) == 1 && len(releases) == 1 && releases[0].height > visits[0].height && len(cancels) == 0 && visits[0].paid.Sign() == 0 && visits[0].empty == 1 {
+		if h < releases[0].height {
+			total.Set(releases[0].amount)
+		}
+		return total, nil
+	}
+	sort.Slice(visits, func(i, j int) bool { return visits[i].height < visits[j].height })
+	for _, c := range cancels {
+		es := entries[c.created]
+		if len(es) != 1 {
+			return nil, unknown
+		}
+		x := es[0]
+		x.net.Sub(x.net, c.amount)
+		if x.net.Sign() < 0 {
+			return nil, unknown
+		}
+		for _, q := range visits {
+			if q.height < c.height && !q.at.Before(x.due) {
+				return nil, unknown
+			}
+		}
+		if x.created <= h && h < c.height {
+			total.Add(total, c.amount)
+		}
+	}
+	for _, a := range in.Anchor.Unbonding {
+		if a.Validator != v {
+			continue
+		}
+		var match *claim
+		for _, x := range entries[a.CreationHeight] {
+			if x.open || x.net.Sign() == 0 || !fitsEntry(x.net, a.Balance) {
+				continue
+			}
+			if match != nil && (match.net.Cmp(x.net) != 0 || !match.due.Equal(x.due)) {
+				return nil, unknown
+			}
+			match = x
+		}
+		if match == nil {
+			return nil, unknown
+		}
+		match.open = true
+		if a.CreationHeight <= h {
+			total.Add(total, a.Balance)
+		}
+	}
+	for _, es := range entries {
+		for _, x := range es {
+			var q *visit
+			for _, u := range visits {
+				if u.height > x.created && !u.at.Before(x.due) {
+					q = u
+					break
+				}
+			}
+			if q == nil {
+				if !x.open && x.net.Sign() > 0 {
+					return nil, unknown
+				}
+				continue
+			}
+			if complete && (previous[q.height].IsZero() || !previous[q.height].Before(x.due)) {
+				return nil, unknown
+			}
+			q.entries = append(q.entries, x)
+		}
+	}
+	for i := len(visits) - 1; i >= 0; i-- {
+		q := visits[i]
+		if len(q.entries) == 0 || q.empty > len(q.entries) {
+			return nil, unknown
+		}
+		var live []*claim
+		for _, x := range q.entries {
+			if !x.open && x.net.Sign() > 0 {
+				live = append(live, x)
+			}
+		}
+		// A paid sum can cover several entries. Permit a split with delayed
+		// exits only when the remaining entries have identical histories.
+		paid := 0
+		if q.paid.Sign() > 0 {
+			sum := new(big.Int)
+			for _, x := range live {
+				sum.Add(sum, x.net)
+			}
+			diff := new(big.Int).Sub(sum, q.paid)
+			if diff.Sign() >= 0 && diff.Cmp(big.NewInt(int64(len(live)))) <= 0 {
+				paid = len(live)
+			} else {
+				for _, x := range live {
+					if x.created != live[0].created || x.net.Cmp(live[0].net) != 0 {
+						return nil, unknown
+					}
+				}
+				if len(live) == 0 || !fitsEntry(live[0].net, q.paid) {
+					return nil, unknown
+				}
+				paid = 1
+			}
+			if paid == 0 {
+				return nil, unknown
+			}
+			for _, x := range live {
+				if x.created != live[0].created {
+					return nil, unknown
+				}
+			}
+			if live[0].created <= h && h < q.height {
+				total.Add(total, q.paid)
+			}
+		}
+		if len(live)-paid > q.empty {
+			return nil, unknown
+		}
+		for _, x := range live[paid:] {
+			n, err := settledPayment(releases, q.height, x.net)
+			if err != nil {
+				return nil, err
+			}
+			if x.created <= h {
+				total.Add(total, n)
+			}
+		}
+	}
+	// Remove each actual payment once, irrespective of the assignment of
+	// interchangeable equal receipts. There must be no unclaimed credit.
+	for _, r := range releases {
+		if !r.used {
+			return nil, unknown
+		}
+		if r.height <= h {
+			total.Sub(total, r.amount)
+		}
+	}
+	if total.Sign() < 0 {
+		return nil, unknown
+	}
+	return total, nil
 }

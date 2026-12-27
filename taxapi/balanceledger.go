@@ -43,6 +43,8 @@ type ledgerEvent struct {
 	Phase  int
 	Type   string
 	Attrs  []ledgerAttr
+	// Evidence only, never queued for bank or stake reversal.
+	settlement []ledgerEvent
 }
 
 // ledgerFee is a fee the ante handler took from the wallet.
@@ -691,7 +693,17 @@ func newLedgerWalker(in ledgerInput) (*ledgerWalker, error) {
 // add queues events, all below every event added before. A message's events
 // are at one height, so each batch holds whole messages.
 func (w *ledgerWalker) add(events []ledgerEvent) {
-	batch := append([]ledgerEvent(nil), events...)
+	batch := make([]ledgerEvent, 0, len(events))
+	for _, e := range events {
+		if e.settlement != nil {
+			// Segments arrive newest first. Retain only the anchor prefix.
+			if len(w.unb) == 0 || w.unb[0].settlement == nil {
+				w.unb = append(w.unb, e)
+			}
+			continue
+		}
+		batch = append(batch, e)
+	}
 	sort.SliceStable(batch, func(i, j int) bool {
 		a, b := batch[i], batch[j]
 		if a.Height != b.Height {
@@ -785,7 +797,7 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 		return ledgerHoldings{}, err
 	}
 	in, book := w.in, w.book
-	unb, unbErr, err := checkedUnbondingAt(ledgerInput{Address: in.Address, BondDenom: in.BondDenom, Anchor: in.Anchor, Events: w.unb, Slashes: in.Slashes}, h)
+	unb, unbErr, err := checkedUnbondingAt(ledgerInput{Address: in.Address, BondDenom: in.BondDenom, Anchor: in.Anchor, Events: w.unb, Slashes: in.Slashes, TransfersBelow: in.TransfersBelow}, h)
 	if err != nil {
 		return ledgerHoldings{}, err
 	}
@@ -1287,13 +1299,14 @@ func (e ledgerUnknown) Error() string { return e.msg }
 // one that also paid an entry open at h is left no lower than with the
 // amounts the events name.
 func checkedUnbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.Int, error) {
-	if err := checkEmptyMaturities(in); err != nil {
+	resolved, err := settlementAt(in, h)
+	if err != nil {
 		return nil, nil, err
 	}
 	out := map[string]*big.Int{}
 	bounds := map[string]*big.Int{}
 	for _, e := range in.Anchor.Unbonding {
-		if e.CreationHeight <= h {
+		if e.CreationHeight <= h && resolved[e.Validator] == nil {
 			addInt(out, e.Validator, e.Balance)
 		}
 	}
@@ -1311,7 +1324,6 @@ func checkedUnbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[strin
 		amount *big.Int
 	}
 	completions := map[string][]completion{}
-	delayed := map[string][]releasePayment{}
 	open := map[entryKey]*big.Int{}
 	for _, e := range in.Anchor.Unbonding {
 		k := entryKey{e.Validator, e.CreationHeight}
@@ -1325,7 +1337,7 @@ func checkedUnbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[strin
 			continue
 		}
 		for _, rec := range ev.records() {
-			if rec["delegator"] != in.Address {
+			if rec["delegator"] != in.Address || resolved[rec["validator"]] != nil {
 				continue
 			}
 			coins, err := ledgerCoins(rec["amount"], in.BondDenom)
@@ -1362,8 +1374,6 @@ func checkedUnbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[strin
 				}
 			case "delayed_unbonding":
 				addInt(out, rec["validator"], amt)
-				v := rec["validator"]
-				delayed[v] = append(delayed[v], releasePayment{ev.Height, amt, false})
 			case "complete_unbonding":
 				addInt(out, rec["validator"], amt)
 				completions[rec["validator"]] = append(completions[rec["validator"]], completion{ev.Height, ev.Time, amt})
@@ -1432,15 +1442,7 @@ func checkedUnbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[strin
 
 		}
 		if c.amount.Sign() == 0 {
-			if counts[k] != 1 {
-				return nil, nil, ledgerUnknown{"multiple delayed creations at one height"}
-			}
-			n, err := settledPayment(delayed[k.validator], c.height, left)
-			if err != nil {
-				return nil, nil, err
-			}
-			subInt(out, k.validator, n)
-			continue
+			return nil, nil, ledgerUnknown{"unresolved empty completion"}
 		}
 		g := group{k.validator, at}
 		if a, ok := asked[g]; ok {
@@ -1452,6 +1454,11 @@ func checkedUnbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[strin
 	for g, a := range asked {
 		paid := completions[g.validator][g.index].amount
 		subInt(out, g.validator, minInt(a, paid))
+	}
+	for v, n := range resolved {
+		if n.Sign() > 0 {
+			out[v] = n
+		}
 	}
 	// A slash reaches unbonding entries created at or after its infraction
 	// height: any entry for a double sign, and for downtime only entries from

@@ -744,6 +744,15 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 			}
 		}
 	}
+	for _, w := range wallets {
+		got, err := s.withSettlement(ids, w.addr, w.operator, hi, events[w.addr])
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(got) > 0 {
+			events[w.addr] = got
+		}
+	}
 	// In ledgerStakeEvents' order: message and block events, then the
 	// record's own share record events, then the staking records.
 	for w, got := range records {

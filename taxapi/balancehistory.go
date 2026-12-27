@@ -920,6 +920,10 @@ func (s *Server) ledgerStakeEvents(ids []int64, addr, operator string, lo, hi in
 		return nil, nil, err
 	}
 	events = append(events, blocks...)
+	events, err = s.withSettlement(ids, addr, operator, hi, events)
+	if err != nil {
+		return nil, nil, err
+	}
 	records, err := s.shareRecordEventsFor(rel, rp, ids, addr, lo, hi)
 	if err != nil {
 		return nil, nil, err
