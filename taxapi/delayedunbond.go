@@ -2,6 +2,7 @@ package taxapi
 
 import (
 	"fmt"
+	"math/big"
 
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 	"gorm.io/gorm"
@@ -34,15 +35,23 @@ JOIN block_event_attribute_keys vk ON vk.id=v.block_event_attribute_key_id AND v
 WHERE left(d.value,100)=left(@addr,100) AND d.value=@addr AND a.value='' AND b.chain_id IN @ids AND b.height<@height LIMIT 2`
 
 func delayedUnbonds(db *gorm.DB, ids []int64, events []ledgerEvent) ([]ledgerEvent, error) {
+	// The SDK may pay one bank credit per entry but emit a single
+	// completion for their sum. Never use an unrelated credit as evidence.
 	type payment struct {
-		height       int64
-		addr, amount string
+		height int64
+		addr   string
 	}
-	paid := map[payment]int{}
+	paid := map[payment]map[string]*big.Int{}
 	for _, e := range events {
 		if e.Type == "complete_unbonding" {
 			for _, r := range e.records() {
-				paid[payment{e.Height, r["delegator"], r["amount"]}]++
+				k := payment{e.Height, r["delegator"]}
+				if paid[k] == nil {
+					paid[k] = map[string]*big.Int{}
+				}
+				if err := sumPayment(paid[k], r["amount"]); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -57,16 +66,12 @@ func delayedUnbonds(db *gorm.DB, ids []int64, events []ledgerEvent) ([]ledgerEve
 			continue
 		}
 		r := rs[0]
-		k := payment{e.Height, r["receiver"], r["amount"]}
-		if paid[k] > 0 {
-			paid[k]--
-			continue
-		}
-		if k.addr != "" && k.amount != "" {
+		if r["receiver"] != "" && r["amount"] != "" {
 			candidates = append(candidates, e.ID)
 			byID[e.ID] = e
 		}
 	}
+	pool := map[payment][]ledgerEvent{}
 	for len(candidates) > 0 {
 		n := min(512, len(candidates))
 		var debits []struct {
@@ -87,14 +92,51 @@ func delayedUnbonds(db *gorm.DB, ids []int64, events []ledgerEvent) ([]ledgerEve
 			if r["amount"] != d.Amount {
 				return nil, fmt.Errorf("unmatched pool debit at height %d", e.Height)
 			}
-			var vs []string
-			if err := db.Raw(delayedMarkersSQL, map[string]any{"addr": r["receiver"], "height": e.Height, "ids": ids}).Scan(&vs).Error; err != nil {
-				return nil, fmt.Errorf("unbonding markers: %w", err)
+			k := payment{e.Height, r["receiver"]}
+			pool[k] = append(pool[k], e)
+		}
+	}
+	// Consume ordinary payments as a group, including splits across SQL batches.
+	// A mixed group with an unexplained remainder cannot be split by guesswork.
+	for k, rs := range pool {
+		if len(paid[k]) > 0 {
+			total := map[string]*big.Int{}
+			for _, e := range rs {
+				if err := sumPayment(total, e.records()[0]["amount"]); err != nil {
+					return nil, err
+				}
 			}
+			matched := len(total) == len(paid[k])
+			for denom, n := range paid[k] {
+				if total[denom] == nil || total[denom].Cmp(n) != 0 {
+					matched = false
+				}
+			}
+			if !matched {
+				events = append(events, delayedRelease(rs[0], nil))
+			}
+			continue
+		}
+		var vs []string
+		if err := db.Raw(delayedMarkersSQL, map[string]any{"addr": k.addr, "height": k.height, "ids": ids}).Scan(&vs).Error; err != nil {
+			return nil, fmt.Errorf("unbonding markers: %w", err)
+		}
+		for _, e := range rs {
 			events = append(events, delayedRelease(e, vs))
 		}
 	}
 	return events, nil
+}
+
+func sumPayment(out map[string]*big.Int, amount string) error {
+	cs, err := ledgerCoins(amount, "uatom")
+	if err != nil {
+		return fmt.Errorf("invalid unbonding payment")
+	}
+	for _, c := range cs {
+		addInt(out, c.Denom, c.Amount.BigInt())
+	}
+	return nil
 }
 
 // Keep the original receipt as the only liquid movement. The extra record

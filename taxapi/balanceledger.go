@@ -785,7 +785,10 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 		return ledgerHoldings{}, err
 	}
 	in, book := w.in, w.book
-	unb, unbErr := unbondingAt(ledgerInput{Address: in.Address, BondDenom: in.BondDenom, Anchor: in.Anchor, Events: w.unb, Slashes: in.Slashes}, h)
+	unb, unbErr, err := checkedUnbondingAt(ledgerInput{Address: in.Address, BondDenom: in.BondDenom, Anchor: in.Anchor, Events: w.unb, Slashes: in.Slashes}, h)
+	if err != nil {
+		return ledgerHoldings{}, err
+	}
 	hold := ledgerHoldings{
 		Height:          h,
 		Liquid:          pruneZero(copyInts(w.liquid)),
@@ -1283,7 +1286,10 @@ func (e ledgerUnknown) Error() string { return e.msg }
 // completion that paid only entries created after h then cancels exactly;
 // one that also paid an entry open at h is left no lower than with the
 // amounts the events name.
-func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.Int) {
+func checkedUnbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.Int, error) {
+	if err := checkEmptyMaturities(in); err != nil {
+		return nil, nil, err
+	}
 	out := map[string]*big.Int{}
 	bounds := map[string]*big.Int{}
 	for _, e := range in.Anchor.Unbonding {
@@ -1296,6 +1302,7 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 		height    int64
 	}
 	created := map[entryKey]*big.Int{}
+	counts := map[entryKey]int{}
 	completesByAnchor := map[entryKey]time.Time{}
 	cancelled := map[entryKey]*big.Int{}
 	type completion struct {
@@ -1304,7 +1311,15 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 		amount *big.Int
 	}
 	completions := map[string][]completion{}
-	delayed := map[string]*big.Int{}
+	delayed := map[string][]releasePayment{}
+	open := map[entryKey]*big.Int{}
+	for _, e := range in.Anchor.Unbonding {
+		k := entryKey{e.Validator, e.CreationHeight}
+		if open[k] == nil {
+			open[k] = new(big.Int)
+		}
+		open[k].Add(open[k], e.Balance)
+	}
 	for _, ev := range in.Events {
 		if ev.Height <= h {
 			continue
@@ -1321,6 +1336,7 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 			switch ev.Type {
 			case "unbond":
 				k := entryKey{rec["validator"], ev.Height}
+				counts[k]++
 				if c, ok := created[k]; ok {
 					c.Add(c, amt)
 				} else {
@@ -1346,7 +1362,8 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 				}
 			case "delayed_unbonding":
 				addInt(out, rec["validator"], amt)
-				addInt(delayed, rec["validator"], amt)
+				v := rec["validator"]
+				delayed[v] = append(delayed[v], releasePayment{ev.Height, amt, false})
 			case "complete_unbonding":
 				addInt(out, rec["validator"], amt)
 				completions[rec["validator"]] = append(completions[rec["validator"]], completion{ev.Height, ev.Time, amt})
@@ -1354,7 +1371,12 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 		}
 	}
 	for _, cs := range completions {
-		sort.SliceStable(cs, func(i, j int) bool { return cs[i].height < cs[j].height })
+		sort.SliceStable(cs, func(i, j int) bool {
+			if cs[i].height == cs[j].height {
+				return cs[i].amount.Sign() > cs[j].amount.Sign()
+			}
+			return cs[i].height < cs[j].height
+		})
 	}
 	// asked is what the entries of each completion asked for, by validator
 	// and the completion's index in completions.
@@ -1363,7 +1385,14 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 		index     int
 	}
 	asked := map[group]*big.Int{}
-	for k, done := range completesByAnchor {
+	// Resolve later maturities first: an earlier payment cannot settle a later entry.
+	keys := make([]entryKey, 0, len(completesByAnchor))
+	for k := range completesByAnchor {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return completesByAnchor[keys[i]].After(completesByAnchor[keys[j]]) })
+	for _, k := range keys {
+		done := completesByAnchor[k]
 		left := new(big.Int).Set(created[k])
 		if c, ok := cancelled[k]; ok {
 			left.Sub(left, c)
@@ -1385,6 +1414,34 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 			subInt(out, k.validator, left)
 			continue
 		}
+		c := completions[k.validator][at]
+		if a := open[k]; a != nil {
+			// A sole creation still open at the anchor never paid, even
+			// if slashing or rounding left less than the request.
+			if counts[k] == 1 {
+				continue
+			}
+			if c.amount.Sign() == 0 {
+				return nil, nil, ledgerUnknown{"multiple creations with an open delayed entry"}
+			}
+			// Multiple ordinary entries may share a creation block.
+			left.Sub(left, a)
+			if left.Sign() <= 0 {
+				continue
+			}
+
+		}
+		if c.amount.Sign() == 0 {
+			if counts[k] != 1 {
+				return nil, nil, ledgerUnknown{"multiple delayed creations at one height"}
+			}
+			n, err := settledPayment(delayed[k.validator], c.height, left)
+			if err != nil {
+				return nil, nil, err
+			}
+			subInt(out, k.validator, n)
+			continue
+		}
 		g := group{k.validator, at}
 		if a, ok := asked[g]; ok {
 			a.Add(a, left)
@@ -1394,12 +1451,6 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 	}
 	for g, a := range asked {
 		paid := completions[g.validator][g.index].amount
-		// An empty maturity shares the validator's delayed payouts. Never
-		// subtract more than actually released, even across several entries.
-		if pool := delayed[g.validator]; paid.Sign() == 0 && pool != nil {
-			paid = new(big.Int).Set(minInt(a, pool))
-			pool.Sub(pool, paid)
-		}
 		subInt(out, g.validator, minInt(a, paid))
 	}
 	// A slash reaches unbonding entries created at or after its infraction
@@ -1420,7 +1471,7 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 			}
 		}
 	}
-	return out, bounds
+	return out, bounds, nil
 }
 
 func minInt(a, b *big.Int) *big.Int {

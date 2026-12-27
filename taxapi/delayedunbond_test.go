@@ -1,9 +1,18 @@
 package taxapi
 
 import (
+	"math/big"
 	"testing"
 	"time"
 )
+
+func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.Int) {
+	out, bounds, err := checkedUnbondingAt(in, h)
+	if err != nil {
+		panic(err)
+	}
+	return out, bounds
+}
 
 func TestDelayedUnbondAmbiguous(t *testing.T) {
 	for _, vs := range [][]string{nil, {ledgerTestVal, ledgerTestVal2}} {
@@ -17,8 +26,8 @@ func TestDelayedUnbondAmbiguous(t *testing.T) {
 
 func TestDelayedUnbondNormalCompletion(t *testing.T) {
 	in := unbondFixture(true)
-	got, err := delayedUnbonds(nil, nil, in.Events)
-	if err != nil || len(got) != len(in.Events) {
+	got := load77(t, in.Events[3:], in.Events[4].ID)
+	if len(got) != 2 {
 		t.Fatal("ordinary payout changed")
 	}
 }
