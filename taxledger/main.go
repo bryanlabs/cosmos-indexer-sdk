@@ -38,9 +38,9 @@
 // -days-stale-dry-run counts, read only, what the next run would queue.
 // -days-hold-add keeps the listed accounts out of it until
 // -days-hold-release. -days-stale-long rebuilds, with no time limit, the
-// accounts whose walk the end of two hourly runs cut off. Run the hourly job with -days-stale-budget=0 while a
-// one-off job writes, rather than suspending it: it still appends new days
-// and queues changes.
+// accounts whose walk the end of two hourly runs cut off. Run the hourly job
+// with -days-stale-budget=0 while a one-off job writes, rather than
+// suspending it: it still appends new days and queues changes.
 //
 // With -days-unseeded it lists, read only, the accounts a holder list or a
 // range of newly indexed blocks names that have no stored day at all, and
