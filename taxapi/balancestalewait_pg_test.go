@@ -291,7 +291,7 @@ func TestStaleLongWalkIsListedPostgres(t *testing.T) {
 
 	// Neither a new change nor a run that tries held accounts walks it.
 	was := reads.Load()
-	for i, opts := range []StaleOptions{DefaultStaleOptions, everything} {
+	for i, opts := range []StaleOptions{{Budget: 2 * budget, Rows: -1}, {Budget: 2 * budget, Rows: -1, Held: true}} {
 		sc.lateTransfer(int64(187+i), a, b, 0)
 		plan, err := sc.s.StaleDryRun(segChain, "cosmos", opts)
 		require.NoError(t, err)
