@@ -730,7 +730,11 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 			delete(events, w.addr)
 		}
 	}
-	for _, ev := range groupLedgerRows(blockRows) {
+	blockEvents, err := delayedUnbonds(s.db, ids, groupLedgerRows(blockRows))
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, ev := range blockEvents {
 		for _, w := range wallets {
 			for _, a := range ev.Attrs {
 				if a.Value == w.addr {

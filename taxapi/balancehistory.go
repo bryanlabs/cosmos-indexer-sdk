@@ -915,7 +915,11 @@ func (s *Server) ledgerStakeEvents(ids []int64, addr, operator string, lo, hi in
 	if err != nil {
 		return nil, nil, err
 	}
-	events = append(events, groupLedgerRows(blockRows)...)
+	blocks, err := delayedUnbonds(s.db, ids, groupLedgerRows(blockRows))
+	if err != nil {
+		return nil, nil, err
+	}
+	events = append(events, blocks...)
 	records, err := s.shareRecordEventsFor(rel, rp, ids, addr, lo, hi)
 	if err != nil {
 		return nil, nil, err

@@ -708,7 +708,7 @@ func (w *ledgerWalker) add(events []ledgerEvent) {
 	}
 	for _, ev := range batch {
 		switch ev.Type {
-		case "unbond", "cancel_unbonding_delegation", "complete_unbonding":
+		case "unbond", "cancel_unbonding_delegation", "complete_unbonding", "delayed_unbonding":
 			for _, rec := range ev.records() {
 				if rec["delegator"] == w.in.Address {
 					w.unb = append(w.unb, ev)
@@ -950,6 +950,10 @@ func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledge
 				if rec["sender"] == in.Address {
 					addInt(liquid, c.Denom, c.Amount.BigInt())
 				}
+			}
+		case "delayed_unbonding":
+			if rec["delegator"] == in.Address && rec["validator"] == "" {
+				return ledgerUnknown{fmt.Sprintf("unattributed pool release at height %d", ev.Height)}
 			}
 		case "complete_unbonding":
 			if rec["delegator"] != in.Address || ev.Height >= in.TransfersBelow {
@@ -1300,6 +1304,7 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 		amount *big.Int
 	}
 	completions := map[string][]completion{}
+	delayed := map[string]*big.Int{}
 	for _, ev := range in.Events {
 		if ev.Height <= h {
 			continue
@@ -1339,6 +1344,9 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 						cancelled[k] = new(big.Int).Set(amt)
 					}
 				}
+			case "delayed_unbonding":
+				addInt(out, rec["validator"], amt)
+				addInt(delayed, rec["validator"], amt)
 			case "complete_unbonding":
 				addInt(out, rec["validator"], amt)
 				completions[rec["validator"]] = append(completions[rec["validator"]], completion{ev.Height, ev.Time, amt})
@@ -1385,7 +1393,14 @@ func unbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.
 		}
 	}
 	for g, a := range asked {
-		subInt(out, g.validator, minInt(a, completions[g.validator][g.index].amount))
+		paid := completions[g.validator][g.index].amount
+		// An empty maturity shares the validator's delayed payouts. Never
+		// subtract more than actually released, even across several entries.
+		if pool := delayed[g.validator]; paid.Sign() == 0 && pool != nil {
+			paid = new(big.Int).Set(minInt(a, pool))
+			pool.Sub(pool, paid)
+		}
+		subInt(out, g.validator, minInt(a, paid))
 	}
 	// A slash reaches unbonding entries created at or after its infraction
 	// height: any entry for a double sign, and for downtime only entries from
