@@ -45,6 +45,7 @@ type ledgerEvent struct {
 	Attrs  []ledgerAttr
 	// Evidence only, never queued for bank or stake reversal.
 	settlement    []ledgerEvent
+	clock         *stakingClock
 	heldPrincipal string
 }
 

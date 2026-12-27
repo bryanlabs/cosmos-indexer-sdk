@@ -87,7 +87,7 @@ func (s *Server) withSettlement(ids []int64, addr, op string, hi int64, events [
 	}); err != nil {
 		return nil, err
 	}
-	return append(events, ledgerEvent{Height: hi, Type: "settlement_history", settlement: history}), nil
+	return append(events, ledgerEvent{Height: hi, Type: "settlement_history", settlement: history, clock: s.settlementClock}), nil
 }
 
 // Read all creations for affected validators, even without cancels. The ordinary

@@ -23,10 +23,12 @@ func fitsEntry(net, amount *big.Int) bool {
 func settlementAt(in ledgerInput, h int64) (map[string]*big.Int, error) {
 	history := in.Events
 	var top int64
+	var clock *stakingClock
 	for _, e := range in.Events {
 		if e.settlement != nil && e.Height > top {
 			top = e.Height
 			history = e.settlement
+			clock = e.clock
 		}
 	}
 	out := map[string]*big.Int{}
@@ -54,7 +56,7 @@ func settlementAt(in ledgerInput, h int64) (map[string]*big.Int, error) {
 		}
 	}
 	for v := range out {
-		n, err := resolveValidator(in, history, v, h, top > 0)
+		n, err := resolveValidator(in, history, v, h, top > 0, clock)
 		if err != nil {
 			return nil, err
 		}
@@ -65,7 +67,8 @@ func settlementAt(in ledgerInput, h int64) (map[string]*big.Int, error) {
 
 type claim struct {
 	created, maturity int64
-	due, completion   time.Time
+	due, latest       time.Time
+	proven            bool
 	net               *big.Int
 	open              bool
 	exact             bool
@@ -78,7 +81,44 @@ type visit struct {
 	entries          []*claim
 }
 
-func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, complete bool) (*big.Int, error) {
+// SQL headers are truncated to microseconds. SDK v0.47 Undelegate adds
+// UnbondingTime to the header, then msg_server prints only RFC3339 seconds.
+// Use inclusive bounds, never assume the discarded digits were zero.
+type stakingClock struct {
+	resolution  time.Duration
+	knownPeriod func(time.Duration) bool
+}
+
+func (c stakingClock) completion(created time.Time, raw string) (time.Time, time.Time, bool) {
+	d, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return time.Time{}, time.Time{}, false
+	}
+	if len(raw) > 19 && (raw[19] == '.' || raw[19] == ',') {
+		return d, d, true
+	}
+	period := d.Sub(created.Truncate(time.Second))
+	if !created.IsZero() && period > 0 && c.knownPeriod(period) && created.Add(period).Truncate(time.Second).Equal(d) {
+		lo := created.Add(period)
+		return lo, lo.Add(c.resolution - time.Nanosecond), true
+	}
+	// Other durations can still be bracketed, but equal printed seconds
+	// alone cannot prove that two creations were merged by AddEntry.
+	return d, d.Add(time.Second - time.Nanosecond), false
+}
+
+func (x *claim) sameInstant(y *claim) bool {
+	return x.proven && y.proven && x.created == y.created && x.due.Equal(y.due) && x.latest.Equal(y.latest)
+}
+
+func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, complete bool, configured *stakingClock) (*big.Int, error) {
+	clock := stakingClock{resolution: time.Microsecond, knownPeriod: func(d time.Duration) bool { return d == flowUnbondingPeriod }}
+	if configured != nil {
+		clock = *configured
+	}
+	before := func(at, due time.Time) bool {
+		return !at.IsZero() && at.Add(clock.resolution-time.Nanosecond).Before(due)
+	}
 	unknown := ledgerUnknown{"incomplete or ambiguous unbonding lifecycle"}
 	if v == "" {
 		return nil, unknown
@@ -88,6 +128,7 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 	entries := map[int64][]*claim{}
 	type cancel struct {
 		created, height int64
+		at              time.Time
 		amount          *big.Int
 	}
 	var releases []releasePayment
@@ -124,17 +165,17 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 					}
 					n = actual
 				}
-				due, err := time.Parse(time.RFC3339Nano, r["completion_time"])
-				if err != nil {
+				due, latest, proven := clock.completion(e.Time, r["completion_time"])
+				if due.IsZero() || complete && (e.Time.IsZero() || !e.Time.Before(due)) {
 					return nil, unknown
 				}
-				entries[e.Height] = append(entries[e.Height], &claim{created: e.Height, due: due.Truncate(time.Microsecond), completion: due, net: n, exact: e.heldPrincipal != ""})
+				entries[e.Height] = append(entries[e.Height], &claim{created: e.Height, due: due, latest: latest, proven: proven, net: n, exact: e.heldPrincipal != ""})
 			case "cancel_unbonding_delegation":
 				ch, err := strconv.ParseInt(r["creation_height"], 10, 64)
 				if err != nil || ch > e.Height {
 					return nil, unknown
 				}
-				cancels = append(cancels, cancel{ch, e.Height, n})
+				cancels = append(cancels, cancel{ch, e.Height, e.Time, n})
 			case "complete_unbonding":
 				q := byHeight[e.Height]
 				if q == nil {
@@ -177,7 +218,8 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 			return nil, unknown
 		}
 		x := es[0]
-		if exposed(x, c.height) {
+		// CancelUnbondingDelegation allows equality, not a later block time.
+		if complete && (c.at.IsZero() || c.at.Add(clock.resolution-time.Nanosecond).After(x.due)) || exposed(x, c.height) {
 			return nil, unknown
 		}
 		x.net.Sub(x.net, c.amount)
@@ -185,7 +227,7 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 			return nil, unknown
 		}
 		for _, q := range visits {
-			if q.height < c.height && !q.at.Before(x.due) {
+			if q.height < c.height && !before(q.at, x.due) {
 				return nil, unknown
 			}
 		}
@@ -197,12 +239,34 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 		if a.Validator != v {
 			continue
 		}
+		// A summed anchor is proof only for the entire creation group.
+		// Do not search subsets or apportion a rounding difference. Keep
+		// individual claims for queue marker cardinality.
+		es := entries[a.CreationHeight]
+		if len(es) > 1 {
+			sum := new(big.Int)
+			for _, x := range es {
+				sum.Add(sum, x.net)
+			}
+			if sum.Cmp(a.Balance) == 0 {
+				for _, x := range es {
+					if x.open || !x.exact || !x.sameInstant(es[0]) || exposed(x, in.Anchor.Height) {
+						return nil, unknown
+					}
+					x.open = true
+				}
+				if a.CreationHeight <= h {
+					total.Add(total, a.Balance)
+				}
+				continue
+			}
+		}
 		var match *claim
 		for _, x := range entries[a.CreationHeight] {
 			if x.open || x.net.Sign() == 0 || !fitsEntry(x.net, a.Balance) || x.exact && x.net.Cmp(a.Balance) != 0 {
 				continue
 			}
-			if match != nil && (match.net.Cmp(x.net) != 0 || !match.due.Equal(x.due)) {
+			if match != nil && (match.net.Cmp(x.net) != 0 || !match.sameInstant(x) || match.exact != x.exact) {
 				return nil, unknown
 			}
 			match = x
@@ -222,7 +286,10 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 		for _, x := range es {
 			var q *visit
 			for _, u := range visits {
-				if u.height > x.created && !u.at.Before(x.due) {
+				if u.height > x.created && !before(u.at, x.due) {
+					if u.at.Before(x.latest) {
+						return nil, unknown
+					}
 					q = u
 					break
 				}
@@ -236,12 +303,12 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 			// A stale queue marker at the original maturity is optional.
 			// Never put a cancelled entry in the live visit or carry it forward.
 			if x.net.Sign() == 0 {
-				if !complete || !previous[q.height].IsZero() && previous[q.height].Before(x.due) {
+				if !complete || before(previous[q.height], x.due) {
 					q.cancelled++
 				}
 				continue
 			}
-			if complete && (previous[q.height].IsZero() || !previous[q.height].Before(x.due)) {
+			if complete && !before(previous[q.height], x.due) {
 				return nil, unknown
 			}
 			q.entries = append(q.entries, x)
@@ -312,7 +379,7 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 			merged := *live[0]
 			merged.net = new(big.Int)
 			for _, x := range live {
-				if !x.exact || x.created != merged.created || !x.completion.Equal(merged.completion) {
+				if !x.exact || !x.sameInstant(&merged) {
 					return nil, unknown
 				}
 				merged.net.Add(merged.net, x.net)

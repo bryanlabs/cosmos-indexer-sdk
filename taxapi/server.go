@@ -39,6 +39,8 @@ type Server struct {
 	native NativeAsset
 	// Private trace readers may derive fee outcomes but never persist ledger data.
 	readOnlyLedger bool
+	// Optional chain-specific staking clock for settlement prefixes.
+	settlementClock *stakingClock
 	// appendStoredBefore, set only on a dry run's reader replaying a day
 	// the build covers, plans the append as if no row were stored in that
 	// day yet: those rows are what the dry run compares the plan with.

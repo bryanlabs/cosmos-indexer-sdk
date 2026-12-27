@@ -466,6 +466,9 @@ func newSegScenario(t *testing.T) *segScenario {
 	w = append(w, rec7, rec8)
 
 	s := &Server{db: database, native: DefaultNativeAsset, readOnlyLedger: true}
+	// This synthetic chain uses exact headers and variable whole-hour
+	// staking periods, not the Hub's 21 days and truncated SQL headers.
+	s.settlementClock = &stakingClock{resolution: time.Nanosecond, knownPeriod: func(d time.Duration) bool { return d%time.Hour == 0 }}
 	return &segScenario{f: f, s: s, node: f.serve(), wallets: w, ids: []int64{1}}
 }
 
