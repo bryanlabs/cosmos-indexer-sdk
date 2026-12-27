@@ -328,6 +328,13 @@ Three rules if you add another:
    and bank evidence. A separately failed optional callback may leave a transfer
    committed, but that is version/middleware dependent, not guaranteed by the
    prefix. Unreconciled successful receives persist a classification error.
+   Before Gaia v15 (cosmoshub-4 block 19639600) the discarded events carry no
+   prefix, so a refused `MsgRecvPacket` shows coin and transfer events for
+   coins that never moved. Balance walks leave them out by the message's own
+   `recv_packet` and error `write_acknowledgement`
+   (`taxapi/undonereceives.go`). Never key on the error text alone: an
+   acknowledgement or timeout of a forwarded packet writes the same error, has
+   no `recv_packet`, and its refund is real.
 
 An undecodable message is retained as opaque evidence (`core/opaque.go` and
 `core/tx.go`): original type URL, index, bytes and ordered events. It is not

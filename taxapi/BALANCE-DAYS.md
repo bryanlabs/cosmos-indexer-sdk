@@ -52,6 +52,16 @@ has no receipt of it (`settleShareRewards`), so a message with both is counted
 once. Days stored before this change stay wrong before each such withdrawal
 until those wallets are rebuilt from their first day.
 
+## Coins of a refused IBC receive
+
+Between Gaia v6 and Gaia v15 a `MsgRecvPacket` the chain refused could keep
+the coin events of the transfer it undid. The walk-back, the segmented
+rebuild and the reconciliation leave them out (`committedEvents`): the message
+holds the packet's `recv_packet` and an error `write_acknowledgement` for it.
+Refunds of failed or timed out sends have no `recv_packet` and still count.
+Stored days before such a receive stay wrong until the accounts it names are
+rebuilt from their first day.
+
 ## Correct a reindexed range
 
 The indexer supports `base.reindex`, a height-input file and

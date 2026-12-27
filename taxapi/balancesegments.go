@@ -684,6 +684,7 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 	}
 	var msgRows, blockRows []ledgerAttrRow
 	var cands []stakeCand
+	var msgEvents []ledgerEvent
 	var records map[string][]ledgerEvent
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		// Every read here is driven from the segment's blocks by id; a
@@ -694,13 +695,16 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 		if err := tx.Raw(segmentMessageQuery(rel), withParams(params, map[string]any{"types": ledgerMessageTypes})).Scan(&msgRows).Error; err != nil {
 			return fmt.Errorf("segment message events: %w", err)
 		}
+		var err error
+		if msgEvents, err = committedEvents(tx, groupLedgerRows(msgRows)); err != nil {
+			return err
+		}
 		if err := tx.Raw(segmentBlockQuery(), withParams(params, map[string]any{"types": ledgerBlockTypes})).Scan(&blockRows).Error; err != nil {
 			return fmt.Errorf("segment block events: %w", err)
 		}
 		if err := tx.Raw(segmentStakeQuery(rel), params).Scan(&cands).Error; err != nil {
 			return fmt.Errorf("segment redelegation messages: %w", err)
 		}
-		var err error
 		records, err = windowShareRecordEvents(tx, rel, rp, ids, addrs, lo, hi)
 		return err
 	})
@@ -709,7 +713,7 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 	}
 
 	events := map[string][]ledgerEvent{}
-	for _, ev := range groupLedgerRows(msgRows) {
+	for _, ev := range msgEvents {
 		for _, w := range wallets {
 			for _, a := range ev.Attrs {
 				if a.Value == w.addr || (ev.Type == "create_validator" && a.Value == w.operator) {

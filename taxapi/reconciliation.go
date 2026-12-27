@@ -213,7 +213,11 @@ func (s *Server) nativeBankFlows(chain, addr string, lo, hi int64) (decimal.Deci
 	if err := s.db.Raw(blockSQL, params).Scan(&blockRows).Error; err != nil {
 		return decimal.Zero, decimal.Zero, "unavailable", err
 	}
-	events := append(messageLedgerEvents(msgRows, addr, s.native.Denom), groupLedgerRows(blockRows)...)
+	events, err := messageLedgerEvents(s.db, msgRows, addr, s.native.Denom)
+	if err != nil {
+		return decimal.Zero, decimal.Zero, "unavailable", err
+	}
+	events = append(events, groupLedgerRows(blockRows)...)
 	if early {
 		prev, unknown, err := s.prev6Events(ids, addr, lo, hi)
 		if err != nil {

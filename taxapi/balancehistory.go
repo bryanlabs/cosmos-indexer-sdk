@@ -888,7 +888,11 @@ func (s *Server) ledgerStakeEvents(ids []int64, addr, operator string, lo, hi in
 	if err != nil {
 		return nil, nil, err
 	}
-	events := append(messageLedgerEvents(msgRows, addr, s.native.Denom), groupLedgerRows(blockRows)...)
+	events, err := messageLedgerEvents(s.db, msgRows, addr, s.native.Denom)
+	if err != nil {
+		return nil, nil, err
+	}
+	events = append(events, groupLedgerRows(blockRows)...)
 	records, err := s.shareRecordEventsFor(rel, rp, ids, addr, lo, hi)
 	if err != nil {
 		return nil, nil, err

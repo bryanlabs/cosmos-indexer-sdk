@@ -114,6 +114,11 @@ func (f *segFixture) msg(h int64, events ...segFxEvent) {
 	tx, m := f.id(), f.id()
 	require.NoError(f.t, f.db.Exec("INSERT INTO txes VALUES (?, ?, ?, 0)", tx, h, fmt.Sprintf("HASH%d", tx)).Error)
 	require.NoError(f.t, f.db.Exec("INSERT INTO messages VALUES (?, ?)", m, tx).Error)
+	f.events(m, events...)
+}
+
+// events writes the events of message m.
+func (f *segFixture) events(m int64, events ...segFxEvent) {
 	for i, e := range events {
 		me := f.id()
 		require.NoError(f.t, f.db.Exec("INSERT INTO message_events VALUES (?, ?, ?, ?)", me, m, i, f.typeID(f.types, "message_event_types", e.typ)).Error)

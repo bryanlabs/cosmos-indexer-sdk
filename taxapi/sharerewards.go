@@ -18,12 +18,6 @@ const (
 	ledgerRewardOnly = "share_reward_without_receipt"
 )
 
-// messageLedgerEvents groups addr's message event rows into the events the
-// ledger walks.
-func messageLedgerEvents(rows []ledgerAttrRow, addr, bondDenom string) []ledgerEvent {
-	return settleShareRewards(groupLedgerRows(rows), addr, bondDenom)
-}
-
 // shareReward is the coins one record of a reward event paid.
 type shareReward struct {
 	ev    ledgerEvent
