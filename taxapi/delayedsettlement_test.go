@@ -4,11 +4,13 @@ import "testing"
 
 func TestDelayedSettlementEvidence(t *testing.T) {
 	// Distinct plausible rounded amounts are not interchangeable.
-	p := []releasePayment{{91, bi(999), false}, {90, bi(1000), false}}
-	if _, err := settledPayment(p, 80, bi(1000)); err == nil {
+	p := []releasePayment{{91, bi(999)}, {90, bi(1000)}}
+	claims := []*claim{{created: 10, maturity: 80, net: bi(1000)}, {created: 20, maturity: 80, net: bi(1000)}}
+	if _, err := allocateReleases(claims, p); err == nil {
 		t.Fatal("ambiguous payment accepted")
 	}
-	if _, err := settledPayment(p, 91, bi(999)); err == nil {
+	claims[0].maturity = 91
+	if _, err := allocateReleases(claims, p); err == nil {
 		t.Fatal("release before maturity")
 	}
 	// A partial cancellation lowers the settlement, not the older claim.

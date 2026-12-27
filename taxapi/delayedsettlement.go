@@ -10,30 +10,8 @@ import (
 type releasePayment struct {
 	height int64
 	amount *big.Int
-	used   bool
 }
 
-// Work from latest maturity to earliest. Equal payments are interchangeable
-// for one validator: all creation deltas and all exit deltas stay identical.
-func settledPayment(p []releasePayment, maturity int64, net *big.Int) (*big.Int, error) {
-	match := -1
-	for i, r := range p {
-		if r.used || r.height <= maturity || r.amount.Sign() <= 0 || !fitsEntry(net, r.amount) {
-			continue
-		}
-		if match >= 0 && p[match].amount.Cmp(r.amount) != 0 {
-			return nil, ledgerUnknown{"ambiguous delayed unbonding payment"}
-		}
-		if match < 0 || r.height < p[match].height {
-			match = i
-		}
-	}
-	if match < 0 {
-		return nil, ledgerUnknown{"missing delayed unbonding payment"}
-	}
-	p[match].used = true
-	return p[match].amount, nil
-}
 func fitsEntry(net, amount *big.Int) bool {
 	d := new(big.Int).Sub(net, amount)
 	return d.Sign() >= 0 && d.Cmp(big.NewInt(1)) <= 0
@@ -86,11 +64,11 @@ func settlementAt(in ledgerInput, h int64) (map[string]*big.Int, error) {
 }
 
 type claim struct {
-	created int64
-	due     time.Time
-	net     *big.Int
-	open    bool
-	exact   bool
+	created, maturity int64
+	due               time.Time
+	net               *big.Int
+	open              bool
+	exact             bool
 }
 type visit struct {
 	height  int64
@@ -170,7 +148,7 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 					q.paid.Add(q.paid, n)
 				}
 			case "delayed_unbonding":
-				releases = append(releases, releasePayment{e.Height, n, false})
+				releases = append(releases, releasePayment{e.Height, n})
 			}
 		}
 	}
@@ -183,12 +161,25 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 		return total, nil
 	}
 	sort.Slice(visits, func(i, j int) bool { return visits[i].height < visits[j].height })
+	// A validator fraction is not an entry burn. Do not interpret a
+	// possible loss as rounding, or assume the principal survived intact.
+	exposed := func(x *claim, end int64) bool {
+		for _, sl := range in.Slashes {
+			if sl.Validator == v && sl.Height > x.created && sl.Height <= end && (sl.DoubleSign || sl.Height-2 <= x.created) && sl.Fraction.IsPositive() {
+				return true
+			}
+		}
+		return false
+	}
 	for _, c := range cancels {
 		es := entries[c.created]
 		if len(es) != 1 {
 			return nil, unknown
 		}
 		x := es[0]
+		if exposed(x, c.height) {
+			return nil, unknown
+		}
 		x.net.Sub(x.net, c.amount)
 		if x.net.Sign() < 0 {
 			return nil, unknown
@@ -219,6 +210,9 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 		if match == nil {
 			return nil, unknown
 		}
+		if exposed(match, in.Anchor.Height) {
+			return nil, unknown
+		}
 		match.open = true
 		if a.CreationHeight <= h {
 			total.Add(total, a.Balance)
@@ -245,6 +239,7 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 			q.entries = append(q.entries, x)
 		}
 	}
+	var delayed []*claim
 	for i := len(visits) - 1; i >= 0; i-- {
 		q := visits[i]
 		if len(q.entries) == 0 || q.empty > len(q.entries) {
@@ -253,6 +248,9 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 		var live []*claim
 		for _, x := range q.entries {
 			if !x.open && x.net.Sign() > 0 {
+				if exposed(x, q.height) {
+					return nil, unknown
+				}
 				live = append(live, x)
 			}
 		}
@@ -298,23 +296,25 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 			return nil, unknown
 		}
 		for _, x := range live[paid:] {
-			n, err := settledPayment(releases, q.height, x.net)
-			if err != nil {
-				return nil, err
-			}
-			if x.exact && x.net.Cmp(n) != 0 {
+			x.maturity = q.height
+			delayed = append(delayed, x)
+		}
+	}
+	// Check every possible exit, not just one arbitrary equal-receipt match.
+	for _, x := range delayed {
+		for _, r := range releases {
+			if x.accepts(r) && exposed(x, r.height) {
 				return nil, unknown
-			}
-			if x.created <= h {
-				total.Add(total, n)
 			}
 		}
 	}
-	// Remove each actual payment once, irrespective of the assignment of
-	// interchangeable equal receipts. There must be no unclaimed credit.
-	for _, r := range releases {
-		if !r.used {
-			return nil, unknown
+	owner, err := allocateReleases(delayed, releases)
+	if err != nil {
+		return nil, err
+	}
+	for j, r := range releases {
+		if delayed[owner[j]].created <= h {
+			total.Add(total, r.amount)
 		}
 		if r.height <= h {
 			total.Sub(total, r.amount)

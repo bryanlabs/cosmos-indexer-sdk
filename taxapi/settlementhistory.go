@@ -1,7 +1,6 @@
 package taxapi
 
 import (
-	"strconv"
 	"time"
 
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
@@ -52,7 +51,7 @@ func (s *Server) withSettlement(ids []int64, addr, op string, hi int64, events [
 			break
 		}
 	}
-	if err := s.creationEvidence(history); err != nil {
+	if err := s.creationEvidence(history, markers); err != nil {
 		return nil, err
 	}
 	if err := s.db.Raw("SELECT * FROM ("+block+") wallet WHERE phase = 2", withParams(p, map[string]any{"types": []string{"coin_received", "complete_unbonding"}})).Scan(&br).Error; err != nil {
@@ -91,26 +90,28 @@ func (s *Server) withSettlement(ids []int64, addr, op string, hi int64, events [
 	return append(events, ledgerEvent{Height: hi, Type: "settlement_history", settlement: history}), nil
 }
 
-// Read whole messages only for referenced creation heights. The ordinary
+// Read all creations for affected validators, even without cancels. The ordinary
 // stake walk still needs the requested amount for share reversal.
-func (s *Server) creationEvidence(history []ledgerEvent) error {
-	referenced := map[int64]bool{}
-	for _, e := range history {
-		if e.Type == "cancel_unbonding_delegation" {
-			for _, r := range e.records() {
-				h, _ := strconv.ParseInt(r["creation_height"], 10, 64)
-				referenced[h] = true
-			}
-		}
+func (s *Server) creationEvidence(history []ledgerEvent, markers []string) error {
+	affected := map[string]bool{}
+	for _, v := range markers {
+		affected[v] = true
 	}
 	var msgs []uint64
 	targets := map[uint64][]int{}
 	for i, e := range history {
-		if e.Type == "unbond" && referenced[e.Height] {
+		if e.Type != "unbond" {
+			continue
+		}
+		for _, r := range e.records() {
+			if !affected[r["validator"]] {
+				continue
+			}
 			if targets[e.Msg] == nil {
 				msgs = append(msgs, e.Msg)
 			}
 			targets[e.Msg] = append(targets[e.Msg], i)
+			break
 		}
 	}
 	return inChunks(msgs, func(chunk []uint64) error {

@@ -32,7 +32,7 @@ JOIN block_event_attributes a ON a.block_event_id=e.id
 JOIN block_event_attribute_keys ak ON ak.id=a.block_event_attribute_key_id AND ak.key='amount'
 JOIN block_event_attributes v ON v.block_event_id=e.id
 JOIN block_event_attribute_keys vk ON vk.id=v.block_event_attribute_key_id AND vk.key='validator'
-WHERE left(d.value,100)=left(@addr,100) AND d.value=@addr AND a.value='' AND b.chain_id IN @ids AND b.height<@height LIMIT 2`
+WHERE left(d.value,100)=left(@addr,100) AND d.value=@addr AND a.value='' AND b.chain_id IN @ids AND b.height<@height`
 
 func delayedUnbonds(db *gorm.DB, ids []int64, events []ledgerEvent) ([]ledgerEvent, error) {
 	// The SDK may pay one bank credit per entry but emit a single
@@ -125,7 +125,7 @@ func delayedUnbonds(db *gorm.DB, ids []int64, events []ledgerEvent) ([]ledgerEve
 			continue
 		}
 		var vs []string
-		if err := db.Raw(delayedMarkersSQL, map[string]any{"addr": k.addr, "height": k.height, "ids": ids}).Scan(&vs).Error; err != nil {
+		if err := db.Raw(delayedMarkersSQL+" LIMIT 2", map[string]any{"addr": k.addr, "height": k.height, "ids": ids}).Scan(&vs).Error; err != nil {
 			return nil, fmt.Errorf("unbonding markers: %w", err)
 		}
 		for _, e := range rs {
