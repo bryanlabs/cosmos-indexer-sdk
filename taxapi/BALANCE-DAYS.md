@@ -89,7 +89,8 @@ it, so every run also follows changes by when they were written.
   leaves its note, and the next one reads from there.
 - After the append, queued accounts are walked over the whole span, fewest
   failures first, then oldest mark, while the run is younger than `-days-stale-budget` (50m).
-  A walk waiting to try its node again gives up at that moment too, uncounted.
+  At that moment a walk still going is cut off, its database and node reads
+  included, and nothing of it is stored; walks already finished are.
   The Job's own retries of a failed run count from that run's start
   (`budget_from`, up to 55 minutes back), so together they take one budget. Only
   days that differ are written, the supply rollup is corrected in the same
@@ -102,14 +103,29 @@ it, so every run also follows changes by when they were written.
   replace an exact stored figure with a rounded one. A person decides these:
   use `-days-rebuild`, or `-days-append -days-stale-held` with a higher
   `-days-stale-rows`; a new change also retries it.
-- Two causes end by themselves and hold nobody for good. A gap in the index
-  (a block not indexed, or a hole that may name the account) above an exact
-  stored day makes the account wait, unwalked and untouched; every run looks
-  again and rebuilds it once the gap is repaired. A node that cannot be read
-  counts a try, which only moves the account back in the queue.
+- A walk cut off (`cuts`) goes first in the next run. After the second cut,
+  once the walk had half the budget or more, the account is held as too long
+  for the hourly run. Every later run skips and counts it, also with
+  `-days-stale-held` and whatever changes for it; its stored days stay.
+  Rebuild those accounts with a separate Job of `-days-stale-long`, started
+  after the day's append with `--days-stale-budget=0` on the CronJob. It
+  appends nothing, walks only them, with no time or row limit, stores each as
+  it is done and takes it off the list. One that fails, waits for a gap or
+  changed again meanwhile stays listed. An append of a new day stops the Job;
+  start it again for the rest.
+- Two causes hold nobody for good. A gap in the index (a block not indexed,
+  or a hole that may name the account) above an exact stored day makes the
+  account wait, unwalked and untouched; every run looks again and rebuilds it
+  once the gap is repaired. A missing block ends when it is indexed. A
+  recorded hole does not end by itself: an operator indexes the block and
+  clears the hole with `taxledger -recheck-holes -apply -backup=<file>`. A node that cannot be read counts a try,
+  also when the run ends first, which only moves the account back in the queue.
+- A node that refuses the run itself (its newest block cannot be read, or lies
+  below the stored days) fails the run, and the Job tries again. New days are
+  committed before that, so a run that fails after its append has stored them.
 - The last line of every run, also one that fails, stops early or has nothing
   queued, counts the accounts that wait and those held, by cause, and the
-  permanent holds below.
+  permanent holds below. The error of a run that failed is the line before.
 - A walk starts at the newest block, so an undelegation made since a day was
   stored gives that day's stake a rounding bound it was stored without. Where
   the walk agrees with the stored figure within that bound, the stored figure

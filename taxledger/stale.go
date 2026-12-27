@@ -12,16 +12,16 @@ import (
 	"gorm.io/gorm"
 )
 
-func validateStaleFlags(dry, baseline bool, hold, release, reason, by string, other bool) error {
+func validateStaleFlags(dry, baseline, long bool, hold, release, reason, by string, other bool) error {
 	ops := 0
-	for _, on := range []bool{dry, baseline, hold != "", release != ""} {
+	for _, on := range []bool{dry, baseline, long, hold != "", release != ""} {
 		if on {
 			ops++
 		}
 	}
 	switch {
 	case ops > 1 || (ops == 1 && !baseline && other):
-		return errors.New("-days-stale-dry-run, -days-stale-baseline, -days-hold-add and -days-hold-release each run on their own")
+		return errors.New("-days-stale-dry-run, -days-stale-baseline, -days-stale-long, -days-hold-add and -days-hold-release each run on their own")
 	case hold != "" && (strings.TrimSpace(reason) == "" || strings.TrimSpace(by) == ""):
 		return errors.New("-days-hold-add needs -days-hold-reason and -days-hold-by")
 	case hold == "" && (reason != "" || by != ""):

@@ -1,9 +1,13 @@
 package servicehttp
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -83,5 +87,39 @@ func TestStatusErrorKeepsJSONRPCErrorData(t *testing.T) {
 	var out struct{}
 	if se, ok := e.GetJSON("/x", nil, &out).(*StatusError); !ok || se.Message != "invalid denom" || se.Data != "" {
 		t.Fatalf("REST message lost: %#v", se)
+	}
+}
+
+func TestEndpointReadsEndWithContext(t *testing.T) {
+	var slow atomic.Bool
+	slow.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slow.Load() {
+			<-r.Context().Done()
+			return
+		}
+		fmt.Fprint(w, `{"n":1}`)
+	}))
+	defer srv.Close()
+	plain, err := New(http.DefaultClient, srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retries := 0
+	plain = plain.WithRetry(Retry{For: time.Hour, Timeouts: true, sleep: func(time.Duration) { retries++ }})
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	var out struct{ N int }
+	start := time.Now()
+	if err := plain.WithContext(ctx).GetJSON("/n", nil, &out); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("got %v", err)
+	}
+	if took := time.Since(start); took > 5*time.Second || retries != 0 {
+		t.Fatalf("a read ended by its caller took %s and %d more tries", took, retries)
+	}
+
+	slow.Store(false)
+	if err := plain.GetJSON("/n", nil, &out); err != nil || out.N != 1 {
+		t.Fatalf("the endpoint it was made from: %v, %d", err, out.N)
 	}
 }

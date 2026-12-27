@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
@@ -208,6 +209,21 @@ type ledgerNode struct {
 	// transient, set only on one rebuild walk's copy, counts the walk's
 	// reads that failed in transport.
 	transient *atomic.Int64
+	// ctx, set only on that copy too, ends its reads.
+	ctx context.Context
+}
+
+// until is a copy of the node for one walk, whose reads end with ctx.
+func (n *ledgerNode) until(ctx context.Context) *ledgerNode {
+	c := *n
+	c.ctx, c.transient = ctx, new(atomic.Int64)
+	if c.rest != nil {
+		c.rest = c.rest.WithContext(ctx)
+	}
+	if c.rpc != nil {
+		c.rpc = c.rpc.WithContext(ctx)
+	}
+	return &c
 }
 
 func newLedgerNode() (*ledgerNode, error) {
@@ -264,9 +280,10 @@ func (n *ledgerNode) at(path string, q url.Values, height int64, out any) error 
 }
 
 // note counts a read that failed in transport on a rebuild walk's node, so
-// the walk is repeated even when it went on without that read.
+// the walk is repeated even when it went on without that read. A read ended
+// with the walk says nothing about the node.
 func (n *ledgerNode) note(err error) error {
-	if err != nil && n.transient != nil && rebuildTransient(err) {
+	if err != nil && n.transient != nil && (n.ctx == nil || n.ctx.Err() == nil) && rebuildTransient(err) {
 		n.transient.Add(1)
 	}
 	return err

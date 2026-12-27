@@ -41,6 +41,8 @@ type BalanceStale struct {
 	MarkedAt time.Time `gorm:"not null"`
 	// Tries counts rebuilds that failed since the mark.
 	Tries int `gorm:"not null;default:0"`
+	// Cuts counts walks a run's end cut off. It outlives a new change.
+	Cuts int `gorm:"not null;default:0"`
 	// Held is why the hourly run leaves the account to an operator, or
 	// empty while it waits its turn.
 	Held string `gorm:"not null;default:''"`
@@ -239,7 +241,7 @@ func (s *Server) logStale(chain string, logf func(string, ...any)) {
 		held += r.N
 		why = append(why, fmt.Sprintf("%d (%s)", r.N, r.Held))
 	}
-	line := fmt.Sprintf("balance days: changed history: %d addresses wait their turn (%d after %d or more failed reads), %d held", waiting, slow, staleTries, held)
+	line := fmt.Sprintf("balance days: changed history: %d addresses wait their turn (%d after %d or more failed tries), %d held", waiting, slow, staleTries, held)
 	if held > 0 {
 		line += ": " + strings.Join(why, "; ")
 	}

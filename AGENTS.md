@@ -432,6 +432,8 @@ acceptance evidence: `taxapi/BALANCE-DAYS.md`.
   while `-days-stale-budget` lasts, writing only days that differ. Every
   writer of index rows must name its blocks in `report_evidence_log`; the
   indexer does. Accounts in `tax_balance_holds` are never rebuilt this way.
+  A walk the budget's end cuts off twice leaves its account to a separate
+  Job of `-days-stale-long`.
   Set `-days-stale-budget=0` on the hourly job while a one-off job writes;
   do not suspend it. Detail: `BALANCE-DAYS.md`.
 - Dry run, read only: `-days-append-dry-run=<new dir>` plans the next
