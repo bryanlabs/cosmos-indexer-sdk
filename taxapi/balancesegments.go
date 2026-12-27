@@ -49,8 +49,8 @@ type segWallet struct {
 // the window a segment of blocks at a time, highest first, instead of
 // loading each wallet's whole history at once. The segments are read by
 // block for all the wallets together, as blockReadQueries reads one wallet's
-// window, so a wallet that names millions of event attributes is never
-// loaded whole and its address index is never read. Each segment's staking
+// window. Settlement is the exception: the top segment reads a complete
+// address-based prefix for affected wallets once. Each segment's staking
 // records that name no delegator are settled from chain state before the
 // segment is walked, newest block first, as settleUnnamedStakes settles the
 // whole window, and each wallet's walk keeps only its running holdings: a
@@ -64,6 +64,46 @@ func (s *Server) segmentedHoldings(chain string, ids []int64, node *ledgerNode, 
 	if s.preview != nil {
 		return nil, 0, nil, errors.New("segmented balance build: a repair preview is not segmented")
 	}
+	var result map[string][]walletDay
+	var tip int64
+	var failed map[string]error
+	// Writable builds can discover unresolved failed fees. Resolve and
+	// record those in the original short transactions, never under a
+	// long snapshot or while holding its pool connections. Then start
+	// from scratch once, leaving any still-missing outcomes unknown.
+	var pending []feeWindow
+	run := func() error {
+		return s.withSegmentSnapshot(func(r *Server, readers segmentSnapshot) error {
+			var err error
+			var collect *[]feeWindow
+			if !s.readOnlyLedger {
+				collect = &pending
+			}
+			result, tip, failed, err = r.walkSnapshot(readers, collect, chain, ids, node, addrs, targets, segment, logf)
+			return err
+		})
+	}
+	err := run()
+	if err == nil && len(pending) > 0 {
+		for _, p := range pending {
+			if _, _, err := s.ledgerFees(chain, ids, p.addr, p.lo, p.hi, node); err != nil {
+				return nil, 0, nil, err
+			}
+		}
+		err = run()
+	}
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	return result, tip, failed, nil
+}
+
+type feeWindow struct {
+	addr   string
+	lo, hi int64
+}
+
+func (s *Server) walkSnapshot(readers segmentSnapshot, collect *[]feeWindow, chain string, ids []int64, node *ledgerNode, addrs []string, targets []heightTime, segment int64, logf func(string, ...any)) (map[string][]walletDay, int64, map[string]error, error) {
 	if segment <= 0 {
 		segment = ledgerSegmentBlocks
 	}
@@ -128,7 +168,17 @@ func (s *Server) segmentedHoldings(chain string, ids []int64, node *ledgerNode, 
 		lo        int64
 	}
 	sampleCache := map[sampleKey][]rateSample{}
-	paid := s.segmentFees(chain, ids, wallets, tip.Height, node)
+	feeNode := node
+	if collect != nil && len(*collect) > 0 {
+		// A writable caller has already attempted resolution. Require
+		// recorded outcomes in the new snapshot, not an in-memory fallback.
+		feeNode = nil
+		collect = nil
+	}
+	paid := s.segmentFees(readers, chain, ids, wallets, tip.Height, feeNode, collect)
+	if collect != nil && len(*collect) > 0 {
+		return nil, 0, nil, nil
+	}
 	for i, w := range wallets {
 		anchor, err := node.anchor(w.addr, tip.Height)
 		if err != nil {
@@ -149,7 +199,14 @@ func (s *Server) segmentedHoldings(chain string, ids []int64, node *ledgerNode, 
 			if got, ok := sampleCache[k]; ok {
 				return got, nil
 			}
-			got, err := s.rateSamples(chain, []string{v}, lo, tip.Height)
+			reader := <-readers
+			var got map[string][]rateSample
+			err := segmentScope(reader.db, func() error {
+				var err error
+				got, err = reader.rateSamples(chain, []string{v}, lo, tip.Height)
+				return err
+			})
+			readers <- reader
 			if err != nil {
 				return nil, err
 			}
@@ -211,11 +268,17 @@ func (s *Server) segmentedHoldings(chain string, ids []int64, node *ledgerNode, 
 	read := func(sp segSpan, ws []*segWallet) segRead {
 		r := segRead{wallets: ws}
 		if len(ws) > 0 {
-			r.events, r.unmatched, r.err = s.segmentEvents(ids, ws, sp.lo, sp.hi)
+			reader := <-readers
+			defer func() { readers <- reader }()
+			r.err = segmentScope(reader.db, func() error {
+				var err error
+				r.events, r.unmatched, err = reader.readSegment(ids, ws, sp.lo, sp.hi, tip.Height)
+				return err
+			})
 		}
 		return r
 	}
-	err = walkSegments(s.segmentReaders, spans, wallets, read, func(i int, sp segSpan, got segRead) {
+	err = walkSegments(len(readers), spans, wallets, read, func(i int, sp segSpan, got segRead) {
 		// A wallet is fed as before: while its lowest target is below the
 		// segment and nothing has made it fatal. The read does not depend
 		// on which other wallets it covered.
@@ -263,17 +326,19 @@ type segFees struct {
 // own with the node, one wallet at a time as before, so the node is never
 // asked for block results by two reads at once and a refusal it gives
 // parallel callers cannot turn a known fee into an unknown one.
-func (s *Server) segmentFees(chain string, ids []int64, wallets []*segWallet, tip int64, node *ledgerNode) []segFees {
+func (s *Server) segmentFees(readers segmentSnapshot, chain string, ids []int64, wallets []*segWallet, tip int64, node *ledgerNode, collect *[]feeWindow) []segFees {
 	out := make([]segFees, len(wallets))
 	jobs := make(chan int)
 	var wg sync.WaitGroup
-	for range min(max(1, s.segmentReaders), len(wallets)) {
+	for range min(len(readers), len(wallets)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
 				w := wallets[i]
-				out[i].fees, out[i].unknown, out[i].err = s.ledgerFees(chain, ids, w.addr, w.lowest, tip, nil)
+				reader := <-readers
+				out[i].fees, out[i].unknown, out[i].err = reader.ledgerFees(chain, ids, w.addr, w.lowest, tip, nil)
+				readers <- reader
 			}
 		}()
 	}
@@ -284,6 +349,10 @@ func (s *Server) segmentFees(chain string, ids []int64, wallets []*segWallet, ti
 	wg.Wait()
 	for i, w := range wallets {
 		if out[i].err == nil && out[i].unknown > 0 && node != nil {
+			if collect != nil {
+				*collect = append(*collect, feeWindow{w.addr, w.lowest, tip})
+				continue
+			}
 			out[i].fees, out[i].unknown, out[i].err = s.ledgerFees(chain, ids, w.addr, w.lowest, tip, node)
 		}
 	}
@@ -665,6 +734,18 @@ func segmentUnnamedStakingEvent(msg string) string {
 // order, and the staking records that may be its but could not be
 // attributed.
 func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) (map[string][]ledgerEvent, map[string][]ledgerEvent, error) {
+	var events, unmatched map[string][]ledgerEvent
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		r := s.walletReader(tx)
+		r.settlementClock = s.settlementClock
+		var err error
+		events, unmatched, err = r.readSegment(ids, wallets, lo, hi, hi)
+		return err
+	})
+	return events, unmatched, err
+}
+
+func (s *Server) readSegment(ids []int64, wallets []*segWallet, lo, hi, top int64) (map[string][]ledgerEvent, map[string][]ledgerEvent, error) {
 	rel, rp := s.effectiveRel()
 	var addrs, vals []string
 	seen := map[string]bool{}
@@ -686,7 +767,8 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 	var cands []stakeCand
 	var msgEvents []ledgerEvent
 	var records map[string][]ledgerEvent
-	err := s.db.Transaction(func(tx *gorm.DB) error {
+	tx := s.db
+	err := segmentScope(tx, func() error {
 		// Every read here is driven from the segment's blocks by id; a
 		// sequential scan of an event table is never cheaper.
 		if err := tx.Exec("SET LOCAL enable_seqscan = off").Error; err != nil {
@@ -744,13 +826,19 @@ func (s *Server) segmentEvents(ids []int64, wallets []*segWallet, lo, hi int64) 
 			}
 		}
 	}
-	for _, w := range wallets {
-		got, err := s.withSettlement(ids, w.addr, w.operator, hi, events[w.addr])
-		if err != nil {
-			return nil, nil, err
-		}
-		if len(got) > 0 {
-			events[w.addr] = got
+	// Every live wallet starts at the tip. ledgerWalker.add retains its
+	// complete prefix, including evidence before the earliest target.
+	// An absent marker there also rules out all earlier prefixes. Never
+	// skip window-local pool pairing or height-specific attribution above.
+	if hi == top {
+		for _, w := range wallets {
+			got, err := s.withSettlement(ids, w.addr, w.operator, hi, events[w.addr])
+			if err != nil {
+				return nil, nil, err
+			}
+			if len(got) > 0 {
+				events[w.addr] = got
+			}
 		}
 	}
 	// In ledgerStakeEvents' order: message and block events, then the
