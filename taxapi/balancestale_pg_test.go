@@ -3,6 +3,7 @@ package taxapi
 import (
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -208,6 +209,47 @@ func TestAppendRebuildsLateRowOfStoredDayPostgres(t *testing.T) {
 	after = sc.versions()
 	require.NoError(t, sc.run())
 	require.Equal(t, after, sc.versions())
+}
+
+// A receive the chain refused, indexed late beside a payment that happened,
+// moves the stored days by the payment only, for an account walked whole and
+// for a heavy one built a segment at a time.
+func TestAppendLeavesOutLateRefusedReceivePostgres(t *testing.T) {
+	for _, heavy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("heavy %t", heavy), func(t *testing.T) {
+			sc := newStaleScenario(t)
+			a, b := testAddress(t, 90), testAddress(t, 91)
+			sc.f.move(a, "uatom", 100)
+			sc.f.move(b, "uatom", 140)
+			sc.build(a, b)
+			if heavy {
+				require.NoError(t, sc.db.Exec("INSERT INTO message_event_attributes (value) SELECT w FROM unnest(ARRAY[?, ?]) w, generate_series(1, ?)", a, b, ledgerHeavyRows+1).Error)
+				sc.s.SetStaleOptions(everything)
+			}
+			first := func(addr string) int64 {
+				day := sc.stored(addr)[0]
+				require.Empty(t, day.Status, day.Reason)
+				var h struct{ Liquid map[string]string }
+				require.NoError(t, json.Unmarshal([]byte(day.Holdings), &h))
+				n, err := strconv.ParseInt(h.Liquid["uatom"], 10, 64)
+				require.NoError(t, err)
+				return n
+			}
+			require.Equal(t, []int64{100, 140}, []int64{first(a), first(b)})
+
+			sc.late(186, func() {
+				sc.f.msg(186, receiveEvents(7, refusedReceive{from: a, to: b, amount: 7}, refusedForward2023)...)
+			})
+			require.NoError(t, sc.run())
+			sc.settled(a, b)
+			require.Equal(t, []int64{100, 140}, []int64{first(a), first(b)}, "the refused receive counted")
+
+			sc.lateTransfer(186, a, b, 40)
+			require.NoError(t, sc.run())
+			sc.settled(a, b)
+			require.Equal(t, []int64{140, 100}, []int64{first(a), first(b)})
+		})
+	}
 }
 
 // Gap 1: a filled index hole reaches the accounts the hole named, also when
