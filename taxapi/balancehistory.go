@@ -2258,7 +2258,7 @@ func (s *Server) rebuildHoldings(chain string, ids []int64, node *ledgerNode, ad
 	for _, i := range usable {
 		heights = append(heights, targets[i].Height)
 	}
-	held, err := walkBack(ledgerInput{Address: addr, Operator: operator, BondDenom: s.native.Denom, Anchor: anchor, Events: events, Fees: fees, Slashes: slashes, Samples: samples, RateAt: rateAt, StateAt: stateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent, TransfersBelow: transfersBelow, RecordsNamedFrom: recordsNamedFrom}, heights)
+	held, err := walkBack(ledgerInput{Address: addr, Operator: operator, BondDenom: s.native.Denom, Anchor: anchor, Events: events, Fees: fees, Slashes: slashes, Samples: samples, RateAt: rateAt, StateAt: stateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent, TransfersBelow: transfersBelow, CoinEventsFrom: coinEventsFrom(chain), RecordsNamedFrom: recordsNamedFrom}, heights)
 	if err != nil {
 		var inc ledgerInconsistent
 		if errors.As(err, &inc) {

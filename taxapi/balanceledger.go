@@ -44,7 +44,8 @@ type ledgerEvent struct {
 	Type   string
 	Attrs  []ledgerAttr
 	// Evidence only, never queued for bank or stake reversal.
-	settlement []ledgerEvent
+	settlement    []ledgerEvent
+	heldPrincipal string
 }
 
 // ledgerFee is a fee the ante handler took from the wallet.
@@ -126,6 +127,8 @@ type ledgerInput struct {
 	// bond, a self-bond and a completed unbonding move the wallet's liquid
 	// coins without any bank event, so the staking events move them.
 	TransfersBelow int64
+	// CoinEventsFrom applies even when only the evidence prefix crosses eras.
+	CoinEventsFrom int64
 	// RateAt, when set, reads a validator's rate at the end of a block from
 	// chain state, for a point no recorded rate bounds on one side.
 	RateAt func(v string, height int64) (validatorRate, error)
@@ -720,7 +723,7 @@ func (w *ledgerWalker) add(events []ledgerEvent) {
 	}
 	for _, ev := range batch {
 		switch ev.Type {
-		case "unbond", "cancel_unbonding_delegation", "complete_unbonding", "delayed_unbonding":
+		case "unbond", "cancel_unbonding_delegation", "complete_unbonding", "delayed_unbonding", "unbacked_completion":
 			for _, rec := range ev.records() {
 				if rec["delegator"] == w.in.Address {
 					w.unb = append(w.unb, ev)
@@ -797,7 +800,7 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 		return ledgerHoldings{}, err
 	}
 	in, book := w.in, w.book
-	unb, unbErr, err := checkedUnbondingAt(ledgerInput{Address: in.Address, BondDenom: in.BondDenom, Anchor: in.Anchor, Events: w.unb, Slashes: in.Slashes, TransfersBelow: in.TransfersBelow}, h)
+	unb, unbErr, err := checkedUnbondingAt(ledgerInput{Address: in.Address, BondDenom: in.BondDenom, Anchor: in.Anchor, Events: w.unb, Slashes: in.Slashes, CoinEventsFrom: in.CoinEventsFrom}, h)
 	if err != nil {
 		return ledgerHoldings{}, err
 	}

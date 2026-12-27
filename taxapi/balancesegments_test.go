@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
+
 	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
 	"github.com/cosmos/cosmos-sdk/types/bech32"
 	"github.com/shopspring/decimal"
@@ -408,7 +410,8 @@ func newSegScenario(t *testing.T) *segScenario {
 	f.transfer(170, other, w[2], 5, "uatom")
 	f.block(175, 0, fxe("slash", "address", cons9, "power", "10", "reason", "missing_signature"))
 	f.block(200, 0, fxe("slash", "address", cons3, "power", "10", "reason", "missing_signature"))
-	f.block(200, 2, fxe("complete_unbonding", "amount", "2000uatom", "validator", v1, "delegator", w[0]), fxe("coin_received", "receiver", w[0], "amount", "2000uatom"))
+	f.block(200, 2, fxe("coin_spent", "spender", moduleAccount(stakingtypes.NotBondedPoolName), "amount", "2000uatom"), fxe("coin_received", "receiver", w[0], "amount", "2000uatom"), fxe("complete_unbonding", "amount", "2000uatom", "validator", v1, "delegator", w[0]))
+	require.NoError(t, f.db.Exec(`WITH positions AS (SELECT id,row_number() OVER (ORDER BY id)-1 AS i FROM block_events WHERE block_id=200 AND lifecycle_position=2) UPDATE block_events b SET index=p.i FROM positions p WHERE b.id=p.id`).Error)
 	f.move(w[0], "uatom", 2000)
 	f.transfer(210, w[1], w[0], 777, "uatom")
 	f.transfer(210, w[0], other, 33, "ibc/AAA")

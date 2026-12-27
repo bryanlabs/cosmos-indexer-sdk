@@ -35,10 +35,6 @@ JOIN block_event_attribute_keys vk ON vk.id=v.block_event_attribute_key_id AND v
 WHERE left(d.value,100)=left(@addr,100) AND d.value=@addr AND a.value='' AND b.chain_id IN @ids AND b.height<@height LIMIT 2`
 
 func delayedUnbonds(db *gorm.DB, ids []int64, events []ledgerEvent) ([]ledgerEvent, error) {
-	return poolSettlements(db, ids, events, false)
-}
-
-func poolSettlements(db *gorm.DB, ids []int64, events []ledgerEvent, prefix bool) ([]ledgerEvent, error) {
 	// The SDK may pay one bank credit per entry but emit a single
 	// completion for their sum. Never use an unrelated credit as evidence.
 	type payment struct {
@@ -100,13 +96,11 @@ func poolSettlements(db *gorm.DB, ids []int64, events []ledgerEvent, prefix bool
 			pool[k] = append(pool[k], e)
 		}
 	}
-	// In a settlement prefix, paid markers also need bank evidence. A
-	// missing whole group is otherwise invisible to the pool loop below.
-	if prefix {
-		for k, amounts := range paid {
-			if len(amounts) > 0 && len(pool[k]) == 0 {
-				events = append(events, ledgerEvent{Height: k.height, Type: "unbacked_completion", Attrs: []ledgerAttr{{"delegator", k.addr}}})
-			}
+	// A wholly missing group is invisible to the pool loop below. Flag it
+	// even without empty visits. The walker knows the chain's coin era.
+	for k, amounts := range paid {
+		if len(amounts) > 0 && len(pool[k]) == 0 {
+			events = append(events, ledgerEvent{Height: k.height, Type: "unbacked_completion", Attrs: []ledgerAttr{{"delegator", k.addr}}})
 		}
 	}
 	// Consume ordinary payments as a group, including splits across SQL batches.

@@ -20,6 +20,13 @@ const (
 	hubStakingDelegatorFrom = 19639600
 )
 
+func coinEventsFrom(chain string) int64 {
+	if chainParam(chain) == apiMainnet {
+		return hubCoinEventsFrom
+	}
+	return 0
+}
+
 // shareRecordsNamedFrom is the first height on chain from which every message
 // that moves a share record's delegation names the record's account (on
 // cosmoshub-4 the redemption's reward withdrawal names it from SDK 0.47 on),

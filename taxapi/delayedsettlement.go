@@ -53,7 +53,10 @@ func settlementAt(in ledgerInput, h int64) (map[string]*big.Int, error) {
 	}
 	out := map[string]*big.Int{}
 	for _, e := range history {
-		if e.Type == "unbacked_completion" && e.Height >= in.TransfersBelow {
+		if e.Type == "ambiguous_creation" {
+			return nil, ledgerUnknown{"ambiguous unbonding creation"}
+		}
+		if e.Type == "unbacked_completion" && e.Height >= in.CoinEventsFrom {
 			return nil, ledgerUnknown{"missing ordinary pool payment"}
 		}
 		if e.Type != "complete_unbonding" && e.Type != "delayed_unbonding" {
@@ -87,6 +90,7 @@ type claim struct {
 	due     time.Time
 	net     *big.Int
 	open    bool
+	exact   bool
 }
 type visit struct {
 	height  int64
@@ -131,11 +135,22 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 			}
 			switch e.Type {
 			case "unbond":
+				if held := e.heldPrincipal; held != "" {
+					coins, err := ledgerCoins(held, in.BondDenom)
+					if err != nil || len(coins) != 1 {
+						return nil, unknown
+					}
+					actual := bondAmount(coins, in.BondDenom)
+					if actual.Sign() <= 0 || !fitsEntry(n, actual) {
+						return nil, unknown
+					}
+					n = actual
+				}
 				due, err := time.Parse(time.RFC3339Nano, r["completion_time"])
 				if err != nil {
 					return nil, unknown
 				}
-				entries[e.Height] = append(entries[e.Height], &claim{created: e.Height, due: due.Truncate(time.Microsecond), net: n})
+				entries[e.Height] = append(entries[e.Height], &claim{created: e.Height, due: due.Truncate(time.Microsecond), net: n, exact: e.heldPrincipal != ""})
 			case "cancel_unbonding_delegation":
 				ch, err := strconv.ParseInt(r["creation_height"], 10, 64)
 				if err != nil || ch > e.Height {
@@ -193,7 +208,7 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 		}
 		var match *claim
 		for _, x := range entries[a.CreationHeight] {
-			if x.open || x.net.Sign() == 0 || !fitsEntry(x.net, a.Balance) {
+			if x.open || x.net.Sign() == 0 || !fitsEntry(x.net, a.Balance) || x.exact && x.net.Cmp(a.Balance) != 0 {
 				continue
 			}
 			if match != nil && (match.net.Cmp(x.net) != 0 || !match.due.Equal(x.due)) {
@@ -246,19 +261,23 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 		paid := 0
 		if q.paid.Sign() > 0 {
 			sum := new(big.Int)
+			var rounding int64
 			for _, x := range live {
+				if !x.exact {
+					rounding++
+				}
 				sum.Add(sum, x.net)
 			}
 			diff := new(big.Int).Sub(sum, q.paid)
-			if diff.Sign() >= 0 && diff.Cmp(big.NewInt(int64(len(live)))) <= 0 {
+			if diff.Sign() >= 0 && diff.Cmp(big.NewInt(rounding)) <= 0 {
 				paid = len(live)
 			} else {
 				for _, x := range live {
-					if x.created != live[0].created || x.net.Cmp(live[0].net) != 0 {
+					if x.created != live[0].created || x.net.Cmp(live[0].net) != 0 || x.exact != live[0].exact {
 						return nil, unknown
 					}
 				}
-				if len(live) == 0 || !fitsEntry(live[0].net, q.paid) {
+				if len(live) == 0 || !fitsEntry(live[0].net, q.paid) || live[0].exact && live[0].net.Cmp(q.paid) != 0 {
 					return nil, unknown
 				}
 				paid = 1
@@ -282,6 +301,9 @@ func resolveValidator(in ledgerInput, history []ledgerEvent, v string, h int64, 
 			n, err := settledPayment(releases, q.height, x.net)
 			if err != nil {
 				return nil, err
+			}
+			if x.exact && x.net.Cmp(n) != 0 {
+				return nil, unknown
 			}
 			if x.created <= h {
 				total.Add(total, n)

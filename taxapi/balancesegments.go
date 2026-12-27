@@ -177,7 +177,7 @@ func (s *Server) segmentedHoldings(chain string, ids []int64, node *ledgerNode, 
 				onAbsent = node.archive.noteAbsent
 			}
 		}
-		in := ledgerInput{Address: w.addr, Operator: w.operator, BondDenom: s.native.Denom, Anchor: anchor, Fees: fees, Slashes: slashes.above(w.lowest), FetchSamples: fetch, RateAt: rateAt, StateAt: stateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent}
+		in := ledgerInput{CoinEventsFrom: coinEventsFrom(chain), Address: w.addr, Operator: w.operator, BondDenom: s.native.Denom, Anchor: anchor, Fees: fees, Slashes: slashes.above(w.lowest), FetchSamples: fetch, RateAt: rateAt, StateAt: stateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent}
 		in.RecordsNamedFrom = shareRecordsNamedFrom(chain)
 		if w.walker, err = newLedgerWalker(in); err != nil {
 			w.walkErr, w.errAt = err, tip.Height
