@@ -1,39 +1,48 @@
 package main
 
 import (
-	"fmt"
-	"net/http"
-	"net/http/httptest"
-	"strconv"
+	"errors"
+	"strings"
 	"testing"
 )
 
-func TestValidatorSlashesBisection(t *testing.T) {
-	heights := []int64{1200, 98765}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
-		lo, _ := strconv.ParseInt(q.URL.Query().Get("starting_height"), 10, 64)
-		hi, _ := strconv.ParseInt(q.URL.Query().Get("ending_height"), 10, 64)
-		out := `{"slashes":[`
-		n := 0
-		for _, h := range heights {
-			if h >= lo && h <= hi {
-				if n > 0 {
-					out += ","
-				}
-				out += fmt.Sprintf(`{"validator_period":"1","fraction":"0.0001%d"}`, h%10)
-				n++
-			}
+// No synthetic height-aware HTTP mock: the actual SDK contract is exercised
+// separately in internal/slashsdk. Refusal must not even contact a node.
+func TestValidatorSlashesRefusesPeriodEvidence(t *testing.T) {
+	r := &runner{}
+	for _, bounds := range [][2]int64{{1, 19649101}, {19649101, 19649101}, {0, 0}, {20, 10}} {
+		got, err := r.validatorSlashes("synthetic-private-marker", bounds[0], bounds[1])
+		if !errors.Is(err, errSlashHeightEvidenceUnavailable) || got != nil || r.req.Node != 0 {
+			t.Fatal("unsafe slash height evidence was accepted or requested")
 		}
-		fmt.Fprint(w, out+`]}`)
-	}))
-	defer srv.Close()
-	r := &runner{node: srv.URL, client: srv.Client()}
-	got, err := r.validatorSlashes("v", 1000, 200000)
-	if err != nil || len(got) != 2 || got[0].Height != 1200 || got[1].Height != 98765 {
-		t.Fatalf("got %+v %v", got, err)
+		if strings.Contains(err.Error(), "synthetic-private-marker") {
+			t.Fatal("refusal exposed caller data")
+		}
 	}
-	got, _ = r.validatorSlashes("v", 1201, 200000)
-	if len(got) != 1 || got[0].Height != 98765 {
-		t.Fatalf("lower bound ignored: %+v", got)
+}
+
+func TestSlashAttributionRefusesWithoutIOOrPromotion(t *testing.T) {
+	for _, status := range []string{statusPass, statusFail, statusIncomplete} {
+		r := &runner{native: "uatom"}
+		c := checkResult{Name: "positions_vs_chain", Status: status, excess: [][3]string{{"uatom", "2", "1"}}}
+		got := r.slashAttribution(&c, "synthetic-private-marker", holdings{}, nil, 19649101)
+		if got != nil || r.req.Node != 0 || r.req.DB != 0 || !hasReason(c, "SLASH_HEIGHT_EVIDENCE_UNAVAILABLE") {
+			t.Fatal("attribution did not refuse without IO")
+		}
+		if hasReason(c, "F3_SLASHED_PRINCIPAL_NOT_IN_LOTS") || c.Counts["slashes"] != 0 || c.Counts["f3"] != 0 {
+			t.Fatal("refusal fabricated slash attribution")
+		}
+		o := classify(walletResult{Status: c.Status, Checks: []checkResult{c}})
+		if o.Ties || o.FullBasis {
+			t.Fatal("missing slash height evidence became a filing pass")
+		}
+	}
+	for _, excess := range [][3]string{{"uatom", "1", "1"}, {"uatom", "1", "2"}, {"other", "2", "1"}} {
+		r := &runner{native: "uatom"}
+		c := checkResult{Status: statusPass, excess: [][3]string{excess}}
+		r.slashAttribution(&c, "", holdings{}, nil, 0)
+		if c.Status != statusPass || len(c.Reasons) != 0 {
+			t.Fatal("unrelated result changed")
+		}
 	}
 }
