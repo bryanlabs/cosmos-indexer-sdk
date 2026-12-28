@@ -36,6 +36,26 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   the second with seqscan and hashjoin off) against the node's proposal
   list, commission changes from create and edit validator messages.
   Slashing stays null until the ledger records it. Private: no cache.
+- Packet-form IBC receipts (OPS-894, methodology v40, 2026-12-22): Hub ibc_in
+  rows indexed before 00c810e (heights about 29.1M to 33.74M) store the
+  packet denom, not the credited coin: `transfer/channel-N/uatom` for ATOM
+  coming home, plain `uatom` for another chain's ATOM, sender-side names for
+  other tokens. `taxapi/ibc_receipt_denoms.go` reads each as the one ICS-20
+  local denom (`tax.IBCReceiveDenoms`, v1 channels or v2 `transfer/<client>`)
+  the chain credited the receiver in that amount; drops a row whose receiver
+  was credited nothing while the events say what was credited (bank events,
+  `ibccallbackerror-*`, or an error acknowledgement); leaves the rest
+  flagged. The chain's credit decides, never the symbol. Stored rows are
+  unchanged; a reindex of that span would retire the read-time rule.
+- Slash losses (OPS-897, methodology v39 on its branch, v41 once merged with v40, 2026-12-22): `taxapi/slashloss.go`
+  computes each delegator's exact loss from a slash with the SDK's Keeper.Slash
+  arithmetic on the state before the slash block, `slashscan.go` stores it in
+  `tax_slash_scans` and `tax_slash_losses` (`taxledger -slash-scan`, and after
+  `-days-append` with `-days-append-slash-scan`), and `slashrows.go` reads it into reports as
+  `slash_loss` rows, a zero-proceeds disposal by the lot method. A slash the
+  scan cannot settle gives an incomplete row with no amount, never a guess.
+  Older slashes are scanned from an archive over RPC alone (`slashabci.go`).
+  Release ladder, proofs and the exactness rule: `taxapi/SLASH-LOSSES.md`.
 - Reporting currencies (OPS-761, methodology v37, 2026-12-20): `taxapi/fx.go`
   reads the public ECB EUR-base archive, caches a cross-rate per currency and
   UTC day in memory, and serves `GET /fx-series`. `reporting_currency` defaults
@@ -191,6 +211,23 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   oracle key); never read `q.Get("chain")` raw. `/events?preview=1` emits the preview
   columns the website parses. A Gaia release that changes event shapes gets a
   review entry in `tax/gaia_versions.go`, not a silent parser change.
+- `taxapi/striderate.go`: 2026 Stride voucher prices (OPS-895). The
+  embedded `pricedata/stride_redemption_rates.csv` (built by bare-metal
+  `cluster/apps/wasm-indexer/ops895-stride-prices/build_stride_rates.py`)
+  lists only evidenced days. A market price outside 0.80 to 1.10 of rate x
+  underlying is set aside only as a feed error (0.98 to 1.02 of the
+  underlying's own price, or more than 10x off), and an evidenced day is then
+  priced as rate x underlying with source `stride-redemption-rate` (also the
+  label of oracle rows a data correction stores). Any other out-of-band price
+  is kept and flagged (`PriceMarketFlagged`, outcome `market_flagged`), and
+  so is any stored market price after the 2026-10-12 freeze and before the
+  zone's `strideRedemptionProvenFrom` date (stATOM 2026-11-11, stOSMO
+  2026-11-08, other zones never); in that window a day with no market price
+  stays unpriced (`PriceRedemptionUnproven`, outcome `unproven_no_market`).
+  An in-band price is market whatever its oracle source. `TAX_STRIDE_PRICES` is `on` (default),
+  `off`, or a canary list such as `stATOM:2026-01,stOSMO`. Days before 2026
+  and every other denom are untouched (`TestStrideRuleLeavesOtherPricesUnchanged`).
+  Counts per zone and outcome: `tax_stride_price_days_total` on `/metrics`.
 - `taxapi/validatorstatement.go`: `/validator-statement` reads the validator's
   reward and commission rows once (`readStatementAggregates`, a bitmap scan
   with read-ahead, one snapshot) for the day sums and the distinct

@@ -352,10 +352,12 @@ func (s *Server) handleTagMigrate(w http.ResponseWriter, r *http.Request) {
 		writeTaxError(w, assetReviewInputError{err})
 		return
 	}
+	w.Header().Set(apiContentType, apiJSONContentType)
 	writeJSON(w, map[string]any{apiTags: migrated, "migration": counts})
 }
 
 func handleTagVocabulary(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set(apiContentType, apiJSONContentType)
 	writeJSON(w, map[string]any{apiTags: TagVocabulary(), "key_forms": []string{"<tx_hash>", "<tx_hash>:<denom>", "<tx_hash>#<message_index>#<sub_index>"}})
 }
 
@@ -442,6 +444,8 @@ func coinLedgerType(r Row) string {
 		return "Staking"
 	case TagIncome:
 		return apiIncomeLabel
+	case apiSlashLoss:
+		return "Lost"
 	}
 	if r.Direction == apiOut {
 		return "Withdrawal"
@@ -464,6 +468,8 @@ func coinTrackerTag(r Row) string {
 	switch r.Category {
 	case apiReward, apiCommission:
 		return apiStaked
+	case apiSlashLoss:
+		return TagLost
 	case TagIncome:
 		return TagPayment
 	case TagExpense:

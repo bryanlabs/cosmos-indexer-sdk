@@ -80,6 +80,7 @@ const (
 	acctGifts           = "Gifts"
 	acctLosses          = "Losses: Lost or Stolen"
 	acctGovDepositBurns = "Losses: Burned Governance Deposits"
+	acctSlashLosses     = "Losses: Slashed Staked Assets"
 	acctSwapDifference  = "Swap Valuation Difference"
 	acctSpam            = "Spam Receipts (memo only)"
 )
@@ -165,7 +166,7 @@ func buildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 	for i, r := range rows {
 		stamp()
 		rowChain = r.ChainID
-		if r.Excluded || r.FeeOutcomeUnknown || (r.AssetIdentity != nil && r.AssetDecision == nil) {
+		if r.Excluded || r.amountUnknown() || (r.AssetIdentity != nil && r.AssetDecision == nil) {
 			continue
 		}
 		id := fmt.Sprintf("%s-%d", shortHash(r.TxHash), i)
@@ -194,6 +195,18 @@ func buildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 		}
 		if r.PriceUserSupplied {
 			memo += " [user-supplied USD price]"
+		}
+		if priceSource(r) == priceSourceStrideRedemption {
+			memo += " [" + strideRedemptionNote + "]"
+		}
+		if r.PriceMarketRejected {
+			memo += " [market price set aside: outside the Stride redemption band]"
+		}
+		if r.PriceMarketFlagged {
+			memo += " [market price outside the Stride redemption band, kept]"
+		}
+		if r.PriceRedemptionUnproven {
+			memo += " [no market price; Stride redemption unproven after the rate freeze]"
 		}
 		asset := acctDigitalAssets + ": " + r.exportSymbol()
 		val := r.ValueUSD
@@ -343,6 +356,12 @@ func buildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 			out = append(out, line(asset, true), line(acctGovDeposits, false))
 		case r.Category == "gov_deposit_burn":
 			out = append(out, line(acctGovDepositBurns, true), line(acctGovDeposits, false))
+		case r.Category == apiSlashLoss:
+			from := acctStakedAssets
+			if detailValue(r.Detail, "component") == slashComponentUnbonding {
+				from = acctUnbondingAssets
+			}
+			out = append(out, line(acctSlashLosses, true), line(from+": "+r.exportSymbol(), false))
 		case r.Category == "unbonding_complete":
 			out = append(out, line(asset, true), line(acctUnbondingAssets+": "+r.exportSymbol(), false))
 		case r.Category == TagProtocolDeposit || r.UserTag == TagProtocolDeposit:

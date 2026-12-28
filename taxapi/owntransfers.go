@@ -429,7 +429,7 @@ func ownBetween(r Row, set map[string]bool) bool {
 // the person classifies it, as a row the asset review holds is.
 func ownTransferCandidate(r Row) bool {
 	return r.Category == apiTransfer && !r.isRewardMove() && r.wallet != "" && r.TxHash != "" &&
-		r.Amount.IsPositive() && !r.Excluded && !r.FeeOutcomeUnknown && r.AssetIdentity == nil &&
+		r.Amount.IsPositive() && !r.Excluded && !r.amountUnknown() && r.AssetIdentity == nil &&
 		r.ManualBasisUSD == nil && r.ManualAcquiredDate == nil && semanticReviewReason(r) == ""
 }
 
@@ -565,7 +565,7 @@ func (r Row) carryPair() int {
 // engineSkips reports whether the lot engines pass a row by: excluded, a
 // fee of unknown outcome, or an asset the review still holds.
 func engineSkips(r Row) bool {
-	return r.Excluded || r.FeeOutcomeUnknown || (r.AssetIdentity != nil && r.AssetDecision == nil)
+	return r.Excluded || r.amountUnknown() || (r.AssetIdentity != nil && r.AssetDecision == nil)
 }
 
 // jointMerge interleaves the wallets' row sequences for lotOrder.

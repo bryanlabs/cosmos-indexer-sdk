@@ -343,7 +343,7 @@ func (s *Server) legacyNativeFlows(chain, addr string, start, end time.Time) (de
 			if e.FromAddr == addr {
 				out = out.Add(amount)
 			}
-		case "undelegate", apiRedelegate, "gov_deposit_burn", "share_record":
+		case "undelegate", apiRedelegate, "gov_deposit_burn", "share_record", "slash_loss":
 		default:
 			return decimal.Zero, decimal.Zero, reconciliationUnavailable{"legacy period has a movement not supported by liquid reconciliation"}
 		}

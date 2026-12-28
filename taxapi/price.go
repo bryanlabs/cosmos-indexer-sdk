@@ -46,6 +46,7 @@ type Oracle struct {
 	prices       map[string]priceCacheEntry      // "chain|denom|date" -> price (cached; see PriceAt)
 	denomTraces  map[string]denomTraceCacheEntry // ibc hash -> trace (cached; see DenomTrace)
 	official     map[string]officialIndexEntry   // chain -> listed symbols of the cached denoms map
+	stride       strideConfig
 
 	validatorMu     sync.Mutex
 	validators      map[string]string
@@ -145,6 +146,7 @@ func NewOracle(base, nodeREST string) *Oracle {
 		prices:      map[string]priceCacheEntry{},
 		denomTraces: map[string]denomTraceCacheEntry{},
 		official:    map[string]officialIndexEntry{},
+		stride:      strideConfigFromEnv(),
 	}
 }
 

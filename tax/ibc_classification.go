@@ -272,6 +272,13 @@ func ibcV1ReceiveCandidates(packetDenom string, packet chantypes.Packet) []strin
 	return local[:1]
 }
 
+// IBCReceiveDenoms returns the local denoms ICS-20 can credit for packetDenom
+// received from sourcePort/sourceChannel on destinationPort/destinationChannel,
+// the same candidates the parser checks against the bank credit.
+func IBCReceiveDenoms(packetDenom, sourcePort, sourceChannel, destinationPort, destinationChannel string) []string {
+	return ibcV1ReceiveCandidates(packetDenom, chantypes.Packet{SourcePort: sourcePort, SourceChannel: sourceChannel, DestinationPort: destinationPort, DestinationChannel: destinationChannel})
+}
+
 func ibcReceiveGroups(ev txlog.LogMessageEvent) []map[string]string {
 	return ibcAttributeGroups(ev, attributeSender, attributeReceiver, attributeDenom, attributeAmount, attributeSuccess, "error")
 }
@@ -497,6 +504,10 @@ func ibcV2TransferPorts(packet PacketV2) bool {
 	}
 	return true
 }
+
+// IsErrorAcknowledgement reports whether raw is an ICS-20 error
+// acknowledgement: the receive failed and the chain credited nothing.
+func IsErrorAcknowledgement(raw []byte) bool { return isErrorAcknowledgement(raw) }
 
 func isErrorAcknowledgement(raw []byte) bool {
 	var ack struct {

@@ -70,6 +70,15 @@ const basisUnknownNote = " (basis unknown, complete in your aggregator)"
 
 const proceedsUnknownNote = " (no USD price on the sale date, proceeds unknown)"
 
+// slashLossNote marks a line for staked coins the chain slashed.
+const slashLossNote = " (slashed by the chain, no proceeds)"
+
+// noProceeds reports whether a disposal of the category is for no
+// proceeds: coins the chain burned or slashed.
+func noProceeds(category string) bool {
+	return category == string(tax.CategoryGovDepositBurn) || category == string(tax.CategorySlashLoss)
+}
+
 // userSalePriceNote and userReceiptPriceNote mark a line whose proceeds or
 // basis rest on a USD price the user entered for a day the reference prices
 // did not cover.
@@ -433,16 +442,19 @@ func (e *engine8949) step(r Row) {
 		remaining := r.Amount
 		disposalPrice := r.PriceUSD
 		proceedsUnknown := r.PriceMissing
-		if r.Category == "gov_deposit_burn" {
-			// Burned by the chain: the coins are gone for nothing.
+		if noProceeds(r.Category) {
+			// Burned or slashed by the chain: the coins are gone for nothing.
 			disposalPrice = decimal.Zero
 			proceedsUnknown = false
 		}
 		priceNote := ""
 		if proceedsUnknown {
 			priceNote = proceedsUnknownNote
-		} else if r.PriceUserSupplied && r.Category != "gov_deposit_burn" {
+		} else if r.PriceUserSupplied && !noProceeds(r.Category) {
 			priceNote = userSalePriceNote
+		}
+		if r.Category == string(tax.CategorySlashLoss) {
+			priceNote += slashLossNote
 		}
 		for remaining.IsPositive() {
 			q := lots[k]

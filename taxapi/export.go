@@ -63,6 +63,18 @@ type Row struct {
 	// and for every row not priced by the oracle. priceSource names it only
 	// for the sources in namedPriceSources.
 	PriceOracleSource string `json:",omitempty"`
+	// PriceMarketRejected marks a Stride token row whose market price the
+	// Stride check set aside as implausible against the token's redemption
+	// value (striderate.go): the row then carries the redemption value, or no
+	// price when that day's redemption rate is not evidenced.
+	PriceMarketRejected bool `json:",omitempty"`
+	// PriceMarketFlagged marks a Stride token row that keeps a market price
+	// outside the Stride redemption band because it is not a feed error.
+	PriceMarketFlagged bool `json:",omitempty"`
+	// PriceRedemptionUnproven marks an unpriced Stride token row on a day
+	// after the rate freeze, before the zone's redemption is proven, that has
+	// no market price.
+	PriceRedemptionUnproven bool `json:",omitempty"`
 	// FeeOutcomeUnknown marks a fee row of a failed transaction whose charge
 	// the index has not recorded: the chain charged either DeclaredFee or
 	// nothing. Amount and ValueUSD are 0 and the row is left out of totals,
@@ -70,6 +82,12 @@ type Row struct {
 	// generic CSV, the preview and readiness show it (OPS-810).
 	FeeOutcomeUnknown bool
 	DeclaredFee       string
+	// SlashIncomplete marks a slash_loss row whose amount the slash scan
+	// could not settle (SlashReason says why). Like FeeOutcomeUnknown it is
+	// counted as 0 and left out of totals, imports, Form 8949, positions and
+	// the journal, and shown in the preview, the generic CSV and readiness.
+	SlashIncomplete bool   `json:",omitempty"`
+	SlashReason     string `json:",omitempty"`
 	// PriceUserSupplied is true when PriceUSD is the user's own entry from a
 	// price: decision (assetreview.go), not an oracle or pegged price.
 	// UserPriceKey is the decision key that supplied it.
@@ -245,6 +263,19 @@ func (r *Row) markFeeOutcomeUnknown() {
 	r.ValueUSD = decimal.Zero
 }
 
+// amountUnknown reports whether the row's amount is unknown and counted as 0:
+// a fee whose outcome is unknown or a slash loss the scan could not settle.
+func (r Row) amountUnknown() bool { return r.FeeOutcomeUnknown || r.SlashIncomplete }
+
+// markSlashIncomplete counts a slash loss the scan could not settle as
+// nothing, with the reason.
+func (r *Row) markSlashIncomplete(reason string) {
+	r.SlashIncomplete = true
+	r.SlashReason = reason
+	r.Amount = decimal.Zero
+	r.ValueUSD = decimal.Zero
+}
+
 // isTaxable mirrors tax.Category.Taxable; fees count as taxable spends.
 // Record-only rows stay in the preview, Generic CSV and journal and are kept
 // out of tax-software imports and Form 8949.
@@ -255,7 +286,7 @@ func (r Row) isTaxable() bool {
 // taxImportable reports whether a row belongs in a tax-software import.
 // Record-only rows and rows the user tagged spam or protocol_deposit do not.
 func (r Row) taxImportable() bool {
-	if !r.isTaxable() || r.FeeOutcomeUnknown {
+	if !r.isTaxable() || r.amountUnknown() {
 		return false
 	}
 	switch r.UserTag {
@@ -319,11 +350,37 @@ func (r Row) description() string {
 	if r.FeeOutcomeUnknown {
 		d += " (fee outcome unknown, declared " + r.DeclaredFee + " " + r.exportSymbol() + ", counted as 0)"
 	}
+	if priceSource(r) == priceSourceStrideRedemption {
+		d += " (" + strideRedemptionNote + ")"
+	}
+	if r.PriceMarketFlagged {
+		d += strideFlaggedNote
+	}
+	if r.PriceMarketRejected {
+		d += strideRejectedNote
+	}
+	if r.PriceRedemptionUnproven {
+		d += strideUnprovenNote
+	}
+	if r.SlashIncomplete {
+		d += " (slash loss not settled: " + r.SlashReason + "; counted as 0)"
+	}
 	if r.PriceMissing {
 		d += " (price missing)"
 	}
 	return d
 }
+
+// strideRejectedNote marks a Stride token row whose market price was set aside.
+const strideRejectedNote = " (market price set aside: outside the Stride redemption band)"
+
+// strideFlaggedNote marks a Stride token row that keeps its market price
+// outside the band.
+const strideFlaggedNote = " (market price outside the Stride redemption band, kept)"
+
+// strideUnprovenNote says why a Stride token row with no market price after
+// the rate freeze is unpriced.
+const strideUnprovenNote = " (no market price; Stride redemption unproven after the 2026-10-12 rate freeze)"
 
 // userPriceNote marks a row valued at a price the user entered.
 const userPriceNote = " (user-supplied price, not an oracle price)"
@@ -339,11 +396,11 @@ const priceSourceReference = "reference"
 
 // namedPriceSources are the oracle sources a row's price_source names instead
 // of reference, because their rule differs from the market reference prices.
-var namedPriceSources = map[string]bool{priceSourceOsmosisDEX: true}
+var namedPriceSources = map[string]bool{priceSourceOsmosisDEX: true, priceSourceStrideRedemption: true}
 
 // priceSource names where a row's USD price came from: reference (the oracle
 // or the documented USDC peg), an oracle source in namedPriceSources (such as
-// osmosis-dex-daily-open), implied (the other leg of the swap), user (a price
+// osmosis-dex-daily-open or stride-redemption-rate), implied (the other leg of the swap), user (a price
 // the user entered), asset_review (an identity decision's own value or
 // exclusion, or a row the user classified exclude), or missing.
 func priceSource(r Row) string {
@@ -388,6 +445,8 @@ func (r Row) label() string {
 		return TagIncome
 	case TagExpense:
 		return apiCost
+	case apiSlashLoss:
+		return TagLost
 	default:
 		if r.Direction == "in" {
 			return "receive"
@@ -782,7 +841,7 @@ func ctcType(r Row) string {
 		return "staking-deposit"
 	case "protocol_withdrawal", "undelegate", "redeem_shares":
 		return "staking-withdrawal"
-	case string(tax.CategoryGovDepositBurn):
+	case string(tax.CategoryGovDepositBurn), string(tax.CategorySlashLoss):
 		return TagLost
 	case string(tax.CategoryGovDepositRefund), string(tax.CategoryUnbondingComplete):
 		return ctcTransferIn

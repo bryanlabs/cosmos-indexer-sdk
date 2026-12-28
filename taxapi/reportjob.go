@@ -15,7 +15,13 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// writeJSON writes v as JSON. A handler that set no Content-Type gets
+// application/json: Go would otherwise sniff the body as text/plain, and the
+// site's period close refuses any answer that is not application/json.
 func writeJSON(w http.ResponseWriter, v any) {
+	if w.Header().Get(apiContentType) == "" {
+		w.Header().Set(apiContentType, apiJSONContentType)
+	}
 	_ = json.NewEncoder(w).Encode(v)
 }
 

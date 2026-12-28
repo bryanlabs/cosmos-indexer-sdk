@@ -58,6 +58,9 @@ func (s *Server) prewarmBalancePrices(chain string, meta map[string]DenomMeta, d
 				if !price(label.base) && label.base != denom {
 					price(denom)
 				}
+				if zone, ok := strideVoucherZone(chain, denom); ok && s.oracle.stride.applies(zone.name, date) {
+					price(zone.underlying)
+				}
 				<-s.oracle.balanceWarm
 			}
 		}()
