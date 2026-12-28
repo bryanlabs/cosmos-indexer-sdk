@@ -34,7 +34,9 @@ import (
 //	validator tokens -= tokensToBurn (delegator shares unchanged)
 //
 // tokensToBurn is the burned_coins attribute of the slash event. Matching the
-// formula against it proves the entry set used is the one the chain slashed.
+// formula against it checks the source entry set, not per-wallet attribution.
+// Eligible destination unbondings use version-specific SDK rules not modeled
+// here, so such a case is incomplete rather than incorrectly marked exact.
 
 // legacyDecOne is 10^18, the scale of the SDK's LegacyDec.
 var legacyDecOne = new(big.Int).Exp(big.NewInt(10), big.NewInt(18), nil)
@@ -138,6 +140,9 @@ type slashDst struct {
 	Tokens  *big.Int
 	Shares  *big.Int            // LegacyDec
 	Holders map[string]*big.Int // LegacyDec, by delegator
+	// Destination unbondings are read as well: SDK versions that slash
+	// them first cannot be modeled by removing delegation shares alone.
+	Unbonding []slashUnbondingEntry
 }
 
 type slashCase struct {
@@ -288,6 +293,29 @@ func (c slashCase) slashReach(infraction int64) string {
 	return b.String()
 }
 
+// destinationUnbondingReason refuses the unmodeled modern SDK path that
+// burns destination unbondings before delegation shares. An inferred double
+// sign height is settled only against source entries, so it cannot prove
+// that an active destination entry predates the real infraction.
+func (c slashCase) destinationUnbondingReason(infraction int64) string {
+	for _, e := range c.Redelegations {
+		if !slashedEntry(e.CreationHeight, infraction, e.CompletionTime, c.BlockTime, e.OnHold) {
+			continue
+		}
+		d := c.Dst[e.Dst]
+		if d == nil {
+			continue
+		}
+		ubInfraction := c.Infraction
+		for _, u := range d.Unbonding {
+			if u.Address == e.Address && u.Balance.Sign() > 0 && slashedEntry(u.CreationHeight, ubInfraction, u.CompletionTime, c.BlockTime, u.OnHold) {
+				return "eligible destination unbonding after redelegation needs version-specific slash arithmetic; loss not settled"
+			}
+		}
+	}
+	return ""
+}
+
 // compute is every delegator's loss from the slash. A delegator whose loss
 // is zero in every part has no entry. When the slash as a whole cannot be
 // settled every delegator and entry holder it reaches gets an incomplete
@@ -304,6 +332,10 @@ func (c slashCase) compute() slashOutcome {
 		return l
 	}
 	infraction, ok, why := c.infraction()
+	if ok {
+		why = c.destinationUnbondingReason(infraction)
+		ok = why == ""
+	}
 	if !ok {
 		out.Status, out.Reason = slashIncomplete, why
 		for _, d := range c.Delegations {

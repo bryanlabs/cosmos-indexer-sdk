@@ -6,8 +6,8 @@ Each slash becomes a `slash_loss` row per wallet: a disposal for zero
 proceeds that takes the wallet's lots by the report's lot method and goes on
 Form 8949. A slash the scan cannot settle exactly gives an incomplete row
 with no amount, flagged in readiness (`slash_loss_incomplete`), never a
-guess. Methodology v39 comes after v38 (Stride prices, already on
-tax-layer). The returning-ATOM branch takes v40.
+guess. The integrated methodology is v44 (2026-12-30), retaining the
+shipped calendar-date holding periods and the deployed report rules.
 
 Code: `slashloss.go` (the SDK's Keeper.Slash arithmetic), `slashscan.go`
 (the scan, tables `tax_slash_scans` and `tax_slash_losses`), `slashabci.go`
@@ -28,10 +28,32 @@ Code: `slashloss.go` (the SDK's Keeper.Slash arithmetic), `slashscan.go`
 
 ## The exactness rule
 
-A slash is exact when the chain's slash formula, applied to the state read
-at h-1, gives exactly the event's `burned_coins`. That formula covers bonded
-tokens, unbonding entries started at or after the infraction, and
-redelegations. When it does not match, the scan is incomplete. The sum of
+A slash can be exact only when the chain's slash formula, applied to the
+state read at h-1, gives exactly the event's `burned_coins`, and no
+unmodeled attribution path applies. The aggregate burn is necessary, not
+sufficient to prove each wallet's loss. The formula covers bonded tokens,
+unbonding entries started at or after the infraction, and redelegations.
+When it does not match, the scan is incomplete.
+
+The scanner also reads each redelegation destination's unbonding entries.
+An eligible positive entry for the redelegating wallet makes the scan
+incomplete: modern SDKs burn destination unbondings before delegation
+shares, which this engine does not yet model. No amount is booked for that
+scan. An inferred double-sign height does not establish destination-entry
+eligibility, so any active positive destination entry for that wallet is
+conservatively held. Unrelated wallets, zero balances, matured unheld
+entries, and entries before a known infraction do not trigger this hold.
+
+Scan revision 1 records this validation. Older results, including earlier
+`exact` rows, are rescanned rather than reused. Reports render them as
+incomplete until then. A pruned reader never replaces existing operator-keyed
+archive evidence with an empty state-unavailable result: known wallet rows,
+amounts and reasons remain stored while obsolete results are rendered
+incomplete. Resolving a `valcons:` placeholder records its consensus-to-operator
+mapping and removes only that slash's placeholder and losses, in the same
+transaction as its replacement; a rerun also removes a stale placeholder
+beside an already-exact operator. The durable mapping prevents a later pruned
+reader from recreating an alias for a removed validator. The sum of
 the per-wallet bonded losses is not the bonded burn. Each delegator's shown
 tokens are truncated, so the two differ by at most one base unit per
 delegator: measured from -7 to +278 base units, with 443 to 23,286
@@ -52,17 +74,21 @@ The first failure stops the ladder.
 - The image can ship with the scan off. The scan runs only with
   `--days-append-slash-scan`. Add that flag only after the 00:25 UTC top-up
   of 2026-12-23 has proved its timing on the old image.
-- A run with no new slash costs one index read (0.48 s over 100,000 blocks,
-  measured), one node status read, and one read of the settled scans. Heights
-  that are already settled read nothing from the node.
+- Selection covers all indexed slash history, not only the node's current
+  state window, so a missed run cannot silently hide older slashes. Current
+  revision exact scans are durable checkpoints and need no validator/state
+  reread. Incomplete scans remain eligible for archive retry. Earlier timing
+  measurements over a 100,000-block window do not measure this full-history
+  selection.
 - A new slash costs about 4 fixed node reads, plus one page per 1,000
-  delegations, plus 2 per redelegation holder, plus one validator set read
+  delegations, plus 2 per redelegation holder, destination-unbonding pages, and one validator set read
   per height. That is a few seconds on our own node.
 - Rows added: one `tax_slash_scans` row per slash. In 2026 there were 271
   slashes in 5.74 M blocks, about 0.75 a day. Plus one `tax_slash_losses` row
   per wallet with a loss, 298 to 5,872 per slash in the measured cases.
-- Our node holds about 4 days of state, so an hourly scan always reaches a
-  new slash. A slash it misses is stored incomplete and goes to (b).
+- Our node holds about 4 days of state. Even after an outage longer than
+  that, the next scan selects missed older slashes and stores them
+  incomplete for (b), instead of starting selection at the moving floor.
 - Watch the first run with the flag: the `slash at height ... exact` lines
   and the total time against the 60 minutes.
 
@@ -108,7 +134,7 @@ The first failure stops the ladder.
   (the tables would not exist yet), so the pass goes first.
 - Wallets with no slash exposure are byte-identical (the golden test).
   Finalized stored reports are not changed. Cached reports are keyed by the
-  methodology version, so v39 recomputes them.
+  methodology version, so v44 recomputes them.
 
 ### (d) Earlier years
 

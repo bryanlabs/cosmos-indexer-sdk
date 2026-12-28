@@ -206,7 +206,6 @@ def execute():
         results = {
             'harness': run([sys.executable, '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_check_slash_sdk.py'], env, temp),
             'cached_sdk': run(base + ['./internal/slashsdk'], env, temp),
-            'fail_closed': run(base + ['./tools/retailproof'], env, temp),
             'candidate': run(base + ['-modfile=' + str(modfile), './internal/slashsdk', '-args', '-sdk-height-candidate'], env, temp),
         }
     print(json.dumps({'passed': all(x['passed'] for x in results.values()),

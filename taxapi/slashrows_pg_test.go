@@ -23,9 +23,9 @@ func TestSlashEventRowsPostgres(t *testing.T) {
 	other, val2, val3 := testAddress(t, 72), flowPGValoper(72), flowPGValoper(73)
 	at := time.Date(2026, 5, 21, 6, 0, 0, 0, time.UTC)
 	require.NoError(t, db.Create(&[]SlashScan{
-		{Chain: apiMainnet, Height: 101, Validator: val, BlockTime: at, Reason: "missing_signature", Infraction: 99, Burned: "100uatom", Status: slashExact, ScannedAt: at},
-		{Chain: apiMainnet, Height: 101, Validator: val2, BlockTime: at, Reason: "missing_signature", Burned: "100uatom", Status: slashIncomplete, Detail: "the node no longer holds the state before the slash; scan it from an archive node", ScannedAt: at},
-		{Chain: apiMainnet, Height: 101, Validator: val3, BlockTime: at, Reason: "missing_signature", Burned: "100uatom", Status: slashIncomplete, Detail: "not read", ScannedAt: at},
+		{Chain: apiMainnet, Height: 101, Validator: val, BlockTime: at, Reason: "missing_signature", Infraction: 99, Burned: "100uatom", Status: slashExact, Revision: slashScanRevision, ScannedAt: at},
+		{Chain: apiMainnet, Height: 101, Validator: val2, BlockTime: at, Reason: "missing_signature", Burned: "100uatom", Status: slashIncomplete, Detail: "the node no longer holds the state before the slash; scan it from an archive node", Revision: slashScanRevision, ScannedAt: at},
+		{Chain: apiMainnet, Height: 101, Validator: val3, BlockTime: at, Reason: "missing_signature", Burned: "100uatom", Status: slashIncomplete, Detail: "not read", Revision: slashScanRevision, ScannedAt: at},
 	}).Error)
 	require.NoError(t, db.Create(&SlashLoss{Chain: apiMainnet, Height: 101, Validator: val, Address: wallet, BlockTime: at, Bonded: "1000", Unbonding: "0", Redelegation: "7", Status: slashExact}).Error)
 	// The wallet held a delegation to val2 at the end of the day before; it

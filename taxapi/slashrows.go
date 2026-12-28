@@ -98,6 +98,20 @@ func (s *Server) slashEventRows(chain, addr string, start, end time.Time) ([]tax
 	for _, l := range losses {
 		byScan[key{l.Height, l.Validator}] = l
 	}
+	// Old exact results predate destination-unbonding validation. They
+	// remain visible as incomplete until rescanned, never as stale losses.
+	for i := range scans {
+		if scans[i].Revision != slashScanRevision {
+			scans[i].Status = slashIncomplete
+			scans[i].Detail = "slash scan predates destination unbonding validation; rescan required"
+			k := key{scans[i].Height, scans[i].Validator}
+			if l, ok := byScan[k]; ok {
+				l.Status, l.Reason = slashIncomplete, scans[i].Detail
+				l.Bonded, l.Unbonding, l.Redelegation = "0", "0", "0"
+				byScan[k] = l
+			}
+		}
+	}
 	var open []SlashScan
 	for _, sc := range scans {
 		if _, ok := byScan[key{sc.Height, sc.Validator}]; !ok && sc.Status != slashExact {

@@ -37,6 +37,9 @@ type SlashScan struct {
 	Burned     string
 	Status     string
 	Detail     string
+	// Revision prevents a result from an older attribution algorithm from
+	// being reused as exact after the scanner's safety rules change.
+	Revision int
 	// Records counts the LSM share record accounts among the delegators;
 	// the holders of their share tokens are not listed by the scan.
 	Records   int
@@ -45,6 +48,10 @@ type SlashScan struct {
 }
 
 func (SlashScan) TableName() string { return "tax_slash_scans" }
+
+const slashScanRevision = 1
+
+const slashStateNotHeldNote = "the node no longer holds the state before the slash; scan it from an archive node"
 
 // SlashLoss is one wallet's loss from one slash in base units of the bond
 // denom, by where the tokens were: bonded to the validator, unbonding from
@@ -130,14 +137,25 @@ func (s *Server) ScanSlashes(chain string, node *ledgerNode, lo, hi int64, logf 
 		return 0, err
 	}
 	var done []SlashScan
-	if err := s.db.Where("chain = ? AND height > ? AND height <= ? AND status = ?", chain, lo, hi, slashExact).Find(&done).Error; err != nil {
+	if err := s.db.Where("chain = ? AND height > ? AND height <= ?", chain, lo, hi).Find(&done).Error; err != nil {
 		return 0, err
 	}
 	settled := map[[2]string]bool{}
+	recorded := map[[2]string]bool{}
 	exactAt := map[int64]int{}
+	aliases := map[[2]string]bool{}
+	aliasesAt := map[int64]bool{}
 	for _, d := range done {
-		settled[[2]string{strconv.FormatInt(d.Height, 10), d.Validator}] = true
-		exactAt[d.Height]++
+		key := [2]string{strconv.FormatInt(d.Height, 10), d.Validator}
+		if strings.HasPrefix(d.Validator, "valcons:") {
+			aliases[key], aliasesAt[d.Height] = true, true
+		} else {
+			recorded[key] = true
+			if d.Status == slashExact && d.Revision == slashScanRevision {
+				settled[key] = true
+				exactAt[d.Height]++
+			}
+		}
 	}
 	slashesAt := map[int64]int{}
 	for _, sl := range slashes {
@@ -153,7 +171,7 @@ func (s *Server) ScanSlashes(chain string, node *ledgerNode, lo, hi int64, logf 
 	ops := make([]string, len(slashes))
 	setAt := map[int64]map[string]string{}
 	for i, sl := range slashes {
-		if exactAt[sl.Height] >= slashesAt[sl.Height] {
+		if exactAt[sl.Height] >= slashesAt[sl.Height] && !aliasesAt[sl.Height] {
 			continue
 		}
 		cons, ok := setAt[sl.Height]
@@ -181,7 +199,7 @@ func (s *Server) ScanSlashes(chain string, node *ledgerNode, lo, hi int64, logf 
 		ops[i] = op
 	}
 	for i, sl := range slashes {
-		if exactAt[sl.Height] >= slashesAt[sl.Height] {
+		if exactAt[sl.Height] >= slashesAt[sl.Height] && !aliasesAt[sl.Height] {
 			continue
 		}
 		op := ops[i]
@@ -191,14 +209,36 @@ func (s *Server) ScanSlashes(chain string, node *ledgerNode, lo, hi int64, logf 
 				others = append(others, ops[j])
 			}
 		}
-		if settled[[2]string{strconv.FormatInt(sl.Height, 10), op}] {
+		alias := "valcons:" + sl.ConsAddr
+		key := [2]string{strconv.FormatInt(sl.Height, 10), op}
+		retireAlias := func() error {
+			if !aliases[[2]string{key[0], alias}] {
+				return nil
+			}
+			return s.db.Transaction(func(tx *gorm.DB) error {
+				return retireSlashAlias(tx, chain, sl.Height, op, alias)
+			})
+		}
+		// A pruned reader cannot improve previously stored archive evidence,
+		// including obsolete exact results (reports already mark those
+		// incomplete) and explicit per-wallet incomplete records.
+		if settled[key] || (recorded[key] && floor > 0 && sl.Height-1 < floor) {
+			if err := retireAlias(); err != nil {
+				return exact, err
+			}
 			continue
 		}
 		scan, losses, err := s.scanSlash(chain, node, sl, op, floor, others)
 		if err != nil {
 			return exact, fmt.Errorf("slash at height %d: %w", sl.Height, err)
 		}
-		if err := s.storeSlash(scan, losses); err != nil {
+		if recorded[key] && scan.Detail == slashStateNotHeldNote {
+			if err := retireAlias(); err != nil {
+				return exact, err
+			}
+			continue
+		}
+		if err := s.storeSlash(scan, losses, alias); err != nil {
 			return exact, err
 		}
 		if scan.Status == slashExact {
@@ -211,15 +251,12 @@ func (s *Server) ScanSlashes(chain string, node *ledgerNode, lo, hi int64, logf 
 	return exact, nil
 }
 
-// ScanRecentSlashes settles the slashes whose earlier state node still
-// holds. The daily append runs it, so a new slash is settled while the
-// state before it is still on the node.
+// ScanRecentSlashes settles indexed slashes the node can still answer and
+// records older unsettled ones as incomplete. Selection starts at genesis,
+// not the moving node floor: a missed append must never erase a slash from
+// reports. Exact scans are durable checkpoints and need no state reread.
 func (s *Server) ScanRecentSlashes(chain string, node *ledgerNode, logf func(string, ...any)) (int, error) {
-	floor, err := node.earliestHeight()
-	if err != nil {
-		return 0, err
-	}
-	return s.ScanSlashes(chain, node, floor, math.MaxInt64, logf)
+	return s.ScanSlashes(chain, node, 0, math.MaxInt64, logf)
 }
 
 // NewSlashScanNode is the node a slash scan reads: an archive node when
@@ -253,19 +290,19 @@ func NewSlashScanNode(cache, archiveREST, archiveRPC string) (*ledgerNode, error
 // scanSlash settles one slash. It returns an error only for a read that
 // could succeed later; what the state cannot settle is an incomplete scan.
 func (s *Server) scanSlash(chain string, node *ledgerNode, sl indexedSlash, op string, floor int64, others []string) (SlashScan, []SlashLoss, error) {
-	scan := SlashScan{Chain: chain, Height: sl.Height, Validator: op, BlockTime: sl.Time.UTC(), Reason: sl.Reason, Burned: sl.Burned, Status: slashIncomplete, ScannedAt: time.Now().UTC()}
+	scan := SlashScan{Chain: chain, Height: sl.Height, Validator: op, BlockTime: sl.Time.UTC(), Reason: sl.Reason, Burned: sl.Burned, Status: slashIncomplete, Revision: slashScanRevision, ScannedAt: time.Now().UTC()}
 	if strings.HasPrefix(op, "valcons:") {
 		scan.Detail = "no recorded validator has the slashed consensus address"
 		return scan, nil, nil
 	}
 	if floor > 0 && sl.Height-1 < floor {
-		scan.Detail = "the node no longer holds the state before the slash; scan it from an archive node"
+		scan.Detail = slashStateNotHeldNote
 		return scan, nil, nil
 	}
 	c, why, err := s.readSlashCase(node, sl, op)
 	if err != nil {
 		if nodeStateNotHeld(err) || errors.Is(err, errStateNotHeld) {
-			scan.Detail = "the node no longer holds the state before the slash; scan it from an archive node"
+			scan.Detail = slashStateNotHeldNote
 			return scan, nil, nil
 		}
 		return scan, nil, err
@@ -334,8 +371,13 @@ func sameBlockOverlap(node *ledgerNode, c slashCase, others []string) (string, e
 }
 
 // storeSlash replaces the slash's scan and losses in one transaction.
-func (s *Server) storeSlash(scan SlashScan, losses []SlashLoss) error {
+func (s *Server) storeSlash(scan SlashScan, losses []SlashLoss, aliases ...string) error {
 	return s.db.Transaction(func(tx *gorm.DB) error {
+		for _, alias := range aliases {
+			if err := retireSlashAlias(tx, scan.Chain, scan.Height, scan.Validator, alias); err != nil {
+				return err
+			}
+		}
 		if err := tx.Where("chain = ? AND height = ? AND validator = ?", scan.Chain, scan.Height, scan.Validator).Delete(&SlashLoss{}).Error; err != nil {
 			return err
 		}
@@ -347,6 +389,27 @@ func (s *Server) storeSlash(scan SlashScan, losses []SlashLoss) error {
 		}
 		return tx.CreateInBatches(losses, 1000).Error
 	})
+}
+
+// retireSlashAlias records the consensus-to-operator mapping learned at h-1
+// before removing only this slash's resolved alias. The mapping survives
+// removal from the current validator set, so a pruned reader cannot recreate
+// the alias. All writes share the scan transaction.
+func retireSlashAlias(tx *gorm.DB, chain string, height int64, operator, alias string) error {
+	if strings.HasPrefix(operator, "valcons:") || !strings.HasPrefix(alias, "valcons:") || operator == alias {
+		return nil
+	}
+	cons := strings.TrimPrefix(alias, "valcons:")
+	if cons == "" {
+		return nil
+	}
+	if err := tx.Clauses(clause.OnConflict{UpdateAll: true}).Create(&ValidatorConsensus{ConsAddress: cons, Operator: operator}).Error; err != nil {
+		return err
+	}
+	if err := tx.Where("chain = ? AND height = ? AND validator = ?", chain, height, alias).Delete(&SlashLoss{}).Error; err != nil {
+		return err
+	}
+	return tx.Where("chain = ? AND height = ? AND validator = ?", chain, height, alias).Delete(&SlashScan{}).Error
 }
 
 // readSlashCase reads the slash's inputs at h-1. why is set when the slash
@@ -434,7 +497,11 @@ func (s *Server) readSlashCase(node *ledgerNode, sl indexedSlash, op string) (sl
 			if err != nil {
 				return c, "", err
 			}
-			c.Dst[e.Dst] = &slashDst{Tokens: r.Tokens, Shares: ds, Holders: map[string]*big.Int{}}
+			unbondings, err := node.unbondingEntries(e.Dst, before)
+			if err != nil {
+				return c, "", err
+			}
+			c.Dst[e.Dst] = &slashDst{Tokens: r.Tokens, Shares: ds, Holders: map[string]*big.Int{}, Unbonding: unbondings}
 		}
 		if _, ok := c.Dst[e.Dst].Holders[e.Address]; !ok {
 			sh, err := node.delegationShares(e.Address, e.Dst, before)
