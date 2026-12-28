@@ -44,13 +44,10 @@ type Form8949Row struct {
 // Holding periods are calendar days, not a fixed number of hours. The
 // anniversary itself is short-term, including across a leap year.
 func holdingPeriodLongTerm(sold, acquired time.Time) bool {
-	acquired = acquired.UTC()
-	anniversary := acquired.AddDate(1, 0, 0)
-	// Clamp February 29 to the last day of February in a non-leap year.
-	if anniversary.Month() != acquired.Month() {
-		anniversary = anniversary.AddDate(0, 0, -1)
-	}
-	return sold.UTC().Format(apiDateLayout) > anniversary.Format(apiDateLayout)
+	// Exclude acquisition day (Rev. Rul. 66-7). When February ends on
+	// the 28th, counting starts March 1 even if next year is a leap year.
+	start := acquired.UTC().Truncate(24*time.Hour).AddDate(0, 0, 1)
+	return !sold.Before(start.AddDate(1, 0, 0))
 }
 
 func lotLongTerm(sold time.Time, l lot) bool {
@@ -63,7 +60,7 @@ func lotLongTerm(sold time.Time, l lot) bool {
 	if l.dateUnknown {
 		return false
 	}
-	return sold.Sub(l.date) > 365*24*time.Hour
+	return holdingPeriodLongTerm(sold, l.date)
 }
 
 const basisUnknownNote = " (basis unknown, complete in your aggregator)"
@@ -372,7 +369,7 @@ func (e *engine8949) step(r Row) {
 					Proceeds:        proceeds,
 					CostBasis:       l.cost,
 					GainLoss:        proceeds.Sub(l.cost),
-					LongTerm:        r.Time.Sub(l.date) > 365*24*time.Hour,
+					LongTerm:        lotLongTerm(r.Time, l),
 					ProceedsUnknown: r.PriceMissing,
 				})
 				nftLots[nk] = q[1:]
@@ -425,7 +422,7 @@ func (e *engine8949) step(r Row) {
 			if r.PriceMissing {
 				desc += proceedsUnknownNote
 			}
-			e.out = append(e.out, Form8949Row{Description: desc, DateAcquired: r.ManualAcquiredDate.UTC().Format(apiUSDateLayout), DateSold: r.Time.UTC().Format(apiUSDateLayout), Proceeds: r.ValueUSD, CostBasis: *r.ManualBasisUSD, GainLoss: r.ValueUSD.Sub(*r.ManualBasisUSD), LongTerm: r.Time.Sub(*r.ManualAcquiredDate) > 365*24*time.Hour, ProceedsUnknown: r.PriceMissing})
+			e.out = append(e.out, Form8949Row{Description: desc, DateAcquired: r.ManualAcquiredDate.UTC().Format(apiUSDateLayout), DateSold: r.Time.UTC().Format(apiUSDateLayout), Proceeds: r.ValueUSD, CostBasis: *r.ManualBasisUSD, GainLoss: r.ValueUSD.Sub(*r.ManualBasisUSD), LongTerm: holdingPeriodLongTerm(r.Time, *r.ManualAcquiredDate), ProceedsUnknown: r.PriceMissing})
 			break
 		}
 		// disposal (incl. fee spends): consume the lots the report's method

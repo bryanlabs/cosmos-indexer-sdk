@@ -155,9 +155,9 @@ feature does not invent a portable opening-balance import format.
   It cannot be reclassified through transaction tags or a `price:` decision.
 - FIFO and positions book one opening lot. Explicit total/unit basis and date
   survive partial consumption and own-wallet lot transfers. A 2017 fundraiser
-  lot sold in 2020 is long-term; a 2019 custom date can be short-term. Genesis
-  holding terms compare calendar anniversaries, not 365 elapsed days. This change
-  does not alter the existing holding-term calculation of non-genesis lots.
+  lot sold in 2020 is long-term; a 2019 custom date can be short-term. Since v43,
+  genesis and non-genesis lots use UTC calendar dates, not 365 elapsed days.
+  Selling on the first anniversary still counts as short-term.
 - Without a decision, the lot's cost and acquisition date are unknown. Its
   internal launch timestamp orders replay only. A disposal says `Various`, has
   `Basis unknown=true` and zero provisional basis. Launch is the latest possible
@@ -220,8 +220,7 @@ Verified locally on 2026-12-20 with a disposable loopback PostgreSQL fixture:
   discoverable prior-year basis reviews with consistent period readiness;
   provable long-term treatment of undecided lots after launch's anniversary;
   valid comma-separated and repeated multi-wallet staking decision scopes.
-- Own-transfer regression checks pass with existing non-genesis holding-term
-  behavior unchanged. Genesis lot-state keys include unknown-date and origin
+- Own transfers preserve the acquisition date used to determine the holding period. Genesis lot-state keys include unknown-date and origin
   flags. Calendar-anniversary tests include leap years and February 29.
 - Tests and review used synthetic records only. No production comparison,
   frontend integration, push, merge, publication or deployment was performed.
