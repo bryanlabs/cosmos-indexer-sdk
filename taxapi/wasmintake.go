@@ -32,6 +32,26 @@ type WasmSubmission struct {
 	UpdatedAt       time.Time `json:"updated_at"`
 }
 
+// PublicWasmSubmission is the public receipt/status contract, independent of
+// the private triage model. Free-text notes, contact and reasons stay private.
+type PublicWasmSubmission struct {
+	ID              uint      `json:"id"`
+	Chain           string    `json:"chain"`
+	ContractAddress string    `json:"contract_address"`
+	Kind            string    `json:"kind"`
+	Status          string    `json:"status"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+func publicWasmSubmission(sub WasmSubmission) PublicWasmSubmission {
+	return PublicWasmSubmission{
+		ID: sub.ID, Chain: sub.Chain, ContractAddress: sub.ContractAddress,
+		Kind: sub.Kind, Status: sub.Status,
+		CreatedAt: sub.CreatedAt, UpdatedAt: sub.UpdatedAt,
+	}
+}
+
 const (
 	WasmSubmissionSubmitted   = "submitted"
 	WasmSubmissionUnderReview = "under_review"
@@ -165,12 +185,12 @@ func (s *Server) handleCreateWasmSubmission(w http.ResponseWriter, r *http.Reque
 	}
 	w.Header().Set(apiContentType, apiJSONContentType)
 	w.WriteHeader(http.StatusCreated)
-	_ = json.NewEncoder(w).Encode(sub)
+	_ = json.NewEncoder(w).Encode(publicWasmSubmission(sub))
 }
 
 // GET /wasm/submissions/status?contract_address= — current coverage plus the
 // most recent submission (if any) for a contract, so a user can check back
-// after submitting: indexed / under review / declined-with-reason.
+// after submitting: indexed / under review / declined. Triage text is private.
 func (s *Server) handleWasmSubmissionStatus(w http.ResponseWriter, r *http.Request) {
 	contract := strings.TrimSpace(r.URL.Query().Get("contract_address"))
 	if contract == "" {
@@ -180,7 +200,7 @@ func (s *Server) handleWasmSubmissionStatus(w http.ResponseWriter, r *http.Reque
 	resp := map[string]any{"coverage": s.contractCoverage(contract)}
 	var sub WasmSubmission
 	if s.db.Where("contract_address = ?", contract).Order(apiCreatedAtDesc).Limit(1).Find(&sub).RowsAffected > 0 {
-		resp["submission"] = sub
+		resp["submission"] = publicWasmSubmission(sub)
 	}
 	w.Header().Set(apiContentType, apiJSONContentType)
 	_ = json.NewEncoder(w).Encode(resp)
