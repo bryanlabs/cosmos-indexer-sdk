@@ -60,6 +60,10 @@ type Server struct {
 	// reportRowCap is the largest wallet history a report reads on request;
 	// zero reads every row.
 	reportRowCap int64
+	// builds is the report build queue, and reads what holds the other heavy
+	// history reads until there is room for them.
+	builds reportBuilds
+	reads  readGate
 	// rowBudget is, on a read snapshot's reader, the rows the report being
 	// read may still hold.
 	rowBudget *reportRowBudget
@@ -193,21 +197,25 @@ func NewServer(db *gorm.DB, oracle *Oracle, native NativeAsset) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) })
-	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) { writeArchiveMetrics(w); writeStrideMetrics(w) })
-	mux.HandleFunc("GET /events", s.withPeriodCoverage(s.handleEvents))
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, _ *http.Request) {
+		writeArchiveMetrics(w)
+		writeStrideMetrics(w)
+		s.writeReportMetrics(w)
+	})
+	mux.HandleFunc("GET /events", s.gated(s.withPeriodCoverage(s.handleEvents)))
 	mux.HandleFunc("GET /report-job", s.withPeriodCoverage(s.handleReportJob))
-	mux.HandleFunc("GET /asset-review", s.withPeriodCoverage(s.handleAssetReview))
-	mux.HandleFunc("GET /8949", s.withPeriodCoverage(s.handle8949))
-	mux.HandleFunc("GET /schedule-d", s.withPeriodCoverage(s.handleScheduleD))
-	mux.HandleFunc("GET /slash-losses", s.withPeriodCoverage(s.handleSlashLosses))
-	mux.HandleFunc("GET /income", s.withPeriodCoverage(s.handleIncome))
-	mux.HandleFunc("GET /990t", s.withPeriodCoverage(s.handle990T))
+	mux.HandleFunc("GET /asset-review", s.gated(s.withPeriodCoverage(s.handleAssetReview)))
+	mux.HandleFunc("GET /8949", s.gated(s.withPeriodCoverage(s.handle8949)))
+	mux.HandleFunc("GET /schedule-d", s.gated(s.withPeriodCoverage(s.handleScheduleD)))
+	mux.HandleFunc("GET /slash-losses", s.gated(s.withPeriodCoverage(s.handleSlashLosses)))
+	mux.HandleFunc("GET /income", s.gated(s.withPeriodCoverage(s.handleIncome)))
+	mux.HandleFunc("GET /990t", s.gated(s.withPeriodCoverage(s.handle990T)))
 	mux.HandleFunc("GET /coverage", s.handleCoverage)
 	mux.HandleFunc("GET /index-coverage", s.handleIndexCoverage)
 	mux.HandleFunc("GET /coverage-statement", s.handleCoverageStatement)
 	mux.HandleFunc("GET /balance", s.handleBalance)
 	mux.HandleFunc("GET /balance-statement", s.handleBalanceStatement)
-	mux.HandleFunc("GET /reconciliation-statement", s.withPeriodCoverage(s.handleReconciliation))
+	mux.HandleFunc("GET /reconciliation-statement", s.gated(s.withPeriodCoverage(s.handleReconciliation)))
 	mux.HandleFunc("GET /price-series", s.handlePriceSeries)
 	mux.HandleFunc("GET /fx-series", s.handleFXSeries)
 	mux.HandleFunc("GET /methodology", s.handleMethodology)
@@ -215,8 +223,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /catalog", s.handleCatalog)
 	mux.HandleFunc("GET /tags/vocabulary", handleTagVocabulary)
 	mux.HandleFunc("POST /tags/migrate", s.handleTagMigrate)
-	mux.HandleFunc("GET /journal", s.withPeriodCoverage(s.handleJournal))
-	mux.HandleFunc("GET /positions", s.withPeriodCoverage(s.handlePositions))
+	mux.HandleFunc("GET /journal", s.gated(s.withPeriodCoverage(s.handleJournal)))
+	mux.HandleFunc("GET /positions", s.gated(s.withPeriodCoverage(s.handlePositions)))
 	mux.HandleFunc("GET /validator-statement", s.withPeriodCoverage(s.handleValidatorStatement))
 	mux.HandleFunc("GET /validator-commission-flows", s.handleValidatorCommissionFlows)
 	mux.HandleFunc("GET /commission-flows", s.handleCommissionFlowsHub)
@@ -225,7 +233,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /staking/validator-income/break-even", s.handleValidatorBreakEven)
 	mux.HandleFunc("GET /staking/where-atom-goes", s.handleWhereAtomGoes)
 	mux.HandleFunc("GET /staking/unbonding", s.handleStakingUnbonding)
-	mux.HandleFunc("GET /staking/my-staking", s.withPeriodCoverage(s.handleMyStaking))
+	mux.HandleFunc("GET /staking/my-staking", s.gated(s.withPeriodCoverage(s.handleMyStaking)))
 	mux.HandleFunc("GET /address-labels", s.handleAddressLabels)
 	mux.HandleFunc("GET /sanctions-screen", s.handleSanctionsScreen)
 	mux.HandleFunc("GET /validators", s.handleValidatorList)
@@ -237,7 +245,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /wasm/submissions", s.handleListWasmSubmissions)
 	mux.HandleFunc("GET /wasm/submissions/status", s.handleWasmSubmissionStatus)
 	mux.HandleFunc("PATCH /wasm/submissions/{id}", s.handleUpdateWasmSubmission)
-	mux.HandleFunc("GET /delegator-report", s.withPeriodCoverage(s.handleDelegatorReport))
+	mux.HandleFunc("GET /delegator-report", s.gated(s.withPeriodCoverage(s.handleDelegatorReport)))
 	mux.HandleFunc("POST /admin/validator-keys", s.handleCreateValidatorKey)
 	mux.HandleFunc("GET /admin/validator-keys", s.handleListValidatorKeys)
 	return withCORS(withProblems(mux))

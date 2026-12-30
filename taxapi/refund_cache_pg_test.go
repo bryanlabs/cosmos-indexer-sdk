@@ -61,6 +61,7 @@ func refundCachePGFixture(t *testing.T) *Server {
 		tempBlockEventTypes,
 		"CREATE TEMP TABLE block_event_attributes (block_event_id bigint, block_event_attribute_key_id bigint, index bigint, value text)",
 		tempBlockEventKeys,
+		"CREATE TEMP TABLE report_builds (key text PRIMARY KEY, owner text, large boolean, attempts bigint, queued_at timestamptz, started_at timestamptz, heartbeat_at timestamptz)",
 		"CREATE TEMP TABLE report_jobs (id bigserial PRIMARY KEY, key text UNIQUE, chain text, addresses text, format text, status text, csv text, row_count bigint, readiness_json text, review_fingerprint text, computed_through timestamptz, error text, created_at timestamptz, updated_at timestamptz, evidence_check text, evidence_snapshot text)",
 		"INSERT INTO pg_temp.chains VALUES (1,'cosmoshub-4'),(2,'provider-1')",
 		"INSERT INTO pg_temp.blocks VALUES (1,1,'2025-12-30T12:00:00Z',1),(2,1,'2025-12-31T12:00:00Z',2),(3,1,'2026-01-02T12:00:00Z',3),(4,1,'2026-01-03T12:00:00Z',4)",
@@ -281,11 +282,16 @@ func TestPendingReportPollSkipsReadinessPostgres(t *testing.T) {
 	key, err := reportJobKey(apiMainnet, normalizedWalletScope([]string{"wallet"}), startStr, endStr, apiSumm, nil, nil)
 	require.NoError(t, err)
 	require.NoError(t, s.db.Create(&ReportJob{Key: key, Chain: apiMainnet, Addresses: "wallet", Format: apiSumm, Status: ReportJobPending}).Error)
+	now := time.Now().UTC()
+	require.NoError(t, s.db.Create(&ReportBuild{Key: key, Owner: "another process", QueuedAt: now, StartedAt: &now, HeartbeatAt: now}).Error)
 	job, err := s.getOrStartReportJob(apiMainnet, []string{"wallet"}, start, end, startStr, endStr, apiSumm, false, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, ReportJobPending, job.Status)
 
-	// Once the build has failed, the gate runs again.
+	// Once the build was left behind or has failed, the gate runs again.
+	require.NoError(t, s.db.Delete(&ReportBuild{}, "key = ?", key).Error)
+	_, err = s.getOrStartReportJob(apiMainnet, []string{"wallet"}, start, end, startStr, endStr, apiSumm, false, nil, nil)
+	require.ErrorAs(t, err, &refused)
 	require.NoError(t, s.db.Model(&ReportJob{}).Where(apiKey, key).Update(apiStatus, ReportJobFailed).Error)
 	_, err = s.getOrStartReportJob(apiMainnet, []string{"wallet"}, start, end, startStr, endStr, apiSumm, false, nil, nil)
 	require.ErrorAs(t, err, &refused)

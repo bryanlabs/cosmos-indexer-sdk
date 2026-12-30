@@ -48,7 +48,7 @@ func TestReportFeesSkipUnchargedFailedTxsPostgres(t *testing.T) {
 	})
 	require.NoError(t, database.Exec("SET search_path = "+schema).Error)
 	require.NoError(t, dbpkg.MigrateModels(database))
-	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &FailedTxFee{}, &FeeGrantUse{}))
+	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &ReportBuild{}, &FailedTxFee{}, &FeeGrantUse{}))
 
 	wallet := "cosmos1unchargedfeefixturewallet"
 	for _, q := range []string{
@@ -201,7 +201,7 @@ func TestRecordFailedTxFeesBeforeCoinEventsPostgres(t *testing.T) {
 	})
 	require.NoError(t, database.Exec("SET search_path = "+schema).Error)
 	require.NoError(t, dbpkg.MigrateModels(database))
-	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &FailedTxFee{}, &FeeGrantUse{}))
+	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &ReportBuild{}, &FailedTxFee{}, &FeeGrantUse{}))
 
 	const height = 6000000
 	okTx, msgTx, seqTx, gasTx := testTxBytes(t, "ok", 1), testTxBytes(t, "message", 1), testTxBytes(t, "sequence", 1), testTxBytes(t, "gas", 1)
@@ -294,7 +294,7 @@ func TestFeeOutcomeWritersMarkReportsStalePostgres(t *testing.T) {
 	})
 	require.NoError(t, database.Exec("SET search_path = "+schema).Error)
 	require.NoError(t, dbpkg.MigrateModels(database))
-	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &FailedTxFee{}, &FeeGrantUse{}))
+	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &ReportBuild{}, &FailedTxFee{}, &FeeGrantUse{}))
 
 	payer, granter, other := "cosmos1feeoutcomepayerwallet", "cosmos1feeoutcomegranterwallet", "cosmos1feeoutcomeotherwallet"
 	for _, q := range []string{
@@ -383,7 +383,7 @@ func TestRecordBackScanFeeOutcomesAndSpanGuardPostgres(t *testing.T) {
 	})
 	require.NoError(t, database.Exec("SET search_path = "+schema).Error)
 	require.NoError(t, dbpkg.MigrateModels(database))
-	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &FailedTxFee{}, &FeeGrantUse{}, &LedgerScan{}, &IndexHole{}, &IndexHoleAddress{}))
+	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &ReportBuild{}, &FailedTxFee{}, &FeeGrantUse{}, &LedgerScan{}, &IndexHole{}, &IndexHoleAddress{}))
 
 	payer, granter, other := "cosmos1backscanpayerwallet", "cosmos1backscangranterwallet", "cosmos1backscanotherwallet"
 	for _, q := range []string{

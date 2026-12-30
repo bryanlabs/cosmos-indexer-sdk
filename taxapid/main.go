@@ -10,12 +10,15 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/viper"
@@ -64,6 +67,13 @@ func startLedgerArchive(probe string) error {
 	return taxapi.StartLedgerArchive(origin, os.Getenv, log.Printf)
 }
 
+// How long a stopping process waits for its running report builds and then for
+// its open requests.
+const (
+	stopBuildsWait   = 18 * time.Second
+	stopRequestsWait = 8 * time.Second
+)
+
 func main() {
 	// The readiness counts and the wallet scopes are small index lookups whose
 	// estimated cost crosses jit_above_cost. JIT compiling each took about
@@ -96,7 +106,7 @@ func main() {
 	}
 	// Durable async report cache: computed once, served instantly until newer
 	// on-chain activity, a max age, or a resync request invalidates it.
-	if err := db.AutoMigrate(&taxapi.ReportJob{}); err != nil {
+	if err := db.AutoMigrate(&taxapi.ReportJob{}, &taxapi.ReportBuild{}); err != nil {
 		log.Fatalf("report job table migrate: %v", err)
 	}
 	// Each transaction's index in its block, which the report replay orders
@@ -160,6 +170,13 @@ func main() {
 		reportRows = v
 	}
 	srv.SetReportRowCap(reportRows)
+	// How many large reports build at once, and how many event and fee rows the
+	// large reads hold together. Unset keeps the defaults in taxapi.
+	builds, _ := strconv.ParseInt(os.Getenv("TAX_REPORT_BUILDS"), 10, 64)
+	srv.SetReportBuilds(builds)
+	readRows, _ := strconv.ParseInt(os.Getenv("TAX_REPORT_READ_ROWS"), 10, 64)
+	srv.SetReportReadRows(readRows)
+	srv.StartReportBuilds(log.Printf)
 	// TAX_POOL_PAYOUT_TREATMENT is how reports treat the coins the Gaia v11
 	// upgrade paid for Gravity DEX pool coins. Only taxable_swap, the default,
 	// is built; anything else is refused rather than read as the default.
@@ -217,7 +234,26 @@ func main() {
 		// than the 1 MiB default.
 		MaxHeaderBytes: 8 << 20,
 	}
-	if err := httpServer.ListenAndServe(); err != nil {
+	stop, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer cancel()
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		<-stop.Done()
+		// The pod's stop delay has passed and it has 30 seconds left. Finish
+		// the reports being built if they fit in it; the next pod builds the
+		// rest again when their pages ask.
+		builds, cancelBuilds := context.WithTimeout(context.Background(), stopBuildsWait)
+		srv.StopReportBuilds(builds)
+		cancelBuilds()
+		requests, cancelRequests := context.WithTimeout(context.Background(), stopRequestsWait)
+		defer cancelRequests()
+		if err := httpServer.Shutdown(requests); err != nil {
+			log.Printf("shutdown: %v", err)
+		}
+	}()
+	if err := httpServer.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		log.Fatalf("serve: %v", err)
 	}
+	<-stopped
 }

@@ -123,7 +123,7 @@ func newEvidenceHarness(t *testing.T) *evidenceHarness {
 	for _, sql := range append(append([]string{}, evidenceTestSchema...), evidenceTestFixture...) {
 		require.NoError(t, db.Exec(sql).Error, sql)
 	}
-	require.NoError(t, db.AutoMigrate(&ReportJob{}))
+	require.NoError(t, db.AutoMigrate(&ReportJob{}, &ReportBuild{}))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	t.Cleanup(cancel)
 	require.NoError(t, InstallEvidenceJournal(ctx, db, 3*time.Second, 1, t.Logf))
