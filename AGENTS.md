@@ -230,6 +230,23 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   `off`, or a canary list such as `stATOM:2026-01,stOSMO`. Days before 2026
   and every other denom are untouched (`TestStrideRuleLeavesOtherPricesUnchanged`).
   Counts per zone and outcome: `tax_stride_price_days_total` on `/metrics`.
+- **Report builds queue** (`taxapi/reportqueue.go`). A `/report-job` build
+  takes a row in `report_builds` first. Large ones (over 5,000 rows) build
+  two at a time (`TAX_REPORT_BUILDS`), small ones four, each in the order
+  asked. A pending answer adds `state` (`queued` or `building`) and
+  `queue_ahead`. The builder touches its row every 10 s; a row not touched for
+  60 s is taken up again by the next poll or by a sweep, and after three
+  attempts the report is marked failed. On SIGTERM running builds stop and
+  give their row back. The queue decides only when a build runs: the
+  fingerprint and snapshot checks on the result are unchanged.
+- **Heavy reads take turns** (`taxapi/readgate.go`): requests that load a
+  whole wallet share a budget of 500,000 rows (`TAX_REPORT_READ_ROWS`), in
+  order, and get a 503 with `Retry-After` after 150 s of waiting. Metrics for
+  both: `tax_report_builds_*`, `tax_heavy_read*`. `interrupted` also counts
+  ordinary deploys, so alert on `failed` only.
+- The public API's database role cannot create tables. A new table is created
+  and granted by a Job before the image that needs it
+  (bare-metal `cluster/apps/cosmos-tax-sdk-backfill/ops896-report-builds-table-20261230.yaml`).
 - `taxapi/validatorstatement.go`: `/validator-statement` reads the validator's
   reward and commission rows once (`readStatementAggregates`, a bitmap scan
   with read-ahead, one snapshot) for the day sums and the distinct

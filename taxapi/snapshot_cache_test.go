@@ -53,7 +53,12 @@ func TestSnapshotComputationRejectsChangedEvidencePostgres(t *testing.T) {
 			delete(s.oracle.prices, apiMainnet+"|"+apiUatom+"|2025-12-30")
 			job := ReportJob{Key: "test:snapshot", Status: ReportJobPending}
 			require.NoError(t, s.db.Create(&job).Error)
-			s.computeReportJob(job.Key, apiMainnet, []string{apiWallet}, time.Time{}, at.Add(time.Hour), apiSumm, nil, nil)
+			claimed, err := s.claimReportBuild(&job, false)
+			require.NoError(t, err)
+			require.True(t, claimed)
+			s.runReportBuild(job.Key, 1, false, func() (map[string]any, error) {
+				return s.buildReport(apiMainnet, []string{apiWallet}, time.Time{}, at.Add(time.Hour), apiSumm, nil, nil, reportJobOptions{})
+			})
 			require.True(t, changed.Load())
 			require.NoError(t, s.db.First(&job, job.ID).Error)
 			require.Equal(t, ReportJobFailed, job.Status, job.Error)

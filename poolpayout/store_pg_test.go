@@ -52,7 +52,7 @@ func storeDB(t *testing.T, in *Inputs) (*gorm.DB, *sql.DB) {
 	t.Cleanup(func() { _, _ = db.Exec("DROP SCHEMA " + schema + " CASCADE") })
 	exec("SET search_path = " + schema)
 	require.NoError(t, dbpkg.MigrateModels(database))
-	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &taxapi.ReportJob{}))
+	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &taxapi.ReportJob{}, &taxapi.ReportBuild{}))
 	exec("INSERT INTO chains (id, chain_id) VALUES (3, 'cosmoshub-4')")
 	exec("INSERT INTO addresses (id, address) VALUES (1, 'proposer')")
 	for i, height := range []int64{16595999, 16596000, 16596001} {

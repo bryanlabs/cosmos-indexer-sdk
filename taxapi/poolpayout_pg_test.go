@@ -170,7 +170,7 @@ func newPayoutFixture(t *testing.T) *payoutFixture {
 
 	database := isolatedAPIFixtureDB(t)
 	require.NoError(t, dbpkg.MigrateModels(database))
-	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &FailedTxFee{}, &FeeGrantUse{}, &BalanceBuild{}, &BalanceDay{}, &ValidatorKey{}, &ValidatorReportUsage{}, &ValidatorConsensus{}))
+	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &ReportBuild{}, &FailedTxFee{}, &FeeGrantUse{}, &BalanceBuild{}, &BalanceDay{}, &ValidatorKey{}, &ValidatorReportUsage{}, &ValidatorConsensus{}))
 	require.NoError(t, database.Exec("CREATE INDEX idx_block_event_attr_value ON block_event_attributes (left(value, 100))").Error)
 	exec := func(q string, args ...any) { require.NoError(t, database.Exec(q, args...).Error) }
 	exec("INSERT INTO chains(id,chain_id) VALUES(1,'cosmoshub-4')")

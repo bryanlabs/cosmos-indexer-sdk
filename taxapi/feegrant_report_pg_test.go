@@ -48,7 +48,7 @@ func feeGrantReportDB(t *testing.T) *gorm.DB {
 	})
 	require.NoError(t, database.Exec("SET search_path = "+schema).Error)
 	require.NoError(t, dbpkg.MigrateModels(database))
-	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &FailedTxFee{}, &FeeGrantUse{}, &FeePayerMove{}))
+	require.NoError(t, database.AutoMigrate(&tax.TaxableEvent{}, &ReportJob{}, &ReportBuild{}, &FailedTxFee{}, &FeeGrantUse{}, &FeePayerMove{}))
 	at := func(id int, text string) string {
 		return fmt.Sprintf("INSERT INTO blocks(id,chain_id,proposer_cons_address_id,height,time_stamp,tx_indexed) VALUES (%d,1,1,%d,'%s',true)", id, 33000000+id, text)
 	}

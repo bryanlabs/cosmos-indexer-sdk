@@ -488,7 +488,7 @@ func writeTaxError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errAwaitingCorrection):
 		code = http.StatusServiceUnavailable
 		w.Header().Set("Retry-After", "1800")
-	case errors.Is(err, errReviewWindowsBusy):
+	case errors.Is(err, errReviewWindowsBusy), errors.Is(err, errReadsBusy):
 		code = http.StatusServiceUnavailable
 		w.Header().Set("Retry-After", "60")
 	case isReadDeadline(err):

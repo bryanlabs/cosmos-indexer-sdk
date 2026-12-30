@@ -3,6 +3,7 @@ package taxapi
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -12,7 +13,6 @@ import (
 	"time"
 
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // writeJSON writes v as JSON. A handler that set no Content-Type gets
@@ -53,6 +53,10 @@ type ReportJob struct {
 	Error            string
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
+	// BuildState and QueueAhead say where a pending build is: queued behind
+	// QueueAhead others, or building (reportqueue.go).
+	BuildState string `gorm:"-"`
+	QueueAhead int    `gorm:"-"`
 }
 
 const (
@@ -66,10 +70,7 @@ const (
 const reportMaxAge = 24 * time.Hour
 
 // inFlight dedupes concurrent requests for the identical key within this
-// process (the common case: single-replica deployment). A cross-pod race
-// (rare, only relevant if this API ever scales beyond one replica) just
-// costs a redundant computation, not incorrect data, so it isn't guarded
-// beyond this.
+// process. Between processes the claim in report_builds does (reportqueue.go).
 var inFlight sync.Map // key: string -> struct{}{}
 
 // canonicalReportKey normalizes methodology/chain/addresses/date-range/format
@@ -164,12 +165,20 @@ func (s *Server) getOrStartReportJobWith(chain string, addresses []string, start
 		key += "|eras:" + eras
 	}
 
-	// A poll of a report still being built answers from its job row alone. The
-	// build runs the readiness checks itself before it publishes a result, and
-	// a new report and a finished one still pass them below.
+	// A poll of a report still being built answers from its job row and its
+	// claim alone. The build runs the readiness checks itself before it
+	// publishes a result, and a new report and a finished one still pass them
+	// below. So does a pending one nobody builds any more: a restart stopped
+	// it, and this request starts it again.
 	var pending ReportJob
 	if err := s.db.Where(apiKey, key).Where(apiStatus+" = ?", ReportJobPending).First(&pending).Error; err == nil {
-		return &pending, nil
+		alive, err := s.reportBuildAlive(&pending)
+		if err != nil {
+			return nil, err
+		}
+		if alive {
+			return &pending, nil
+		}
 	} else if err != gorm.ErrRecordNotFound {
 		return nil, err
 	}
@@ -213,18 +222,11 @@ func (s *Server) getOrStartReportJobWith(chain string, addresses []string, start
 	if err != nil {
 		return nil, err
 	}
-	needsCompute := !found || resync || stale
+	needsCompute := !found || resync || stale || reportJobInterrupted(&job)
 	if !needsCompute && job.Status == ReportJobReady {
 		s.storeEvidenceCheck(job.ID, job.ReviewFingerprint, record)
 	}
-	// A job already pending (someone else's request, or ours from a moment
-	// ago) is left alone; the caller just polls it.
-	if !needsCompute || job.Status == ReportJobPending {
-		if !found {
-			// Never seen this key and don't need to compute (shouldn't
-			// happen given needsCompute above, but keep the zero value sane).
-			job = ReportJob{Key: key, Chain: chain, Status: ReportJobPending}
-		}
+	if !needsCompute {
 		return &job, nil
 	}
 
@@ -236,51 +238,39 @@ func (s *Server) getOrStartReportJobWith(chain string, addresses []string, start
 		return nil, err
 	}
 
-	if _, already := inFlight.LoadOrStore(key, struct{}{}); already {
-		job.Status = ReportJobPending
-		return &job, nil
-	}
-
 	job.Key, job.Chain, job.Addresses, job.Format = key, chain, strings.Join(addresses, ","), format
-	job.Status, job.Error = ReportJobPending, ""
-	if err := s.db.Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "key"}},
-		DoUpdates: clause.AssignmentColumns([]string{apiStatus, apiError, apiChain, apiAddresses, apiFormat, "updated_at"}),
-	}).Create(&job).Error; err != nil {
-		inFlight.Delete(key)
+	if err := s.startReportBuild(&job, addresses, func() (map[string]any, error) {
+		return s.buildReport(chain, addresses, start, end, format, decisions, tags, opts)
+	}); err != nil {
 		return nil, err
 	}
-
-	go s.computeReportJobWith(key, chain, addresses, start, end, format, decisions, tags, opts)
-
-	job.Status = ReportJobPending
+	if job.Status == ReportJobPending {
+		if _, err := s.reportBuildAlive(&job); err != nil {
+			return nil, err
+		}
+	}
 	return &job, nil
 }
 
-// computeReportJob does the actual work in the background and persists the
-// result (or the error) when done.
-func (s *Server) computeReportJob(key, chain string, addresses []string, start, end time.Time, format string, decisions AssetDecisions, tags UserTags) {
-	s.computeReportJobWith(key, chain, addresses, start, end, format, decisions, tags, reportJobOptions{})
-}
+// errReportHistoryChanged refuses a result whose history changed under it.
+var errReportHistoryChanged = errors.New("financial history changed while computing report; retry with resync=true")
 
-func (s *Server) computeReportJobWith(key, chain string, addresses []string, start, end time.Time, format string, decisions AssetDecisions, tags UserTags, opts reportJobOptions) {
-	defer inFlight.Delete(key)
+// buildReport does the actual work in the background and returns the finished
+// job's columns.
+func (s *Server) buildReport(chain string, addresses []string, start, end time.Time, format string, decisions AssetDecisions, tags UserTags, opts reportJobOptions) (map[string]any, error) {
 	computedThrough := nowUTC()
 	historyStart := s.genesisLotHistoryStart(chain, start)
 	input, err := s.readReportJobInput(chain, addresses, historyStart, end)
 	if err != nil {
-		s.failReportJob(key, err)
-		return
+		return nil, err
 	}
 
 	all, err := s.reviewedInputRows(chain, addresses, input, decisions, true)
 	if err != nil {
-		s.db.Model(&ReportJob{}).Where(apiKey, key).Updates(map[string]any{apiStatus: ReportJobFailed, apiError: err.Error()})
-		return
+		return nil, err
 	}
 	if all, err = s.applyTags(all, tags); err != nil {
-		s.failReportJob(key, err)
-		return
+		return nil, err
 	}
 	if opts.ownTransfers {
 		all = MarkOwnTransfersWith(all, addresses, opts.lots)
@@ -288,17 +278,14 @@ func (s *Server) computeReportJobWith(key, chain string, addresses []string, sta
 	// The preview's Row Key column lets a person price or tag one row.
 	if !messageIndexesLoaded(all) {
 		if err := s.loadMessageIndexes(all); err != nil {
-			s.failReportJob(key, err)
-			return
+			return nil, err
 		}
 	}
 	readiness := readinessForRows(all)
 	all = rowsInPeriod(all, start, end)
 	var buf strings.Builder
 	if err := WritePreviewCSV(&buf, format, all); err != nil {
-		s.db.Model(&ReportJob{}).Where(apiKey, key).
-			Updates(map[string]any{apiStatus: ReportJobFailed, apiError: err.Error()})
-		return
+		return nil, err
 	}
 
 	var after string
@@ -312,19 +299,17 @@ func (s *Server) computeReportJobWith(key, chain string, addresses []string, sta
 		return err
 	})
 	if err != nil {
-		s.failReportJob(key, err)
-		return
+		return nil, err
 	}
 	if after != input.Fingerprint {
-		s.failReportJob(key, fmt.Errorf("financial history changed while computing report; retry with resync=true"))
-		return
+		return nil, errReportHistoryChanged
 	}
 	readinessJSON, _ := json.Marshal(readiness)
 	evidenceCheck, evidenceSnapshot := "", ""
 	if record != nil {
 		evidenceCheck, evidenceSnapshot = record.check, record.snapshot
 	}
-	s.db.Model(&ReportJob{}).Where(apiKey, key).Updates(map[string]any{
+	return map[string]any{
 		"evidence_check":     evidenceCheck,
 		"evidence_snapshot":  evidenceSnapshot,
 		"readiness_json":     string(readinessJSON),
@@ -334,11 +319,7 @@ func (s *Server) computeReportJobWith(key, chain string, addresses []string, sta
 		"computed_through":   computedThrough,
 		"review_fingerprint": input.Fingerprint,
 		apiError:             "",
-	})
-}
-
-func (s *Server) failReportJob(key string, err error) {
-	s.db.Model(&ReportJob{}).Where(apiKey, key).Updates(map[string]any{apiStatus: ReportJobFailed, apiError: err.Error(), apiCSV: ""})
+	}, nil
 }
 
 // handleReportJob is a single idempotent endpoint that both kicks off and
@@ -431,7 +412,12 @@ func (s *Server) handleReportJob(w http.ResponseWriter, r *http.Request) {
 	case ReportJobFailed:
 		writeJSON(w, map[string]any{apiStatus: ReportJobFailed, apiError: job.Error})
 	default:
-		writeJSON(w, map[string]any{apiStatus: ReportJobPending})
+		body := map[string]any{apiStatus: ReportJobPending}
+		if job.BuildState != "" {
+			body["state"] = job.BuildState
+			body["queue_ahead"] = job.QueueAhead
+		}
+		writeJSON(w, body)
 	}
 }
 

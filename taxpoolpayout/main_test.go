@@ -183,7 +183,7 @@ func commandDBs(t *testing.T) (index, site *sql.DB) {
 	database, err := gorm.Open(postgres.New(postgres.Config{Conn: index}), &gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	require.NoError(t, err)
 	require.NoError(t, dbpkg.MigrateModels(database))
-	require.NoError(t, database.AutoMigrate(&taxapi.ReportJob{}))
+	require.NoError(t, database.AutoMigrate(&taxapi.ReportJob{}, &taxapi.ReportBuild{}))
 	exec(t, index, "INSERT INTO chains (id, chain_id) VALUES (3, 'cosmoshub-4')")
 	exec(t, index, "INSERT INTO addresses (id, address) VALUES (1, 'proposer')")
 	for i, height := range []int64{16595999, 16596000, 16596001} {
