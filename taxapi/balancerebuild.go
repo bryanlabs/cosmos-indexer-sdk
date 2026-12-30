@@ -40,11 +40,18 @@ type BalanceRebuild struct {
 // it. Before is the sha256 of the before lines as written; After is the
 // sha256 of the after lines with each "anchor_height" field removed, since
 // that is the tip the walk anchored at. An empty digest is not checked.
+// Through, a YYYY-MM-DD day, limits both digests to lines of days up to it:
+// days appended since the checked walk add lines after it and change none
+// before, so they do not void the check.
 type RebuildExpect struct {
 	Before, After string
+	Through       string
 }
 
-var anchorField = regexp.MustCompile(`"anchor_height":[0-9]+,`)
+var (
+	anchorField = regexp.MustCompile(`"anchor_height":[0-9]+,`)
+	dayField    = regexp.MustCompile(`"day":"([0-9]{4}-[0-9]{2}-[0-9]{2})"`)
+)
 
 // balanceDayLine is a stored day as RebuildBalanceDaysFor writes it out.
 type balanceDayLine struct {
@@ -316,7 +323,7 @@ func (s *Server) rebuildBalanceDays(chain, prefix string, node *ledgerNode, addr
 // check refuses before and after lines that differ from the pinned digests.
 func (e RebuildExpect) check(before, after []byte) error {
 	sum := func(b []byte) string {
-		h := sha256.Sum256(b)
+		h := sha256.Sum256(throughDay(b, e.Through))
 		return hex.EncodeToString(h[:])
 	}
 	if e.Before != "" {
@@ -330,6 +337,23 @@ func (e RebuildExpect) check(before, after []byte) error {
 		}
 	}
 	return nil
+}
+
+// throughDay keeps the lines of days up to through, or all when it is empty.
+// The top-level day comes first in a line; one without a day is kept, so it
+// fails the digest rather than passing unseen.
+func throughDay(lines []byte, through string) []byte {
+	if through == "" {
+		return lines
+	}
+	var out bytes.Buffer
+	for _, line := range bytes.SplitAfter(lines, []byte("\n")) {
+		if m := dayField.FindSubmatch(line); m != nil && string(m[1]) > through {
+			continue
+		}
+		out.Write(line)
+	}
+	return out.Bytes()
 }
 
 // withoutAnchors removes the first "anchor_height" field of each line, as

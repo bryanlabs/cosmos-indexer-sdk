@@ -171,6 +171,7 @@ func main() {
 	daysRebuildWrite := flag.Bool("days-rebuild-write", false, "replace the rows; without it the rebuild only writes its files")
 	daysRebuildBefore := flag.String("days-rebuild-expect-before-sha256", "", "with -days-rebuild, store nothing unless the before.jsonl it writes has this digest")
 	daysRebuildAfter := flag.String("days-rebuild-expect-after-sha256", "", "with -days-rebuild, store nothing unless the after.jsonl it writes, anchor_height fields removed, has this digest")
+	daysRebuildThrough := flag.String("days-rebuild-expect-through", "", "with the -days-rebuild expect digests: compare only lines of UTC days up to this one, the last day the checked walk covered")
 	daysSupply := flag.Bool("days-supply-rollup", false, "with -days-append: also store the per-day supply rollup of the appended days (tax_balance_supply_days)")
 	daysStaleBudget := flag.Duration("days-stale-budget", taxapi.DefaultStaleOptions.Budget, "with -days-append: how long after its start the run rebuilds accounts whose history changed at a day already stored, a walk still going then being cut off; negative sets no limit, 0 only queues, for as long as a one-off job writes stored days or the supply rollup")
 	daysStaleRows := flag.Int("days-stale-rows", taxapi.DefaultStaleOptions.Rows, "with -days-append: hold a queued account that names more event rows than this instead of rebuilding it; negative sets no limit")
@@ -392,6 +393,14 @@ func main() {
 		if *daysRebuildTimeout < time.Millisecond {
 			log.Fatal("-days-rebuild-statement-timeout must be at least 1ms")
 		}
+		if *daysRebuildThrough != "" {
+			if _, err := time.Parse(time.DateOnly, *daysRebuildThrough); err != nil {
+				log.Fatal("-days-rebuild-expect-through must be YYYY-MM-DD")
+			}
+			if *daysRebuildBefore == "" || *daysRebuildAfter == "" {
+				log.Fatal("-days-rebuild-expect-through limits the two expect digests and needs both")
+			}
+		}
 		runtime = append(runtime, fmt.Sprintf("statement_timeout=%d", daysRebuildTimeout.Milliseconds()))
 		if !*daysRebuildWrite {
 			runtime = append(runtime, "default_transaction_read_only=on")
@@ -557,7 +566,7 @@ func main() {
 		return
 	}
 	if *daysRebuild != "" {
-		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysRebuildFrom, *daysInvalidateFrom, *daysInvalidateTo, *daysWorkers, *daysRebuildWrite, *daysSeed, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter})
+		rebuildDays(db, *chain, *daysRebuild, *daysRebuildSHA, *daysRebuildOut, *daysRebuildFrom, *daysInvalidateFrom, *daysInvalidateTo, *daysWorkers, *daysRebuildWrite, *daysSeed, taxapi.RebuildExpect{Before: *daysRebuildBefore, After: *daysRebuildAfter, Through: *daysRebuildThrough})
 		return
 	}
 	if *daysDeferred {

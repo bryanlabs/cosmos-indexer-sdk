@@ -48,3 +48,36 @@ func TestRebuildExpectPinsRows(t *testing.T) {
 		t.Fatalf("no digests should check nothing: %v", err)
 	}
 }
+
+// A day appended after the checked walk adds lines past Through and must not
+// void the check; any difference up to Through still does.
+func TestRebuildExpectThroughDay(t *testing.T) {
+	line := func(day, amount string) string {
+		return `{"chain":"c","address":"a","day":"` + day + `","height":1,"anchor_height":9,"status":"ok","reason":"","holdings":{"day":"2099-01-01","x":"` + amount + `"}}` + "\n"
+	}
+	sum := func(s string) string {
+		h := sha256.Sum256(withoutAnchors([]byte(s)))
+		return hex.EncodeToString(h[:])
+	}
+	raw := func(s string) string {
+		h := sha256.Sum256([]byte(s))
+		return hex.EncodeToString(h[:])
+	}
+	checked := line("2026-12-26", "1") + line("2026-12-27", "2")
+	e := RebuildExpect{Before: raw(checked), After: sum(checked), Through: "2026-12-27"}
+	grown := checked + line("2026-12-28", "3")
+	if err := e.check([]byte(grown), []byte(grown)); err != nil {
+		t.Fatalf("a later day voided the check: %v", err)
+	}
+	changed := line("2026-12-26", "1") + line("2026-12-27", "7")
+	if e.check([]byte(changed), []byte(checked)) == nil || e.check([]byte(checked), []byte(changed)) == nil {
+		t.Fatal("a changed checked day passed")
+	}
+	if e.check([]byte(checked+"{}\n"), []byte(checked)) == nil {
+		t.Fatal("a line without a day passed")
+	}
+	e.Through = ""
+	if e.check([]byte(grown), []byte(grown)) == nil {
+		t.Fatal("without Through a later day must differ")
+	}
+}
