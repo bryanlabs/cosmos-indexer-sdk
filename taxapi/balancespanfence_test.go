@@ -161,8 +161,11 @@ func TestFenceBalanceSpanPostgres(t *testing.T) {
 
 	// A rollback refuses once the fenced days are no longer the fence's.
 	require.NoError(t, db.Model(&BalanceDay{}).Where("chain = ? AND address = ? AND day = ?", segChain, b, from).Update("reason", "a later walk").Error)
-	require.ErrorContains(t, db.Exec(rollback.String()).Error, "restores nothing")
-	require.NoError(t, db.Exec("ROLLBACK").Error)
+	require.NoError(t, db.Connection(func(conn *gorm.DB) error {
+		conn = conn.Session(&gorm.Session{NewDB: true})
+		require.ErrorContains(t, conn.Exec(rollback.String()).Error, "restores nothing")
+		return conn.Exec("ROLLBACK").Error
+	}))
 	require.Equal(t, int64(5), rollupDays(), "a refused rollback changes nothing")
 	require.NoError(t, db.Model(&BalanceDay{}).Where("chain = ? AND address = ? AND day = ?", segChain, b, from).Update("reason", spanFenceReason(correctionDay(5))).Error)
 	// A fenced rollup day changed since the fence: the rollback drops the
