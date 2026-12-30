@@ -26,12 +26,14 @@ func currentRecognitionPolicy() RecognitionPolicy {
 		EffectiveDate: "2026-07-04",
 		Explanation: "Staking rewards and validator commission are income when the recipient has " +
 			"dominion and control over them (Rev. Rul. 2023-14). On Cosmos, earned rewards accrue " +
-			"in the distribution module and are not constructively received until withdrawn: a " +
-			"manual claim, an auto-withdraw triggered by delegate/undelegate/redelegate, or a " +
-			"REStake auto-compound claim. Before that withdrawal the delegator cannot transfer or " +
-			"otherwise exercise control over the reward. We recognize income at that withdrawal " +
-			"event (\"at-claim\"), valued at its USD price that day. This is the defensible reading " +
-			"of current law for Cosmos, and the architecture is ready for an \"at-sale\" policy " +
+			"in the distribution module and reach the recipient's balance only when withdrawn: a " +
+			"manual claim, an auto-withdraw triggered by delegate, undelegate, redelegate, tokenize " +
+			"or redeem, or a REStake auto-compound claim. Before that withdrawal the delegator cannot " +
+			"spend or transfer the reward. We recognize income at that withdrawal event " +
+			"(\"at-claim\"), valued at its USD price that day. The ruling does not say when a reward " +
+			"that can be claimed at any time is income, and no IRS guidance addresses Cosmos " +
+			"withdrawals, so at-claim is this site's reading, not an IRS position. The architecture " +
+			"is ready for an \"at-sale\" policy " +
 			"(deferring recognition to disposal) without reindexing, since every reward's own claim " +
 			"date and amount is already stored; only the query-time recognition rule would change. " +
 			"Pending legislation (e.g. the Lummis bill, House Ways & Means drafts) could move " +
