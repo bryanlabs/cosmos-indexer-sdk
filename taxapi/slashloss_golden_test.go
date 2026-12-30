@@ -40,7 +40,7 @@ func slashGoldenText(seed int64) []byte {
 			// The slash section is absent for these wallets. Go's struct text
 			// still names the empty field, which the JSON answer does not.
 			sd := BuildScheduleD(form)
-			out.WriteString(strings.Replace(fmt.Sprintf("%+v\n", sd), " SlashLosses:<nil>", "", 1))
+			out.WriteString(strings.Replace(fmt.Sprintf("%+v\n", sd), " SlashLosses:<nil> GiftsGiven:<nil>", "", 1))
 			lines, err := BuildJournal(append([]Row(nil), own...), jurisdiction)
 			fmt.Fprintf(&out, "journal err=%v\n", err)
 			_ = WriteJournalCSV(&out, lines)

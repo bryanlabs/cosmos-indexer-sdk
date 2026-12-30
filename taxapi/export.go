@@ -658,7 +658,7 @@ func writeCSV(out io.Writer, format string, rows []Row) error {
 				genericAssetDisplay(r), r.Denom, r.Amount.String(), rowPriceText(r), rowValueText(r),
 				r.From, r.To, r.Asset, rowCSVChain(r), boolStr(r.DecimalsAssumed), boolStr(r.PriceMissing),
 				r.ValidatorAddress, spreadsheetLabel(r.ValidatorMoniker), r.RewardTrigger, assetIdentityJSON(r.reviewIdentity()), reviewMode(r), manualField(r, apiValue), manualField(r, apiBasis), manualField(r, apiDate),
-				boolStr(r.isTaxable()), boolStr(r.PriceImplied), r.UserTag, r.Detail,
+				boolStr(r.isTaxable() && !giftSent(r)), boolStr(r.PriceImplied), r.UserTag, r.Detail,
 				boolStr(r.FeeOutcomeUnknown), r.DeclaredFee, priceSource(r), r.UserPriceKey, r.rowKey(),
 			}, r.FromLabel, r.ToLabel, false)
 		}

@@ -34,12 +34,12 @@ func TagVocabulary() []map[string]string {
 		{apiTag: TagInternalTransfer, apiLabel: "Internal transfer", apiTreatment: "Not a disposal or acquisition. Sent to tax software as a transfer so it matches the other wallet. Left out of Form 8949."},
 		{apiTag: TagPayment, apiLabel: "Payment", apiTreatment: "Sent coins are a disposal at fair market value. Received coins are income at receipt and that value is their cost basis."},
 		{apiTag: TagIncome, apiLabel: apiIncomeLabel, apiTreatment: "Ordinary income at the USD value on receipt; that value is the cost basis."},
-		{apiTag: TagGift, apiLabel: "Gift", apiTreatment: "A gift sent is not a sale. A gift received carries the giver's basis, which we cannot see, so a later disposal shows basis unknown."},
+		{apiTag: TagGift, apiLabel: "Gift", apiTreatment: "A gift sent is not a sale: its lots leave the wallet with no Form 8949 line, proceeds or gain. A gift received carries the giver's basis, which we cannot see, so a later disposal shows basis unknown."},
 		{apiTag: TagAirdrop, apiLabel: "Airdrop", apiTreatment: "Ordinary income at the USD value on receipt."},
 		{apiTag: TagProtocolDeposit, apiLabel: "Protocol deposit", apiTreatment: "Still owned. Kept out of tax-software imports and Form 8949, shown in the Generic CSV and journal."},
 		{apiTag: TagExpense, apiLabel: "Expense", apiTreatment: "A disposal at fair market value, labelled as a cost or expense for tax software."},
 		{apiTag: TagSpam, apiLabel: "Spam", apiTreatment: "Excluded from tax-software imports and Form 8949. Kept in the Generic CSV for the audit trail."},
-		{apiTag: TagLost, apiLabel: "Lost or stolen", apiTreatment: "Labelled lost for tax software. Whether a loss is deductible depends on jurisdiction."},
+		{apiTag: TagLost, apiLabel: "Lost or stolen", apiTreatment: "A disposal at fair market value on Form 8949, the same as an untagged send, and labelled lost for tax software. Whether a loss is deductible depends on jurisdiction."},
 	}
 }
 

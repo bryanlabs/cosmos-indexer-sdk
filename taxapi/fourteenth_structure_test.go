@@ -205,6 +205,11 @@ var oracleLineFields = map[string]func(l *Form8949Row){
 	"Form8949Row.ChainID":         func(l *Form8949Row) { l.ChainID = "cosmoshub-3" },
 	"Form8949Row.LotMethod":       func(l *Form8949Row) { l.LotMethod = lotMethodHIFO },
 	"Form8949Row.SlashLoss":       func(l *Form8949Row) { l.SlashLoss = !l.SlashLoss },
+	"Form8949Row.Gift":            func(l *Form8949Row) { l.Gift = &GiftLine{} },
+	"GiftLine.TxHash":             func(l *Form8949Row) { l.Gift = &GiftLine{TxHash: "t"} },
+	"GiftLine.To":                 func(l *Form8949Row) { l.Gift = &GiftLine{To: "t"} },
+	"GiftLine.Asset":              func(l *Form8949Row) { l.Gift = &GiftLine{Asset: "t"} },
+	"GiftLine.Amount":             func(l *Form8949Row) { l.Gift = &GiftLine{Amount: "t"} },
 }
 
 // Every field of a line is in lineText, and so are the number of lines and

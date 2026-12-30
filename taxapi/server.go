@@ -208,6 +208,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /8949", s.gated(s.withPeriodCoverage(s.handle8949)))
 	mux.HandleFunc("GET /schedule-d", s.gated(s.withPeriodCoverage(s.handleScheduleD)))
 	mux.HandleFunc("GET /slash-losses", s.gated(s.withPeriodCoverage(s.handleSlashLosses)))
+	mux.HandleFunc("GET /gifts-given", s.gated(s.withPeriodCoverage(s.handleGiftsGiven)))
 	mux.HandleFunc("GET /income", s.gated(s.withPeriodCoverage(s.handleIncome)))
 	mux.HandleFunc("GET /990t", s.gated(s.withPeriodCoverage(s.handle990T)))
 	mux.HandleFunc("GET /coverage", s.handleCoverage)
@@ -320,6 +321,9 @@ func (s *Server) handle8949(w http.ResponseWriter, r *http.Request) {
 	if len(d.slashes) > 0 && !d.onForm {
 		w.Header().Set(headerSlashLossesLeft, strconv.Itoa(len(d.slashes)))
 	}
+	if len(d.gifts) > 0 {
+		w.Header().Set(headerGiftsLeft, strconv.Itoa(len(d.gifts)))
+	}
 	setLotMethodHeaders(w, d.sel)
 	w.Header().Set(apiContentType, apiCSVContentType)
 	w.Header().Set(apiContentDisposition, "attachment; filename=form-8949.csv")
@@ -338,6 +342,7 @@ func (s *Server) handleScheduleD(w http.ResponseWriter, r *http.Request) {
 	sched.UnknownBasisLines = CountUnknownBasis(d.form)
 	sched.UnknownProceedsLines = CountUnknownProceeds(d.form)
 	sched.SlashLosses = slashLossSummary(d.slashes, d.onForm)
+	sched.GiftsGiven = giftsGivenSummary(d.gifts)
 	setLotMethodHeaders(w, d.sel)
 	w.Header().Set(apiContentType, apiJSONContentType)
 	_ = json.NewEncoder(w).Encode(sched)

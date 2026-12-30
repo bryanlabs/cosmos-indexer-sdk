@@ -58,6 +58,13 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   scan cannot settle gives an incomplete row with no amount, never a guess.
   Older slashes are scanned from an archive over RPC alone (`slashabci.go`).
   Release ladder, proofs and the exactness rule: `taxapi/SLASH-LOSSES.md`.
+- Gifts given (OPS-897, methodology v45, 2026-12-30): a transfer, IBC transfer
+  or NFT transfer sent and tagged gift takes its lots by the lot method but is
+  no sale: `taxapi/giftreport.go` keeps its lines off Form 8949 and out of
+  Schedule D and lists amount, date given, basis and acquisition date for the
+  recipient (`GET /gifts-given`). The tag on a fee, swap leg, expense or NFT
+  sale changes no figure, and a report without a sent gift is as in v44. The
+  lost tag is unchanged: a disposal at market value.
 - Reporting currencies (OPS-761, methodology v37, 2026-12-20): `taxapi/fx.go`
   reads the public ECB EUR-base archive, caches a cross-rate per currency and
   UTC day in memory, and serves `GET /fx-series`. `reporting_currency` defaults

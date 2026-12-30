@@ -37,6 +37,7 @@ func (s *Server) handleCatalog(w http.ResponseWriter, _ *http.Request) {
 			{apiPath: api8949Path, apiPurpose: "IRS Form 8949 disposals per asset, per wallet: FIFO, or highest cost first with lot_method=hifo from lot_method_since."},
 			{apiPath: apiScheduleD, apiPurpose: "Schedule D short and long term totals, with the basis lost to slashing beside them (slash_losses)."},
 			{apiPath: apiSlashLossesPath, apiPurpose: "The lots validator slashes took from a wallet, with their basis, dates and holding period. They are not on Form 8949 unless the request says slash_losses=form_8949."},
+			{apiPath: apiGiftsGivenPath, apiPurpose: "The lots of coins and NFTs a wallet gave away (transfers sent and tagged gift), with amount, date given, basis and acquisition date for the recipient. They are never on Form 8949."},
 			{apiPath: api990TPath, apiPurpose: "Form 990-T unrelated business taxable income estimate for retirement account wallets."},
 			{apiPath: "/journal", apiPurpose: "Double-entry general ledger journal in USD for a controller's books."},
 			{apiPath: "/positions", apiPurpose: "Open lots and unrealized gain or loss per asset as of a date."},
