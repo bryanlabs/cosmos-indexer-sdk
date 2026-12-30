@@ -134,7 +134,7 @@ func TestBoundarySQL(t *testing.T) {
 						}
 						continue
 					}
-					if _, ok := e.(ledgerUnknown); !ok && e != nil {
+					if ok := isUnknown(e); !ok && e != nil {
 						t.Fatal("unexpected error class")
 					}
 					if e == nil {

@@ -34,6 +34,9 @@ type segWallet struct {
 	// name no delegator could not be settled: no target below it is
 	// answered, and no block below it is settled.
 	unattributed int64
+	// unclear holds the targets whose own day is refused, and why. The walk
+	// goes on below them.
+	unclear map[int64]string
 	// walkErr is the first error of the walk. An error undoing an event
 	// (undoErr) reaches the targets below its height errAt; an error at a
 	// target reaches that target errAt and every one below.
@@ -234,7 +237,7 @@ func (s *Server) walkSnapshot(readers segmentSnapshot, collect *[]feeWindow, cha
 				onAbsent = node.archive.noteAbsent
 			}
 		}
-		in := ledgerInput{CoinEventsFrom: coinEventsFrom(chain), Address: w.addr, Operator: w.operator, BondDenom: s.native.Denom, Anchor: anchor, Fees: fees, Slashes: slashes.above(w.lowest), FetchSamples: fetch, RateAt: rateAt, StateAt: stateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent}
+		in := ledgerInput{CoinEventsFrom: coinEventsFrom(chain), HoldsFrom: unbondHoldsFrom(chain), Address: w.addr, Operator: w.operator, BondDenom: s.native.Denom, Anchor: anchor, Fees: fees, Slashes: slashes.above(w.lowest), FetchSamples: fetch, RateAt: rateAt, StateAt: stateAt, OnAbsent: onAbsent, Absent: s.ledgerAbsent}
 		in.RecordsNamedFrom = shareRecordsNamedFrom(chain)
 		if w.walker, err = newLedgerWalker(in); err != nil {
 			w.walkErr, w.errAt = err, tip.Height
@@ -251,10 +254,18 @@ func (s *Server) walkSnapshot(readers segmentSnapshot, collect *[]feeWindow, cha
 			if !w.walking() || !w.at[h] {
 				continue
 			}
-			if _, done := w.held[h]; done {
+			if _, done := w.held[h]; done || w.unclear[h] != "" {
 				continue
 			}
 			hold, err := w.walker.answer(h)
+			var day ledgerDayUnknown
+			if errors.As(err, &day) {
+				if w.unclear == nil {
+					w.unclear = map[int64]string{}
+				}
+				w.unclear[h] = day.msg
+				continue
+			}
 			if err != nil {
 				w.walkErr, w.errAt = err, h
 				continue
@@ -610,6 +621,8 @@ func (w *segWallet) finish(targets []heightTime, slashes slashWindow) error {
 			for _, i := range usable {
 				if h, ok := w.held[targets[i].Height]; ok {
 					w.out[i].Holdings = w.shown(h)
+				} else if why := w.unclear[targets[i].Height]; why != "" {
+					w.out[i].Status, w.out[i].Reason = balanceIncompleteS, why
 				} else {
 					w.out[i].Status, w.out[i].Reason = balanceIncompleteS, unk.msg
 				}
@@ -618,6 +631,10 @@ func (w *segWallet) finish(targets []heightTime, slashes slashWindow) error {
 		}
 	}
 	for _, i := range usable {
+		if why := w.unclear[targets[i].Height]; why != "" {
+			w.out[i].Status, w.out[i].Reason = balanceIncompleteS, why
+			continue
+		}
 		h, ok := w.held[targets[i].Height]
 		if !ok {
 			return fmt.Errorf("target height %d was not reached", targets[i].Height)

@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -114,4 +115,87 @@ func TestCreationPrincipalZeroAndBatched(t *testing.T) {
 	if err != nil || got.exact[ledgerTestVal].Sign() != 0 {
 		t.Fatalf("%v %v", got, err)
 	}
+}
+
+// Equal payments of one block are interchangeable between the validators
+// whose entries they fit.
+func TestDoubtPairsEqualPaymentsOfOneBlock(t *testing.T) {
+	in := doubtFixture(map[string]string{ledgerTestVal: "50uatom", ledgerTestVal2: "50uatom"})
+	h := in.Events[0].settlement
+	in.Events[0].settlement = append(h, doubtRelease(in, 300, "", "50uatom"), doubtRelease(in, 300, "", "50uatom"))
+	for at, want := range map[int64]int64{99: 0, 100: 50, 299: 50, 300: 0} {
+		got, err := settlementAt(in, at)
+		if err != nil || got.exact[ledgerTestVal].Int64() != want || got.exact[ledgerTestVal2].Int64() != want {
+			t.Fatalf("height %d: %v %v", at, got.exact, err)
+		}
+	}
+	// A third payment one of them would also fit leaves no single pairing.
+	in.Events[0].settlement = append(in.Events[0].settlement, doubtRelease(in, 320, "", "50uatom"))
+	if _, err := settlementAt(in, 250); err == nil {
+		t.Fatal("a spare payment was ignored")
+	}
+}
+
+// Before unbondings could be held, a visit that paid nothing owed nothing.
+func TestDoubtVisitBeforeHolds(t *testing.T) {
+	in := doubtFixture(nil)
+	in.Events[0].settlement = append(in.Events[0].settlement, ledgerEvent{Height: 200, Type: "complete_unbonding", Attrs: []ledgerAttr{{"delegator", in.Address}, {"validator", ledgerTestVal}, {"amount", ""}}})
+	for _, c := range []struct {
+		from    int64
+		refused bool
+	}{{0, true}, {200, true}, {201, false}} {
+		in.HoldsFrom = c.from
+		for _, at := range []int64{50, 199, 500} {
+			if _, err := settlementAt(in, at); (err != nil) != c.refused {
+				t.Fatalf("holds from %d, height %d: %v", c.from, at, err)
+			}
+		}
+	}
+	if unbondHoldsFrom("mainnet") != 14470501 || unbondHoldsFrom("testnet") != 0 {
+		t.Fatal("wrong chain")
+	}
+}
+
+// A day in doubt is refused alone: the days below it are still answered.
+func TestDoubtDayDoesNotStopTheWalk(t *testing.T) {
+	in := doubtFixture(map[string]string{ledgerTestVal: "50uatom"})
+	out, err := walkBack(in, []int64{1000, 500, 150, 99, 50})
+	var unk ledgerUnknown
+	if !errors.As(err, &unk) {
+		t.Fatal(err)
+	}
+	for h, answered := range map[int64]bool{1000: false, 500: false, 150: false, 99: true, 50: true} {
+		if _, ok := out[h]; ok != answered {
+			t.Fatalf("height %d: answered %v", h, ok)
+		}
+	}
+}
+
+// A cancel can take an entry whole and leave the request a unit above it.
+func TestCancelledEntryLeavesNoRounding(t *testing.T) {
+	in := unbondFixture(true)
+	start := time.Date(2025, 3, 1, 0, 0, 0, 0, time.UTC)
+	in.Anchor.Height, in.Anchor.Unbonding, in.Anchor.Time = 1000, nil, start.Add(2*flowUnbondingPeriod)
+	event := func(cancelled string) []ledgerEvent {
+		return []ledgerEvent{
+			{Height: 100, Time: start, Type: "unbond", Attrs: []ledgerAttr{{"delegator", in.Address}, {"validator", ledgerTestVal}, {"amount", "50uatom"}, {"completion_time", start.Add(flowUnbondingPeriod).Format(time.RFC3339)}}},
+			{Height: 120, Time: start.Add(time.Hour), Type: "cancel_unbonding_delegation", Attrs: []ledgerAttr{{"delegator", in.Address}, {"validator", ledgerTestVal}, {"amount", cancelled}, {"creation_height", "100"}}},
+		}
+	}
+	for cancelled, want := range map[string]int64{"50uatom": 0, "49uatom": 0, "48uatom": -2} {
+		in.Events = event(cancelled)
+		got, _, err := checkedUnbondingAt(in, 50)
+		n := int64(0)
+		if got[ledgerTestVal] != nil {
+			n = got[ledgerTestVal].Int64()
+		}
+		if err != nil || n != want {
+			t.Fatalf("%s: %d %v", cancelled, n, err)
+		}
+	}
+}
+
+func isUnknown(err error) bool {
+	var unk ledgerUnknown
+	return errors.As(err, &unk)
 }

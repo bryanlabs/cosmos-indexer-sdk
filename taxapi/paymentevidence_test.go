@@ -137,7 +137,7 @@ func TestPaymentEvidenceSQL(t *testing.T) {
 					}
 					got, err := walkBack(in, []int64{232, 230, 229})
 					if refuse {
-						if _, ok := err.(ledgerUnknown); !ok {
+						if ok := isUnknown(err); !ok {
 							t.Fatalf("expected refusal lo=%d segmented=%t", lo, seg)
 						}
 						continue

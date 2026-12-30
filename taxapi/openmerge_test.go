@@ -137,7 +137,7 @@ func TestDelayedOpenMergeSQL(t *testing.T) {
 						g, e := w.answer(h)
 						if tc.refuse {
 							// Only the days the entry in doubt could have been open.
-							if _, ok := e.(ledgerUnknown); !ok && h >= 201 && h < 230 {
+							if ok := isUnknown(e); !ok && h >= 201 && h < 230 {
 								t.Fatalf("expected refusal segmented=%t height=%d", seg, h)
 							}
 							if h < 201 && tc.name != "early" && e != nil {

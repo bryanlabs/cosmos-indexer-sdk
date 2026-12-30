@@ -1,7 +1,10 @@
 package taxapi
 
 import (
+	"fmt"
+	"math"
 	"math/big"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -110,7 +113,7 @@ func settlementAt(in ledgerInput, h int64) (settled, error) {
 // visitedBefore reports an empty queue visit of v below height.
 func visitedBefore(in ledgerInput, history []ledgerEvent, v string, height int64) bool {
 	for _, e := range history {
-		if e.Type != "complete_unbonding" || e.Height >= height {
+		if e.Type != "complete_unbonding" || e.Height >= height || e.Height < in.HoldsFrom {
 			continue
 		}
 		for _, r := range e.records() {
@@ -174,12 +177,19 @@ func attributeReleases(in ledgerInput, history []ledgerEvent, markers map[string
 	for v := range markers {
 		_, xs, err := resolveValidator(in, history, v, h, complete, clock, true)
 		if err != nil {
+			if !visitedBefore(in, history, v, math.MaxInt64) {
+				continue
+			}
 			// Its unpaid entries are not known, so it could be any payment's.
 			return history
 		}
 		claims[v] = xs
 	}
 	out := append([]ledgerEvent(nil), history...)
+	name := func(i int, v string) {
+		out[i].Attrs = []ledgerAttr{{"delegator", in.Address}, {"validator", v}, {"amount", out[i].records()[0]["amount"]}}
+	}
+	alike := map[string][]int{}
 	for i, e := range out {
 		if e.Type != "delayed_unbonding" {
 			continue
@@ -203,7 +213,46 @@ func attributeReleases(in ledgerInput, history []ledgerEvent, markers map[string
 			}
 		}
 		if owners == 1 {
-			out[i].Attrs = []ledgerAttr{{"delegator", in.Address}, {"validator", owner}, {"amount", r["amount"]}}
+			name(i, owner)
+		} else if owners > 1 {
+			k := fmt.Sprint(e.Height, " ", p.amount)
+			alike[k] = append(alike[k], i)
+		}
+	}
+	// Equal payments of one block are interchangeable. With as many entries
+	// as payments, and none of them fitting another payment, any pairing
+	// gives the same balances.
+	for _, group := range alike {
+		var owners []string
+		sole := true
+		for v, xs := range claims {
+			for _, x := range xs {
+				fits, others := false, false
+				for j, e := range history {
+					if e.Type != "delayed_unbonding" {
+						continue
+					}
+					r := e.records()[0]
+					cs, err := ledgerCoins(r["amount"], in.BondDenom)
+					if r["delegator"] != in.Address || err != nil || r["validator"] != "" && r["validator"] != v || !x.accepts(releasePayment{e.Height, bondAmount(cs, in.BondDenom)}) {
+						continue
+					}
+					if slices.Contains(group, j) {
+						fits = true
+					} else {
+						others = true
+					}
+				}
+				if fits {
+					owners = append(owners, v)
+					sole = sole && !others
+				}
+			}
+		}
+		if sole && len(owners) == len(group) {
+			for n, i := range group {
+				name(i, owners[n])
+			}
 		}
 	}
 	return out
@@ -294,7 +343,7 @@ func doubtAt(in ledgerInput, history []ledgerEvent, v string, h int64, configure
 		return q.height > c.height && (q.at.IsZero() || !q.at.Add(clock.resolution-time.Nanosecond).Before(c.due))
 	}
 	for i, q := range visits {
-		if !q.empty {
+		if !q.empty || q.height < in.HoldsFrom {
 			continue
 		}
 		from, unknown, certain := q.height, false, true

@@ -130,6 +130,8 @@ type ledgerInput struct {
 	TransfersBelow int64
 	// CoinEventsFrom applies even when only the evidence prefix crosses eras.
 	CoinEventsFrom int64
+	// HoldsFrom is the first height an unbonding can be paid after its visit.
+	HoldsFrom int64
 	// RateAt, when set, reads a validator's rate at the end of a block from
 	// chain state, for a point no recorded rate bounds on one side.
 	RateAt func(v string, height int64) (validatorRate, error)
@@ -620,7 +622,9 @@ func (b rateBook) shown(v string, h int64, sp shareSpan) (*big.Int, *big.Int, er
 // the holdings at a target depend only on the anchor and the events above
 // it. So when the rebuild stops on something the index lacks (a
 // ledgerUnknown), the targets already answered above that point are
-// returned with the error and the caller refuses only the rest. Any other
+// returned with the error and the caller refuses only the rest. A day that is
+// unclear by itself (a ledgerDayUnknown) is left out in the same way, but the
+// days below it are still answered. Any other
 // error returns no holdings.
 func walkBack(in ledgerInput, targets []int64) (map[int64]ledgerHoldings, error) {
 	w, err := newLedgerWalker(in)
@@ -631,11 +635,17 @@ func walkBack(in ledgerInput, targets []int64) (map[int64]ledgerHoldings, error)
 	order := append([]int64(nil), targets...)
 	sort.Slice(order, func(i, j int) bool { return order[i] > order[j] })
 	out := make(map[int64]ledgerHoldings, len(order))
+	var unclear error
 	for _, h := range order {
 		if h > in.Anchor.Height {
 			return nil, fmt.Errorf("target height %d is after the anchor %d", h, in.Anchor.Height)
 		}
 		hold, err := w.answer(h)
+		var day ledgerDayUnknown
+		if errors.As(err, &day) {
+			unclear = err
+			continue
+		}
 		if err != nil {
 			var unk ledgerUnknown
 			if errors.As(err, &unk) {
@@ -645,7 +655,7 @@ func walkBack(in ledgerInput, targets []int64) (map[int64]ledgerHoldings, error)
 		}
 		out[h] = hold
 	}
-	return out, nil
+	return out, unclear
 }
 
 // ledgerWalker undoes a wallet's events and fees from the anchor down. Its
@@ -801,8 +811,10 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 		return ledgerHoldings{}, err
 	}
 	in, book := w.in, w.book
-	unb, unbErr, err := checkedUnbondingAt(ledgerInput{Address: in.Address, BondDenom: in.BondDenom, Anchor: in.Anchor, Events: w.unb, Slashes: in.Slashes, CoinEventsFrom: in.CoinEventsFrom}, h)
-	if err != nil {
+	unb, unbErr, err := checkedUnbondingAt(ledgerInput{Address: in.Address, BondDenom: in.BondDenom, Anchor: in.Anchor, Events: w.unb, Slashes: in.Slashes, CoinEventsFrom: in.CoinEventsFrom, HoldsFrom: in.HoldsFrom}, h)
+	var unclear ledgerUnknown
+	refused := errors.As(err, &unclear)
+	if err != nil && !refused {
 		return ledgerHoldings{}, err
 	}
 	hold := ledgerHoldings{
@@ -882,6 +894,10 @@ func (w *ledgerWalker) answer(h int64) (ledgerHoldings, error) {
 				return ledgerHoldings{}, ledgerInconsistent{fmt.Sprintf("rebuilt %s for %s at height %d is negative (%s)", k, in.Address, h, v)}
 			}
 		}
+	}
+	if refused {
+		// Last, so that what refuses more than this day is found first.
+		return ledgerHoldings{}, ledgerDayUnknown{unclear}
 	}
 	return hold, nil
 }
@@ -1280,6 +1296,13 @@ type ledgerUnknown struct{ msg string }
 
 func (e ledgerUnknown) Error() string { return e.msg }
 
+// ledgerDayUnknown is an unknown of one day alone. The unbonding balance is
+// read anew for every day, so what is unclear at one says nothing of the days
+// below it and the walk goes on.
+type ledgerDayUnknown struct{ ledgerUnknown }
+
+func (e ledgerDayUnknown) Unwrap() error { return e.ledgerUnknown }
+
 // unbondingAt rebuilds the unbonding entries in flight at h, per validator:
 // entries still open at the anchor that were created by h, plus what was
 // cancelled from them after h, plus everything that completed after h minus
@@ -1424,6 +1447,11 @@ func checkedUnbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[strin
 			}
 		}
 		if at < 0 {
+			if cancelled[k] != nil && open[k] == nil && left.Cmp(big.NewInt(int64(counts[k]))) <= 0 {
+				// The cancels took the entry whole. The request was named
+				// a unit above what the entry held.
+				continue
+			}
 			subInt(out, k.validator, left)
 			continue
 		}

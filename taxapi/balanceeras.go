@@ -17,8 +17,19 @@ import (
 // TAX_BALANCE_UNNAMED_STAKING on, from the wallet's staking rows.
 const (
 	hubCoinEventsFrom       = 8695000
+	hubHoldsFrom            = 14470501
 	hubStakingDelegatorFrom = 19639600
 )
+
+// unbondHoldsFrom is the first height on chain at which a matured unbonding
+// can be held back and paid later: Gaia v9 brought Interchain Security to the
+// Hub. An empty queue visit below it paid nothing and owed nothing.
+func unbondHoldsFrom(chain string) int64 {
+	if chainParam(chain) == apiMainnet {
+		return hubHoldsFrom
+	}
+	return 0
+}
 
 func coinEventsFrom(chain string) int64 {
 	if chainParam(chain) == apiMainnet {

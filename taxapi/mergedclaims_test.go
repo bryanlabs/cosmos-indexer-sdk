@@ -109,7 +109,7 @@ func TestDelayedClaimLifecycleSQL(t *testing.T) {
 					}
 					got, err := walkBack(in, []int64{245, 244, 233, 232, 230, 229})
 					if tc.refuse {
-						if _, ok := err.(ledgerUnknown); !ok {
+						if ok := isUnknown(err); !ok {
 							t.Fatalf("expected refusal lo=%d segmented=%t", lo, seg)
 						}
 						continue
