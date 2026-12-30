@@ -43,6 +43,10 @@ type Form8949Row struct {
 	// like a disposal, but are on Form 8949 only when the filer asks
 	// (slashreport.go).
 	SlashLoss bool
+	// Gift is set for units the filer gave away. They leave the lots like a
+	// disposal, but a gift is no sale: the line has no proceeds and no gain,
+	// is never on Form 8949 and is listed on its own (giftreport.go).
+	Gift *GiftLine
 }
 
 // Holding periods are calendar days, not a fixed number of hours. The
@@ -309,6 +313,11 @@ func (e *engine8949) step(r Row) {
 		e.carry.apply(lots, r, key(r, lotAsset(r)), receiverKey)
 		return
 	}
+	// An NFT given away takes its lot with it.
+	if giftSent(r) && r.Category == apiNFTTransfer {
+		e.giveNFT(r)
+		return
+	}
 	// A Stargaze migration mint is record-only, but the NFT keeps the
 	// holder's Stargaze lot, so a later sale says where its basis is.
 	if r.Category == apiNFTTransfer && r.RewardTrigger == tax.TriggerStargazeMigration && r.Direction == "in" && r.UserTag == "" {
@@ -393,6 +402,7 @@ func (e *engine8949) step(r Row) {
 
 	asset := lotAsset(r)
 	k := key(r, asset)
+	gift := giftSent(r)
 	switch {
 	case r.Direction == "in" && r.Category != apiFee:
 		// acquisition
@@ -431,6 +441,10 @@ func (e *engine8949) step(r Row) {
 					q[i].qty = q[i].qty.Sub(take)
 				}
 			}
+			if gift {
+				e.out = append(e.out, giftLine(r, r.Amount, asset, r.Amount.String()+" "+asset+" (user-supplied basis)", r.ManualAcquiredDate.UTC().Format(apiUSDateLayout), *r.ManualBasisUSD, holdingPeriodLongTerm(r.Time, *r.ManualAcquiredDate), false))
+				break
+			}
 			desc := r.Amount.String() + " " + asset + " (user-supplied basis/value)"
 			if r.PriceMissing {
 				desc += proceedsUnknownNote
@@ -461,6 +475,10 @@ func (e *engine8949) step(r Row) {
 			q := lots[k]
 			if len(q) == 0 {
 				// no known lot at all: basis unknown
+				if gift {
+					e.out = append(e.out, giftLine(r, remaining, asset, remaining.String()+" "+asset+basisUnknownNote, apiVariousDates, decimal.Zero, false, true))
+					break
+				}
 				proceeds := remaining.Mul(disposalPrice)
 				e.out = append(e.out, Form8949Row{
 					Description:     remaining.String() + " " + asset + basisUnknownNote + priceNote,
@@ -503,18 +521,22 @@ func (e *engine8949) step(r Row) {
 			if l.dateUnknown {
 				dateAcquired = apiVariousDates
 			}
-			e.out = append(e.out, Form8949Row{
-				Description:     desc + priceNote,
-				DateAcquired:    dateAcquired,
-				DateSold:        r.Time.UTC().Format(apiUSDateLayout),
-				Proceeds:        proceeds,
-				CostBasis:       cost,
-				GainLoss:        gain,
-				LongTerm:        lotLongTerm(r.Time, l),
-				BasisUnknown:    l.basisUnknown,
-				ProceedsUnknown: proceedsUnknown,
-				SlashLoss:       r.Category == apiSlashLoss,
-			})
+			if gift {
+				e.out = append(e.out, giftLine(r, take, asset, desc, dateAcquired, cost, lotLongTerm(r.Time, l), l.basisUnknown))
+			} else {
+				e.out = append(e.out, Form8949Row{
+					Description:     desc + priceNote,
+					DateAcquired:    dateAcquired,
+					DateSold:        r.Time.UTC().Format(apiUSDateLayout),
+					Proceeds:        proceeds,
+					CostBasis:       cost,
+					GainLoss:        gain,
+					LongTerm:        lotLongTerm(r.Time, l),
+					BasisUnknown:    l.basisUnknown,
+					ProceedsUnknown: proceedsUnknown,
+					SlashLoss:       r.Category == apiSlashLoss,
+				})
+			}
 			remaining = remaining.Sub(take)
 			if l.qty.Equal(take) {
 				lots[k] = takeLot(q, i)
@@ -586,6 +608,9 @@ type ScheduleD struct {
 	// SlashLosses is the basis slashes took, absent for a wallet with none.
 	// It is outside the totals above unless on_form_8949 is true.
 	SlashLosses *SlashLossSummary `json:"slash_losses,omitempty"`
+	// GiftsGiven is the basis of coins given away, absent for a wallet that
+	// gave none. It is never in the totals above.
+	GiftsGiven *GiftsGivenSummary `json:"gifts_given,omitempty"`
 }
 
 // BuildScheduleD rolls up 8949 lines into the Schedule D short/long-term totals.

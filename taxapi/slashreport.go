@@ -84,13 +84,13 @@ func slashLossSummary(lines []Form8949Row, onForm bool) *SlashLossSummary {
 }
 
 // periodDisposals is one wallet's request for its lot lines in a period: the
-// Form 8949 lines, and the slash lines, which are also on the form when
-// onForm is true.
+// Form 8949 lines, the slash lines, which are also on the form when onForm is
+// true, and the gift lines, which never are.
 type periodDisposals struct {
-	addr          string
-	form, slashes []Form8949Row
-	onForm        bool
-	sel           lotSelection
+	addr                 string
+	form, slashes, gifts []Form8949Row
+	onForm               bool
+	sel                  lotSelection
 }
 
 // disposalsForRequest answers a bad request itself and then returns false.
@@ -121,6 +121,7 @@ func (s *Server) disposalsForRequest(w http.ResponseWriter, r *http.Request) (pe
 	// concatenate several of these responses (INF-204). With own transfers
 	// the other wallets are read only to carry lots across.
 	lines := disposalsInPeriod(form8949ForWalletWith(rows, d.addr, joint, d.sel), start, end)
+	lines, d.gifts = splitGifts(lines)
 	d.form, d.slashes = splitSlashLosses(lines)
 	if d.onForm {
 		d.form = lines

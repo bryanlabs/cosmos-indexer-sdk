@@ -979,6 +979,12 @@ func lineText(lines []Form8949Row) string {
 			b = append(b, apiSlashLoss...)
 			b = append(b, 0)
 		}
+		if g := l.Gift; g != nil {
+			for _, f := range []string{TagGift, g.TxHash, g.To, g.Asset, g.Amount} {
+				b = append(b, f...)
+				b = append(b, 0)
+			}
+		}
 		b = append(b, '\n')
 	}
 	return string(b)

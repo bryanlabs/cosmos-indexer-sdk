@@ -28,6 +28,9 @@ which method it used.
   the report's method. Its lines are kept apart from Form 8949 unless the
   request says `slash_losses=form_8949`. The slashed ATOM is fungible staked ATOM, so FIFO takes
   the oldest lot and HIFO the dearest from its start date on.
+- A transfer sent and tagged gift (OPS-897, methodology v45) takes the
+  wallet's lots by the report's method. Its lines are never on Form 8949; they
+  are listed at `GET /gifts-given`.
 - Commission flows (`/staking/where-atom-goes`, the commission-flow engines
   with `fifo` and `pro_rata`) are analytics about where rewards went. They do
   not identify tax lots, and this method does not touch them.
