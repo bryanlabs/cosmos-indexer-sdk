@@ -975,6 +975,10 @@ func lineText(lines []Form8949Row) string {
 			b = append(b, l.LotMethod...)
 			b = append(b, 0)
 		}
+		if l.SlashLoss {
+			b = append(b, apiSlashLoss...)
+			b = append(b, 0)
+		}
 		b = append(b, '\n')
 	}
 	return string(b)

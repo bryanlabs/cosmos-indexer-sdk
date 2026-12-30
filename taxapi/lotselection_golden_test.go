@@ -58,14 +58,15 @@ func lotGoldenDigest() string {
 }
 
 // linesPrintedBeforeLotMethods is lines as %+v printed them before
-// Form8949Row had a LotMethod: the same text with the field left out, so a
-// digest taken over that print on older code still holds. It panics on a
-// line that names a lot method, which a FIFO report never does.
+// Form8949Row had a LotMethod and a SlashLoss: the same text with those
+// fields left out, so a digest taken over that print on older code still
+// holds. It panics on a line that names a lot method or a slash, which a FIFO
+// report of a wallet never slashed does not.
 func linesPrintedBeforeLotMethods(lines []Form8949Row) string {
 	for _, l := range lines {
-		if l.LotMethod != "" {
-			panic("a FIFO line names lot method " + l.LotMethod)
+		if l.LotMethod != "" || l.SlashLoss {
+			panic(fmt.Sprintf("a FIFO line names lot method %q or a slash (%v)", l.LotMethod, l.SlashLoss))
 		}
 	}
-	return strings.ReplaceAll(fmt.Sprintf("%+v", lines), " LotMethod:}", "}")
+	return strings.ReplaceAll(fmt.Sprintf("%+v", lines), " LotMethod: SlashLoss:false}", "}")
 }

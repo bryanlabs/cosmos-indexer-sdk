@@ -204,6 +204,7 @@ var oracleLineFields = map[string]func(l *Form8949Row){
 	"Form8949Row.ProceedsUnknown": func(l *Form8949Row) { l.ProceedsUnknown = !l.ProceedsUnknown },
 	"Form8949Row.ChainID":         func(l *Form8949Row) { l.ChainID = "cosmoshub-3" },
 	"Form8949Row.LotMethod":       func(l *Form8949Row) { l.LotMethod = lotMethodHIFO },
+	"Form8949Row.SlashLoss":       func(l *Form8949Row) { l.SlashLoss = !l.SlashLoss },
 }
 
 // Every field of a line is in lineText, and so are the number of lines and
