@@ -136,10 +136,14 @@ func TestDelayedOpenMergeSQL(t *testing.T) {
 					for h := hi - 1; h >= lo; h-- {
 						g, e := w.answer(h)
 						if tc.refuse {
-							if _, ok := e.(ledgerUnknown); !ok {
-								t.Fatalf("expected refusal segmented=%t", seg)
+							// Only the days the entry in doubt could have been open.
+							if _, ok := e.(ledgerUnknown); !ok && h >= 201 && h < 230 {
+								t.Fatalf("expected refusal segmented=%t height=%d", seg, h)
 							}
-							break
+							if h < 201 && tc.name != "early" && e != nil {
+								t.Fatalf("refusal before the entry segmented=%t height=%d: %v", seg, h, e)
+							}
+							continue
 						}
 						if e != nil {
 							t.Fatalf("refusal segmented=%t height=%d", seg, h)
@@ -159,9 +163,6 @@ func TestDelayedOpenMergeSQL(t *testing.T) {
 						if zeroIfNilAllocation(g.Liquid["uatom"]).Cmp(bi(liq)) != 0 || zeroIfNilAllocation(g.Unbonding[v]).Cmp(bi(pending)) != 0 || zeroIfNilAllocation(g.Delegations[v]).Cmp(bi(51+n+openTotal-liq-pending)) != 0 || len(g.UnbondingError)+len(g.DelegationError) != 0 {
 							t.Fatalf("different segmented=%t height=%d", seg, h)
 						}
-					}
-					if tc.refuse {
-						break
 					}
 					hi = lo
 				}

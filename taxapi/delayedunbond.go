@@ -120,7 +120,13 @@ func delayedUnbonds(db *gorm.DB, ids []int64, events []ledgerEvent) ([]ledgerEve
 				}
 			}
 			if !matched {
-				events = append(events, delayedRelease(rs[0], nil))
+				// What the completions do not explain is one held payment,
+				// if a claim of exactly that amount bears it out.
+				e := delayedRelease(rs[0], nil)
+				if rest := remainder(total, paid[k]); rest != "" {
+					e.Attrs[2].Value = rest
+				}
+				events = append(events, e)
 			}
 			continue
 		}
@@ -133,6 +139,27 @@ func delayedUnbonds(db *gorm.DB, ids []int64, events []ledgerEvent) ([]ledgerEve
 		}
 	}
 	return events, nil
+}
+
+// remainder is the pool's payments less the completions of the same block, or
+// nothing when the completions name more than was paid or another coin.
+func remainder(total, paid map[string]*big.Int) string {
+	if len(total) != 1 || len(paid) > 1 {
+		return ""
+	}
+	for denom, n := range total {
+		left := new(big.Int).Set(n)
+		for d, m := range paid {
+			if d != denom {
+				return ""
+			}
+			left.Sub(left, m)
+		}
+		if left.Sign() > 0 {
+			return left.String() + denom
+		}
+	}
+	return ""
 }
 
 func sumPayment(out map[string]*big.Int, amount string) error {

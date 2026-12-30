@@ -20,6 +20,9 @@ func TestPaymentEvidenceEra(t *testing.T) {
 	if _, err := settlementAt(in, 0); err == nil {
 		t.Fatal("cutoff acceptance")
 	}
+	if _, err := settlementAt(in, in.Events[0].Height); err != nil {
+		t.Fatal("refused after the missing payment")
+	}
 }
 
 func TestPaymentEvidenceSQL(t *testing.T) {
@@ -74,7 +77,6 @@ func TestPaymentEvidenceSQL(t *testing.T) {
 				create(201, 220, "99uatom")
 				block(220, complete(""))
 				pay(230, "99uatom")
-				refuse = shape == "modern"
 			default:
 				held := "99uatom"
 				if shape == "tinyMissing" || shape == "tinyPaid" {
@@ -107,7 +109,8 @@ func TestPaymentEvidenceSQL(t *testing.T) {
 				}
 				exit = 232
 				pay(exit, "99uatom", complete("99uatom"))
-				refuse = shape == "conflict" || shape == "tinyMissing" || shape == "unproven"
+				// "unproven" can owe one unit at most, never paid nor open.
+				refuse = shape == "conflict" || shape == "tinyMissing"
 			}
 			for _, lo := range []int64{229, 219, 205} {
 				for _, seg := range []bool{false, true} {
@@ -155,9 +158,16 @@ func TestPaymentEvidenceSQL(t *testing.T) {
 							t.Fatalf("wrong holdings h=%d lo=%d segmented=%t", h, lo, seg)
 						}
 					}
+					if shape == "modern" {
+						// The payment missing at 200 leaves only the days before it unknown.
+						if _, _, e := checkedUnbondingAt(in, 199); e == nil {
+							t.Fatal("answered before a missing payment")
+						}
+					}
 					// The evidence prefix can also answer pending-only boundaries outside
 					// the liquid window. Never replay the earlier wallet movements here.
-					if exit == 232 {
+					// Without proof the ordinary accounting answers, from the window alone.
+					if exit == 232 && shape != "unproven" {
 						for _, h := range []int64{205, 204, 201, 200} {
 							n := int64(0)
 							if h >= 201 {

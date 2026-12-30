@@ -109,7 +109,12 @@ func TestSegmentSnapshotPrefix(t *testing.T) {
 	}
 	// Same tip, new evidence. A stale positive would silently accept it.
 	require.NoError(t, f.db.Exec(`INSERT INTO tax_tx_inclusions(chain,height,tx_index,tx_id,block_id,code,effective) SELECT 'testnet',222,0,id,222,0,true FROM txes WHERE block_id=201`).Error)
-	for _, d := range walk(1) {
-		require.Equal(t, balanceIncompleteS, d.Status)
+	for i, d := range walk(1) {
+		// The payment at 230 settles whatever was in doubt before it.
+		want := balanceIncompleteS
+		if i == 0 {
+			want = ""
+		}
+		require.Equal(t, want, d.Status)
 	}
 }

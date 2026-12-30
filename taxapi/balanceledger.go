@@ -970,10 +970,6 @@ func undoEvent(in ledgerInput, book rateBook, paid map[uint64]*big.Int, ev ledge
 					addInt(liquid, c.Denom, c.Amount.BigInt())
 				}
 			}
-		case "delayed_unbonding":
-			if rec["delegator"] == in.Address && rec["validator"] == "" {
-				return ledgerUnknown{fmt.Sprintf("unattributed pool release at height %d", ev.Height)}
-			}
 		case "complete_unbonding":
 			if rec["delegator"] != in.Address || ev.Height >= in.TransfersBelow {
 				continue
@@ -1303,10 +1299,11 @@ func (e ledgerUnknown) Error() string { return e.msg }
 // one that also paid an entry open at h is left no lower than with the
 // amounts the events name.
 func checkedUnbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[string]*big.Int, error) {
-	resolved, err := settlementAt(in, h)
+	proof, err := settlementAt(in, h)
 	if err != nil {
 		return nil, nil, err
 	}
+	resolved := proof.exact
 	out := map[string]*big.Int{}
 	bounds := map[string]*big.Int{}
 	for _, e := range in.Anchor.Unbonding {
@@ -1377,7 +1374,9 @@ func checkedUnbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[strin
 					}
 				}
 			case "delayed_unbonding":
-				addInt(out, rec["validator"], amt)
+				if !proof.loose[rec["validator"]] && rec["validator"] != "" {
+					addInt(out, rec["validator"], amt)
+				}
 			case "complete_unbonding":
 				addInt(out, rec["validator"], amt)
 				completions[rec["validator"]] = append(completions[rec["validator"]], completion{ev.Height, ev.Time, amt})
@@ -1435,7 +1434,7 @@ func checkedUnbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[strin
 			if counts[k] == 1 {
 				continue
 			}
-			if c.amount.Sign() == 0 {
+			if c.amount.Sign() == 0 && !proof.loose[k.validator] {
 				return nil, nil, ledgerUnknown{"multiple creations with an open delayed entry"}
 			}
 			// Multiple ordinary entries may share a creation block.
@@ -1445,7 +1444,7 @@ func checkedUnbondingAt(in ledgerInput, h int64) (map[string]*big.Int, map[strin
 			}
 
 		}
-		if c.amount.Sign() == 0 {
+		if c.amount.Sign() == 0 && !proof.loose[k.validator] {
 			return nil, nil, ledgerUnknown{"unresolved empty completion"}
 		}
 		g := group{k.validator, at}
