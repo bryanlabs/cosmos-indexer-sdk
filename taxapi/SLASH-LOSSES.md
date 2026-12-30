@@ -132,7 +132,7 @@ The first failure stops the ladder.
   total, shared with the other archive readers. The Job runs at
   `SLASH_SCAN_ARCHIVE_RPS=2.5`.
 - Requests: about 12 per slash, plus one validator set read per height. For
-  2026 (267 slashes at 169 heights) that is about 3,400 to 5,000 calls. The
+  2026 (269 slashes at 171 heights on 2026-12-30) that is about 3,400 to 5,000 calls. The
   17 slashes at height 32887820 took 4 min 10 s on 2026-12-30 with the
   archive's allowance in full use by other readers, about 15 s a slash, so
   allow 65 to 90 minutes for the year.
@@ -154,12 +154,14 @@ The first failure stops the ladder.
 
 ### (c) Between the API deploy and the end of the backfill
 
-- Run the pending pass first: `taxledger --slash-scan
-  --slash-scan-from=<last height of 2025>` against our own node, with no
-  archive. It creates the tables. For every slash below the node's floor it
-  stores an incomplete scan row ("the node no longer holds the state before
-  the slash"). It makes one validator set read and runs in seconds. All 271
-  of 2026's slashes map to a recorded validator (0 unmapped).
+- Run the pending pass first: `taxledger --slash-scan` over all heights
+  against our own node, with no archive. It creates the tables. For every
+  slash below the node's floor it stores an incomplete scan row ("the node no
+  longer holds the state before the slash"). Starting it at 2026 would leave
+  the 525 slashes of 2021 to 2025 with no row at all, which reads as no loss.
+  It makes one validator set read and runs in seconds. All of 2026's slashes
+  map to a recorded validator (0 unmapped); earlier years were not checked,
+  and one that does not map is stored under its consensus address.
 - Before the API deploy, check that the API role and the read-only check role
   can SELECT both tables.
 - Then deploy the API. A wallet staked to a slashed validator then gets an
@@ -176,19 +178,28 @@ The first failure stops the ladder.
 ### (d) Earlier years
 
 - Next, 2025 back to the cosmoshub-4 start (5200791), one Job per year with
-  the same rungs. The source is the Solva hub-4 archive, or the public
-  Citizen Web3 hub-4 archive (20 calls a second, no key). Count each year's
-  slashes with the index read first.
+  the same rungs: 133 slashes in 2025, 72 in 2024, 53 in 2023, 105 in 2022
+  and 162 in 2021. The source is the Solva hub-4 archive, or the public
+  Citizen Web3 hub-4 archive (20 calls a second, no key).
+- `burned_coins` is on the slash event only from block 19649101 (March 2024).
+  The 333 older slashes have nothing on the event to check the formula
+  against, and a downtime one is still marked exact. Before those years run,
+  check them against the validator's own token drop, or keep them incomplete.
 - Then cosmoshub-1 to 3 (2019 to 2021-02-18). Wallet W16 in the retail proof
   shows this matters. Its validator was slashed 0.01% twice on cosmoshub-3,
   at heights 1,126,591 (2020-03-13) and 3,612,462 (2020-10-06). The wallet
-  was delegated both times and its shares did not change. Its lots carry the
-  delegation at one token per share, from the earlier chains' rows. Its lot
-  excess equals its shares minus its tokens exactly.
+  was delegated both times and its shares did not change. With the state the
+  cosmoshub-3 archive holds the block before each, the arithmetic here gives
+  the chain's own burn and the chain's own drop in the delegation at both
+  heights. The two losses are 2 base units more than the wallet's lot excess
+  (checked 2026-12-30).
+- The scan cannot read those chains yet: the slashes are not in the index as
+  block events, and SDK 0.37 and 0.38 answer `custom/staking/...` queries,
+  not the gRPC paths the scan uses.
 - That needs three things:
   - the legacy importer's slash events, checked to be present;
-  - the slash rules of SDK 0.37 and 0.38, checked against the arithmetic
-    here;
+  - the slash rules of SDK 0.37 and 0.38 checked for unbonding and
+    redelegation entries (W16's two slashes had neither);
   - the Solva hub-1 to hub-3 archives (150 calls a second with our key) or
     Citizen Web3.
 - Until that is done, these wallets keep the excess, and the proof tool
