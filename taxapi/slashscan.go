@@ -278,7 +278,7 @@ func NewSlashScanNode(cache, archiveREST, archiveRPC string) (*ledgerNode, error
 		if err != nil {
 			return nil, err
 		}
-		return &ledgerNode{rpc: rpc, pace: &abciPacer{gap: gap}}, nil
+		return &ledgerNode{rpc: rpc, pace: &abciPacer{gap: gap, patience: slashArchivePatience}}, nil
 	}
 	node, err := NewArchiveLedgerNode(cache, archiveREST)
 	if err != nil {
@@ -671,9 +671,8 @@ func (n *ledgerNode) abciQuery(method string, req, resp proto.Message, height in
 			} `json:"response"`
 		} `json:"result"`
 	}
-	n.pace.wait()
 	q := url.Values{"path": {`"` + method + `"`}, "data": {"0x" + hex.EncodeToString(bz)}, rpcHeightParam: {strconv.FormatInt(height, 10)}}
-	if err := n.note(n.rpc.GetJSON("/abci_query", q, &body)); err != nil {
+	if err := n.pace.read(func() error { return n.note(n.rpc.GetJSON("/abci_query", q, &body)) }); err != nil {
 		return err
 	}
 	r := body.Result.Response

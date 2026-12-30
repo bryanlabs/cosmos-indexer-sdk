@@ -22,6 +22,8 @@ import (
 	stakingtypes "github.com/cosmos/cosmos-sdk/x/staking/types"
 	"github.com/cosmos/gogoproto/proto"
 	"github.com/stretchr/testify/require"
+
+	"github.com/DefiantLabs/cosmos-indexer/taxapi/internal/servicehttp"
 )
 
 // An archive that serves only RPC answers the slash scan over abci_query,
@@ -157,4 +159,30 @@ func TestSlashArchiveGap(t *testing.T) {
 		_, err := slashArchiveGap(bad)
 		require.Error(t, err, bad)
 	}
+}
+
+// An archive that turns a read away, as it does when its shared allowance is
+// in use, is asked again, and an answer that it does not hold the height is
+// not. A read that keeps failing ends the scan once the patience is spent.
+func TestSlashArchiveReadWaitsOutARefusal(t *testing.T) {
+	var waits []time.Duration
+	p := &abciPacer{patience: 20 * time.Second, pause: func(d time.Duration) { waits = append(waits, d) }}
+	busy := &servicehttp.StatusError{Code: http.StatusTooManyRequests}
+	calls := 0
+	require.NoError(t, p.read(func() error {
+		if calls++; calls < 3 {
+			return busy
+		}
+		return nil
+	}))
+	require.Equal(t, 3, calls)
+	require.Equal(t, []time.Duration{2 * time.Second, 4 * time.Second}, waits)
+
+	calls = 0
+	require.ErrorIs(t, p.read(func() error { calls++; return busy }), busy)
+	require.Equal(t, 5, calls)
+
+	calls = 0
+	require.ErrorIs(t, p.read(func() error { calls++; return errStateNotHeld }), errStateNotHeld)
+	require.Equal(t, 1, calls)
 }

@@ -22,11 +22,15 @@ import (
 // answers what its REST counterpart does, from the same store at the same
 // height.
 
-// abciPacer spaces a node's abci queries at least gap apart.
+// abciPacer spaces a node's abci queries at least gap apart, and repeats one
+// the archive turned away or could not be reached for (its allowance is
+// shared with other readers) for up to patience.
 type abciPacer struct {
-	gap  time.Duration
-	mu   sync.Mutex
-	last time.Time
+	gap      time.Duration
+	patience time.Duration
+	pause    func(time.Duration)
+	mu       sync.Mutex
+	last     time.Time
 }
 
 func (p *abciPacer) wait() {
@@ -39,6 +43,33 @@ func (p *abciPacer) wait() {
 		time.Sleep(d)
 	}
 	p.last = time.Now()
+}
+
+// slashArchivePatience is how long one archive read is repeated before the
+// scan stops. Slashes already stored are not read again by the next run.
+const slashArchivePatience = 10 * time.Minute
+
+// read runs one paced query, repeating it while the archive is unavailable.
+// An archive's own answer, such as a height it does not hold, is returned at
+// once.
+func (p *abciPacer) read(query func() error) error {
+	if p == nil {
+		return query()
+	}
+	pause := p.pause
+	if pause == nil {
+		pause = time.Sleep
+	}
+	waited := time.Duration(0)
+	for wait := 2 * time.Second; ; wait = min(2*wait, time.Minute) {
+		p.wait()
+		err := query()
+		if !nodeOutage(err) || waited >= p.patience {
+			return err
+		}
+		pause(wait)
+		waited += wait
+	}
 }
 
 // slashArchiveGap is the spacing of a slash scan's archive calls from

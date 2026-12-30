@@ -132,14 +132,19 @@ The first failure stops the ladder.
   total, shared with the other archive readers. The Job runs at
   `SLASH_SCAN_ARCHIVE_RPS=2.5`.
 - Requests: about 12 per slash, plus one validator set read per height. For
-  2026 (267 slashes at 169 heights) that is about 3,400 to 5,000 calls, 25
-  to 35 minutes at 2.5 a second.
+  2026 (267 slashes at 169 heights) that is about 3,400 to 5,000 calls. The
+  17 slashes at height 32887820 took 4 min 10 s on 2026-12-30 with the
+  archive's allowance in full use by other readers, about 15 s a slash, so
+  allow 65 to 90 minutes for the year.
+- A read the archive turns away (429, 5xx or no answer) is repeated for up to
+  10 minutes before the Job stops. Settled slashes are stored as they finish,
+  so running the same Job again continues from there.
 - Rungs: first a height with 1 slash, then a range holding 5, then all of
   2026. Each rung is checked with the exactness rule above.
 - Manifest: bare-metal
   `cluster/apps/cosmos-tax-sdk-backfill/slash-scan-2026-<date>.yaml`.
   - A Job in `apps` on this branch's image, with `backoffLimit: 0` and a
-    2 hour deadline.
+    4 hour deadline.
   - Arguments: `--slash-scan --slash-scan-from=<h> --slash-scan-to=<h>`.
   - Secrets: the runtime database role from `cosmos-tax-runtime-pg-v2`.
     `ARCHIVE_RPC` is read from the archive Secret by a shell step that never
