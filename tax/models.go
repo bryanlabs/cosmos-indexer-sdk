@@ -38,8 +38,8 @@ const (
 	// A governance deposit the chain burned when its proposal ended (vetoed,
 	// or dropped with burning enabled). A disposal for no proceeds.
 	CategoryGovDepositBurn Category = "gov_deposit_burn"
-	// CategorySlashLoss is staked coins the chain slashed: a disposal for no
-	// proceeds. It is built by the API from slash scans, never by the parser.
+	// CategorySlashLoss is staked coins the chain slashed. They leave the
+	// wallet's lots for nothing. It is built by the API from slash scans, never by the parser.
 	CategorySlashLoss Category = "slash_loss"
 
 	// Record-only categories. These are not taxable events but a controller

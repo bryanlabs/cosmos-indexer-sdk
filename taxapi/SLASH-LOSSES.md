@@ -2,9 +2,8 @@
 
 A validator slash burns part of the ATOM staked with it. The stored daily
 balances already show the drop; this change makes the report show it too.
-Each slash becomes a `slash_loss` row per wallet: a disposal for zero
-proceeds that takes the wallet's lots by the report's lot method and goes on
-Form 8949. A slash the scan cannot settle exactly gives an incomplete row
+Each slash becomes a `slash_loss` row per wallet that takes the wallet's
+lots by the report's lot method. A slash the scan cannot settle exactly gives an incomplete row
 with no amount, flagged in readiness (`slash_loss_incomplete`), never a
 guess. The integrated methodology is v44 (2026-12-30), retaining the
 shipped calendar-date holding periods and the deployed report rules.
@@ -13,6 +12,39 @@ Code: `slashloss.go` (the SDK's Keeper.Slash arithmetic), `slashscan.go`
 (the scan, tables `tax_slash_scans` and `tax_slash_losses`), `slashabci.go`
 (the same reads over abci_query for an archive with no REST API),
 `slashrows.go` (report rows and exposure).
+
+## How the loss is reported
+
+The units leave the lots, always. Where their basis goes is a separate
+question, and a burn on chain does not answer it.
+
+- Default: the lots taken are their own lines, with basis, acquisition date
+  and holding period: `GET /slash-losses` (CSV, or `format=json` for totals)
+  and `slash_losses` beside the Schedule D totals. Form 8949 and the
+  Schedule D totals leave them out, and `/8949` says how many it left out in
+  `X-Slash-Loss-Lines`.
+- `slash_losses=form_8949` on `/8949` and `/schedule-d`: the same lines are on
+  the form for no proceeds, and the totals include them. This is the filer's
+  own position.
+
+Why the default is not a capital loss:
+
+- 26 USC 1222 defines a capital loss as a loss from a sale or exchange. A
+  slash destroys the units and pays nothing.
+- Section 165(g), which treats worthlessness as a sale or exchange, covers
+  securities only. CCA 202302011 reads it as not covering a cryptocurrency.
+  That memo is not precedent, and is about a price decline, not a burn.
+- Without that, an individual investor's loss under 165(c)(2) is generally a
+  miscellaneous itemized deduction (the same memo), which section 67 disallows
+  for years beginning after 2017. Public Law 119-21 removed the 2025 end date.
+- A capital loss put on the form by default would lower a filer's tax on a
+  position nobody chose. Left off, nothing is lost: the lines carry every
+  column the form needs.
+
+The first version (never released) put every slash on Form 8949.
+
+Burned governance deposits (`gov_deposit_burn`) are still on Form 8949 for no
+proceeds. The same question applies to them and is not settled here.
 
 ## Proofs so far (read-only, 2026-12-22)
 

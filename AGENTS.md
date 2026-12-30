@@ -52,7 +52,9 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   arithmetic on the state before the slash block, `slashscan.go` stores it in
   `tax_slash_scans` and `tax_slash_losses` (`taxledger -slash-scan`, and after
   `-days-append` with `-days-append-slash-scan`), and `slashrows.go` reads it into reports as
-  `slash_loss` rows, a zero-proceeds disposal by the lot method. A slash the
+  `slash_loss` rows that take the lots by the lot method. `slashreport.go`
+  lists the basis apart from Form 8949 (`GET /slash-losses`) unless the request
+  says `slash_losses=form_8949`. A slash the
   scan cannot settle gives an incomplete row with no amount, never a guess.
   Older slashes are scanned from an archive over RPC alone (`slashabci.go`).
   Release ladder, proofs and the exactness rule: `taxapi/SLASH-LOSSES.md`.

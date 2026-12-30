@@ -15,8 +15,8 @@ import (
 // tokens bonded to it, and of the unbonding and redelegation entries the
 // slash reaches. ScanSlashes settles each delegator's loss in base units
 // from the chain state before the slash block; the report reads the stored
-// losses as slash_loss rows, a disposal of the slashed ATOM for no proceeds
-// that takes the wallet's lots by the report's lot method.
+// losses as slash_loss rows, which take the slashed ATOM out of the wallet's
+// lots by the report's lot method. slashreport.go says where the basis goes.
 
 const (
 	apiSlashLoss = string(tax.CategorySlashLoss)

@@ -1,6 +1,7 @@
 package taxapi
 
 import (
+	"encoding/json"
 	"net/url"
 	"strings"
 	"testing"
@@ -73,7 +74,25 @@ func TestSlashEventRowsPostgres(t *testing.T) {
 	q := url.Values{apiAddress: {wallet}, apiStart: {"2026-05-20"}, apiEnd: {"2026-05-22"}, apiFormat: {apiGeneric}, "api_key": {"fx-fixture-only"}}
 	events := fxHTTPCall(t, s, apiEvents, q).Body.String()
 	require.Equal(t, 3, strings.Count(events, apiSlashLoss))
-	form := fxHTTPCall(t, s, api8949Path, q).Body.String()
+	// By default Form 8949 leaves the slashed units out and says so, and
+	// their lots are lines of their own.
+	res := fxHTTPCall(t, s, api8949Path, q)
+	require.NotContains(t, res.Body.String(), "slashed by the chain")
+	require.Equal(t, "2", res.Header().Get(headerSlashLossesLeft))
+	own := fxHTTPCall(t, s, apiSlashLossesPath, q).Body.String()
+	require.Contains(t, own, `"0.001 ATOM (slashed by the chain, no proceeds)",05/20/2026,05/21/2026,0.00,short-term,false`)
+	require.Contains(t, own, `"0.000007 ATOM (slashed by the chain, no proceeds)",05/20/2026,05/21/2026,0.00,short-term,false`)
+	var sd ScheduleD
+	require.NoError(t, json.Unmarshal(fxHTTPCall(t, s, apiScheduleD, q).Body.Bytes(), &sd))
+	require.NotNil(t, sd.SlashLosses)
+	require.Equal(t, 2, sd.SlashLosses.Lines)
+	require.False(t, sd.SlashLosses.OnForm8949)
+
+	// A filer who asks for it gets the same lines on the form.
+	q.Set(apiSlashLosses, slashLossesForm8949)
+	res = fxHTTPCall(t, s, api8949Path, q)
+	form := res.Body.String()
+	require.Empty(t, res.Header().Get(headerSlashLossesLeft))
 	require.Equal(t, 2, strings.Count(form, "slashed by the chain, no proceeds"), form)
 	require.Contains(t, form, `"0.001 ATOM (slashed by the chain, no proceeds)",05/20/2026,05/21/2026,0.00,0.00,0.00,false,false`)
 	require.Contains(t, form, `"0.000007 ATOM (slashed by the chain, no proceeds)",05/20/2026,05/21/2026,0.00,0.00,0.00,false,false`)

@@ -199,6 +199,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /asset-review", s.withPeriodCoverage(s.handleAssetReview))
 	mux.HandleFunc("GET /8949", s.withPeriodCoverage(s.handle8949))
 	mux.HandleFunc("GET /schedule-d", s.withPeriodCoverage(s.handleScheduleD))
+	mux.HandleFunc("GET /slash-losses", s.withPeriodCoverage(s.handleSlashLosses))
 	mux.HandleFunc("GET /income", s.withPeriodCoverage(s.handleIncome))
 	mux.HandleFunc("GET /990t", s.withPeriodCoverage(s.handle990T))
 	mux.HandleFunc("GET /coverage", s.handleCoverage)
@@ -298,68 +299,38 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handle8949(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	addr := q.Get(apiAddress)
-	if addr == "" {
-		http.Error(w, apiAddressRequired, http.StatusBadRequest)
+	d, ok := s.disposalsForRequest(w, r)
+	if !ok {
 		return
 	}
-	chain := chainParam(q.Get(apiChain))
-	start, end := dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1))
-	sel, err := lotSelectionFromQuery(q)
-	if err != nil {
-		writeTaxError(w, err)
-		return
-	}
-	rows, joint, err := s.walletRowsForRequest(r, chain, addr, s.genesisLotHistoryStart(chain, start), end)
-	if err != nil {
-		writeTaxError(w, err)
-		return
-	}
-	// One address per response, so every lot here is computed strictly
-	// per-wallet. Stamp which one for multi-address reports, which
-	// concatenate several of these responses (INF-204). With own transfers
-	// the other wallets are read only to carry lots across.
-	form := disposalsInPeriod(form8949ForWalletWith(rows, addr, joint, sel), start, end)
 	// A nonzero count means this wallet isn't "pure on-chain" (INF-205): some
 	// lots arrived from outside our view, so the 8949 alone understates true
 	// completeness. Exposed as a header (the body is a CSV) so the web UI can
 	// gate the confident-download path without re-parsing the CSV.
-	w.Header().Set("X-Basis-Unknown-Count", strconv.Itoa(CountUnknownBasis(form)))
-	w.Header().Set("X-Proceeds-Unknown-Count", strconv.Itoa(CountUnknownProceeds(form)))
-	setLotMethodHeaders(w, sel)
+	w.Header().Set("X-Basis-Unknown-Count", strconv.Itoa(CountUnknownBasis(d.form)))
+	w.Header().Set("X-Proceeds-Unknown-Count", strconv.Itoa(CountUnknownProceeds(d.form)))
+	if len(d.slashes) > 0 && !d.onForm {
+		w.Header().Set(headerSlashLossesLeft, strconv.Itoa(len(d.slashes)))
+	}
+	setLotMethodHeaders(w, d.sel)
 	w.Header().Set(apiContentType, apiCSVContentType)
 	w.Header().Set(apiContentDisposition, "attachment; filename=form-8949.csv")
-	_ = Write8949CSV(w, form)
+	_ = Write8949CSV(w, d.form)
 }
 
 func (s *Server) handleScheduleD(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	addr := q.Get(apiAddress)
-	if addr == "" {
-		http.Error(w, apiAddressRequired, http.StatusBadRequest)
+	d, ok := s.disposalsForRequest(w, r)
+	if !ok {
 		return
 	}
-	chain := chainParam(q.Get(apiChain))
-	start, end := dateParam(q.Get(apiStart), time.Time{}), dateParam(q.Get(apiEnd), nowUTC().AddDate(0, 0, 1))
-	sel, err := lotSelectionFromQuery(q)
-	if err != nil {
-		writeTaxError(w, err)
-		return
-	}
-	rows, joint, err := s.walletRowsForRequest(r, chain, addr, s.genesisLotHistoryStart(chain, start), end)
-	if err != nil {
-		writeTaxError(w, err)
-		return
-	}
-	form := disposalsInPeriod(form8949ForWalletWith(rows, addr, joint, sel), start, end)
-	sched := BuildScheduleD(form)
-	sched.LotMethod, sched.LotMethodSince = sel.fields()[apiLotMethod], sel.fields()[apiLotMethodSince]
-	sched.Address = addr
+	sched := BuildScheduleD(d.form)
+	sched.LotMethod, sched.LotMethodSince = d.sel.fields()[apiLotMethod], d.sel.fields()[apiLotMethodSince]
+	sched.Address = d.addr
 	sched.WalletByWallet = true
-	sched.UnknownBasisLines = CountUnknownBasis(form)
-	sched.UnknownProceedsLines = CountUnknownProceeds(form)
-	setLotMethodHeaders(w, sel)
+	sched.UnknownBasisLines = CountUnknownBasis(d.form)
+	sched.UnknownProceedsLines = CountUnknownProceeds(d.form)
+	sched.SlashLosses = slashLossSummary(d.slashes, d.onForm)
+	setLotMethodHeaders(w, d.sel)
 	w.Header().Set(apiContentType, apiJSONContentType)
 	_ = json.NewEncoder(w).Encode(sched)
 }

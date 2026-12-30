@@ -39,7 +39,7 @@ func TestSlashDestinationUnbondingReadRefusesFalseExact(t *testing.T) {
 			require.NoError(t, proto.Unmarshal(data, &req))
 			msg = &stakingtypes.QueryValidatorResponse{Validator: stakingtypes.Validator{OperatorAddress: req.ValidatorAddr, Tokens: sdk.NewInt(1_000_000_000_000), DelegatorShares: sdk.NewDec(1_000_000_000_000)}}
 		case "/cosmos.staking.v1beta1.Query/ValidatorDelegations":
-			msg = &stakingtypes.QueryValidatorDelegationsResponse{}
+			msg = &stakingtypes.QueryValidatorDelegationsResponse{DelegationResponses: stakingtypes.DelegationResponses{{Delegation: stakingtypes.Delegation{DelegatorAddress: "rest", ValidatorAddress: src, Shares: sdk.NewDec(1_000_000_000_000)}}}}
 		case "/cosmos.staking.v1beta1.Query/ValidatorUnbondingDelegations":
 			var req stakingtypes.QueryValidatorUnbondingDelegationsRequest
 			require.NoError(t, proto.Unmarshal(data, &req))

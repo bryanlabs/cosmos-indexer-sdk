@@ -39,6 +39,10 @@ type Form8949Row struct {
 	// set only on a report run with a lot method other than FIFO, so the
 	// identification is recorded with every line (lotselection.go).
 	LotMethod string
+	// SlashLoss marks units a validator slash burned. They leave the lots
+	// like a disposal, but are on Form 8949 only when the filer asks
+	// (slashreport.go).
+	SlashLoss bool
 }
 
 // Holding periods are calendar days, not a fixed number of hours. The
@@ -73,7 +77,7 @@ const slashLossNote = " (slashed by the chain, no proceeds)"
 // noProceeds reports whether a disposal of the category is for no
 // proceeds: coins the chain burned or slashed.
 func noProceeds(category string) bool {
-	return category == string(tax.CategoryGovDepositBurn) || category == string(tax.CategorySlashLoss)
+	return category == string(tax.CategoryGovDepositBurn) || category == apiSlashLoss
 }
 
 // userSalePriceNote and userReceiptPriceNote mark a line whose proceeds or
@@ -450,7 +454,7 @@ func (e *engine8949) step(r Row) {
 		} else if r.PriceUserSupplied && !noProceeds(r.Category) {
 			priceNote = userSalePriceNote
 		}
-		if r.Category == string(tax.CategorySlashLoss) {
+		if r.Category == apiSlashLoss {
 			priceNote += slashLossNote
 		}
 		for remaining.IsPositive() {
@@ -468,6 +472,7 @@ func (e *engine8949) step(r Row) {
 					LongTerm:        false,
 					BasisUnknown:    true,
 					ProceedsUnknown: proceedsUnknown,
+					SlashLoss:       r.Category == apiSlashLoss,
 				})
 				break
 			}
@@ -508,6 +513,7 @@ func (e *engine8949) step(r Row) {
 				LongTerm:        lotLongTerm(r.Time, l),
 				BasisUnknown:    l.basisUnknown,
 				ProceedsUnknown: proceedsUnknown,
+				SlashLoss:       r.Category == apiSlashLoss,
 			})
 			remaining = remaining.Sub(take)
 			if l.qty.Equal(take) {
@@ -577,6 +583,9 @@ type ScheduleD struct {
 	// not FIFO, so a FIFO answer keeps its shape (lotselection.go).
 	LotMethod      string `json:"lot_method,omitempty"`
 	LotMethodSince string `json:"lot_method_since,omitempty"`
+	// SlashLosses is the basis slashes took, absent for a wallet with none.
+	// It is outside the totals above unless on_form_8949 is true.
+	SlashLosses *SlashLossSummary `json:"slash_losses,omitempty"`
 }
 
 // BuildScheduleD rolls up 8949 lines into the Schedule D short/long-term totals.
