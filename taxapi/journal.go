@@ -267,6 +267,8 @@ func buildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 		case r.UserTag == TagSpam:
 			out = append(out, JournalLine{Date: date, TxHash: r.TxHash, EntryID: id, Account: acctSpam, Asset: r.exportSymbol(), Quantity: r.Amount.String(), Category: r.Category, Memo: memo, Counterparty: counterparty, CounterpartyLabel: labelName, CounterpartyType: labelType, reportLabels: r.reportLabels, Methodology: MethodologyVersion})
 			continue
+		case r.selfTransfer():
+			out = append(out, JournalLine{Date: date, TxHash: r.TxHash, EntryID: id, Account: asset, Asset: r.exportSymbol(), Quantity: r.Amount.String(), Category: r.Category, Memo: memo + " (sent to the same wallet, memo entry, no USD movement)"})
 		case r.Category == apiFee:
 			out = append(out, line(acctFees, true), line(asset, false))
 		case r.Category == apiReward:

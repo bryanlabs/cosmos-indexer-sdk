@@ -280,7 +280,14 @@ func (r *Row) markSlashIncomplete(reason string) {
 // Record-only rows stay in the preview, Generic CSV and journal and are kept
 // out of tax-software imports and Form 8949.
 func (r Row) isTaxable() bool {
-	return r.Category == apiFee || tax.Category(r.Category).Taxable()
+	return r.Category == apiFee || (tax.Category(r.Category).Taxable() && !r.selfTransfer())
+}
+
+// selfTransfer reports a plain transfer whose sender is its receiver. The
+// wallet holds what it held before, so the row is a record: it opens no lot
+// and is no disposal, whatever tag it carries.
+func (r Row) selfTransfer() bool {
+	return r.Category == apiTransfer && r.From != "" && r.From == r.To && !r.isRewardMove()
 }
 
 // taxImportable reports whether a row belongs in a tax-software import.

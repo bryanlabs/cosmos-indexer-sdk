@@ -74,6 +74,8 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   side: a purchase disposes of the coins paid, a sale opens a lot of the coins
   received. Tax-software imports carry the coin side only. Commission flows
   switch it off (`nftCoinsOff`) and keep their own netting of sales.
+- A plain transfer a wallet sends to itself (`Row.selfTransfer`, v46) is a
+  record: no lot, no disposal, no import row, a memo in the journal.
 - Reporting currencies (OPS-761, methodology v37, 2026-12-20): `taxapi/fx.go`
   reads the public ECB EUR-base archive, caches a cross-rate per currency and
   UTC day in memory, and serves `GET /fx-series`. `reporting_currency` defaults
