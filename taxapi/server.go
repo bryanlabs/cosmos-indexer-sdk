@@ -629,6 +629,10 @@ func (s *Server) loadWalletRows(chain, addr string, start, end time.Time, refund
 	if events, err = s.ibcReceiptDenomRows(chain, events); err != nil {
 		return walletRows{}, err
 	}
+	phases.next("ibc_send_denoms")
+	if events, err = s.ibcSendDenomRows(chain, events); err != nil {
+		return walletRows{}, err
+	}
 	phases.next("stream_lots")
 	if events, err = s.withStreamExitLegs(chain, addr, events); err != nil {
 		return walletRows{}, err
