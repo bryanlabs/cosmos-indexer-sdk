@@ -42,6 +42,21 @@ func TestNFTSaleIsOneItemAndItsPaymentIsADisposal(t *testing.T) {
 	}
 }
 
+func TestNFTPaymentsOnTheFormTie(t *testing.T) {
+	bought, sold, gift := row(categoryNFTSale, "in", "2"), row(categoryNFTSale, "out", "5"), row(categoryNFTSale, "in", "9")
+	bought.NFTAsset, sold.NFTAsset, gift.NFTAsset = "c/1", "c/1", "c/2"
+	gift.Detail = `{"nft_coin":"other_address"}`
+	bought.Taxable, sold.Taxable, gift.Taxable, bought.Value, sold.Value, gift.Value = true, true, true, "4", "10", "18"
+	line := func(asset, qty, proceeds, basis, gain string) form8949Line {
+		return form8949Line{Address: testWallet, Part: "I (short-term)", Asset: asset, Quantity: dec(qty), Proceeds: dec(proceeds), Basis: dec(basis), Gain: dec(gain)}
+	}
+	lines := []form8949Line{line(bought.Asset, "2", "4", "1", "3"), line("c/1", "1", "10", "4", "6")}
+	sd := scheduleD{STProceeds: "14", STBasis: "5", STGain: "9", LTProceeds: "0", LTBasis: "0", LTGain: "0", Net: "9"}
+	if c := formTies(lines, sd, []eventRow{bought, sold, gift}, testWallet); c.Status != statusPass {
+		t.Fatalf("got %+v", c)
+	}
+}
+
 func TestStreamExitDoesNotSpendTheSubscriptionTwice(t *testing.T) {
 	in, out := row("protocol_deposit", "out", "6"), row("swap", "out", "6")
 	in.RewardTrigger, out.RewardTrigger = "stream_subscribe", "stream_exit"

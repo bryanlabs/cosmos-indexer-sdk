@@ -320,6 +320,27 @@ func conservation(open, close holdings, rows []eventRow, native string, decimals
 			sign = 0
 			c.count("escrow_spent_rows", 1)
 		}
+		if r.Category == categoryNFTSale || r.Category == categoryNFTMint {
+			switch nftCoinStatus(r) {
+			case "":
+			case "self":
+				sign, known = -1, true
+			case "escrow":
+				// The bid left the wallet when it was escrowed; only a part of
+				// it paid back by the sale moves now.
+				sign = 0
+				if b, ok := new(big.Int).SetString(nftDetail(r).Returned, 10); ok {
+					if in[r.Denom] == nil {
+						in[r.Denom] = new(big.Int)
+					}
+					in[r.Denom].Add(in[r.Denom], b)
+				}
+				c.count("nft_escrow_spent_rows", 1)
+			default:
+				sign = 0
+				c.count("nft_rows_without_own_coins", 1)
+			}
+		}
 		if isLSM {
 			lsm = true
 		}
@@ -766,8 +787,34 @@ const (
 
 // nftPayment reports whether a row is an NFT received for coins.
 func nftPayment(r eventRow) bool {
-	return (r.Category == categoryNFTSale || r.Category == categoryNFTMint) && r.Direction == "in" &&
-		r.Taxable && !r.excluded() && r.UserTag == "" && r.Amount.IsPositive()
+	if (r.Category != categoryNFTSale && r.Category != categoryNFTMint) || r.Direction == "out" {
+		return false
+	}
+	switch nftCoinStatus(r) {
+	case "", "escrow", "self":
+	default:
+		return false
+	}
+	return r.Taxable && !r.excluded() && r.UserTag == "" && r.Amount.IsPositive()
+}
+
+// nftCoinStatus is what the engine says of the coins of an NFT trade, empty
+// when the wallet itself paid or received the row's amount in the trade.
+func nftCoinStatus(r eventRow) string {
+	return nftDetail(r).Coin
+}
+
+type nftDetails struct {
+	Coin     string `json:"nft_coin"`
+	Returned string `json:"nft_returned"`
+}
+
+func nftDetail(r eventRow) nftDetails {
+	var d nftDetails
+	if json.Unmarshal([]byte(r.Detail), &d) != nil {
+		return nftDetails{}
+	}
+	return d
 }
 
 // formTies checks Form 8949 against Schedule D, and recomputes 8949
@@ -862,7 +909,7 @@ func formTies(lines []form8949Line, sd scheduleD, rows []eventRow, wallet string
 		} else {
 			rowQty[r.Asset] = rowQty[r.Asset].Add(r.Amount)
 		}
-		if r.PriceMissing {
+		if r.PriceMissing || nftCoinStatus(r) == "not_established" {
 			c.count("disposal_rows_unpriced", 1)
 			continue
 		}
@@ -876,6 +923,10 @@ func formTies(lines []form8949Line, sd scheduleD, rows []eventRow, wallet string
 		if nftPayment(r) {
 			c.count("nft_payment_rows", 1)
 			paid[r.Asset] = paid[r.Asset].Add(r.Amount)
+			if !r.PriceMissing {
+				rowVals = append(rowVals, dec(r.Value))
+				rowProceeds = rowProceeds.Add(dec(r.Value))
+			}
 		}
 	}
 	assets := map[string]bool{}
