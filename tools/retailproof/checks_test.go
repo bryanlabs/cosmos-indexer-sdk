@@ -40,6 +40,8 @@ func row(cat, dir, amount string) eventRow {
 		Time: time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC), PriceSource: "reference", UnitPrice: "2", Value: "0"}
 }
 
+func noPeg(string, string) error { return errors.New("no peg") }
+
 func hasReason(c checkResult, code string) bool {
 	for _, r := range c.Reasons {
 		if r == code {
@@ -200,31 +202,31 @@ func TestRewardPriceDay(t *testing.T) {
 	oracle := func(_, day string) (oracleAnswer, error) {
 		return oracleAnswer{USD: 1.9556844494222985, Date: day, Found: true}, nil
 	}
-	if c := rewardPriceDay([]eventRow{r}, oracle); c.Status != statusPass {
+	if c := rewardPriceDay([]eventRow{r}, oracle, noPeg); c.Status != statusPass {
 		t.Fatalf("same day price: %s %v", c.Status, c.Reasons)
 	}
 	other := func(_, _ string) (oracleAnswer, error) {
 		return oracleAnswer{USD: 2.1, Date: "2026-03-01", Found: true}, nil
 	}
-	if c := rewardPriceDay([]eventRow{r}, other); c.Status != statusFail || !hasReason(c, "REWARD_PRICE_NOT_DAY_PRICE") {
+	if c := rewardPriceDay([]eventRow{r}, other, noPeg); c.Status != statusFail || !hasReason(c, "REWARD_PRICE_NOT_DAY_PRICE") {
 		t.Fatalf("differs: %s %v", c.Status, c.Reasons)
 	}
 	stale := func(_, _ string) (oracleAnswer, error) {
 		return oracleAnswer{USD: 1.9556844494222985, Date: "2026-02-27", Found: true}, nil
 	}
-	if c := rewardPriceDay([]eventRow{r}, stale); c.Status != statusIncomplete || !hasReason(c, "ORACLE_ANSWERED_OTHER_DAY") {
+	if c := rewardPriceDay([]eventRow{r}, stale, noPeg); c.Status != statusIncomplete || !hasReason(c, "ORACLE_ANSWERED_OTHER_DAY") {
 		t.Fatalf("stale: %s %v", c.Status, c.Reasons)
 	}
 	none := func(_, _ string) (oracleAnswer, error) { return oracleAnswer{}, nil }
-	if c := rewardPriceDay([]eventRow{r}, none); c.Status != statusFail || !hasReason(c, "ROW_PRICED_ORACLE_HAS_NONE") {
+	if c := rewardPriceDay([]eventRow{r}, none, noPeg); c.Status != statusFail || !hasReason(c, "ROW_PRICED_ORACLE_HAS_NONE") {
 		t.Fatalf("none: %s %v", c.Status, c.Reasons)
 	}
 	down := func(_, _ string) (oracleAnswer, error) { return oracleAnswer{}, errors.New("x") }
-	if c := rewardPriceDay([]eventRow{r}, down); c.Status != statusFail {
+	if c := rewardPriceDay([]eventRow{r}, down, noPeg); c.Status != statusFail {
 		t.Fatal("oracle down must fail, not pass")
 	}
 	r.PriceMissing = true
-	if c := rewardPriceDay([]eventRow{r}, oracle); c.Status != statusIncomplete || !hasReason(c, "REWARD_UNPRICED") {
+	if c := rewardPriceDay([]eventRow{r}, oracle, noPeg); c.Status != statusIncomplete || !hasReason(c, "REWARD_UNPRICED") {
 		t.Fatalf("unpriced: %s %v", c.Status, c.Reasons)
 	}
 }

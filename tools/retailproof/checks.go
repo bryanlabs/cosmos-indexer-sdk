@@ -547,7 +547,9 @@ type oracleAnswer struct {
 	Found bool
 }
 
-func rewardPriceDay(rows []eventRow, oracle func(denom, day string) (oracleAnswer, error)) checkResult {
+// peg proves a day on which the row's coin was worth a dollar, for a row priced at
+// exactly one dollar that the oracle has no price for.
+func rewardPriceDay(rows []eventRow, oracle func(denom, day string) (oracleAnswer, error), peg func(denom, day string) error) checkResult {
 	c := checkResult{Name: "reward_price_day", Status: statusPass}
 	type mis struct {
 		Day, Denom, Row, Oracle, OracleDate, Source string
@@ -576,6 +578,12 @@ func rewardPriceDay(rows []eventRow, oracle func(denom, day string) (oracleAnswe
 			c.Status = statusFail
 			c.reason("ROW_PRICE_UNPARSABLE")
 			continue
+		}
+		if !a.Found && rp.Equal(decimal.NewFromInt(1)) {
+			if perr := peg(r.Denom, day); perr == nil {
+				c.count("dollar_peg_proven", 1)
+				continue
+			}
 		}
 		if !a.Found {
 			c.count("oracle_no_price", 1)

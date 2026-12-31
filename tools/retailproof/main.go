@@ -62,6 +62,7 @@ type runner struct {
 	native            string
 	decimals          map[string]int
 	oracleCache       map[string]oracleAnswer
+	pegCache          map[string]error
 	maxOracle         int
 	hifo              bool
 	excludeLM         bool
@@ -440,7 +441,7 @@ func (r *runner) checkWallet(res *walletResult, tag, addr, joint string, start, 
 		res.add(c, time.Since(t3).Milliseconds(), tag)
 	}
 	t4 := time.Now()
-	pd := rewardPriceDay(rows, r.price)
+	pd := rewardPriceDay(rows, r.price, r.peg)
 	pd.Source = "oracle /price for the row's UTC day (same price store the API reads: checks the day, not the price)"
 	res.add(pd, time.Since(t4).Milliseconds(), tag)
 
