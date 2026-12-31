@@ -1,0 +1,226 @@
+{
+ "source": "cosmoshub-4 production index, accounts replaced by other valid addresses of the same length",
+ "message_type": "/ibc.core.channel.v1.MsgRecvPacket",
+ "height": 24204370,
+ "code": 0,
+ "message_bytes": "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",
+ "events": [
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "action",
+     "value": "/ibc.core.channel.v1.MsgRecvPacket"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos13ffavan0gxj0lmhf2mxpv8nktwtfl6tqqlc6ju"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "recv_packet",
+   "attributes": [
+    {
+     "key": "packet_data",
+     "value": "{\"type\":\"CONSUMER_PACKET_TYPE_SLASH\",\"slashPacketData\":{\"validator\":{\"address\":\"Zys6vepjHsplSSit1LFZb9taFrE=\",\"power\":\"370414\"},\"valset_update_id\":\"5976272\",\"infraction\":\"INFRACTION_TYPE_DOWNTIME\"}}"
+    },
+    {
+     "key": "packet_data_hex",
+     "value": "7b2274797065223a22434f4e53554d45525f5041434b45545f545950455f534c415348222c22736c6173685061636b657444617461223a7b2276616c696461746f72223a7b2261646472657373223a225a7973367665706a4873706c53536974314c465a623974614672453d222c22706f776572223a22333730343134227d2c2276616c7365745f7570646174655f6964223a2235393736323732222c22696e6672616374696f6e223a22494e4652414354494f4e5f545950455f444f574e54494d45227d7d"
+    },
+    {
+     "key": "packet_timeout_height",
+     "value": "0-0"
+    },
+    {
+     "key": "packet_timeout_timestamp",
+     "value": "1740724949007482201"
+    },
+    {
+     "key": "packet_sequence",
+     "value": "2063479"
+    },
+    {
+     "key": "packet_src_port",
+     "value": "consumer"
+    },
+    {
+     "key": "packet_src_channel",
+     "value": "channel-0"
+    },
+    {
+     "key": "packet_dst_port",
+     "value": "provider"
+    },
+    {
+     "key": "packet_dst_channel",
+     "value": "channel-568"
+    },
+    {
+     "key": "packet_channel_ordering",
+     "value": "ORDER_ORDERED"
+    },
+    {
+     "key": "packet_connection",
+     "value": "connection-809"
+    },
+    {
+     "key": "connection_id",
+     "value": "connection-809"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "module",
+     "value": "ibc_channel"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "execute_consumer_chain_slash",
+   "attributes": [
+    {
+     "key": "module",
+     "value": "provider"
+    },
+    {
+     "key": "validator_address",
+     "value": "cosmosvalcons1fth7jap5ass8ahhgt6z547qv2zc8gtcsqn8gkl"
+    },
+    {
+     "key": "infraction_type",
+     "value": "INFRACTION_DOWNTIME"
+    },
+    {
+     "key": "infraction_height",
+     "value": "24204001"
+    },
+    {
+     "key": "valset_update_id",
+     "value": "5976272"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "ccv_packet",
+   "attributes": [
+    {
+     "key": "module",
+     "value": "provider"
+    },
+    {
+     "key": "valset_update_id",
+     "value": "5976272"
+    },
+    {
+     "key": "success",
+     "value": "true"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "write_acknowledgement",
+   "attributes": [
+    {
+     "key": "packet_data",
+     "value": "{\"type\":\"CONSUMER_PACKET_TYPE_SLASH\",\"slashPacketData\":{\"validator\":{\"address\":\"Zys6vepjHsplSSit1LFZb9taFrE=\",\"power\":\"370414\"},\"valset_update_id\":\"5976272\",\"infraction\":\"INFRACTION_TYPE_DOWNTIME\"}}"
+    },
+    {
+     "key": "packet_data_hex",
+     "value": "7b2274797065223a22434f4e53554d45525f5041434b45545f545950455f534c415348222c22736c6173685061636b657444617461223a7b2276616c696461746f72223a7b2261646472657373223a225a7973367665706a4873706c53536974314c465a623974614672453d222c22706f776572223a22333730343134227d2c2276616c7365745f7570646174655f6964223a2235393736323732222c22696e6672616374696f6e223a22494e4652414354494f4e5f545950455f444f574e54494d45227d7d"
+    },
+    {
+     "key": "packet_timeout_height",
+     "value": "0-0"
+    },
+    {
+     "key": "packet_timeout_timestamp",
+     "value": "1740724949007482201"
+    },
+    {
+     "key": "packet_sequence",
+     "value": "2063479"
+    },
+    {
+     "key": "packet_src_port",
+     "value": "consumer"
+    },
+    {
+     "key": "packet_src_channel",
+     "value": "channel-0"
+    },
+    {
+     "key": "packet_dst_port",
+     "value": "provider"
+    },
+    {
+     "key": "packet_dst_channel",
+     "value": "channel-568"
+    },
+    {
+     "key": "packet_ack",
+     "value": "{\"result\":\"Ag==\"}"
+    },
+    {
+     "key": "packet_ack_hex",
+     "value": "7b22726573756c74223a2241673d3d227d"
+    },
+    {
+     "key": "packet_channel_ordering",
+     "value": "ORDER_ORDERED"
+    },
+    {
+     "key": "packet_connection",
+     "value": "connection-809"
+    },
+    {
+     "key": "connection_id",
+     "value": "connection-809"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "module",
+     "value": "ibc_channel"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  }
+ ],
+ "rows": [],
+ "modules": []
+}

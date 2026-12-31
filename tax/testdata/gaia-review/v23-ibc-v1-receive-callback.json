@@ -1,0 +1,783 @@
+{
+ "source": "cosmoshub-4 production index, accounts replaced by other valid addresses of the same length",
+ "message_type": "/ibc.core.channel.v1.MsgRecvPacket",
+ "height": 25301314,
+ "code": 0,
+ "message_bytes": "CvcJCIEBEgh0cmFuc2ZlchoJY2hhbm5lbC0wIgh0cmFuc2ZlcioMY2hhbm5lbC0xMzQxMrgJeyJhbW91bnQiOiIxIiwiZGVub20iOiJ1YmJuIiwibWVtbyI6IlxuXHRcdFx0XHR7XG5cdFx0XHRcdFx0XCJkZXN0X2NhbGxiYWNrXCI6IHtcblx0XHRcdFx0XHRcdFwiYWRkcmVzc1wiOiBcImNvc21vczFscXU5NjYya2Q0bXk2ZHd3NGd6cDM3MzB2ZXcwZ2t3ZTBubDl6dGpoMG41ZGEwYTh6YzRzd3N2ZDIyXCJcblx0XHRcdFx0XHR9LFxuXHRcdFx0XHRcdFwid2FzbVwiOiB7XG5cdFx0XHRcdFx0XHRcImNvbnRyYWN0XCI6IFwiY29zbW9zMWNsc3dscWxmbThncG43bjV3dTB5cHUwdWdhajM2dXJsaGo3eXozMGhuN3Y3bWtjbTJ0dXF5OWY4czVcIixcblx0XHRcdFx0XHRcdFwibXNnXCI6IHtcblx0XHRcdFx0XHRcdFx0XCJhY3Rpb25cIjoge1xuXHRcdFx0XHRcdFx0XHRcdFwiYWN0aW9uXCI6IHtcblx0XHRcdFx0XHRcdFx0XHRcdFwiaWJjX3RyYW5zZmVyXCI6IHtcblx0XHRcdFx0XHRcdFx0XHRcdFx0XCJpYmNfaW5mb1wiOiB7XG5cdFx0XHRcdFx0XHRcdFx0XHRcdFx0XCJzb3VyY2VfY2hhbm5lbFwiOiBcIjA4LXdhc20tMTM2OVwiLFxuXHRcdFx0XHRcdFx0XHRcdFx0XHRcdFwicmVjZWl2ZXJcIjogXCIweDM4MDRkZmZkM2U0NWY4MjI1MzFkY2U5NzE3YTcwOGRlMTdjMmUzNTlcIixcblx0XHRcdFx0XHRcdFx0XHRcdFx0XHRcIm1lbW9cIjogXCJcIixcbiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgXCJlbmNvZGluZ1wiOiBcImFwcGxpY2F0aW9uL3gtc29saWRpdHktYWJpXCIsXG5cdFx0XHRcdFx0XHRcdFx0XHRcdFx0XCJyZWNvdmVyX2FkZHJlc3NcIjogXCJjb3Ntb3MxdGtmOWQwZXU0c3F0YXFsdXJrZ2ZhYzlzcTU2MmFwNDUzcDY0emRcIlxuXHRcdFx0XHRcdFx0XHRcdFx0XHR9XG5cdFx0XHRcdFx0XHRcdFx0XHR9XG5cdFx0XHRcdFx0XHRcdFx0fSxcblx0XHRcdFx0XHRcdFx0XHRcInRpbWVvdXRfdGltZXN0YW1wXCI6IDE3NDQ3ODUzNjYsXG5cdFx0XHRcdFx0XHRcdFx0XCJleGFjdF9vdXRcIjogZmFsc2VcdFx0XG5cdFx0XHRcdFx0XHRcdH1cblx0XHRcdFx0XHRcdH1cblx0XHRcdFx0XHR9XG5cdFx0XHRcdH1cbiAgICAgICAgICAgICAgICAiLCJyZWNlaXZlciI6ImNvc21vczFscXU5NjYya2Q0bXk2ZHd3NGd6cDM3MzB2ZXcwZ2t3ZTBubDl6dGpoMG41ZGEwYTh6YzRzd3N2ZDIyIiwic2VuZGVyIjoiYmJuMXRrZjlkMGV1NHNxdGFxbHVya2dmYWM5c3E1NjJhcDQ1eGx0eWE1In06AECAyJeistm9mxgSuQgKtwYKtAYKO2NvbW1pdG1lbnRzL3BvcnRzL3RyYW5zZmVyL2NoYW5uZWxzL2NoYW5uZWwtMC9zZXF1ZW5jZXMvMTI5EiDlClJlfASaHgv3UiEjzoEBd/jTfTKWn24zHKj5XXNXVRoNCAEYASABKgUAApSWCCItCAESBgIElJYIIBohIGe3bHuC1g6+5/Qd0RoCU0waFu+nDCFzEDViMN/VrQwgIisIARInBAiUlgggHca7B1iGKMNUixmH9FbV5XJD0DMRuMX9UVWc7uY610ogIi0IARIGBgyUlgggGiEgUgEdzfmLSAm+h71MVrSFqoKv+TcKtwb8XvOEgfoQnesiLQgBEgYIHJSWCCAaISDAQfSCZ1pIDQ9qyJJDOplDuGLlRKi8BA4qgKnOi+hdsCItCAESBgo0lJYIIBohIOVvM9HhER2rE+0r7NDD7vbqVsXLQYhwi3GUdtYUWJZfIi4IARIHDogBlJYIIBohIJjOP0BJJz5+bsn4tHrQHAKB1qykR+Z2z+fq/VuLCsZdIi4IARIHELgClJYIIBohIGaFyInPJxrFrLHiLkuc5jGiBDeTxCZXwB5Ze+H+tBzIIi4IARIHEsADlJYIIBohIIcaB+xl2uXUdFSA4S3aDcYuWrsuLw7DI33UUC1bz7bwIi4IARIHFOYGlJYIIBohIPwYIspcBYtVkkZqnYNdzp+S45OC1b6XtsFod2mles3iIi4IARIHGNYWlJYIIBohIAoIHo4HVVai4dD4lwmvPgBog6NLzCwo4o21w2Ebryp0Ii4IARIHGo4klJYIIBohIOPm/vUtymUZLTG+inmxLa4XbYSzzNSuUqBbeUyzx7CMIi4IARIHHp5+lJYIIBohIOvRwCzZVbVGJcnfUoKOHSGd7gRlfeCzGUfNmGIPmIJ6Ii0IARIpIJ66ApSWCCA3plovaQZY7+ZeW9dZU61oZmg3FxWZVLkSEIOYJxprKSAiLQgBEiki2MsGlJYIIPswrlPcixb9dMSSOKDbryjzqaN0OgoJvDeqwD8u5jg+ICItCAESKSSc5AmUlgggk5DGDPHRjItivnVMsud3tw09lFGxat2HEmWI3E86obogCvwBCvkBCgNpYmMSIJfDhQqeg/c1l/LSO2r0A9eEEmOzt3bf5UUEv4reoK3YGgkIARgBIAEqAQAiJQgBEiEBp3RrACvPtVsEMBWQnpsgiLou/Umq5PL7IYl0TrL+OrUiJQgBEiEBj6lISsDZf1ptyFkl5yLsC36j/pVhDyFYQLVqg4kJvd8iJwgBEgEBGiBUUcytO4F8Z7f//FpKFloyMm2tOn0A0NXTyFvCUFD5diInCAESAQEaINtcj90P1ZHISqARxRpg/WL+zp8Z73h5y20UA5hzkMuwIiUIARIhAYVo3Fk82GNOmRs8atvuPRA1bVoc6ZEablRuGPyL/lA5GgYIARCLiwQiLWNvc21vczE2OWhsanM4eW00YXVtYzV3dTB0cnp1NmxoczZyanB3cWgwdjJ1bg==",
+ "events": [
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "action",
+     "value": "/ibc.core.channel.v1.MsgRecvPacket"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos169hljs8ym4aumc5wu0trzu6lhs6rjpwqh0v2un"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "recv_packet",
+   "attributes": [
+    {
+     "key": "packet_data_hex",
+     "value": "7b22616d6f756e74223a2231222c2264656e6f6d223a227562626e222c226d656d6f223a225c6e5c745c745c745c747b5c6e5c745c745c745c745c745c22646573745f63616c6c6261636b5c223a207b5c6e5c745c745c745c745c745c745c22616464726573735c223a205c22636f736d6f73316c7175393636326b64346d793664777734677a703337333076657730676b7765306e6c397a746a68306e3564613061387a6334737773766432325c225c6e5c745c745c745c745c747d2c5c6e5c745c745c745c745c745c227761736d5c223a207b5c6e5c745c745c745c745c745c745c22636f6e74726163745c223a205c22636f736d6f7331636c73776c716c666d3867706e376e35777530797075307567616a333675726c686a37797a3330686e3776376d6b636d327475717939663873355c222c5c6e5c745c745c745c745c745c745c226d73675c223a207b5c6e5c745c745c745c745c745c745c745c22616374696f6e5c223a207b5c6e5c745c745c745c745c745c745c745c745c22616374696f6e5c223a207b5c6e5c745c745c745c745c745c745c745c745c745c226962635f7472616e736665725c223a207b5c6e5c745c745c745c745c745c745c745c745c745c745c226962635f696e666f5c223a207b5c6e5c745c745c745c745c745c745c745c745c745c745c745c22736f757263655f6368616e6e656c5c223a205c2230382d7761736d2d313336395c222c5c6e5c745c745c745c745c745c745c745c745c745c745c745c2272656365697665725c223a205c223078333830346466666433653435663832323533316463653937313761373038646531376332653335395c222c5c6e5c745c745c745c745c745c745c745c745c745c745c745c226d656d6f5c223a205c225c222c5c6e20202020202020202020202020202020202020202020202020202020202020202020202020202020202020205c22656e636f64696e675c223a205c226170706c69636174696f6e2f782d736f6c69646974792d6162695c222c5c6e5c745c745c745c745c745c745c745c745c745c745c745c227265636f7665725f616464726573735c223a205c22636f736d6f7331746b6639643065753473717461716c75726b6766616339737135363261703435337036347a645c225c6e5c745c745c745c745c745c745c745c745c745c747d5c6e5c745c745c745c745c745c745c745c745c747d5c6e5c745c745c745c745c745c745c745c747d2c5c6e5c745c745c745c745c745c745c745c745c2274696d656f75745f74696d657374616d705c223a20313734343738353336362c5c6e5c745c745c745c745c745c745c745c745c2265786163745f6f75745c223a2066616c73655c745c745c6e5c745c745c745c745c745c745c747d5c6e5c745c745c745c745c745c747d5c6e5c745c745c745c745c747d5c6e5c745c745c745c747d5c6e20202020202020202020202020202020222c227265636569766572223a22636f736d6f73316c7175393636326b64346d793664777734677a703337333076657730676b7765306e6c397a746a68306e3564613061387a633473777376643232222c2273656e646572223a2262626e31746b6639643065753473717461716c75726b6766616339737135363261703435786c74796135227d"
+    },
+    {
+     "key": "packet_timeout_height",
+     "value": "0-0"
+    },
+    {
+     "key": "packet_timeout_timestamp",
+     "value": "1744853258000000000"
+    },
+    {
+     "key": "packet_sequence",
+     "value": "129"
+    },
+    {
+     "key": "packet_src_port",
+     "value": "transfer"
+    },
+    {
+     "key": "packet_src_channel",
+     "value": "channel-0"
+    },
+    {
+     "key": "packet_dst_port",
+     "value": "transfer"
+    },
+    {
+     "key": "packet_dst_channel",
+     "value": "channel-1341"
+    },
+    {
+     "key": "packet_channel_ordering",
+     "value": "ORDER_UNORDERED"
+    },
+    {
+     "key": "packet_connection",
+     "value": "connection-1104"
+    },
+    {
+     "key": "connection_id",
+     "value": "connection-1104"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "module",
+     "value": "ibc_channel"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "denomination",
+   "attributes": [
+    {
+     "key": "denom_hash",
+     "value": "7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "denom",
+     "value": "{\"base\":\"ubbn\",\"trace\":[{\"port_id\":\"transfer\",\"channel_id\":\"channel-1341\"}]}"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "receiver",
+     "value": "cosmos1yl6hdjhmkf37639730gffanpzndzdpmhwlkfhr"
+    },
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "coinbase",
+   "attributes": [
+    {
+     "key": "minter",
+     "value": "cosmos1yl6hdjhmkf37639730gffanpzndzdpmhwlkfhr"
+    },
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "spender",
+     "value": "cosmos1yl6hdjhmkf37639730gffanpzndzdpmhwlkfhr"
+    },
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "receiver",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "recipient",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1yl6hdjhmkf37639730gffanpzndzdpmhwlkfhr"
+    },
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "sender",
+     "value": "cosmos1yl6hdjhmkf37639730gffanpzndzdpmhwlkfhr"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "fungible_token_packet",
+   "attributes": [
+    {
+     "key": "sender",
+     "value": "bbn1tkf9d0eu4sqtaqlurkgfac9sq562ap45xltya5"
+    },
+    {
+     "key": "receiver",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "denom",
+     "value": "ubbn"
+    },
+    {
+     "key": "amount",
+     "value": "1"
+    },
+    {
+     "key": "memo",
+     "value": "\n\t\t\t\t{\n\t\t\t\t\t\"dest_callback\": {\n\t\t\t\t\t\t\"address\": \"cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22\"\n\t\t\t\t\t},\n\t\t\t\t\t\"wasm\": {\n\t\t\t\t\t\t\"contract\": \"cosmos1clswlqlfm8gpn7n5wu0ypu0ugaj36urlhj7yz30hn7v7mkcm2tuqy9f8s5\",\n\t\t\t\t\t\t\"msg\": {\n\t\t\t\t\t\t\t\"action\": {\n\t\t\t\t\t\t\t\t\"action\": {\n\t\t\t\t\t\t\t\t\t\"ibc_transfer\": {\n\t\t\t\t\t\t\t\t\t\t\"ibc_info\": {\n\t\t\t\t\t\t\t\t\t\t\t\"source_channel\": \"08-wasm-1369\",\n\t\t\t\t\t\t\t\t\t\t\t\"receiver\": \"0x3804dffd3e45f822531dce9717a708de17c2e359\",\n\t\t\t\t\t\t\t\t\t\t\t\"memo\": \"\",\n                                            \"encoding\": \"application/x-solidity-abi\",\n\t\t\t\t\t\t\t\t\t\t\t\"recover_address\": \"cosmos1tkf9d0eu4sqtaqlurkgfac9sq562ap453p64zd\"\n\t\t\t\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\t\t\t}\n\t\t\t\t\t\t\t\t},\n\t\t\t\t\t\t\t\t\"timeout_timestamp\": 1744785366,\n\t\t\t\t\t\t\t\t\"exact_out\": false\t\t\n\t\t\t\t\t\t\t}\n\t\t\t\t\t\t}\n\t\t\t\t\t}\n\t\t\t\t}\n                "
+    },
+    {
+     "key": "success",
+     "value": "true"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "module",
+     "value": "transfer"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "wasm",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "action",
+     "value": "ibc_destination_callback"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "spender",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "receiver",
+     "value": "cosmos1clswlqlfm8gpn7n5wu0ypu0ugaj36urlhj7yz30hn7v7mkcm2tuqy9f8s5"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "recipient",
+     "value": "cosmos1clswlqlfm8gpn7n5wu0ypu0ugaj36urlhj7yz30hn7v7mkcm2tuqy9f8s5"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "execute",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos1clswlqlfm8gpn7n5wu0ypu0ugaj36urlhj7yz30hn7v7mkcm2tuqy9f8s5"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "wasm",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos1clswlqlfm8gpn7n5wu0ypu0ugaj36urlhj7yz30hn7v7mkcm2tuqy9f8s5"
+    },
+    {
+     "key": "action",
+     "value": "execute_action"
+    },
+    {
+     "key": "action",
+     "value": "dispatch_action_ibc_transfer"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "spender",
+     "value": "cosmos1clswlqlfm8gpn7n5wu0ypu0ugaj36urlhj7yz30hn7v7mkcm2tuqy9f8s5"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "receiver",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "recipient",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1clswlqlfm8gpn7n5wu0ypu0ugaj36urlhj7yz30hn7v7mkcm2tuqy9f8s5"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "execute",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "wasm",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "action",
+     "value": "execute_ibc_transfer"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "send_packet",
+   "attributes": [
+    {
+     "key": "encoded_packet_hex",
+     "value": "08ea01120c30382d7761736d2d313336391a0b636f736d6f736875622d3020d69ffdbf062a9c050a087472616e7366657212087472616e736665721a0769637332302d31221a6170706c69636174696f6e2f782d736f6c69646974792d6162692ae004000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000a000000000000000000000000000000000000000000000000000000000000000e00000000000000000000000000000000000000000000000000000000000000160000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000001c0000000000000000000000000000000000000000000000000000000000000001a7472616e736665722f6368616e6e656c2d313334312f7562626e0000000000000000000000000000000000000000000000000000000000000000000000000041636f736d6f73316c7175393636326b64346d793664777734677a703337333076657730676b7765306e6c397a746a68306e3564613061387a63347377737664323200000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002a3078333830346466666433653435663832323533316463653937313761373038646531376332653335390000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000607b227372635f63616c6c6261636b223a7b2261646472657373223a22636f736d6f73316c7175393636326b64346d793664777734677a703337333076657730676b7765306e6c397a746a68306e3564613061387a633473777376643232227d7d"
+    },
+    {
+     "key": "packet_dest_client",
+     "value": "cosmoshub-0"
+    },
+    {
+     "key": "packet_sequence",
+     "value": "234"
+    },
+    {
+     "key": "packet_source_client",
+     "value": "08-wasm-1369"
+    },
+    {
+     "key": "packet_timeout_timestamp",
+     "value": "1744785366"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "spender",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "receiver",
+     "value": "cosmos18459fefellctc42rkvmffxr7n79zw2nsgu0kml"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "1ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6"
+    },
+    {
+     "key": "recipient",
+     "value": "cosmos18459fefellctc42rkvmffxr7n79zw2nsgu0kml"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "ibc_transfer",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "1"
+    },
+    {
+     "key": "denom",
+     "value": "transfer/channel-1341/ubbn"
+    },
+    {
+     "key": "memo",
+     "value": "{\"src_callback\":{\"address\":\"cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22\"}}"
+    },
+    {
+     "key": "receiver",
+     "value": "0x3804dffd3e45f822531dce9717a708de17c2e359"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "ibc_src_callback",
+   "attributes": [
+    {
+     "key": "callback_address",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "callback_base_application_version",
+     "value": "ics20-1"
+    },
+    {
+     "key": "callback_commit_gas_limit",
+     "value": "10000000"
+    },
+    {
+     "key": "callback_exec_gas_limit",
+     "value": "179499"
+    },
+    {
+     "key": "callback_result",
+     "value": "success"
+    },
+    {
+     "key": "callback_type",
+     "value": "send_packet"
+    },
+    {
+     "key": "module",
+     "value": "ibccallbacks"
+    },
+    {
+     "key": "packet_sequence",
+     "value": "234"
+    },
+    {
+     "key": "packet_src_channel",
+     "value": "08-wasm-1369"
+    },
+    {
+     "key": "packet_src_port",
+     "value": "transfer"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "reply",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "wasm",
+   "attributes": [
+    {
+     "key": "_contract_address",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "action",
+     "value": "sub_msg_reply_success"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "ibc_dest_callback",
+   "attributes": [
+    {
+     "key": "module",
+     "value": "ibccallbacks"
+    },
+    {
+     "key": "callback_type",
+     "value": "receive_packet"
+    },
+    {
+     "key": "callback_address",
+     "value": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22"
+    },
+    {
+     "key": "callback_exec_gas_limit",
+     "value": "438964"
+    },
+    {
+     "key": "callback_commit_gas_limit",
+     "value": "10000000"
+    },
+    {
+     "key": "packet_sequence",
+     "value": "129"
+    },
+    {
+     "key": "callback_base_application_version",
+     "value": "ics20-1"
+    },
+    {
+     "key": "callback_result",
+     "value": "success"
+    },
+    {
+     "key": "packet_dest_port",
+     "value": "transfer"
+    },
+    {
+     "key": "packet_dest_channel",
+     "value": "channel-1341"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "write_acknowledgement",
+   "attributes": [
+    {
+     "key": "packet_data_hex",
+     "value": "7b22616d6f756e74223a2231222c2264656e6f6d223a227562626e222c226d656d6f223a225c6e5c745c745c745c747b5c6e5c745c745c745c745c745c22646573745f63616c6c6261636b5c223a207b5c6e5c745c745c745c745c745c745c22616464726573735c223a205c22636f736d6f73316c7175393636326b64346d793664777734677a703337333076657730676b7765306e6c397a746a68306e3564613061387a6334737773766432325c225c6e5c745c745c745c745c747d2c5c6e5c745c745c745c745c745c227761736d5c223a207b5c6e5c745c745c745c745c745c745c22636f6e74726163745c223a205c22636f736d6f7331636c73776c716c666d3867706e376e35777530797075307567616a333675726c686a37797a3330686e3776376d6b636d327475717939663873355c222c5c6e5c745c745c745c745c745c745c226d73675c223a207b5c6e5c745c745c745c745c745c745c745c22616374696f6e5c223a207b5c6e5c745c745c745c745c745c745c745c745c22616374696f6e5c223a207b5c6e5c745c745c745c745c745c745c745c745c745c226962635f7472616e736665725c223a207b5c6e5c745c745c745c745c745c745c745c745c745c745c226962635f696e666f5c223a207b5c6e5c745c745c745c745c745c745c745c745c745c745c745c22736f757263655f6368616e6e656c5c223a205c2230382d7761736d2d313336395c222c5c6e5c745c745c745c745c745c745c745c745c745c745c745c2272656365697665725c223a205c223078333830346466666433653435663832323533316463653937313761373038646531376332653335395c222c5c6e5c745c745c745c745c745c745c745c745c745c745c745c226d656d6f5c223a205c225c222c5c6e20202020202020202020202020202020202020202020202020202020202020202020202020202020202020205c22656e636f64696e675c223a205c226170706c69636174696f6e2f782d736f6c69646974792d6162695c222c5c6e5c745c745c745c745c745c745c745c745c745c745c745c227265636f7665725f616464726573735c223a205c22636f736d6f7331746b6639643065753473717461716c75726b6766616339737135363261703435337036347a645c225c6e5c745c745c745c745c745c745c745c745c745c747d5c6e5c745c745c745c745c745c745c745c745c747d5c6e5c745c745c745c745c745c745c745c747d2c5c6e5c745c745c745c745c745c745c745c745c2274696d656f75745f74696d657374616d705c223a20313734343738353336362c5c6e5c745c745c745c745c745c745c745c745c2265786163745f6f75745c223a2066616c73655c745c745c6e5c745c745c745c745c745c745c747d5c6e5c745c745c745c745c745c747d5c6e5c745c745c745c745c747d5c6e5c745c745c745c747d5c6e20202020202020202020202020202020222c227265636569766572223a22636f736d6f73316c7175393636326b64346d793664777734677a703337333076657730676b7765306e6c397a746a68306e3564613061387a633473777376643232222c2273656e646572223a2262626e31746b6639643065753473717461716c75726b6766616339737135363261703435786c74796135227d"
+    },
+    {
+     "key": "packet_timeout_height",
+     "value": "0-0"
+    },
+    {
+     "key": "packet_timeout_timestamp",
+     "value": "1744853258000000000"
+    },
+    {
+     "key": "packet_sequence",
+     "value": "129"
+    },
+    {
+     "key": "packet_src_port",
+     "value": "transfer"
+    },
+    {
+     "key": "packet_src_channel",
+     "value": "channel-0"
+    },
+    {
+     "key": "packet_dst_port",
+     "value": "transfer"
+    },
+    {
+     "key": "packet_dst_channel",
+     "value": "channel-1341"
+    },
+    {
+     "key": "packet_ack_hex",
+     "value": "7b22726573756c74223a2241513d3d227d"
+    },
+    {
+     "key": "packet_channel_ordering",
+     "value": "ORDER_UNORDERED"
+    },
+    {
+     "key": "packet_connection",
+     "value": "connection-1104"
+    },
+    {
+     "key": "connection_id",
+     "value": "connection-1104"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "module",
+     "value": "ibc_channel"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  }
+ ],
+ "rows": [
+  {
+   "category": "ibc_in",
+   "from": "bbn1tkf9d0eu4sqtaqlurkgfac9sq562ap45xltya5",
+   "to": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22",
+   "amount": "1",
+   "denom": "ibc/7017AD43F9A09EFE8760556753B019B1B5C2E965095DEC22B613F7B010DF91D6",
+   "trigger": "skip_forward",
+   "detail": "{\"protocol\":\"skip-go\",\"routed_from_hub\":\"true\"}"
+  },
+  {
+   "category": "ibc_out",
+   "from": "cosmos1lqu9662kd4my6dww4gzp3730vew0gkwe0nl9ztjh0n5da0a8zc4swsvd22",
+   "to": "0x3804dffd3e45f822531dce9717a708de17c2e359",
+   "amount": "1",
+   "denom": "transfer/channel-1341/ubbn",
+   "trigger": "skip_forward",
+   "detail": "{\"protocol\":\"skip-go\",\"routed_from_hub\":\"true\"}"
+  }
+ ],
+ "modules": [
+  "cosmos18459fefellctc42rkvmffxr7n79zw2nsgu0kml",
+  "cosmos1yl6hdjhmkf37639730gffanpzndzdpmhwlkfhr"
+ ]
+}

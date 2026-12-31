@@ -27,17 +27,38 @@ Verified upgrade block timestamps differ from proposal voting/release dates.
 
 | Gaia line | Effective dependencies | Historical concern |
 | --- | --- | --- |
-| v21, carry-in | SDK 0.50.9-lsm, ibc-go 8.5.1, ICS 6.3.0 | SDK staking/distribution LSM namespaces |
-| v22 | SDK 0.50.11-lsm, ibc-go 8.5.2, ICS 6.4.0 | Same legacy LSM wire shapes |
-| v23 | SDK declaration 0.50.13 replaced with 0.50.11-lsm; ibc-go 10, ICS 7 | Both IBC generations and old LSM |
+| v21, carry-in, height 22953640 | SDK 0.50.9-lsm, ibc-go 8.5.1, ICS 6.3.0 | SDK staking/distribution LSM namespaces |
+| v22, height 24181000 | SDK 0.50.11-lsm, ibc-go 8.5.2, ICS 6.4.0 | Same legacy LSM wire shapes |
+| v23, height 25002500 | SDK declaration 0.50.13 replaced with 0.50.11-lsm; ibc-go 10, ICS 7 | Both IBC generations and old LSM |
 | v24, height 26131400 | Transitional SDK fork, ibc-go 10.1.1 | LSM migrates to `gaia.liquid.v1beta1` |
 | v25, height 26440900 | SDK 0.53, wasmd 0.60.1 | x/liquid continues; it did not originate in v25 |
 
 `LegacyLSMMsgTypes` separately registers the nine old SDK message identities.
 The tests exercise all wire shapes, original-byte retention, mixed authz,
 aggregate legacy reward settlement and principal/income separation. Registering
-only the new Gaia namespace misses actual early-2025 messages. Historical
-release entries remain explicitly unreviewed until the broader audit finishes.
+only the new Gaia namespace misses actual early-2025 messages.
+
+### Release review, 2026-12-31
+
+The tagged source of each release and its pinned SDK, ibc-go, ICS, wasmd,
+CometBFT and packet-forward versions was compared with the release before it,
+patch releases included, and the index was checked from 22953640 through
+26440899. v22 and v24 are reviewed for what each of them changed. Two are not:
+
+- v21: `MsgCancelProposal` works from v21 on (the upgrade sets its refund
+  share). It refunds part of each deposit and burns the rest. The parser
+  reviewed (d220a5c) books neither and holds back the report of any wallet the
+  message names. None ran in v21 through v24; one ran later, at 34125589.
+- v23: a received IBC packet can call a contract. When the Skip router forwards
+  such a packet it pays a relay fee to a wallet, and no row credits it. 133
+  transactions under v23 and 77 under v24, two receiving wallets.
+
+`TestGaiaReviewMainnetMessages` holds one real message per change, compared
+with the rows production stores and with the coins the bank module moved.
+`TestGaiaReviewKnownGaps` holds the messages whose stored rows do not follow the
+coins, each with the rows it should have. Two of its shapes are older than v21:
+a tokenization that names another account as record owner, and a redemption by a
+wallet with its own withdraw address.
 
 ## Receive classification safety
 

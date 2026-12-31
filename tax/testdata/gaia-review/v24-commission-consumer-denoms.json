@@ -1,0 +1,140 @@
+{
+ "source": "cosmoshub-4 production index, accounts replaced by other valid addresses of the same length",
+ "message_type": "/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission",
+ "height": 26143335,
+ "code": 0,
+ "message_bytes": "CjRjb3Ntb3N2YWxvcGVyMTRnZHF4ejJ3OXdxaGR0dzU4dDYyZTM3OGtwcDM5cHhwczkzaGUz",
+ "events": [
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "action",
+     "value": "/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos14gdqxz2w9wqhdtw58t62e378kpp39pxp439z4z"
+    },
+    {
+     "key": "module",
+     "value": "distribution"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "spender",
+     "value": "cosmos1jv65s3grqf6v6jl3dp4t6c9t9rk99cd88lyufl"
+    },
+    {
+     "key": "amount",
+     "value": "238ibc/27BCBC098A3AE31C80E18A3EA7A516F2530B7362F83D7992A4D7888DBB586D33,120ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89,2684952uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "receiver",
+     "value": "cosmos14gdqxz2w9wqhdtw58t62e378kpp39pxp439z4z"
+    },
+    {
+     "key": "amount",
+     "value": "238ibc/27BCBC098A3AE31C80E18A3EA7A516F2530B7362F83D7992A4D7888DBB586D33,120ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89,2684952uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "recipient",
+     "value": "cosmos14gdqxz2w9wqhdtw58t62e378kpp39pxp439z4z"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1jv65s3grqf6v6jl3dp4t6c9t9rk99cd88lyufl"
+    },
+    {
+     "key": "amount",
+     "value": "238ibc/27BCBC098A3AE31C80E18A3EA7A516F2530B7362F83D7992A4D7888DBB586D33,120ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89,2684952uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "sender",
+     "value": "cosmos1jv65s3grqf6v6jl3dp4t6c9t9rk99cd88lyufl"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "withdraw_commission",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "238ibc/27BCBC098A3AE31C80E18A3EA7A516F2530B7362F83D7992A4D7888DBB586D33,120ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89,2684952uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  }
+ ],
+ "rows": [
+  {
+   "category": "commission",
+   "to": "cosmos14gdqxz2w9wqhdtw58t62e378kpp39pxp439z4z",
+   "amount": "238",
+   "denom": "ibc/27BCBC098A3AE31C80E18A3EA7A516F2530B7362F83D7992A4D7888DBB586D33",
+   "trigger": "commission",
+   "validator": "cosmosvaloper14gdqxz2w9wqhdtw58t62e378kpp39pxps93he3"
+  },
+  {
+   "category": "commission",
+   "to": "cosmos14gdqxz2w9wqhdtw58t62e378kpp39pxp439z4z",
+   "amount": "120",
+   "denom": "ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89",
+   "trigger": "commission",
+   "validator": "cosmosvaloper14gdqxz2w9wqhdtw58t62e378kpp39pxps93he3"
+  },
+  {
+   "category": "commission",
+   "to": "cosmos14gdqxz2w9wqhdtw58t62e378kpp39pxp439z4z",
+   "amount": "2684952",
+   "denom": "uatom",
+   "trigger": "commission",
+   "validator": "cosmosvaloper14gdqxz2w9wqhdtw58t62e378kpp39pxps93he3"
+  }
+ ],
+ "modules": [
+  "cosmos1jv65s3grqf6v6jl3dp4t6c9t9rk99cd88lyufl"
+ ]
+}

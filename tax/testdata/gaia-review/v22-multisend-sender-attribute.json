@@ -1,0 +1,108 @@
+{
+ "source": "cosmoshub-4 production index, accounts replaced by other valid addresses of the same length",
+ "message_type": "/cosmos.bank.v1beta1.MsgMultiSend",
+ "height": 24189361,
+ "code": 0,
+ "message_bytes": "CkAKLWNvc21vczFuYXZjNXp6eHllZ3V2cXlwcDMycTI2MmNzY3ZqZ21lYXVsdWpncxIPCgV1YXRvbRIGMjcyMDAwEkAKLWNvc21vczE3ZzhscDM4NGN5azdmNmdzMzdhYXdxcmx2NHhtM2x6Y3l6ZjQzNRIPCgV1YXRvbRIGMjcyMDAw",
+ "events": [
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "action",
+     "value": "/cosmos.bank.v1beta1.MsgMultiSend"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1navc5zzxyeguvqypp32q262cscvjgmeaulujgs"
+    },
+    {
+     "key": "module",
+     "value": "bank"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "spender",
+     "value": "cosmos1navc5zzxyeguvqypp32q262cscvjgmeaulujgs"
+    },
+    {
+     "key": "amount",
+     "value": "272000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "sender",
+     "value": "cosmos1navc5zzxyeguvqypp32q262cscvjgmeaulujgs"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "receiver",
+     "value": "cosmos17g8lp384cyk7f6gs37aawqrlv4xm3lzcyzf435"
+    },
+    {
+     "key": "amount",
+     "value": "272000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "recipient",
+     "value": "cosmos17g8lp384cyk7f6gs37aawqrlv4xm3lzcyzf435"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1navc5zzxyeguvqypp32q262cscvjgmeaulujgs"
+    },
+    {
+     "key": "amount",
+     "value": "272000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  }
+ ],
+ "rows": [
+  {
+   "category": "transfer",
+   "from": "cosmos1navc5zzxyeguvqypp32q262cscvjgmeaulujgs",
+   "to": "cosmos17g8lp384cyk7f6gs37aawqrlv4xm3lzcyzf435",
+   "amount": "272000",
+   "denom": "uatom"
+  }
+ ],
+ "modules": []
+}
