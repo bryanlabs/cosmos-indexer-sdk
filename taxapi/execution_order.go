@@ -392,7 +392,7 @@ func messageGroups(rows []Row, strict bool) []int {
 		}
 		k := strings.ToLower(strings.TrimSpace(r.wallet)) + walletKeySep + lotAsset(r)
 		switch {
-		case r.Direction == "in":
+		case nftCoinDirection(r) == "in":
 			m.ins[k]++
 			if r.Category == apiReward {
 				m.rewards[k]++
@@ -585,12 +585,13 @@ func unconfirmedBlocks(rows []Row) map[execBlock]bool {
 // then withdraw-address moves, then spends. A spend then finds every coin
 // the group received, a move finds the reward lots of its own message
 // before a spend can take them, and each wallet ends the group holding
-// exactly what the chain left it; only which lot a spend took can differ.
+// exactly what the chain left it; only which lot a spend took can differ. An
+// NFT trade is placed by its coins: a sale receives, a purchase spends.
 func orderRank(r Row) int {
 	switch {
 	case r.isRewardMove():
 		return 1
-	case r.Direction == apiOut:
+	case nftCoinDirection(r) == apiOut:
 		return 2
 	}
 	return 0

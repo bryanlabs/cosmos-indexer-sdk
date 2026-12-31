@@ -119,6 +119,8 @@ type lot struct {
 	// tie is the tie of the row that acquired the lot (lotOrder), which
 	// orders lots of one date.
 	tie lotTie
+	// note says on an NFT's line how its basis came about (nftLot).
+	note string
 }
 
 // sortLots puts a lot queue in FIFO order: by acquisition date, and lots of
@@ -208,11 +210,12 @@ func basisUnknownForRow(r Row) bool {
 // units acquired before the queried window is unknown (treated as 0 / "Various");
 // accurate basis needs full acquisition history (archive-node indexing).
 //
-// NFT marketplace sales (Category "nft_sale") are treated as dispositions of the
-// non-fungible asset itself, NOT of the ATOM that changed hands: a buy (in)
-// establishes the NFT's USD cost basis, a sell (out) is a capital disposal with
-// proceeds = the sale's USD value. (The ATOM leg of an NFT trade is a separate,
-// second-order disposal not yet modeled; the headline NFT gain/loss is.)
+// An NFT bought or minted (nft_sale in, nft_mint) is two events: the coins paid
+// are disposed of at their value, from the lots the report's method picks, and
+// the NFT opens a lot with that value as its basis. An NFT sold (nft_sale out)
+// is a disposal for the value of the coins the wallet received, after the fees
+// and royalties the chain paid others out of the price, and those coins open a
+// lot at that value and date. nftCoinRows settles which coins moved.
 func Build8949(rows []Row) []Form8949Row {
 	return build8949(rows, false)
 }
@@ -322,7 +325,7 @@ func (e *engine8949) step(r Row) {
 	// holder's Stargaze lot, so a later sale says where its basis is.
 	if r.Category == apiNFTTransfer && r.RewardTrigger == tax.TriggerStargazeMigration && r.Direction == "in" && r.UserTag == "" {
 		k := key(r, r.Asset)
-		nftLots[k] = append(nftLots[k], lot{qty: decimal.NewFromInt(1), date: r.Time, basisUnknown: true})
+		nftLots[k] = append(nftLots[k], lot{qty: decimal.NewFromInt(1), date: r.Time, basisUnknown: true, note: stargazeBasisNote})
 		return
 	}
 	// Record-only rows describe where the user's own assets went; they
@@ -331,25 +334,27 @@ func (e *engine8949) step(r Row) {
 	if (!r.isTaxable() && r.Category != genesisAllocation) || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam {
 		return
 	}
-	// NFT acquisition via mint: establishes the NFT's cost basis.
-	if r.Category == apiNFTMint {
-		k := key(r, r.Asset)
-		nftLots[k] = append(nftLots[k], lot{qty: decimal.NewFromInt(1), cost: r.ValueUSD, date: r.Time, userPriced: r.PriceUserSupplied})
-		return
-	}
-
-	// NFT marketplace sale: dispose/acquire the NFT, valued in USD.
-	if r.Category == apiNFTSale {
+	// An NFT trade: the NFT side here, then its coins below as any others.
+	coinNote := ""
+	if isNFTTrade(r.Category) {
 		nk := key(r, r.Asset)
 		desc := "NFT " + r.Asset
-		switch r.Direction {
-		case "in": // buyer acquires the NFT; basis = USD paid
-			nftLots[nk] = append(nftLots[nk], lot{qty: decimal.NewFromInt(1), cost: r.ValueUSD, date: r.Time, userPriced: r.PriceUserSupplied})
-		case apiOut:
-			proceeds := r.ValueUSD
-			if r.PriceMissing {
+		status := nftCoinStatus(r)
+		switch {
+		case status == nftCoinSelf: // the NFT stays, with its lot
+			coinNote = nftSelfSaleNote
+		case nftBought(r):
+			coinNote = nftPaidNote
+			nftLots[nk] = append(nftLots[nk], nftLot(r))
+		default:
+			proceeds, proceedsUnknown := r.ValueUSD, r.PriceMissing
+			switch {
+			case status == nftCoinUnknown:
+				proceeds, proceedsUnknown = decimal.Zero, true
+				desc += nftCreditUnknownNote
+			case r.PriceMissing:
 				desc += proceedsUnknownNote
-			} else if r.PriceUserSupplied {
+			case r.PriceUserSupplied:
 				desc += userSalePriceNote
 			}
 			q := nftLots[nk]
@@ -365,11 +370,11 @@ func (e *engine8949) step(r Row) {
 					GainLoss:        proceeds,
 					LongTerm:        false,
 					BasisUnknown:    true,
-					ProceedsUnknown: r.PriceMissing,
+					ProceedsUnknown: proceedsUnknown,
 				})
 			} else if l := q[0]; l.basisUnknown {
 				e.out = append(e.out, Form8949Row{
-					Description:     desc + stargazeBasisNote,
+					Description:     desc + l.note,
 					DateAcquired:    apiVariousDates,
 					DateSold:        r.Time.UTC().Format(apiUSDateLayout),
 					Proceeds:        proceeds,
@@ -377,7 +382,7 @@ func (e *engine8949) step(r Row) {
 					GainLoss:        proceeds,
 					LongTerm:        false,
 					BasisUnknown:    true,
-					ProceedsUnknown: r.PriceMissing,
+					ProceedsUnknown: proceedsUnknown,
 				})
 				nftLots[nk] = q[1:]
 			} else {
@@ -385,19 +390,23 @@ func (e *engine8949) step(r Row) {
 					desc += userReceiptPriceNote
 				}
 				e.out = append(e.out, Form8949Row{
-					Description:     desc,
+					Description:     desc + l.note,
 					DateAcquired:    l.date.UTC().Format(apiUSDateLayout),
 					DateSold:        r.Time.UTC().Format(apiUSDateLayout),
 					Proceeds:        proceeds,
 					CostBasis:       l.cost,
 					GainLoss:        proceeds.Sub(l.cost),
 					LongTerm:        lotLongTerm(r.Time, l),
-					ProceedsUnknown: r.PriceMissing,
+					ProceedsUnknown: proceedsUnknown,
 				})
 				nftLots[nk] = q[1:]
 			}
 		}
-		return
+		coin, ok := nftCoinLeg(r)
+		if !ok {
+			return
+		}
+		r = coin
 	}
 
 	asset := lotAsset(r)
@@ -449,6 +458,7 @@ func (e *engine8949) step(r Row) {
 			if r.PriceMissing {
 				desc += proceedsUnknownNote
 			}
+			desc += coinNote
 			e.out = append(e.out, Form8949Row{Description: desc, DateAcquired: r.ManualAcquiredDate.UTC().Format(apiUSDateLayout), DateSold: r.Time.UTC().Format(apiUSDateLayout), Proceeds: r.ValueUSD, CostBasis: *r.ManualBasisUSD, GainLoss: r.ValueUSD.Sub(*r.ManualBasisUSD), LongTerm: holdingPeriodLongTerm(r.Time, *r.ManualAcquiredDate), ProceedsUnknown: r.PriceMissing})
 			break
 		}
@@ -471,6 +481,7 @@ func (e *engine8949) step(r Row) {
 		if r.Category == apiSlashLoss {
 			priceNote += slashLossNote
 		}
+		priceNote += coinNote
 		for remaining.IsPositive() {
 			q := lots[k]
 			if len(q) == 0 {

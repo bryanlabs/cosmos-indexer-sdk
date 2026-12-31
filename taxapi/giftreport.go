@@ -69,13 +69,13 @@ func (e *engine8949) giveNFT(r Row) {
 	l := q[0]
 	e.nftLots[k] = q[1:]
 	if l.basisUnknown {
-		e.out = append(e.out, giftLine(r, one, r.Asset, desc+stargazeBasisNote, apiVariousDates, decimal.Zero, false, true))
+		e.out = append(e.out, giftLine(r, one, r.Asset, desc+l.note, apiVariousDates, decimal.Zero, false, true))
 		return
 	}
 	if l.userPriced {
 		desc += userReceiptPriceNote
 	}
-	e.out = append(e.out, giftLine(r, one, r.Asset, desc, l.date.UTC().Format(apiUSDateLayout), l.cost, lotLongTerm(r.Time, l), false))
+	e.out = append(e.out, giftLine(r, one, r.Asset, desc+l.note, l.date.UTC().Format(apiUSDateLayout), l.cost, lotLongTerm(r.Time, l), false))
 }
 
 // splitGifts parts the lines of gifts from the rest, each in its order.

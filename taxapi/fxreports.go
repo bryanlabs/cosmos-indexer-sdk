@@ -259,12 +259,7 @@ func (f *reportingFX) eventsCSV(format string, rows []Row, preview, own, order, 
 		err = writePreviewCSV(&buf, format, rows, own, order, unpaired)
 	} else {
 		err = WriteCSV(&buf, format, rows)
-		kept = nil
-		for _, r := range rows {
-			if format == apiGeneric || (!r.Excluded && r.taxImportable()) {
-				kept = append(kept, r)
-			}
-		}
+		kept = exportRows(format, rows)
 	}
 	if err != nil {
 		return nil, err

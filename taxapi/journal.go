@@ -331,15 +331,44 @@ func buildJournal(input []Row, jurisdiction JurisdictionFunc) []JournalLine {
 				}
 				out = append(out, plug)
 			}
-		case r.Category == apiNFTSale:
-			nft := acctNFTAssets + ": " + r.Asset
-			if in {
-				out = append(out, line(nft, true), line(asset, false))
-			} else {
+		case isNFTTrade(r.Category):
+			nft, status := acctNFTAssets+": "+r.Asset, nftCoinStatus(r)
+			paid := asset
+			switch status {
+			case nftCoinEscrow:
+				paid = acctInProtocol + ": " + r.exportSymbol()
+			case nftCoinOtherAddress:
+				paid = acctTransfersIn
+			case nftCoinOtherRow, nftCoinEarlier:
+				// The transfer that paid debited this account.
+				paid = acctTransfersOut
+			}
+			switch {
+			case status == nftCoinUnknown, status == nftCoinSelf && !r.Amount.IsPositive():
+				why := " (coins paid or received not established)"
+				if status == nftCoinSelf {
+					why = " (sold to the same wallet)"
+				}
+				out = append(out, JournalLine{Date: date, TxHash: r.TxHash, EntryID: id, Account: acctNFTAssets, Asset: r.Asset, Quantity: "1", Category: r.Category, Memo: memo + why + " (memo entry, no USD movement)"})
+			case status == nftCoinSelf:
+				out = append(out, line(acctProtocolFees+": NFT Sale", true), line(asset, false))
+			case nftBought(r):
+				out = append(out, line(nft, true), line(paid, false))
+				if back := nftReturned(r); status == nftCoinEscrow && back.IsPositive() {
+					// The rest of the escrowed bid came back to the wallet.
+					for _, l := range []JournalLine{line(asset, true), line(paid, false)} {
+						l.Quantity = back.String()
+						if v := back.Mul(r.PriceUSD); l.Debit != "" {
+							l.Debit, l.debitExact = v.StringFixed(2), v
+						} else if l.Credit != "" {
+							l.Credit, l.creditExact = v.StringFixed(2), v
+						}
+						out = append(out, l)
+					}
+				}
+			default:
 				out = append(out, line(asset, true), line(nft, false))
 			}
-		case r.Category == apiNFTMint:
-			out = append(out, line(acctNFTAssets+": "+r.Asset, true), line(asset, false))
 		case r.Category == "nft_transfer", r.Category == "nft_burn", r.Category == "share_record", r.Category == apiRedelegate:
 			out = append(out, JournalLine{Date: date, TxHash: r.TxHash, EntryID: id, Account: acctNFTAssets, Asset: r.Asset, Quantity: r.Amount.String(), Category: r.Category, Memo: memo + " (memo entry, no USD movement)"})
 		case r.Category == apiDelegate, r.Category == "cancel_unbonding":

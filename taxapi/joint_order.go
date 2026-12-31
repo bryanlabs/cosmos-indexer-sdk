@@ -290,7 +290,7 @@ func lotClasses(rows []Row) [][]int {
 		parent[a] = root
 		return root
 	}
-	acquires := func(r Row) bool { return r.Direction == "in" && r.Category != apiFee }
+	acquires := func(r Row) bool { return nftCoinDirection(r) == "in" && r.Category != apiFee }
 	for _, r := range rows {
 		if acquires(r) {
 			if a, b := find(lotAsset(r)), find(positionAsset(r)); a != b {

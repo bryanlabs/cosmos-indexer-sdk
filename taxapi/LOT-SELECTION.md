@@ -31,6 +31,8 @@ which method it used.
 - A transfer sent and tagged gift (OPS-897, methodology v45) takes the
   wallet's lots by the report's method. Its lines are never on Form 8949; they
   are listed at `GET /gifts-given`.
+- Coins paid for an NFT (methodology v46) take the wallet's lots by the
+  report's method, and coins received for one open a lot.
 - Commission flows (`/staking/where-atom-goes`, the commission-flow engines
   with `fifo` and `pro_rata`) are analytics about where rewards went. They do
   not identify tax lots, and this method does not touch them.

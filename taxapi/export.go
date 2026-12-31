@@ -463,17 +463,31 @@ func WriteCSV(out io.Writer, format string, rows []Row) error {
 	if pending := PendingAssetReviews(rows); pending > 0 {
 		return assetReviewRequired{pending}
 	}
+	return writeCSV(out, format, exportRows(format, rows))
+}
+
+// exportRows is the rows a download in format holds.
+func exportRows(format string, rows []Row) []Row {
 	kept := make([]Row, 0, len(rows))
 	for _, row := range rows {
 		// Generic is an audit-capable CSV with explicit treatment and manual
 		// value/basis fields. Preserve excluded receipts and record-only rows
 		// there. Other import formats can auto-value unsupported assets or read
 		// a record as a disposal, so they receive only importable rows.
-		if format == apiGeneric || (!row.Excluded && row.taxImportable()) {
+		if format == apiGeneric {
+			kept = append(kept, row)
+			continue
+		}
+		if row.Excluded || !row.taxImportable() {
+			continue
+		}
+		// An import records coins, so an NFT trade goes in as the coins
+		// paid or received for it.
+		if row, ok := nftImportRow(row); ok {
 			kept = append(kept, row)
 		}
 	}
-	return writeCSV(out, format, kept)
+	return kept
 }
 
 // Internal preview transport retains pending and user-excluded receipts. It is
@@ -664,7 +678,7 @@ func writeCSV(out io.Writer, format string, rows []Row) error {
 		}
 
 	default: // fall through to koinly for unknown formats
-		return WriteCSV(out, apiKoinly, rows)
+		return writeCSV(out, apiKoinly, rows)
 	}
 	w.Flush()
 	return w.Error()

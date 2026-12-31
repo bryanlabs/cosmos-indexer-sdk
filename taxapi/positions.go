@@ -142,8 +142,13 @@ func (e *enginePositions) step(r Row) {
 	if (!r.isTaxable() && r.Category != genesisAllocation) || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam {
 		return
 	}
-	if r.Category == apiNFTSale || r.Category == apiNFTMint {
-		return
+	// NFTs are no position; the coins of an NFT trade are, as in Form 8949.
+	if isNFTTrade(r.Category) {
+		coin, ok := nftCoinLeg(r)
+		if !ok {
+			return
+		}
+		r = coin
 	}
 	k := e.key(r)
 	denoms[k] = r.Denom

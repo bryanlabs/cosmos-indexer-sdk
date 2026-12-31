@@ -94,56 +94,19 @@ func (s *Server) ibcSendDenomRows(chain string, events []tax.TaxableEvent) ([]ta
 	return applyIBCSendDenoms(events, debits), nil
 }
 
-// ibcSendDebits reads the coin_spent debits of the messages ids. Attributes
-// are read per event and in index order. Each amount pairs with the spender next
-// to it: the bank module writes the spender first, events a contract's message
-// re-emits carry their attributes sorted with the amount first, and a legacy
-// event can merge several pairs.
+// ibcSendDebits reads the coin_spent debits of the messages ids, by message
+// and spender (bankMoves).
 func (s *Server) ibcSendDebits(ids []uint) (map[uint]map[string][]string, error) {
-	type attribute struct {
-		MessageID uint
-		EventID   uint
-		Key       string
-		Value     string
+	moves, err := s.bankMoves(ids, false)
+	if err != nil {
+		return nil, err
 	}
 	out := map[uint]map[string][]string{}
-	for start := 0; start < len(ids); start += receiptEvidenceBatch {
-		end := min(start+receiptEvidenceBatch, len(ids))
-		var attrs []attribute
-		if err := s.db.Raw(`
-SELECT me.message_id, me.id AS event_id, k.key, a.value
-FROM message_events me
-JOIN message_event_types et ON et.id = me.message_event_type_id AND et.type = 'coin_spent'
-JOIN LATERAL (SELECT message_event_attribute_key_id, value, index FROM message_event_attributes WHERE message_event_id = me.id OFFSET 0) a ON true
-JOIN message_event_attribute_keys k ON k.id = a.message_event_attribute_key_id AND k.key IN ('spender', 'amount')
-WHERE me.message_id IN ?
-ORDER BY me.message_id, me.id, a.index`, ids[start:end]).Scan(&attrs).Error; err != nil {
-			return nil, fmt.Errorf("ibc send evidence batch %d/%d: %w", start/receiptEvidenceBatch+1, (len(ids)+receiptEvidenceBatch-1)/receiptEvidenceBatch, err)
+	for _, m := range moves {
+		if out[m.MessageID] == nil {
+			out[m.MessageID] = map[string][]string{}
 		}
-		var lastEvent uint
-		var spender, amount string
-		for _, a := range attrs {
-			if a.EventID != lastEvent {
-				lastEvent, spender, amount = a.EventID, "", ""
-			}
-			if a.Key == "spender" {
-				spender = a.Value
-			} else {
-				amount = a.Value
-			}
-			if spender == "" || amount == "" {
-				continue
-			}
-			if out[a.MessageID] == nil {
-				out[a.MessageID] = map[string][]string{}
-			}
-			for _, coin := range strings.Split(amount, ",") {
-				if coin = strings.TrimSpace(coin); coin != "" {
-					out[a.MessageID][spender] = append(out[a.MessageID][spender], coin)
-				}
-			}
-			spender, amount = "", ""
-		}
+		out[m.MessageID][m.Address] = append(out[m.MessageID][m.Address], m.Coin)
 	}
 	return out, nil
 }

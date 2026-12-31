@@ -157,7 +157,10 @@ type Server struct {
 	// feeMovesOff reads every fee at its stored payer, ignoring
 	// tax_fee_payer_moves (commission flows); feeMovePreview, set only by a
 	// read-only check, stands in for that table.
-	feeMovesOff    bool
+	feeMovesOff bool
+	// nftCoinsOff reads every NFT trade at its stored price, for the
+	// commission flows, which read its coins themselves.
+	nftCoinsOff    bool
 	feeMovePreview []FeePayerMove
 	// feeMovesSeen, shared with the readers made from s, records that
 	// tax_fee_payer_moves exists, so its presence is checked only until then.
@@ -631,6 +634,10 @@ func (s *Server) loadWalletRows(chain, addr string, start, end time.Time, refund
 	}
 	phases.next("ibc_send_denoms")
 	if events, err = s.ibcSendDenomRows(chain, events); err != nil {
+		return walletRows{}, err
+	}
+	phases.next("nft_coins")
+	if events, err = s.nftCoinRows(chain, addr, events); err != nil {
 		return walletRows{}, err
 	}
 	phases.next("stream_lots")

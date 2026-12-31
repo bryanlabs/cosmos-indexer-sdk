@@ -798,7 +798,9 @@ func anchorConfirmed(rows []Row, idx []int, m Row, sender string, a int) bool {
 
 // events gives each chain event among the rows its leaf: rows read for
 // different wallets of one transaction, message, sub index, category,
-// denom, amount, sender and receiver are one event, sending side first.
+// denom, amount, sender and receiver are one event, sending side first. The
+// two sides of an NFT sale hold what each paid or received, so their amounts
+// can differ.
 func events(rows []Row, idx []int) []*orderNode {
 	type key struct {
 		hash                                  string
@@ -813,6 +815,9 @@ func events(rows []Row, idx []int) []*orderNode {
 		k := key{
 			strings.ToUpper(r.TxHash), r.MessageID, r.SubIndex, r.Denom, r.Amount.String(),
 			strings.ToLower(strings.TrimSpace(r.From)), strings.ToLower(strings.TrimSpace(r.To)), r.Category, r.RewardTrigger,
+		}
+		if isNFTTrade(r.Category) {
+			k.denom, k.amount = "", ""
 		}
 		joined := false
 		for _, g := range at[k] {
@@ -945,14 +950,15 @@ func pruneNode(n *orderNode, live func(int) bool) *orderNode {
 }
 
 // lotInert reports whether the fungible lot engines leave a row's lots as
-// they are: a row they pass by, a record-only or tagged row, an NFT row.
+// they are: a row they pass by, a record-only or tagged row, an NFT row that
+// moved none of the wallet's coins.
 func lotInert(r Row) bool {
 	switch {
 	case engineSkips(r):
 		return true
 	case r.isRewardMove(), r.carryPair() != 0:
 		return false
-	case r.Category == apiNFTTransfer || r.Category == apiNFTSale || r.Category == apiNFTMint:
+	case r.Category == apiNFTTransfer, isNFTTrade(r.Category) && nftCoinDirection(r) == "":
 		return true
 	}
 	return (!r.isTaxable() && r.Category != genesisAllocation) || r.UserTag == TagInternalTransfer || r.UserTag == TagProtocolDeposit || r.UserTag == TagSpam
@@ -1387,7 +1393,7 @@ func queueText(e *engine8949, p *enginePositions) string {
 			var b strings.Builder
 			b.WriteString(name + " " + k)
 			for _, l := range q {
-				fmt.Fprintf(&b, " [%s %s %d %t %t %t %t %t %d %q %d %q]", l.qty, l.cost, l.date.UnixNano(), l.manual, l.basisUnknown, l.dateUnknown, l.genesis, l.userPriced, l.msgID, l.rewardWallet, l.rewardSub, l.denom)
+				fmt.Fprintf(&b, " [%s %s %d %t %t %t %t %t %d %q %d %q %q]", l.qty, l.cost, l.date.UnixNano(), l.manual, l.basisUnknown, l.dateUnknown, l.genesis, l.userPriced, l.msgID, l.rewardWallet, l.rewardSub, l.denom, l.note)
 			}
 			out = append(out, b.String())
 		}

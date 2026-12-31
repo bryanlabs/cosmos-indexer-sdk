@@ -65,6 +65,15 @@ k8s namespace `apps` as two trios (mainnet + a parallel `-testnet-*`):
   recipient (`GET /gifts-given`). The tag on a fee, swap leg, expense or NFT
   sale changes no figure, and a report without a sent gift is as in v44. The
   lost tag is unchanged: a disposal at market value.
+- Coins of an NFT trade (OPS-894, methodology v46, 2026-12-31): stored
+  `nft_sale` and `nft_mint` rows hold the price, not what the wallet paid or
+  received. `taxapi/nft_coins.go` sets each row at read time to the coins the
+  message's bank events moved for it and records the exceptions in the detail
+  key `nft_coin` (escrow, earlier_transfer, other_row, other_address, self,
+  not_established). `nftCoinLeg` then gives Form 8949 and positions the coin
+  side: a purchase disposes of the coins paid, a sale opens a lot of the coins
+  received. Tax-software imports carry the coin side only. Commission flows
+  switch it off (`nftCoinsOff`) and keep their own netting of sales.
 - Reporting currencies (OPS-761, methodology v37, 2026-12-20): `taxapi/fx.go`
   reads the public ECB EUR-base archive, caches a cross-rate per currency and
   UTC day in memory, and serves `GET /fx-series`. `reporting_currency` defaults
