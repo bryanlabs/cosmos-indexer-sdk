@@ -53,6 +53,7 @@ type eventRow struct {
 	DeclaredFee       string
 	PriceSource       string
 	RowKey            string
+	Detail            string
 }
 
 func (r eventRow) excluded() bool { return r.UserTreatment == "exclude" }
@@ -72,7 +73,7 @@ func parseGenericCSV(body []byte) ([]eventRow, error) {
 	}
 	need := []string{"date_utc", "tx_hash", "category", "direction", "asset", "denom", "amount", "unit_price_usd", "value_usd",
 		"from", "to", "validator_address", "reward_trigger", "user_treatment", "user_tag", "taxable", "price_missing", "price_implied",
-		"decimals_assumed", "fee_outcome_unknown", "declared_fee", "price_source", "row_key"}
+		"decimals_assumed", "fee_outcome_unknown", "declared_fee", "price_source", "row_key", "detail"}
 	for _, n := range need {
 		if _, ok := col[n]; !ok {
 			return nil, fmt.Errorf("generic CSV lacks column %s", n)
@@ -108,7 +109,7 @@ func parseGenericCSV(body []byte) ([]eventRow, error) {
 			UserTreatment: get("user_treatment"), UserTag: get("user_tag"), Taxable: get("taxable") == "true", PriceMissing: get("price_missing") == "true",
 			PriceImplied: get("price_implied") == "true", DecimalsAssumed: get("decimals_assumed") == "true",
 			FeeOutcomeUnknown: get("fee_outcome_unknown") == "true", DeclaredFee: get("declared_fee"),
-			PriceSource: get("price_source"), RowKey: get("row_key"),
+			PriceSource: get("price_source"), RowKey: get("row_key"), Detail: get("detail"),
 		})
 	}
 	return out, nil
@@ -139,6 +140,12 @@ func flowSign(category, direction string) (sign int, known bool, lsm bool) {
 	case "transfer", "reward", "commission", "ibc_in", "ibc_out", "fee", "swap", "nft_sale", "nft_mint", "income", "expense",
 		"gov_deposit", "gov_deposit_refund", "protocol_deposit", "protocol_withdrawal":
 		if dir == 0 {
+			return 0, false, false
+		}
+		return dir, true, false
+	case categorySlashLoss:
+		// Slashed ATOM is burned out of the wallet's stake.
+		if dir != -1 {
 			return 0, false, false
 		}
 		return dir, true, false

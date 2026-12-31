@@ -1,87 +1,82 @@
 package main
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"math/big"
+	"net/url"
 	"sort"
 
 	"github.com/shopspring/decimal"
-	"gorm.io/gorm"
 )
 
 // slashRecord is one slash of a validator the wallet delegated to, found on
 // our node. It stays in the private detail; the sanitized result has counts.
 type slashRecord struct {
 	Validator string `json:"validator"`
-	Height    int64  `json:"height"`
+	Period    string `json:"validator_period"`
 	Fraction  string `json:"fraction"`
 }
 
-// slashCount is the number of slashes of val in [lo, hi] on our node.
-func (r *runner) slashCount(val string, lo, hi int64) ([]string, error) {
-	var body struct {
-		Slashes []struct {
-			Fraction string `json:"fraction"`
-		} `json:"slashes"`
-	}
-	r.req.Node++
-	p := fmt.Sprintf("/cosmos/distribution/v1beta1/validators/%s/slashes?starting_height=%d&ending_height=%d&pagination.limit=200", val, lo, hi)
-	if err := r.getJSON(r.node, p, 0, &body); err != nil {
-		return nil, err
-	}
-	out := make([]string, len(body.Slashes))
-	for i, s := range body.Slashes {
-		out[i] = s.Fraction
-	}
-	return out, nil
-}
-
-// validatorSlashes finds each slash of val in [lo, hi] and its height by
-// bisection on the range filter.
-func (r *runner) validatorSlashes(val string, lo, hi int64) ([]slashRecord, error) {
-	all, err := r.slashCount(val, lo, hi)
-	if err != nil || len(all) == 0 {
-		return nil, err
-	}
+// validatorSlashes is every slash of val in a node's state at height, or in its
+// latest state for height 0. The query's starting_height and ending_height are
+// compared with each slash's validator period, not its block height (cosmos-sdk
+// x/distribution ValidatorSlashes), so they cannot select a block: the range is
+// left wide open and a block is told apart by reading the state before it and
+// after it.
+func (r *runner) validatorSlashes(base, val string, height int64) ([]slashRecord, error) {
 	var out []slashRecord
-	start := lo
-	for k := range all {
-		a, b := start, hi
-		for a < b {
-			m := a + (b-a)/2
-			n, err := r.slashCount(val, start, m)
-			if err != nil {
-				return nil, err
-			}
-			if len(n) >= 1 {
-				b = m
-			} else {
-				a = m + 1
-			}
+	next := ""
+	for {
+		var body struct {
+			Slashes []struct {
+				Period   string `json:"validator_period"`
+				Fraction string `json:"fraction"`
+			} `json:"slashes"`
+			Page struct {
+				NextKey string `json:"next_key"`
+			} `json:"pagination"`
 		}
-		out = append(out, slashRecord{Validator: val, Height: a, Fraction: all[k]})
-		start = a + 1
+		p := fmt.Sprintf("/cosmos/distribution/v1beta1/validators/%s/slashes?ending_height=%d&pagination.limit=100", url.PathEscape(val), int64(math.MaxInt64))
+		if next != "" {
+			p += "&pagination.key=" + url.QueryEscape(next)
+		}
+		r.req.Node++
+		if err := r.getJSON(base, p, height, &body); err != nil {
+			return nil, err
+		}
+		for _, s := range body.Slashes {
+			out = append(out, slashRecord{Validator: val, Period: s.Period, Fraction: s.Fraction})
+		}
+		if next = body.Page.NextKey; next == "" {
+			return out, nil
+		}
 	}
-	return out, nil
 }
 
-// firstActivity is the wallet's first indexed event height.
-func (r *runner) firstActivity(addr string) (int64, error) {
-	var h *int64
-	err := r.readTx(func(tx *gorm.DB) error {
-		r.req.DB++
-		return tx.Raw(`SELECT least((SELECT min(block_height) FROM taxable_events WHERE from_addr = ?), (SELECT min(block_height) FROM taxable_events WHERE to_addr = ?))`, addr, addr).Scan(&h).Error
-	})
-	if err != nil || h == nil {
-		return 0, fmt.Errorf("first activity unreadable")
+// slashedAt reports whether val was slashed in the block at height, from an
+// archive node: its state after the block holds a slash its state before the
+// block does not. Only the validator is named to the archive, never the wallet.
+func (r *runner) slashedAt(val string, height int64) (bool, error) {
+	if r.archive == "" {
+		return false, errors.New("no archive node")
 	}
-	return *h, nil
+	before, err := r.validatorSlashes(r.archive, val, height-1)
+	if err != nil {
+		return false, err
+	}
+	after, err := r.validatorSlashes(r.archive, val, height)
+	if err != nil {
+		return false, err
+	}
+	return len(after) > len(before), nil
 }
 
 // slashAttribution marks a native lots excess that slashes of the wallet's
-// validators after its first activity explain as class F3 (slashed principal
+// validators explain as class F3 (slashed principal
 // not reflected in lots). It never turns the check into a pass.
-func (r *runner) slashAttribution(c *checkResult, addr string, close holdings, rows []eventRow, closeH int64) map[string]any {
+func (r *runner) slashAttribution(c *checkResult, close holdings, rows []eventRow, closeH int64) map[string]any {
 	var nat [2]*big.Int
 	for _, e := range c.excess {
 		if e[0] == r.native {
@@ -104,34 +99,23 @@ func (r *runner) slashAttribution(c *checkResult, addr string, close holdings, r
 			}
 		}
 	}
-	first, err := r.firstActivity(addr)
-	if err != nil {
-		c.reason("SLASH_LOOKUP_FAILED")
-		return nil
-	}
 	names := make([]string, 0, len(vals))
 	for v := range vals {
 		names = append(names, v)
 	}
 	sort.Strings(names)
-	// Slashes are searched from the chain's start: a delegation can predate
-	// the wallet's first indexed event. Slashed principal shows as lots
+	// Every slash of this chain counts: a delegation can predate the wallet's
+	// first indexed event. Slashed principal shows as lots
 	// held at one token per share against shares worth tokens/share on
 	// chain, so the expected excess is the closing delegation times
 	// (1/rate - 1) for each slashed validator.
 	var recs []slashRecord
-	before := 0
 	expected := decimal.Zero
 	for _, v := range names {
-		s, err := r.validatorSlashes(v, 1, closeH)
+		s, err := r.validatorSlashes(r.node, v, closeH)
 		if err != nil {
 			c.reason("SLASH_LOOKUP_FAILED")
 			return nil
-		}
-		for _, x := range s {
-			if x.Height < first {
-				before++
-			}
 		}
 		recs = append(recs, s...)
 		if len(s) == 0 || close.Delegations[v] == nil {
@@ -152,7 +136,6 @@ func (r *runner) slashAttribution(c *checkResult, addr string, close holdings, r
 		pct = excessQ.Div(chain).Mul(decimal.NewFromInt(100)).StringFixed(6)
 	}
 	c.count("slashes", len(recs))
-	c.count("slashes_before_first_indexed_event", before)
 	explained := len(recs) > 0 && expected.IsPositive() &&
 		excessQ.Sub(expected).Abs().LessThanOrEqual(expected.Mul(decimal.RequireFromString("0.01")).Add(decimal.NewFromInt(int64(2*len(names)))))
 	switch {
@@ -166,7 +149,7 @@ func (r *runner) slashAttribution(c *checkResult, addr string, close holdings, r
 	if expected.IsPositive() {
 		ratio = excessQ.Div(expected).StringFixed(6)
 	}
-	return map[string]any{"slashes": recs, "lot_excess_percent_of_chain": pct, "excess_over_expected": ratio, "first_activity_height": first, "close_height": closeH}
+	return map[string]any{"slashes": recs, "lot_excess_percent_of_chain": pct, "excess_over_expected": ratio, "close_height": closeH}
 }
 
 // validatorRate is tokens per share of val at height.

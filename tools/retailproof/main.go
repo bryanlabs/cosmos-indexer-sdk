@@ -55,6 +55,7 @@ type requestLog struct {
 
 type runner struct {
 	api, node, oracle string
+	archive           string
 	db                *gorm.DB
 	client            *http.Client
 	req               requestLog
@@ -72,6 +73,7 @@ func main() {
 		label       = flag.String("label", "", "wallet label, e.g. W01")
 		api         = flag.String("api", "http://cosmos-tax-sdk-api:8082", "tax API base (in-cluster)")
 		node        = flag.String("node", "http://gaia-cosmoshub-4-fullnode-rpc.fullnodes.svc.cluster.local:1317", "our node REST")
+		archive     = flag.String("archive", "https://api.cosmoshub-4-archive.citizenweb3.com", "archive node REST, asked only about validators")
 		oracle      = flag.String("oracle", "http://wasm-indexer:8080", "price oracle base")
 		year        = flag.Int("year", 2026, "tax year")
 		asOf        = flag.String("as-of", "", "closing day (inclusive, UTC); default: last built balance day inside the year")
@@ -111,7 +113,8 @@ func main() {
 		log.Fatalf("db: %v", err)
 	}
 	r := &runner{api: strings.TrimRight(*api, "/"), node: strings.TrimRight(*node, "/"), oracle: strings.TrimRight(*oracle, "/"),
-		db: db, client: &http.Client{Timeout: 5 * time.Minute}, native: *native, oracleCache: map[string]oracleAnswer{}, maxOracle: *maxOracle, hifo: *hifo, excludeLM: *excludeLM}
+		archive: strings.TrimRight(*archive, "/"),
+		db:      db, client: &http.Client{Timeout: 5 * time.Minute}, native: *native, oracleCache: map[string]oracleAnswer{}, maxOracle: *maxOracle, hifo: *hifo, excludeLM: *excludeLM}
 	started := time.Now()
 	res := r.run(set, *label, *year, *asOf, *eventCap)
 	res.Millis = time.Since(started).Milliseconds()
@@ -403,7 +406,7 @@ func (r *runner) checkWallet(res *walletResult, tag, addr, joint string, start, 
 		} else {
 			pc := positionsVsChain(pos.Positions, closeDay, r.native, excludedDenoms, r.decimal)
 			pc.Source = "tax_balance_days closing holdings"
-			if sl := r.slashAttribution(&pc, addr, closeDay, rows, closeH); sl != nil {
+			if sl := r.slashAttribution(&pc, closeDay, rows, closeH); sl != nil {
 				res.private["slashes"+tag] = sl
 			}
 			if !strings.EqualFold(pos.Address, addr) {
@@ -417,6 +420,11 @@ func (r *runner) checkWallet(res *walletResult, tag, addr, joint string, start, 
 			res.add(pc, 0, tag)
 		}
 	}
+
+	ts := time.Now()
+	sr := slashRowsVsChain(rows, r.native, r.blockTime, r.slashedAt)
+	sr.Source = "an archive node's slashes of the row's validator before and after the row's block"
+	res.add(sr, time.Since(ts).Milliseconds(), tag)
 
 	// (b) every reward once, and at its day's price.
 	t3 := time.Now()

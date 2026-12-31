@@ -8,32 +8,40 @@ import (
 	"testing"
 )
 
-func TestValidatorSlashesBisection(t *testing.T) {
-	heights := []int64{1200, 98765}
+// slashNode answers the slashes query as the chain does: from the state at the
+// asked height, filtered by validator period, never by block height.
+func slashNode(t *testing.T, periodAt map[int64]int64) *runner {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
-		lo, _ := strconv.ParseInt(q.URL.Query().Get("starting_height"), 10, 64)
+		state, _ := strconv.ParseInt(q.Header.Get("x-cosmos-block-height"), 10, 64)
 		hi, _ := strconv.ParseInt(q.URL.Query().Get("ending_height"), 10, 64)
-		out := `{"slashes":[`
-		n := 0
-		for _, h := range heights {
-			if h >= lo && h <= hi {
-				if n > 0 {
+		out := ""
+		for h, period := range periodAt {
+			if (state == 0 || h <= state) && period <= hi {
+				if out != "" {
 					out += ","
 				}
-				out += fmt.Sprintf(`{"validator_period":"1","fraction":"0.0001%d"}`, h%10)
-				n++
+				out += fmt.Sprintf(`{"validator_period":"%d","fraction":"0.0001"}`, period)
 			}
 		}
-		fmt.Fprint(w, out+`]}`)
+		fmt.Fprintf(w, `{"slashes":[%s],"pagination":{"next_key":null}}`, out)
 	}))
-	defer srv.Close()
-	r := &runner{node: srv.URL, client: srv.Client()}
-	got, err := r.validatorSlashes("v", 1000, 200000)
-	if err != nil || len(got) != 2 || got[0].Height != 1200 || got[1].Height != 98765 {
-		t.Fatalf("got %+v %v", got, err)
+	t.Cleanup(srv.Close)
+	return &runner{node: srv.URL, archive: srv.URL, client: srv.Client()}
+}
+
+func TestSlashedAtReadsTheBlock(t *testing.T) {
+	r := slashNode(t, map[int64]int64{1200: 13, 98765: 40})
+	for h, want := range map[int64]bool{1199: false, 1200: true, 1201: false, 98765: true, 13: false} {
+		if got, err := r.slashedAt("v", h); err != nil || got != want {
+			t.Errorf("height %d: %v %v, want %v", h, got, err, want)
+		}
 	}
-	got, _ = r.validatorSlashes("v", 1201, 200000)
-	if len(got) != 1 || got[0].Height != 98765 {
-		t.Fatalf("lower bound ignored: %+v", got)
+	all, err := r.validatorSlashes(r.node, "v", 0)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("got %+v %v", all, err)
+	}
+	r.archive = ""
+	if _, err := r.slashedAt("v", 1200); err == nil {
+		t.Fatal("no archive must be an error")
 	}
 }
