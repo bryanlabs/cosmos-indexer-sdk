@@ -43,20 +43,21 @@ only the new Gaia namespace misses actual early-2025 messages.
 The tagged source of each release and its pinned SDK, ibc-go, ICS, wasmd,
 CometBFT and packet-forward versions was compared with the release before it,
 patch releases included, and the index was checked from 22953640 through
-26440899. v22 and v24 are reviewed for what each of them changed. Two are not:
+26440899. All four are reviewed for what each of them changed. The review found
+two changes the parser missed, both handled since:
 
 - v21: `MsgCancelProposal` works from v21 on (the upgrade sets its refund
-  share). It refunds part of each deposit and burns the rest. The parser
-  reviewed (d220a5c) books neither and holds back the report of any wallet the
-  message names. None ran in v21 through v24; one ran later, at 34125589.
+  share). It refunds part of each deposit and burns the rest, and both are
+  booked (`tax/govcancel.go`). None ran in v21 through v24; one ran later, at
+  34125589.
 - v23: a received IBC packet can call a contract. When the Skip router forwards
-  such a packet it pays a relay fee to a wallet, and no row credits it. 133
+  such a packet it pays a relay fee to a wallet, booked by `skipFeeEvents`. 133
   transactions under v23 and 77 under v24, two receiving wallets.
 
 `TestGaiaReviewMainnetMessages` holds one real message per change, compared
 with the rows production stores and with the coins the bank module moved.
-`TestGaiaReviewKnownGaps` holds the messages whose stored rows do not follow the
-coins, each with the rows it should have. Two of its shapes are older than v21:
+`TestGaiaReviewKnownGaps` holds the messages whose rows did not follow the coins
+before these fixes, each with the rows it has now. Two of its shapes are older than v21:
 a tokenization that names another account as record owner, and a redemption by a
 wallet with its own withdraw address.
 

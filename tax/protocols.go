@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	sdkmath "cosmossdk.io/math"
 	indexerTxTypes "github.com/DefiantLabs/cosmos-indexer/cosmos/modules/tx"
 	sdk "github.com/cosmos/cosmos-sdk/types"
 )
@@ -886,7 +887,7 @@ func skipForwardEvents(log *indexerTxTypes.LogMessage) []TaxableEvent {
 			continue
 		}
 		a := attrMap(ev)
-		if contractKind(a[attributeContractAddress]) == contractRoleRouter && (a[attributeAction] == "dispatch_action_ibc_transfer" || a[attributeAction] == "execute_ibc_transfer" || a[attributeAction] == "dispatch_action_ibc_eureka_transfer") {
+		if isSkipRouter(a[attributeContractAddress]) && (a[attributeAction] == "dispatch_action_ibc_transfer" || a[attributeAction] == "execute_ibc_transfer" || a[attributeAction] == "dispatch_action_ibc_eureka_transfer") {
 			routed = true
 		}
 	}
@@ -912,10 +913,56 @@ func skipForwardEvents(log *indexerTxTypes.LogMessage) []TaxableEvent {
 	return out
 }
 
+// earlierSkipContracts are the callback adapter and entry point Skip Go used
+// on the Hub before the registered pair. They count as routers only for packets
+// the Hub routes onward, so a wallet's own calls keep their rows.
+var earlierSkipContracts = map[string]string{
+	"cosmos198plfkpwzpxxrlpvprhfmdkcf3frpa7kvduq9cw8lh02mm327tgqhh3s55": "Skip Go IBC callback adapter (earlier)",
+	"cosmos1zvesudsdfxusz06jztpph4d3h5x6veglqsspxns2v2jqml9nhywshhfp5j": "Skip Go entry point (earlier)",
+}
+
+// isSkipRouter reports whether an address is a Skip Go contract that routes
+// received packets onward.
+func isSkipRouter(addr string) bool {
+	return contractKind(addr) == contractRoleRouter || earlierSkipContracts[addr] != ""
+}
+
+// skipFeeEvents records the relay fee a Skip Go router paid out of a packet it
+// forwards: the router's own event names the fee and its receiver, and the
+// bank moved exactly that coin from the router to it. The receiver is a plain
+// account the packet does not name, so no other row credits it. The row has
+// the shape the same payment has in a wallet's own contract call.
+func skipFeeEvents(log *indexerTxTypes.LogMessage) []TaxableEvent {
+	var out []TaxableEvent
+	for _, ev := range log.Events {
+		if ev.Type != eventWasm {
+			continue
+		}
+		a := attrMap(ev)
+		router, denom, receiver := a[attributeContractAddress], a[attrEurekaFeeDenom], a[attrEurekaFeeReceiver]
+		if !isSkipRouter(router) || denom == "" || receiver == "" {
+			continue
+		}
+		fee, ok := sdkmath.NewIntFromString(a[attrEurekaFeeAmount])
+		if !ok || !fee.IsPositive() || !legPaid(log, router, receiver, denom, fee) {
+			continue
+		}
+		extra := map[string]string{detailFallback: fallbackBank}
+		if name := earlierSkipContracts[router]; name != "" {
+			extra[detailProtocol], extra["name"] = "Skip Go", name
+		}
+		out = append(out, TaxableEvent{
+			Category: string(CategoryTransfer), FromAddr: router, ToAddr: receiver,
+			Amount: fee.String(), Denom: denom, Detail: contractDetail(router, extra),
+		})
+	}
+	return out
+}
+
 // isSkipRouterHop reports whether an inbound packet was received by a Skip Go
 // adapter contract rather than an end user.
 func isSkipRouterHop(log *indexerTxTypes.LogMessage, receiver string) bool {
-	if contractKind(receiver) != contractRoleRouter {
+	if !isSkipRouter(receiver) {
 		return false
 	}
 	return len(skipForwardEvents(log)) > 0

@@ -407,6 +407,7 @@ func classifyWithState(cosmosMsg sdk.Msg, log *indexerTxTypes.LogMessage, state 
 			events = append(events, e)
 		}
 		events = append(events, skipForwardEvents(log)...)
+		state.late = append(state.late, skipFeeEvents(log)...)
 
 	// IBC channel v2 send: an outbound transfer, same as v1 MsgTransfer. The
 	// payload is solidity-ABI encoded for the Ethereum bridge, so the amount,
@@ -482,6 +483,7 @@ func classifyWithState(cosmosMsg sdk.Msg, log *indexerTxTypes.LogMessage, state 
 		}
 		events = append(events, e)
 		events = append(events, skipForwardEvents(log)...)
+		state.late = append(state.late, skipFeeEvents(log)...)
 	}
 
 	// Supplement rows of contract messages go after every other row of the
