@@ -54,6 +54,7 @@ var MessageTypeURLs = []string{
 	typeURLGovSubmitProposal,
 	typeURLLegacyGovDeposit,
 	typeURLLegacyGovSubmitProposal,
+	TypeURLGovCancelProposal,
 	typeURLWithdrawDelegatorReward,
 	"/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission",
 	typeURLAuthzExec,
@@ -249,6 +250,12 @@ func classifyWithState(cosmosMsg sdk.Msg, log *indexerTxTypes.LogMessage, state 
 		events = append(events, govDepositEvents(log, m.Depositor)...)
 	case *govv1beta1.MsgSubmitProposal:
 		events = append(events, govDepositEvents(log, m.Proposer)...)
+	case *MsgCancelProposal:
+		rows, issue := cancelProposalEvents(log)
+		events = append(events, rows...)
+		if issue != "" {
+			state.issues = append(state.issues, issue)
+		}
 
 	// Tokenizing or redeeming LSM shares auto-withdraws the delegator's pending
 	// rewards exactly like a delegate does, and redeeming also settles the
@@ -258,13 +265,14 @@ func classifyWithState(cosmosMsg sdk.Msg, log *indexerTxTypes.LogMessage, state 
 		events = append(events, withdrawAddressPaid(state, log, m.DelegatorAddress, "tokenize", delegatorRewardEvents(log, m.DelegatorAddress, "tokenize"))...)
 		events = append(events, lsmRecordEvents(log, m.DelegatorAddress)...)
 	case *MsgRedeemTokensForShares:
-		events = append(events, redeemOwnRewardEvents(log, m.DelegatorAddress, m.AmountRaw)...)
+		own := redeemOwnRewardEvents(log, m.DelegatorAddress, m.AmountRaw)
 		payee := redeemRecordPayee(log, m.DelegatorAddress)
-		for _, e := range tokenizeShareRewardEvents(log, m.DelegatorAddress, shareDenomValidator(m.AmountRaw)) {
-			e.RewardTrigger = "redeem"
-			e.ToAddr = payee
-			events = append(events, e)
+		record := tokenizeShareRewardEvents(log, m.DelegatorAddress, shareDenomValidator(m.AmountRaw))
+		for i := range record {
+			record[i].RewardTrigger = "redeem"
+			record[i].ToAddr = payee
 		}
+		events = append(events, redeemRewardsPaid(state, log, m.DelegatorAddress, m.AmountRaw, own, record)...)
 		events = append(events, lsmRecordEvents(log, m.DelegatorAddress)...)
 	case *MsgTransferTokenizeShareRecord:
 		events = append(events, lsmRecordEvents(log, m.Sender)...)
@@ -1021,21 +1029,7 @@ func redeemOwnRewardEvents(log *indexerTxTypes.LogMessage, delegator string, raw
 // payee or the payee also received the redeemer's own reward, which marks it
 // as the redeemer's withdraw address; two payees prove neither.
 func redeemRecordPayee(log *indexerTxTypes.LogMessage, redeemer string) string {
-	payee := ""
-	for _, ev := range log.Events {
-		if ev.Type != eventWithdrawTokenizeShareReward {
-			continue
-		}
-		for _, a := range ev.Attributes {
-			if a.Key != attributeWithdrawAddress {
-				continue
-			}
-			if payee != "" && payee != a.Value {
-				return redeemer
-			}
-			payee = a.Value
-		}
-	}
+	payee := recordRewardPayee(log)
 	if payee == "" || payee == redeemer {
 		return redeemer
 	}

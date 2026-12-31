@@ -782,9 +782,9 @@ func TestNFTCoinsStoredReportPostgres(t *testing.T) {
 	first := waitTaggedPreview(t, s, wallet, nil)
 	var before ReportJob
 	require.NoError(t, s.db.First(&before).Error)
-	require.True(t, strings.HasPrefix(before.Key, "v46|"))
+	require.True(t, strings.HasPrefix(before.Key, "v47|"))
 	require.NoError(t, s.db.Model(&ReportJob{}).Where("id = ?", before.ID).UpdateColumns(map[string]any{
-		"key": "v45" + strings.TrimPrefix(before.Key, "v46"), apiCSV: "stored by v45",
+		"key": "v46" + strings.TrimPrefix(before.Key, "v47"), apiCSV: "stored by v46",
 	}).Error)
 	var stored, after ReportJob
 	require.NoError(t, s.db.First(&stored, before.ID).Error)

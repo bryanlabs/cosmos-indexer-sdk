@@ -526,6 +526,16 @@ func TestKnownRowsEqualBaseParser(t *testing.T) {
 			t.Fatalf("%s: %v", n, err)
 		}
 		known := classifyWithState(msg, log, &classificationState{}, 1, "")
+		if n == "lsm-tokenize" {
+			// 4e7f529 sent the shares to the record owner. Since then the
+			// delegator keeps them and the record is a row of its own.
+			owner := known[len(known)-1]
+			if owner.Category != string(CategoryShareRecord) || owner.FromAddr != known[len(known)-2].FromAddr {
+				t.Fatalf("%s: last row is not the record's: %s", n, summary(known))
+			}
+			known = known[:len(known)-1]
+			known[len(known)-1].ToAddr = owner.ToAddr
+		}
 		if got := summary(known); got != string(want) {
 			t.Fatalf("%s: known rows differ from the 4e7f529 parser\ngot:\n%s\nwant:\n%s", n, got, want)
 		}

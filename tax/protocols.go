@@ -625,6 +625,12 @@ func stakingCoins(raw, denom string) (sdk.Coins, error) {
 // lsmRecordEvents records the conversions the Liquid Staking Module performs.
 // Tokenizing turns a delegation into a transferable share token and redeeming
 // turns it back; both keep the same economic position, so they are record-only.
+//
+// The module mints the share tokens to the delegator. share_owner is the
+// account the message names to own the share record, which only decides who
+// collects the record's staking rewards. That account receives no tokens, so
+// the conversion is the delegator's alone and the record gets its own row,
+// the one a later transfer of the record is booked as.
 func lsmRecordEvents(log *indexerTxTypes.LogMessage, delegator string) []TaxableEvent {
 	var out []TaxableEvent
 	if log == nil {
@@ -645,12 +651,11 @@ func lsmRecordEvents(log *indexerTxTypes.LogMessage, delegator string) []Taxable
 			if err != nil || who == "" {
 				continue
 			}
-			owner := a["share_owner"]
-			if owner == "" {
-				owner = who
-			}
 			for _, c := range coins {
-				out = append(out, TaxableEvent{Category: string(CategoryTokenizeShares), FromAddr: who, ToAddr: owner, Amount: c.Amount.String(), Denom: c.Denom, ValidatorAddress: a[attributeValidator], Detail: detailJSON(map[string]string{"share_record_id": a["share_record_id"], "bonded_amount": a[attributeAmount]})})
+				out = append(out, TaxableEvent{Category: string(CategoryTokenizeShares), FromAddr: who, ToAddr: who, Amount: c.Amount.String(), Denom: c.Denom, ValidatorAddress: a[attributeValidator], Detail: detailJSON(map[string]string{attributeShareRecordID: a[attributeShareRecordID], "bonded_amount": a[attributeAmount]})})
+			}
+			if owner := a[attributeShareOwner]; owner != "" && owner != who {
+				out = append(out, shareRecordRow(who, owner, a[attributeShareRecordID]))
 			}
 		case "redeem_shares":
 			who := a[attributeDelegator]
@@ -669,13 +674,17 @@ func lsmRecordEvents(log *indexerTxTypes.LogMessage, delegator string) []Taxable
 				out = append(out, TaxableEvent{Category: string(CategoryRedeemShares), FromAddr: who, ToAddr: who, Amount: c.Amount.String(), Denom: c.Denom, ValidatorAddress: a[attributeValidator], Detail: detail})
 			}
 		case "transfer_tokenize_share_record":
-			if a[attributeSender] == "" || a["share_owner"] == "" {
+			if a[attributeSender] == "" || a[attributeShareOwner] == "" {
 				continue
 			}
-			out = append(out, TaxableEvent{Category: string(CategoryShareRecord), FromAddr: a[attributeSender], ToAddr: a["share_owner"], Detail: detailJSON(map[string]string{"share_record_id": a["share_record_id"]})})
+			out = append(out, shareRecordRow(a[attributeSender], a[attributeShareOwner], a[attributeShareRecordID]))
 		}
 	}
 	return out
+}
+
+func shareRecordRow(from, owner, recordID string) TaxableEvent {
+	return TaxableEvent{Category: string(CategoryShareRecord), FromAddr: from, ToAddr: owner, Detail: detailJSON(map[string]string{attributeShareRecordID: recordID})}
 }
 
 // redeemedTokens returns the staking tokens a redemption delegated back to

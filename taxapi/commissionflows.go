@@ -1239,9 +1239,9 @@ func flowEventFromRow(e tax.TaxableEvent, addr, native string) (flowEvent, bool)
 	if e.RewardTrigger == flowStreamExit && e.FromAddr == addr && e.ToAddr != addr {
 		return flowEvent{}, false
 	}
-	// A tokenize row names the delegator as From and the share-record owner
-	// as To. Only the delegator's native stake leaves its pool. Receiving the
-	// record does not spend the recipient's stake or credit liquid ATOM.
+	// Rows written before the tokenize fix name the share-record owner as To.
+	// Only the delegator's native stake leaves its pool. Receiving the record
+	// does not spend the recipient's stake or credit liquid ATOM.
 	if e.Category == flowCatTokenize && e.FromAddr != addr {
 		return flowEvent{}, false
 	}

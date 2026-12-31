@@ -35,10 +35,10 @@ import (
 // be replayed from the stored event log: the event-only types ReconstructMsg
 // rebuilds, authz (handled event by event), validator commission (kept
 // from the stored rows with the operator address verified) and the pre-v24
-// SDK fork's tokenize-share reward messages, which are always stored with
-// their bytes.
+// SDK fork's tokenize-share messages, which are always stored with their
+// bytes.
 var urls = append(append(append([]string{}, tax.ReplayableTypeURLs...), refundLifecycleTypeURLs...), "/cosmos.distribution.v1beta1.MsgWithdrawValidatorCommission", "/cosmos.authz.v1beta1.MsgExec",
-	tax.LegacyTypeURLRedeemTokensForShares, tax.LegacyTypeURLWithdrawTokenizeShareReward, tax.LegacyTypeURLWithdrawAllTokenizeShareReward)
+	tax.LegacyTypeURLTokenizeShares, tax.LegacyTypeURLRedeemTokensForShares, tax.LegacyTypeURLWithdrawTokenizeShareReward, tax.LegacyTypeURLWithdrawAllTokenizeShareReward)
 
 // refundLifecycleTypeURLs are the IBC timeout and acknowledgement messages that
 // book refunds. ReconstructMsg cannot rebuild them from events, so they are
@@ -871,6 +871,9 @@ func repairCodec() (codectypes.AnyUnpacker, error) {
 		m[k] = v
 	}
 	for k, v := range tax.ProviderMsgTypes() {
+		m[k] = v
+	}
+	for k, v := range tax.GovMsgTypes() {
 		m[k] = v
 	}
 	for k, v := range tax.LiquidityMsgTypes() {

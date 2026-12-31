@@ -4,8 +4,8 @@ package tax
 // so they need no classification. A decoded message whose type is neither here
 // nor in MessageTypeURLs holds a report back until it is classified, because
 // it may have moved coins the tax layer never saw. Types that can move coins
-// (MsgCancelProposal burns part of a deposit, MsgStoreAndInstantiateContract
-// can carry funds) stay out of this list on purpose. An interchain account's
+// (MsgStoreAndInstantiateContract can carry funds) stay out of this list on
+// purpose. An interchain account's
 // MsgSendTx moves coins only on the host chain, from the host account, never
 // the owner's Cosmos Hub balance.
 var NoTaxEffectTypeURLs = []string{

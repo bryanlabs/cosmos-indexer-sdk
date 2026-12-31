@@ -91,7 +91,7 @@ func TestReadinessRetainedEvidencePostgres(t *testing.T) {
 
 	// A type with no tax decision blocks only once a message of it exists.
 	require.NoError(t, database.Exec("DELETE FROM pg_temp.failed_txes").Error)
-	require.NoError(t, database.Exec("INSERT INTO pg_temp.message_types VALUES (3,'/cosmos.gov.v1.MsgCancelProposal')").Error)
+	require.NoError(t, database.Exec("INSERT INTO pg_temp.message_types VALUES (3,'/cosmwasm.wasm.v1.MsgStoreAndInstantiateContract')").Error)
 	check(wallet, true, 0, 0, 0)
 	require.NoError(t, database.Exec("UPDATE pg_temp.messages SET message_type_id=3").Error)
 	r, err := server.classificationReadiness(apiMainnet, wallet, start, end)

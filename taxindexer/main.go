@@ -50,6 +50,11 @@ func main() {
 	if err := indexer.RegisterCustomMsgTypesByTypeURLs(tax.ProviderMsgTypes()); err != nil {
 		log.Fatalf("tax-indexer: registering provider message types: %v", err)
 	}
+	// Cancelling a governance proposal came with SDK v0.50. It returns part of
+	// each deposit and burns the rest. See tax/govcancel.go.
+	if err := indexer.RegisterCustomMsgTypesByTypeURLs(tax.GovMsgTypes()); err != nil {
+		log.Fatalf("tax-indexer: registering governance message types: %v", err)
+	}
 	if err := indexer.RegisterCustomMsgTypesByTypeURLs(tax.IBCClientV2MsgTypes()); err != nil {
 		log.Fatalf("tax-indexer: registering IBC client v2 message types: %v", err)
 	}

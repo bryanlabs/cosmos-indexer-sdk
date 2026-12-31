@@ -107,7 +107,90 @@ func anchorWithdrawalMoves(events []TaxableEvent) {
 	}
 }
 
+// redeemRewardsPaid is withdrawAddressPaid for a tokenize-share redeem, which
+// pays out two rewards. The redeemer's own comes from the distribution module
+// like any other; that module also pays the redeemed record's account, which
+// is no withdraw address and is left out of the pairing. The record's reward
+// is then paid by that account, to the one address its events name, and moves
+// there when the redeemer is booked for it and the address is another account.
+func redeemRewardsPaid(state *classificationState, log *indexerTxTypes.LogMessage, delegator string, rawShares []byte, own, record []TaxableEvent) []TaxableEvent {
+	const trigger = "redeem"
+	skip := ""
+	if _, id := shareDenomRecord(rawShares); id != "" {
+		skip = lsmRecordAccount(id)
+	}
+	moves, refused := withdrawAddressEventsExcept(log, delegator, trigger, own, skip)
+	if refused != "" {
+		state.refused = append(state.refused, refused)
+	}
+	if payee := recordRewardPayee(log); payee != "" && payee != delegator {
+		for _, e := range record {
+			if e.ToAddr == delegator {
+				moves = addMove(moves, withdrawMove(delegator, payee, trigger, e.Amount, e.Denom))
+			}
+		}
+	}
+	rows := append(append([]TaxableEvent{}, own...), record...)
+	if len(moves) != 0 {
+		tagWithdrawal(state, delegator, rows, moves)
+	}
+	state.paid = append(state.paid, moves...)
+	return rows
+}
+
+// recordRewardPayee is the one address the log's tokenize-share rewards were
+// paid to, or "" when they name none or several.
+func recordRewardPayee(log *indexerTxTypes.LogMessage) string {
+	payee := ""
+	for _, ev := range log.Events {
+		if ev.Type != eventWithdrawTokenizeShareReward {
+			continue
+		}
+		for _, a := range ev.Attributes {
+			if a.Key != attributeWithdrawAddress {
+				continue
+			}
+			if payee != "" && payee != a.Value {
+				return ""
+			}
+			payee = a.Value
+		}
+	}
+	return payee
+}
+
+func withdrawMove(delegator, recipient, trigger, amount, denom string) TaxableEvent {
+	return TaxableEvent{
+		Category: string(CategoryTransfer), FromAddr: delegator, ToAddr: recipient,
+		Amount: amount, Denom: denom, RewardTrigger: TriggerWithdrawAddress,
+		Detail: detailJSON(map[string]string{detailProtocol: moduleDistribution, detailRewardTrigger: trigger}),
+	}
+}
+
+// addMove adds m to the move of the same coin to the same address, or as a
+// new one.
+func addMove(moves []TaxableEvent, m TaxableEvent) []TaxableEvent {
+	for i := range moves {
+		if moves[i].ToAddr != m.ToAddr || moves[i].Denom != m.Denom {
+			continue
+		}
+		a, okA := sdkmath.NewIntFromString(moves[i].Amount)
+		b, okB := sdkmath.NewIntFromString(m.Amount)
+		if okA && okB {
+			moves[i].Amount = a.Add(b).String()
+			return moves
+		}
+	}
+	return append(moves, m)
+}
+
 func withdrawAddressEvents(log *indexerTxTypes.LogMessage, delegator, trigger string, rewards []TaxableEvent) ([]TaxableEvent, string) {
+	return withdrawAddressEventsExcept(log, delegator, trigger, rewards, "")
+}
+
+// withdrawAddressEventsExcept pairs as withdrawAddressPaid describes, without
+// the module's payments to skip.
+func withdrawAddressEventsExcept(log *indexerTxTypes.LogMessage, delegator, trigger string, rewards []TaxableEvent, skip string) ([]TaxableEvent, string) {
 	if log == nil || delegator == "" {
 		return nil, ""
 	}
@@ -135,7 +218,7 @@ func withdrawAddressEvents(log *indexerTxTypes.LogMessage, delegator, trigger st
 	recipient := ""
 	paid := map[string]sdkmath.Int{}
 	for _, p := range transferRuns(log, distributionModuleAddress) {
-		if !p.coins.IsAllPositive() {
+		if !p.coins.IsAllPositive() || skip != "" && p.recipient == skip {
 			continue
 		}
 		if p.recipient == delegator {
@@ -166,11 +249,7 @@ func withdrawAddressEvents(log *indexerTxTypes.LogMessage, delegator, trigger st
 		if !ok || !got.IsPositive() {
 			continue
 		}
-		out = append(out, TaxableEvent{
-			Category: string(CategoryTransfer), FromAddr: delegator, ToAddr: recipient,
-			Amount: sdkmath.MinInt(got, booked[denom]).String(), Denom: denom, RewardTrigger: TriggerWithdrawAddress,
-			Detail: detailJSON(map[string]string{detailProtocol: moduleDistribution, detailRewardTrigger: trigger}),
-		})
+		out = append(out, withdrawMove(delegator, recipient, trigger, sdkmath.MinInt(got, booked[denom]).String(), denom))
 	}
 	return out, ""
 }

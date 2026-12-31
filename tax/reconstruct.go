@@ -63,6 +63,8 @@ func ReconstructMsg(typeURL string, log *indexerTxTypes.LogMessage) (sdk.Msg, er
 		return &govv1beta1.MsgDeposit{Depositor: sender}, needSender()
 	case typeURLLegacyGovSubmitProposal:
 		return &govv1beta1.MsgSubmitProposal{Proposer: sender}, needSender()
+	case TypeURLGovCancelProposal:
+		return &MsgCancelProposal{Proposer: sender}, needSender()
 	case TypeURLTokenizeShares:
 		return &MsgTokenizeShares{DelegatorAddress: sender}, needSender()
 	case LegacyTypeURLTokenizeShares:
@@ -74,7 +76,7 @@ func ReconstructMsg(typeURL string, log *indexerTxTypes.LogMessage) (sdk.Msg, er
 		}
 		return &LegacyMsgTokenizeShares{MsgTokenizeShares{DelegatorAddress: sender}}, nil
 	case TypeURLRedeemTokensForShares:
-		return &MsgRedeemTokensForShares{DelegatorAddress: sender}, needSender()
+		return &MsgRedeemTokensForShares{DelegatorAddress: sender, AmountRaw: redeemedShares(log)}, needSender()
 	case TypeURLTransferTokenizeShareRecord:
 		return &MsgTransferTokenizeShareRecord{Sender: sender}, needSender()
 	case TypeURLWithdrawTokenizeShareReward:
@@ -195,10 +197,30 @@ func tokenizeDelegatorIs(log *indexerTxTypes.LogMessage, sender string) error {
 	return nil
 }
 
+// redeemedShares encodes the share coin the redeem_shares event names as the
+// message carries it, so a rebuilt redeem knows its record as an original one
+// does. More than one redeem, or a coin that does not parse, names none.
+func redeemedShares(log *indexerTxTypes.LogMessage) []byte {
+	var out []byte
+	for _, e := range log.Events {
+		if e.Type != eventRedeemShares {
+			continue
+		}
+		c, err := sdk.ParseCoinNormalized(attrMap(e)[attributeAmount])
+		if err != nil || out != nil {
+			return nil
+		}
+		if out, err = c.Marshal(); err != nil {
+			return nil
+		}
+	}
+	return out
+}
+
 // ReplayableTypeURLs lists the message types ReconstructMsg can rebuild from
 // events alone, so a repair can replay them without an archive node.
-// The legacy tokenize rebuilds too but is not listed: this list is the set
-// taxrepair's full replay walks, and the legacy tokenize has never been in it.
+// The legacy tokenize rebuilds too but is not listed: every one is stored with
+// its bytes, and taxrepair adds it to the set it walks from there.
 var ReplayableTypeURLs = []string{
 	typeURLDelegate,
 	typeURLUndelegate,
@@ -209,6 +231,7 @@ var ReplayableTypeURLs = []string{
 	typeURLGovSubmitProposal,
 	typeURLLegacyGovDeposit,
 	typeURLLegacyGovSubmitProposal,
+	TypeURLGovCancelProposal,
 	TypeURLTokenizeShares,
 	TypeURLRedeemTokensForShares,
 	TypeURLTransferTokenizeShareRecord,
