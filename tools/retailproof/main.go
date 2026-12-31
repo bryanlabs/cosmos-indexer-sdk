@@ -471,7 +471,7 @@ func (r *runner) checkWallet(res *walletResult, tag, addr, joint string, start, 
 				hc.reason(fmt.Sprintf("HIFO_FETCH_%d_%d", s1, s2))
 				res.add(hc, time.Since(th).Milliseconds(), tag)
 			} else {
-				res.add(hifoCheck(lines, h1, h2, b1, b2), time.Since(th).Milliseconds(), tag)
+				res.add(hifoCheck(lines, h1, h2, b1, b2, oracleUnitPrice(rows, r.price)), time.Since(th).Milliseconds(), tag)
 			}
 		}
 		iso := checkResult{Name: "lots_isolated", Status: statusPass, Source: "8949 Address column and acquired dates"}

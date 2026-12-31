@@ -496,17 +496,45 @@ func TestTransfersOutAsSales(t *testing.T) {
 	}
 }
 
+func noUnitPrice(string, string) (decimal.Decimal, error) {
+	return decimal.Zero, errors.New("no price")
+}
+
+// Printed cents can put HIFO below FIFO although it used the same lots: two
+// lines of 0.004 print as 0.00, one line of 0.008 prints as 0.01.
+func TestHIFOCheckRecomputesBeforeRounding(t *testing.T) {
+	l := func(q, b string) form8949Line {
+		return form8949Line{Asset: "ATOM", Quantity: decimal.RequireFromString(q), Basis: decimal.RequireFromString(b), Acquired: "03/01/2026"}
+	}
+	unit := func(_, day string) (decimal.Decimal, error) {
+		if day != "2026-03-01" {
+			return decimal.Zero, errors.New("wrong day")
+		}
+		return decimal.NewFromInt(2), nil
+	}
+	fifo, hifo := []form8949Line{l("0.004", "0.01")}, []form8949Line{l("0.002", "0.00"), l("0.002", "0.00")}
+	if c := hifoCheck(fifo, hifo, hifo, []byte("{}"), []byte("{}"), unit); c.Status != statusPass || c.Counts["known_basis_not_below_fifo_recomputed"] != 1 {
+		t.Fatalf("rounding only: %+v", c)
+	}
+	if err := knownBasisNotBelow(fifo, []form8949Line{l("0.002", "0.00")}, unit); err == nil {
+		t.Fatal("a lower recomputed basis must not pass")
+	}
+	if err := knownBasisNotBelow([]form8949Line{l("0.004", "0.02")}, hifo, unit); err == nil {
+		t.Fatal("a line that is not its recomputed basis must not pass")
+	}
+}
+
 func TestHIFOCheck(t *testing.T) {
 	l := func(q, p, b string, unknown bool) form8949Line {
 		return form8949Line{Asset: "ATOM", Quantity: decimal.RequireFromString(q), Proceeds: decimal.RequireFromString(p), Basis: decimal.RequireFromString(b), BasisUnknown: unknown}
 	}
 	fifo := []form8949Line{l("1", "10.00", "0", true), l("1", "10.00", "4.00", false)}
 	hifo := []form8949Line{l("1", "10.00", "8.00", false), l("1", "10.00", "4.00", false)}
-	if c := hifoCheck(fifo, hifo, hifo, []byte("{}"), []byte("{}")); c.Status != statusPass {
+	if c := hifoCheck(fifo, hifo, hifo, []byte("{}"), []byte("{}"), noUnitPrice); c.Status != statusPass {
 		t.Fatalf("hifo pass expected: %+v", c)
 	}
 	low := []form8949Line{l("1", "10.00", "1.00", false), l("1", "10.00", "0", true)}
-	if c := hifoCheck(fifo, low, low, []byte("{}"), []byte("{}")); c.Status != statusFail {
+	if c := hifoCheck(fifo, low, low, []byte("{}"), []byte("{}"), noUnitPrice); c.Status != statusFail {
 		t.Fatalf("lower known basis must fail: %+v", c)
 	}
 }
