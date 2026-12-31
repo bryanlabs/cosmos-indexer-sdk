@@ -38,7 +38,8 @@ import (
 // event log names). Where one is missing and the order matters, the rows
 // keep the order they were read in (the order of the indexer's writes), with
 // one change so that no replay holds a coin the chain did not: inside the
-// group, receipts first, then withdraw-address moves, then spends (orderRank).
+// group, receipts first, then withdraw-address moves, then spends (orderRank),
+// and last the sale of an NFT the wallet bought in the same block.
 // Each such row is marked OrderUnconfirmed for review. The groups are:
 //
 //   - a block in which the rows name two or more transactions, one of them
@@ -205,6 +206,7 @@ func execKeys(rows []Row) []execKey {
 		}
 	}
 	groups := orderGroups(rows, false)
+	resold := nftResales(rows)
 	keys := make([]execKey, len(rows))
 	for i, r := range rows {
 		k := execKey{era: eraRank(r.ChainID), time: r.Time, phase: execTransactions, read: i}
@@ -212,6 +214,9 @@ func execKeys(rows []Row) []execKey {
 		switch {
 		case groups[i] == orderBlockOpen:
 			k.unplaced, k.rank = 2, orderRank(r)
+			if resold[i] {
+				k.rank = orderRankResale
+			}
 			keys[i] = k
 			continue
 		case r.TxHash == "" && r.MessageID == 0:
@@ -246,6 +251,9 @@ func execKeys(rows []Row) []execKey {
 		k.rest = 1
 		if groups[i] != orderPlaced && groups[i] != orderMessageMarked {
 			k.rank = orderRank(r)
+			if resold[i] {
+				k.rank = orderRankResale
+			}
 		}
 		if r.SubIndex < 0 {
 			host, nth := legHost(r.SubIndex)
@@ -579,6 +587,37 @@ func unconfirmedBlocks(rows []Row) map[execBlock]bool {
 		}
 	}
 	return open
+}
+
+// orderRankResale is after every orderRank: the place, in a group whose order
+// is unconfirmed, of the sale of an NFT the wallet also bought in the block.
+// The purchase must come first for the sale to find the NFT's basis, and the
+// purchase itself waits for the coins the group received.
+const orderRankResale = 3
+
+// nftResales marks the sales of an NFT the same wallet bought or minted in the
+// same block.
+func nftResales(rows []Row) map[int]bool {
+	type key struct {
+		block         execBlock
+		wallet, asset string
+	}
+	at := func(r Row) key { return key{blockOf(r), rowWalletKey(r), r.Asset} }
+	bought, out := map[key]bool{}, map[int]bool{}
+	for _, r := range rows {
+		if isNFTTrade(r.Category) && nftBought(r) {
+			bought[at(r)] = true
+		}
+	}
+	if len(bought) == 0 {
+		return out
+	}
+	for i, r := range rows {
+		if isNFTTrade(r.Category) && !nftBought(r) && r.TxHash != "" && bought[at(r)] {
+			out[i] = true
+		}
+	}
+	return out
 }
 
 // orderRank orders the rows of a group whose order is unconfirmed: receipts,

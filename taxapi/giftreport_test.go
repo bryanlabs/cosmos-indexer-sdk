@@ -187,16 +187,18 @@ func TestGiftOfAnNFT(t *testing.T) {
 	buy, give := nft("2024-01-10", apiNFTSale, "in", "40"), withTag(nft("2025-02-01", apiNFTTransfer, apiOut, "0"), TagGift)
 	lines := Build8949([]Row{buy, give})
 	require.Equal(t, []string{"1 coll/1 01/10/2024 40.00"}, giftLots(lines))
-	require.Len(t, lines, 1)
+	require.Len(t, onlyNFTLines(lines), 1)
+	require.Len(t, lines, 2, "the gift and the coin paid for the NFT")
 
 	// Without the tag the move is a record only, and the lot stays.
 	sale := nft("2025-03-01", apiNFTSale, apiOut, "50")
-	form := Build8949([]Row{buy, withTag(give, ""), sale})
+	form := onlyNFTLines(Build8949([]Row{buy, withTag(give, ""), sale}))
 	require.Len(t, form, 1)
 	require.Equal(t, "40", form[0].CostBasis.String())
 	// With it the lot is gone, so an NFT bought back later has its own.
 	again := nft("2025-02-15", apiNFTSale, "in", "45")
 	form, _ = splitGifts(Build8949([]Row{buy, give, again, sale}))
+	form = onlyNFTLines(form)
 	require.Len(t, form, 1)
 	require.Equal(t, "45", form[0].CostBasis.String())
 

@@ -67,7 +67,7 @@ func sameNames(t *testing.T, there []string, listed map[string]bool, what string
 
 // keyLot is a lot with every field set.
 func keyLot(seq int) lot {
-	return lot{qty: d(2), cost: d(3), date: ownDay1, manual: true, basisUnknown: false, userPriced: true, msgID: 4, rewardWallet: "w", rewardSub: 5, denom: "uatom", tie: lotTie{unit: 1, seq: seq}}
+	return lot{qty: d(2), cost: d(3), date: ownDay1, manual: true, basisUnknown: false, userPriced: true, msgID: 4, rewardWallet: "w", rewardSub: 5, denom: "uatom", note: "n", tie: lotTie{unit: 1, seq: seq}}
 }
 
 // keyEngines is the two lot engines with every field of their state set.
@@ -137,6 +137,7 @@ var bruteStateFields = map[string]func(e *engine8949, p *enginePositions){
 	"lot.rewardWallet":             func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].rewardWallet = "v" },
 	"lot.rewardSub":                func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].rewardSub = 9 },
 	"lot.denom":                    func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].denom = "ibc/X" },
+	"lot.note":                     func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].note = "x" },
 	"lot.tie":                      func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].tie = lotTie{unit: 2, seq: 100} },
 	"lotTie.unit":                  func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].tie.unit = 3 },
 	"lotTie.seq":                   func(e *engine8949, p *enginePositions) { e.lots["a|ATOM"][0].tie.seq = 100 },

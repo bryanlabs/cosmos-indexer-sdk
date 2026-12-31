@@ -68,6 +68,11 @@ func TestHoldingPeriodReportCalendarBoundaries(t *testing.T) {
 						}
 					}
 					form := Build8949([]Row{in, out})
+					if in.Asset != "" {
+						// The coin paid for the NFT has its own line.
+						require.Len(t, form, 2)
+						form = onlyNFTLines(form)
+					}
 					require.Len(t, form, 1)
 					r := form[0]
 					require.Equal(t, tc.long, r.LongTerm)

@@ -340,7 +340,7 @@ func TestFXMethodology(t *testing.T) {
 	var m Methodology
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &m))
 	require.Equal(t, "v46", m.Version)
-	require.Equal(t, "2026-12-30", m.EffectiveDate)
+	require.Equal(t, "2026-12-31", m.EffectiveDate)
 	require.Contains(t, m.GenesisAllocations, "A sale on the first anniversary is still short-term.")
 	for _, text := range []string{"ECB", fxURL, "Weekends and holidays", "USD remains authoritative", "32 decimal places", "not non-US capital-gains", "rounding"} {
 		require.Contains(t, m.ReportingCurrency, text)

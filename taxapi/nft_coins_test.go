@@ -795,3 +795,34 @@ func TestNFTCoinsStoredReportPostgres(t *testing.T) {
 	require.NoError(t, s.db.Model(&ReportJob{}).Count(&jobs).Error)
 	require.EqualValues(t, 2, jobs)
 }
+
+// An NFT bought and sold in a block whose transaction order is unknown: the
+// purchase still waits for the coins the block brought, and the sale for the
+// purchase.
+func TestNFTResaleInAnOpenBlock(t *testing.T) {
+	at := lotDay("2025-01-01")
+	row := func(hash, category, direction string, amount, value int64, asset string) Row {
+		return Row{Time: at, TxHash: hash, MessageID: uint(len(hash)), Category: category, Direction: direction, Symbol: apiSymbolATOM, Denom: apiUatom, Amount: d(amount), PriceUSD: d(value / amount), ValueUSD: d(value), Asset: asset}
+	}
+	sale := row("CCC", apiNFTSale, apiOut, 5, 30, "coll/1")
+	buy := row("BB", apiNFTSale, "in", 4, 24, "coll/1")
+	reward := row("A", apiReward, "in", 4, 24, "")
+	form := Build8949([]Row{sale, buy, reward})
+	require.Len(t, form, 2)
+	for _, f := range form {
+		require.False(t, f.BasisUnknown, f.Description)
+		require.Equal(t, "24", f.CostBasis.String(), f.Description)
+	}
+}
+
+// onlyNFTLines is the lines of NFTs themselves, without those of the coins
+// paid for them.
+func onlyNFTLines(form []Form8949Row) []Form8949Row {
+	var out []Form8949Row
+	for _, f := range form {
+		if strings.Contains(f.Description, "NFT ") && !strings.Contains(f.Description, "(paid for an NFT)") {
+			out = append(out, f)
+		}
+	}
+	return out
+}
