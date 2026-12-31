@@ -1,8 +1,11 @@
 package main
 
 import (
+	"errors"
+	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/shopspring/decimal"
 )
@@ -175,8 +178,9 @@ func subsetCount(qs []decimal.Decimal, want decimal.Decimal) (int, bool) {
 // hifoCheck compares a HIFO report from lotSince with the FIFO one: two
 // HIFO fetches are identical, quantities per asset match FIFO, total
 // printed proceeds match FIFO within rounding of the line splits, and the
-// known-basis total is at least FIFO's.
-func hifoCheck(fifo, h1, h2 []form8949Line, b1, b2 []byte) checkResult {
+// known-basis total is at least FIFO's. Where the printed totals are not, the
+// unrounded ones are recomputed from an independent price (knownBasisNotBelow).
+func hifoCheck(fifo, h1, h2 []form8949Line, b1, b2 []byte, unit unitPrice) checkResult {
 	c := checkResult{Name: "hifo_vs_fifo", Status: statusPass, Source: "the API's HIFO and FIFO 8949 for the same disposals"}
 	if string(normalizeVolatile(b1)) != string(normalizeVolatile(b2)) {
 		c.Status = statusFail
@@ -226,17 +230,111 @@ func hifoCheck(fifo, h1, h2 []form8949Line, b1, b2 []byte) checkResult {
 		c.Status = statusFail
 		c.reason("HIFO_PROCEEDS_MISMATCH")
 	}
-	if h.known.GreaterThanOrEqual(f.known) {
+	switch {
+	case h.known.GreaterThanOrEqual(f.known):
 		c.count("known_basis_not_below_fifo", 1)
-	} else {
+	case knownBasisNotBelow(fifo, h1, unit) == nil:
+		// Only the cents each line is printed to put HIFO below FIFO.
+		c.count("known_basis_not_below_fifo_recomputed", 1)
+	default:
 		c.Status = statusFail
 		c.reason("HIFO_KNOWN_BASIS_BELOW_FIFO")
 	}
+	c.Detail = map[string]string{"fifo_known_basis": f.known.String(), "hifo_known_basis": h.known.String()}
 	c.count("fifo_lines", len(fifo))
 	c.count("hifo_lines", len(h1))
 	c.count("fifo_basis_unknown_lines", f.unknown)
 	c.count("hifo_basis_unknown_lines", h.unknown)
 	return c
+}
+
+// unitPrice is the independent price of one unit of an 8949 asset on a day.
+type unitPrice func(asset, day string) (decimal.Decimal, error)
+
+// knownBasisNotBelow proves HIFO's known basis is at least FIFO's before the
+// lines were rounded to cents. For every asset whose printed known basis is
+// lower under HIFO it recomputes each known line of both reports as quantity
+// times the independent price of the acquisition day. A line that is not its
+// recomputed basis to the cent is an error, and so is a recomputed total that
+// is still lower.
+func knownBasisNotBelow(fifo, hifo []form8949Line, unit unitPrice) error {
+	printed := func(ls []form8949Line) map[string]decimal.Decimal {
+		out := map[string]decimal.Decimal{}
+		for _, l := range ls {
+			if !l.BasisUnknown {
+				out[l.Asset] = out[l.Asset].Add(l.Basis)
+			}
+		}
+		return out
+	}
+	exact := func(ls []form8949Line, asset string) (decimal.Decimal, error) {
+		sum := decimal.Zero
+		for _, l := range ls {
+			if l.BasisUnknown || l.Asset != asset {
+				continue
+			}
+			day, err := time.Parse("01/02/2006", l.Acquired)
+			if err != nil {
+				return sum, fmt.Errorf("acquired date %q: %w", l.Acquired, err)
+			}
+			p, err := unit(asset, day.Format("2006-01-02"))
+			if err != nil {
+				return sum, err
+			}
+			b := l.Quantity.Mul(p)
+			if !b.Round(2).Equal(l.Basis) {
+				return sum, fmt.Errorf("a line's basis %s is not its recomputed %s", l.Basis, b)
+			}
+			sum = sum.Add(b)
+		}
+		return sum, nil
+	}
+	f, h := printed(fifo), printed(hifo)
+	for asset := range mergeKeys(f, h) {
+		if h[asset].GreaterThanOrEqual(f[asset]) {
+			continue
+		}
+		fe, err := exact(fifo, asset)
+		if err != nil {
+			return err
+		}
+		he, err := exact(hifo, asset)
+		if err != nil {
+			return err
+		}
+		if he.LessThan(fe) {
+			return fmt.Errorf("HIFO's recomputed basis %s is below FIFO's %s", he, fe)
+		}
+	}
+	return nil
+}
+
+// oracleUnitPrice prices an 8949 asset by the one denom the exported rows show
+// under that label, on exactly the day asked.
+func oracleUnitPrice(rows []eventRow, oracle func(denom, day string) (oracleAnswer, error)) unitPrice {
+	denoms := map[string]map[string]bool{}
+	for _, r := range rows {
+		if denoms[r.Asset] == nil {
+			denoms[r.Asset] = map[string]bool{}
+		}
+		denoms[r.Asset][r.Denom] = true
+	}
+	return func(asset, day string) (decimal.Decimal, error) {
+		if len(denoms[asset]) != 1 {
+			return decimal.Zero, fmt.Errorf("the label is used by %d denoms", len(denoms[asset]))
+		}
+		for d := range denoms[asset] {
+			a, err := oracle(d, day)
+			if err != nil {
+				return decimal.Zero, err
+			}
+			if !a.Found || (a.Date != "" && a.Date != day) {
+				return decimal.Zero, errors.New("no oracle price that day")
+			}
+			return decimal.NewFromFloat(a.USD), nil
+		}
+		return decimal.Zero, nil
+	}
 }
 
 func mergeKeys(a, b map[string]decimal.Decimal) map[string]bool {

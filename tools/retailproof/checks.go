@@ -36,6 +36,7 @@ type eventRow struct {
 	Category          string
 	Direction         string
 	Asset             string
+	NFTAsset          string
 	Denom             string
 	Amount            decimal.Decimal
 	UnitPrice         string
@@ -53,6 +54,7 @@ type eventRow struct {
 	DeclaredFee       string
 	PriceSource       string
 	RowKey            string
+	Detail            string
 }
 
 func (r eventRow) excluded() bool { return r.UserTreatment == "exclude" }
@@ -72,7 +74,7 @@ func parseGenericCSV(body []byte) ([]eventRow, error) {
 	}
 	need := []string{"date_utc", "tx_hash", "category", "direction", "asset", "denom", "amount", "unit_price_usd", "value_usd",
 		"from", "to", "validator_address", "reward_trigger", "user_treatment", "user_tag", "taxable", "price_missing", "price_implied",
-		"decimals_assumed", "fee_outcome_unknown", "declared_fee", "price_source", "row_key"}
+		"decimals_assumed", "fee_outcome_unknown", "declared_fee", "price_source", "row_key", "detail", "nft_asset"}
 	for _, n := range need {
 		if _, ok := col[n]; !ok {
 			return nil, fmt.Errorf("generic CSV lacks column %s", n)
@@ -103,12 +105,12 @@ func parseGenericCSV(body []byte) ([]eventRow, error) {
 		}
 		out = append(out, eventRow{
 			Time: t.UTC(), TxHash: strings.ToUpper(get("tx_hash")), Category: get("category"), Direction: get("direction"),
-			Asset: get("asset"), Denom: get("denom"), Amount: amt, UnitPrice: get("unit_price_usd"), Value: get("value_usd"),
+			Asset: get("asset"), NFTAsset: get("nft_asset"), Denom: get("denom"), Amount: amt, UnitPrice: get("unit_price_usd"), Value: get("value_usd"),
 			From: get("from"), To: get("to"), Validator: get("validator_address"), RewardTrigger: get("reward_trigger"),
 			UserTreatment: get("user_treatment"), UserTag: get("user_tag"), Taxable: get("taxable") == "true", PriceMissing: get("price_missing") == "true",
 			PriceImplied: get("price_implied") == "true", DecimalsAssumed: get("decimals_assumed") == "true",
 			FeeOutcomeUnknown: get("fee_outcome_unknown") == "true", DeclaredFee: get("declared_fee"),
-			PriceSource: get("price_source"), RowKey: get("row_key"),
+			PriceSource: get("price_source"), RowKey: get("row_key"), Detail: get("detail"),
 		})
 	}
 	return out, nil
@@ -136,9 +138,19 @@ func flowSign(category, direction string) (sign int, known bool, lsm bool) {
 		dir = -1
 	}
 	switch category {
-	case "transfer", "reward", "commission", "ibc_in", "ibc_out", "fee", "swap", "nft_sale", "nft_mint", "income", "expense",
+	case "transfer", "reward", "commission", "ibc_in", "ibc_out", "fee", "swap", "income", "expense",
 		"gov_deposit", "gov_deposit_refund", "protocol_deposit", "protocol_withdrawal":
 		if dir == 0 {
+			return 0, false, false
+		}
+		return dir, true, false
+	case categoryNFTSale, categoryNFTMint:
+		// The direction is the NFT's: the coins of the price move the other
+		// way, out for the NFT received and in for the NFT sold.
+		return -dir, dir != 0, false
+	case categorySlashLoss:
+		// Slashed ATOM is burned out of the wallet's stake.
+		if dir != -1 {
 			return 0, false, false
 		}
 		return dir, true, false
@@ -302,6 +314,33 @@ func conservation(open, close holdings, rows []eventRow, native string, decimals
 	for _, r := range rows {
 		sign, known, isLSM := flowSign(r.Category, r.Direction)
 		c.count("rows", 1)
+		if r.Category == "swap" && r.Direction == "out" && r.RewardTrigger == "stream_exit" {
+			// The coins a finished stream spent left the wallet at the
+			// subscription (protocol_deposit); the exit moves none of them.
+			sign = 0
+			c.count("escrow_spent_rows", 1)
+		}
+		if r.Category == categoryNFTSale || r.Category == categoryNFTMint {
+			switch nftCoinStatus(r) {
+			case "":
+			case "self":
+				sign, known = -1, true
+			case "escrow":
+				// The bid left the wallet when it was escrowed; only a part of
+				// it paid back by the sale moves now.
+				sign = 0
+				if b, ok := new(big.Int).SetString(nftDetail(r).Returned, 10); ok {
+					if in[r.Denom] == nil {
+						in[r.Denom] = new(big.Int)
+					}
+					in[r.Denom].Add(in[r.Denom], b)
+				}
+				c.count("nft_escrow_spent_rows", 1)
+			default:
+				sign = 0
+				c.count("nft_rows_without_own_coins", 1)
+			}
+		}
 		if isLSM {
 			lsm = true
 		}
@@ -540,7 +579,9 @@ type oracleAnswer struct {
 	Found bool
 }
 
-func rewardPriceDay(rows []eventRow, oracle func(denom, day string) (oracleAnswer, error)) checkResult {
+// peg proves a day on which the row's coin was worth a dollar, for a row priced at
+// exactly one dollar that the oracle has no price for.
+func rewardPriceDay(rows []eventRow, oracle func(denom, day string) (oracleAnswer, error), peg func(denom, day string) error) checkResult {
 	c := checkResult{Name: "reward_price_day", Status: statusPass}
 	type mis struct {
 		Day, Denom, Row, Oracle, OracleDate, Source string
@@ -569,6 +610,12 @@ func rewardPriceDay(rows []eventRow, oracle func(denom, day string) (oracleAnswe
 			c.Status = statusFail
 			c.reason("ROW_PRICE_UNPARSABLE")
 			continue
+		}
+		if !a.Found && rp.Equal(decimal.NewFromInt(1)) {
+			if perr := peg(r.Denom, day); perr == nil {
+				c.count("dollar_peg_proven", 1)
+				continue
+			}
 		}
 		if !a.Found {
 			c.count("oracle_no_price", 1)
@@ -654,6 +701,12 @@ func parse8949(body []byte) ([]form8949Line, error) {
 				l.Quantity, l.Asset = q, desc[1]
 			}
 		}
+		// An NFT line reads "NFT <asset>" plus optional notes: one item.
+		if rest, ok := strings.CutPrefix(get("Description of property"), "NFT "); ok && l.Asset == "" {
+			rest, _, _ = strings.Cut(rest, " (")
+			rest, _, _ = strings.Cut(rest, " | ")
+			l.Quantity, l.Asset = decimal.NewFromInt(1), strings.TrimSpace(rest)
+		}
 		if l.Asset == "" {
 			return nil, fmt.Errorf("8949 line %d: description has no quantity", line)
 		}
@@ -725,6 +778,43 @@ func disposalCategory(r eventRow) bool {
 		return r.RewardTrigger != "withdraw_address"
 	}
 	return false
+}
+
+const (
+	categoryNFTSale = "nft_sale"
+	categoryNFTMint = "nft_mint"
+)
+
+// nftPayment reports whether a row is an NFT received for coins.
+func nftPayment(r eventRow) bool {
+	if (r.Category != categoryNFTSale && r.Category != categoryNFTMint) || r.Direction == "out" {
+		return false
+	}
+	switch nftCoinStatus(r) {
+	case "", "escrow", "self":
+	default:
+		return false
+	}
+	return r.Taxable && !r.excluded() && r.UserTag == "" && r.Amount.IsPositive()
+}
+
+// nftCoinStatus is what the engine says of the coins of an NFT trade, empty
+// when the wallet itself paid or received the row's amount in the trade.
+func nftCoinStatus(r eventRow) string {
+	return nftDetail(r).Coin
+}
+
+type nftDetails struct {
+	Coin     string `json:"nft_coin"`
+	Returned string `json:"nft_returned"`
+}
+
+func nftDetail(r eventRow) nftDetails {
+	var d nftDetails
+	if json.Unmarshal([]byte(r.Detail), &d) != nil {
+		return nftDetails{}
+	}
+	return d
 }
 
 // formTies checks Form 8949 against Schedule D, and recomputes 8949
@@ -813,15 +903,36 @@ func formTies(lines []form8949Line, sd scheduleD, rows []eventRow, wallet string
 			continue
 		}
 		c.count("disposal_rows", 1)
-		rowQty[r.Asset] = rowQty[r.Asset].Add(r.Amount)
-		if r.PriceMissing {
+		if r.Category == categoryNFTSale {
+			// One item is sold, whatever its price in coins.
+			rowQty[r.NFTAsset] = rowQty[r.NFTAsset].Add(decimal.NewFromInt(1))
+		} else {
+			rowQty[r.Asset] = rowQty[r.Asset].Add(r.Amount)
+		}
+		if r.PriceMissing || nftCoinStatus(r) == "not_established" {
 			c.count("disposal_rows_unpriced", 1)
 			continue
 		}
 		rowVals = append(rowVals, dec(r.Value))
 		rowProceeds = rowProceeds.Add(dec(r.Value))
 	}
+	// Coins paid for an NFT are given up at their value that day: a disposal
+	// of the coin that Form 8949 must carry beside the NFT's own lot.
+	paid := map[string]decimal.Decimal{}
+	for _, r := range rows {
+		if nftPayment(r) {
+			c.count("nft_payment_rows", 1)
+			paid[r.Asset] = paid[r.Asset].Add(r.Amount)
+			if !r.PriceMissing {
+				rowVals = append(rowVals, dec(r.Value))
+				rowProceeds = rowProceeds.Add(dec(r.Value))
+			}
+		}
+	}
 	assets := map[string]bool{}
+	for a := range paid {
+		assets[a] = true
+	}
 	for a := range qty {
 		assets[a] = true
 	}
@@ -829,12 +940,17 @@ func formTies(lines []form8949Line, sd scheduleD, rows []eventRow, wallet string
 		assets[a] = true
 	}
 	for a := range assets {
-		if !qty[a].Equal(rowQty[a]) {
+		switch {
+		case qty[a].Equal(rowQty[a].Add(paid[a])):
+			c.count("assets_quantity_tied", 1)
+		case qty[a].Equal(rowQty[a]):
+			c.Status = statusFail
+			c.reason("NFT_PAYMENT_NOT_ON_8949")
+			c.count("assets_nft_payment_missing", 1)
+		default:
 			c.Status = statusFail
 			c.reason("DISPOSAL_QUANTITY_MISMATCH")
 			c.count("assets_quantity_mismatch", 1)
-		} else {
-			c.count("assets_quantity_tied", 1)
 		}
 	}
 	ok, drift, diff := tieCents(rowProceeds, proceeds)

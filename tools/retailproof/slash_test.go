@@ -1,48 +1,47 @@
 package main
 
 import (
-	"errors"
-	"strings"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"testing"
 )
 
-// No synthetic height-aware HTTP mock: the actual SDK contract is exercised
-// separately in internal/slashsdk. Refusal must not even contact a node.
-func TestValidatorSlashesRefusesPeriodEvidence(t *testing.T) {
-	r := &runner{}
-	for _, bounds := range [][2]int64{{1, 19649101}, {19649101, 19649101}, {0, 0}, {20, 10}} {
-		got, err := r.validatorSlashes("synthetic-private-marker", bounds[0], bounds[1])
-		if !errors.Is(err, errSlashHeightEvidenceUnavailable) || got != nil || r.req.Node != 0 {
-			t.Fatal("unsafe slash height evidence was accepted or requested")
+// slashNode answers the slashes query as the chain does: from the state at the
+// asked height, filtered by validator period, never by block height.
+func slashNode(t *testing.T, periodAt map[int64]int64) *runner {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		state, _ := strconv.ParseInt(q.Header.Get("x-cosmos-block-height"), 10, 64)
+		hi, _ := strconv.ParseInt(q.URL.Query().Get("ending_height"), 10, 64)
+		out := ""
+		for h, period := range periodAt {
+			if (state == 0 || h <= state) && period <= hi {
+				if out != "" {
+					out += ","
+				}
+				out += fmt.Sprintf(`{"validator_period":"%d","fraction":"0.0001"}`, period)
+			}
 		}
-		if strings.Contains(err.Error(), "synthetic-private-marker") {
-			t.Fatal("refusal exposed caller data")
-		}
-	}
+		fmt.Fprintf(w, `{"slashes":[%s],"pagination":{"next_key":null}}`, out)
+	}))
+	t.Cleanup(srv.Close)
+	return &runner{node: srv.URL, archive: srv.URL, client: srv.Client()}
 }
 
-func TestSlashAttributionRefusesWithoutIOOrPromotion(t *testing.T) {
-	for _, status := range []string{statusPass, statusFail, statusIncomplete} {
-		r := &runner{native: "uatom"}
-		c := checkResult{Name: "positions_vs_chain", Status: status, excess: [][3]string{{"uatom", "2", "1"}}}
-		got := r.slashAttribution(&c, "synthetic-private-marker", holdings{}, nil, 19649101)
-		if got != nil || r.req.Node != 0 || r.req.DB != 0 || !hasReason(c, "SLASH_HEIGHT_EVIDENCE_UNAVAILABLE") {
-			t.Fatal("attribution did not refuse without IO")
-		}
-		if hasReason(c, "F3_SLASHED_PRINCIPAL_NOT_IN_LOTS") || c.Counts["slashes"] != 0 || c.Counts["f3"] != 0 {
-			t.Fatal("refusal fabricated slash attribution")
-		}
-		o := classify(walletResult{Status: c.Status, Checks: []checkResult{c}})
-		if o.Ties || o.FullBasis {
-			t.Fatal("missing slash height evidence became a filing pass")
+func TestSlashedAtReadsTheBlock(t *testing.T) {
+	r := slashNode(t, map[int64]int64{1200: 13, 98765: 40})
+	for h, want := range map[int64]bool{1199: false, 1200: true, 1201: false, 98765: true, 13: false} {
+		if got, err := r.slashedAt("v", h); err != nil || got != want {
+			t.Errorf("height %d: %v %v, want %v", h, got, err, want)
 		}
 	}
-	for _, excess := range [][3]string{{"uatom", "1", "1"}, {"uatom", "1", "2"}, {"other", "2", "1"}} {
-		r := &runner{native: "uatom"}
-		c := checkResult{Status: statusPass, excess: [][3]string{excess}}
-		r.slashAttribution(&c, "", holdings{}, nil, 0)
-		if c.Status != statusPass || len(c.Reasons) != 0 {
-			t.Fatal("unrelated result changed")
-		}
+	all, err := r.validatorSlashes(r.node, "v", 0)
+	if err != nil || len(all) != 2 {
+		t.Fatalf("got %+v %v", all, err)
+	}
+	r.archive = ""
+	if _, err := r.slashedAt("v", 1200); err == nil {
+		t.Fatal("no archive must be an error")
 	}
 }
