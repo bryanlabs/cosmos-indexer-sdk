@@ -121,20 +121,7 @@ func (s *Server) reviewEvidenceInSnapshot(chain string, addresses []string, ev *
 	}
 	// A fee moved to its true payer changes both wallets' fees. Wallets with
 	// no move keep their digests.
-	moves, mp := s.feeMovesRel()
-	var moved []string
-	if moves != feeMovesEmpty {
-		if err := s.db.Raw(`SELECT jsonb_build_array(mv.tx_id, ia.address, pa.address)::text FROM `+moves+` mv
- JOIN addresses ia ON ia.id = mv.indexed_payer_id JOIN addresses pa ON pa.id = mv.payer_id
- WHERE ia.address IN @addrs OR pa.address IN @addrs ORDER BY mv.tx_id`,
-			withParams(mp, map[string]any{"addrs": addresses})).Scan(&moved).Error; err != nil {
-			return "", err
-		}
-	}
-	for _, exact := range moved {
-		writeFinancialFingerprintRow(h, "fee_move", exact)
-	}
-	if err := s.writeFeeGrantFingerprint(h, chain, addresses, moves, mp, ev); err != nil {
+	if err := s.writeFeePayerFingerprint(h, chain, addresses, ev); err != nil {
 		return "", err
 	}
 	// Block event rows are derived at read time, so hash what they derive to.
@@ -147,8 +134,72 @@ func (s *Server) reviewEvidenceInSnapshot(chain string, addresses []string, ev *
 	}
 	if ev != nil {
 		ev.blockRows = fmt.Sprintf("%x", blockRows.Sum(nil))
+		if ev.side, err = s.unjournaledDigest(chain, addresses); err != nil {
+			return "", err
+		}
+		// The earlier Hub chains' rows carry no block of this chain. A period
+		// end inside or before them must match exactly.
+		if st := s.legacyEras(chain); st.active() {
+			for _, e := range st.effective {
+				ev.time(e.End)
+			}
+		}
 	}
 	if err := s.writeClassificationFingerprint(h, chain, addresses, ev); err != nil {
+		return "", err
+	}
+	if err := s.writeLegacyFingerprint(h, chain, addresses); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+// writeFeePayerFingerprint hashes the fees whose payer differs from the
+// stored one: those moved to their true payer and those a fee grant paid.
+func (s *Server) writeFeePayerFingerprint(h hash.Hash, chain string, addresses []string, ev *evidenceCollector) error {
+	moves, mp := s.feeMovesRel()
+	var moved []string
+	if moves != feeMovesEmpty {
+		if err := s.db.Raw(`SELECT jsonb_build_array(mv.tx_id, ia.address, pa.address)::text FROM `+moves+` mv
+ JOIN addresses ia ON ia.id = mv.indexed_payer_id JOIN addresses pa ON pa.id = mv.payer_id
+ WHERE ia.address IN @addrs OR pa.address IN @addrs ORDER BY mv.tx_id`,
+			withParams(mp, map[string]any{"addrs": addresses})).Scan(&moved).Error; err != nil {
+			return err
+		}
+	}
+	for _, exact := range moved {
+		writeFinancialFingerprintRow(h, "fee_move", exact)
+	}
+	return s.writeFeeGrantFingerprint(h, chain, addresses, moves, mp, ev)
+}
+
+// unjournaledDigest hashes the evidence whose tables the change journal does
+// not cover and that is cheap to read: failed fees' outcomes, fee payer moves,
+// fee grants and the earlier Hub chains. A repeat view reads it again (reportjob_evidence.go).
+func (s *Server) unjournaledDigest(chain string, addresses []string) (string, error) {
+	h := sha256.New()
+	// A failed fee's outcome marks ready reports stale when it is written, but
+	// not one still being built.
+	rows, err := s.db.Raw(`SELECT jsonb_build_array(f.id, o.charged)::text
+ FROM addresses a JOIN fees f ON f.payer_address_id = a.id JOIN tax_failed_tx_fees o ON o.tx_id = f.tx_id
+ WHERE a.address IN ? ORDER BY f.id`, addresses).Rows()
+	if err != nil {
+		return "", err
+	}
+	for rows.Next() {
+		var exact string
+		if err := rows.Scan(&exact); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		writeFinancialFingerprintRow(h, "fee_outcome", exact)
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return "", err
+	}
+	if err := s.writeFeePayerFingerprint(h, chain, addresses, nil); err != nil {
 		return "", err
 	}
 	if err := s.writeLegacyFingerprint(h, chain, addresses); err != nil {

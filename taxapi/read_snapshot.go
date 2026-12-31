@@ -40,6 +40,9 @@ type walletRows struct {
 type reportInput struct {
 	Wallets     []walletRows
 	Fingerprint string
+	// Evidence lets the build confirm Fingerprint from the change journal; nil
+	// when only the full check can.
+	Evidence *evidenceRecord
 	// GenesisAllocations binds decision existence to the same snapshot as the
 	// financial rows, including in a period that contains no opening row.
 	GenesisAllocations map[string]bool
@@ -217,7 +220,7 @@ func (s *Server) walletInputInSnapshot(chain string, addresses []string, start, 
 	}
 	if fingerprint {
 		phases.next("fingerprint")
-		input.Fingerprint, err = s.reviewFingerprintInSnapshot(chain, addresses)
+		input.Fingerprint, input.Evidence, err = s.reportEvidenceInSnapshot(chain, addresses, end)
 		if err != nil {
 			return input, err
 		}

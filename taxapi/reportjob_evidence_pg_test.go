@@ -597,3 +597,59 @@ END $$`)
 	require.NoError(t, err)
 	require.True(t, trust.ok(), "%+v", trust)
 }
+
+// Reports with an earlier Hub chain are served from the journal too, and the
+// inputs the journal does not cover are read again on every view.
+func TestReportEvidenceUnjournaledInputsPostgres(t *testing.T) {
+	h := newEvidenceHarness(t)
+	schema := legacyTestSchema(t, h.server)
+	legacyExec(t, h.server, schema,
+		fmt.Sprintf(`INSERT INTO L.taxable_events (chain_id,height,phase,tx_index,msg_index,sub_index,category,amount,denom,to_addr,from_addr,"timestamp",tx_hash) VALUES
+   ('cosmoshub-3',4,2,0,0,0,'transfer','3000000','uatom','%s','merchant','2020-01-01T01:00:00Z','CC04')`, evWallet),
+		`UPDATE L.eras SET published = true`)
+	require.True(t, h.server.legacyEras(apiMainnet).active())
+	h.exec(`CREATE TABLE IF NOT EXISTS tax_fee_payer_moves (tx_id bigint PRIMARY KEY, indexed_payer_id bigint, payer_id bigint)`)
+	h.exec(`UPDATE txes SET code = 5 WHERE id = 2`)
+	end := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	fp := h.check(end)
+	require.True(t, h.fast(end))
+	h.served("another wallet's early history", end, fp, func() {
+		legacyExec(t, h.server, schema, `INSERT INTO L.taxable_events (chain_id,height,phase,tx_index,msg_index,sub_index,category,amount,denom,to_addr,from_addr,"timestamp",tx_hash) VALUES
+   ('cosmoshub-3',4,2,0,0,1,'transfer','1','uatom','elsewhere','merchant','2020-01-01T01:00:00Z','CC04')`)
+	})
+	h.changed("early history amount", end, fp, func() {
+		require.NoError(t, h.db.Exec(fmt.Sprintf(`UPDATE %s.taxable_events SET amount = '4000000' WHERE to_addr = ?`, schema), evWallet).Error)
+	})
+	fp = h.check(end)
+	h.changed("fee moved to its payer", end, fp, func() { h.exec(`INSERT INTO tax_fee_payer_moves VALUES (1, 1, 2)`) })
+	fp = h.check(end)
+	h.changed("fee granted by the wallet", end, fp, func() { h.exec(`INSERT INTO tax_fee_grants VALUES (3, ?)`, evWallet) })
+	fp = h.check(end)
+	h.changed("failed fee outcome", end, fp, func() { h.exec(`INSERT INTO tax_failed_tx_fees VALUES (2, '4000uatom')`) })
+	fp = h.check(end)
+
+	// A build confirms its input the same way.
+	var rec *evidenceRecord
+	require.NoError(t, h.server.withReadSnapshot(func(r *Server) error {
+		var err error
+		fp, rec, err = r.reportEvidenceInSnapshot(apiMainnet, h.addrs, end)
+		return err
+	}))
+	next, ok := h.server.evidenceHolds(apiMainnet, h.addrs, end, fp, rec)
+	require.True(t, ok)
+	require.Equal(t, rec.check, next.check)
+	_, ok = h.server.evidenceHolds(apiMainnet, h.addrs, end, "other", rec)
+	require.False(t, ok)
+	_, ok = h.server.evidenceHolds(apiMainnet, h.addrs, end, fp, nil)
+	require.False(t, ok)
+	h.exec(`UPDATE tax_failed_tx_fees SET charged = '' WHERE tx_id = 2`)
+	_, ok = h.server.evidenceHolds(apiMainnet, h.addrs, end, fp, rec)
+	require.False(t, ok, "an outcome written during a build runs the full check")
+
+	// An end inside the early chains must match exactly.
+	early := time.Date(2020, 6, 1, 0, 0, 0, 0, time.UTC)
+	h.check(early)
+	require.True(t, h.fast(early))
+	require.False(t, h.fast(early.AddDate(0, 1, 0)))
+}

@@ -234,7 +234,7 @@ func TestGenesisJobsEvidenceAndWindowsPostgres(t *testing.T) {
 	again := waitGenesisJob(t, s, addr, nil)
 	require.Equal(t, undecided.ID, again.ID)
 	require.Equal(t, undecided.CSV, again.CSV)
-	require.Empty(t, decided.EvidenceCheck, "legacy source tables are not journaled, always do a full check")
+	require.Empty(t, decided.EvidenceCheck, "this fixture has no journal, always do a full check")
 	start, _ := time.Parse(apiDateLayout, "2019-01-01")
 	end, _ := time.Parse(apiDateLayout, "2021-01-01")
 	review, err := s.readReviewWindows(apiMainnet, []string{addr}, start, end, d)

@@ -33,7 +33,8 @@ import (
 //   - no journal row since names one of the wallet's blocks, one of its
 //     addresses, or NULL (anything may have changed);
 //   - the block event rows, which are not journaled, still hash the same (they
-//     are cheap to read);
+//     are cheap to read), and so do the other unjournaled inputs: fee payer
+//     moves, fee grants and the earlier Hub chains (unjournaledDigest);
 //   - the period end is the same, or both ends lie after every dated piece of
 //     the wallet's evidence (the default end moves with the clock).
 //
@@ -44,7 +45,10 @@ import (
 // limit still recomputes every report.
 
 // evidenceCheckVersion changes whenever what a check proves changes.
-const evidenceCheckVersion = "evidence-check:v1"
+const evidenceCheckVersion = "evidence-check:v2"
+
+// evidenceRecheckTimeout bounds the journal read of a repeat view.
+const evidenceRecheckTimeout = 20 * time.Second
 
 // The verifier binds a check to this exact binary, so a deploy that changes
 // how the gates or the fingerprint read evidence never trusts a check made by
@@ -88,6 +92,7 @@ type evidenceCheck struct {
 	Fingerprint string    `json:"fp"`
 	Meta        string    `json:"meta"`
 	BlockRows   string    `json:"block_rows"`
+	Side        string    `json:"side"`
 	End         time.Time `json:"end"`
 	MaxTime     time.Time `json:"max_time"`
 	Blocks      []int64   `json:"blocks"`
@@ -98,6 +103,7 @@ type evidenceCollector struct {
 	blocks    map[int64]struct{}
 	maxTime   time.Time
 	blockRows string
+	side      string
 }
 
 func newEvidenceCollector() *evidenceCollector {
@@ -135,7 +141,7 @@ func (c *evidenceCollector) check(verifier, fingerprint, meta string, end time.T
 		blocks = append(blocks, b)
 	}
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
-	return evidenceCheck{Verifier: verifier, Fingerprint: fingerprint, Meta: meta, BlockRows: c.blockRows, End: end.UTC(), MaxTime: c.maxTime.UTC(), Blocks: blocks}
+	return evidenceCheck{Verifier: verifier, Fingerprint: fingerprint, Meta: meta, BlockRows: c.blockRows, Side: c.side, End: end.UTC(), MaxTime: c.maxTime.UTC(), Blocks: blocks}
 }
 
 // evidenceRecord is a check ready to store: its JSON and its snapshot column.
@@ -178,7 +184,7 @@ func (s *Server) evidenceJournalOn(addresses []string) bool {
 // check that goes with it. A nil record means the next view runs the full
 // check.
 func (s *Server) reportEvidenceInSnapshot(chain string, addresses []string, end time.Time) (string, *evidenceRecord, error) {
-	if s.legacyEras(chain).active() || !s.evidenceJournalOn(addresses) {
+	if !s.evidenceJournalOn(addresses) {
 		fp, err := s.reviewFingerprintInSnapshot(chain, addresses)
 		return fp, nil, err
 	}
@@ -233,7 +239,7 @@ var errEvidenceFallback = errors.New("full check needed")
 // reportJobFastPath serves a ready job from its evidence check, or returns
 // false for the full check.
 func (s *Server) reportJobFastPath(key, chain string, addresses []string, end time.Time) (*ReportJob, bool) {
-	if s.legacyEras(chain).active() || !s.evidenceJournalOn(addresses) {
+	if !s.evidenceJournalOn(addresses) {
 		return nil, false
 	}
 	verifier := evidenceVerifier(chain, addresses)
@@ -242,7 +248,7 @@ func (s *Server) reportJobFastPath(key, chain string, addresses []string, end ti
 	}
 	var job ReportJob
 	var nextSnapshot string
-	err := s.withReadSnapshotTimeout(20*time.Second, func(reader *Server) error {
+	err := s.withReadSnapshotTimeout(evidenceRecheckTimeout, func(reader *Server) error {
 		if err := reader.db.Where(apiKey, key).First(&job).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return errEvidenceFallback
@@ -252,90 +258,9 @@ func (s *Server) reportJobFastPath(key, chain string, addresses []string, end ti
 		if job.Status != ReportJobReady || s.reportIsStale(&job, addresses) || job.EvidenceCheck == "" {
 			return errEvidenceFallback
 		}
-		nonce, checked, ok := strings.Cut(job.EvidenceSnapshot, "|")
-		if !ok || nonce != evidenceNonce(job.EvidenceCheck) || checked == "" {
-			return errEvidenceFallback
-		}
-		var check evidenceCheck
-		if err := json.Unmarshal([]byte(job.EvidenceCheck), &check); err != nil {
-			return errEvidenceFallback
-		}
-		if check.Verifier != verifier || check.Fingerprint != job.ReviewFingerprint {
-			return errEvidenceFallback
-		}
-		// The gates read evidence dated before the period end. The same end,
-		// or two ends both after every dated piece of evidence, read the same.
-		sameEnd := end.Equal(check.End)
-		bothAfter := check.MaxTime.Before(check.End) && !end.Before(check.End)
-		if !sameEnd && !bothAfter {
-			return errEvidenceFallback
-		}
-		trust, err := readEvidenceTrust(reader.db)
-		if err != nil {
-			return err
-		}
-		if !trust.ok() || trust.Meta != check.Meta {
-			return errEvidenceFallback
-		}
-		var pruneOK bool
-		if err := reader.db.Raw("SELECT ?::xid8 <= pg_snapshot_xmin(?::pg_snapshot)", trust.PrunedBelow, checked).Row().Scan(&pruneOK); err != nil {
-			return err
-		}
-		if !pruneOK {
-			return errEvidenceFallback
-		}
-		var linked bool
-		if err := reader.db.Raw(`SELECT EXISTS (SELECT 1 FROM report_evidence_link
- WHERE (address IS NULL OR address IN ?) AND xid >= pg_snapshot_xmin(?::pg_snapshot) AND NOT pg_visible_in_snapshot(xid, ?::pg_snapshot))`,
-			addresses, checked, checked).Row().Scan(&linked); err != nil {
-			return err
-		}
-		if linked {
-			return errEvidenceFallback
-		}
-		const maxChangedBlocks = 500000
-		rows, err := reader.db.Raw(`SELECT block_id FROM report_evidence_log
- WHERE xid >= pg_snapshot_xmin(?::pg_snapshot) AND NOT pg_visible_in_snapshot(xid, ?::pg_snapshot)
- GROUP BY block_id LIMIT ?`, checked, checked, maxChangedBlocks+1).Rows()
-		if err != nil {
-			return err
-		}
-		wallet := make(map[int64]struct{}, len(check.Blocks))
-		for _, b := range check.Blocks {
-			wallet[b] = struct{}{}
-		}
-		n := 0
-		hit := false
-		for rows.Next() {
-			var block *int64
-			if err := rows.Scan(&block); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			n++
-			if block == nil {
-				hit = true
-			} else if _, ok := wallet[*block]; ok {
-				hit = true
-			}
-		}
-		err = rows.Err()
-		_ = rows.Close()
-		if err != nil {
-			return err
-		}
-		if hit || n > maxChangedBlocks {
-			return errEvidenceFallback
-		}
-		h := sha256.New()
-		if err := reader.writeBlockEventFingerprint(h, nil, chain, addresses); err != nil {
-			return err
-		}
-		if fmt.Sprintf("%x", h.Sum(nil)) != check.BlockRows {
-			return errEvidenceFallback
-		}
-		nextSnapshot = evidenceSnapshotValue(job.EvidenceCheck, trust.Snapshot)
-		return nil
+		var err error
+		nextSnapshot, err = reader.evidenceUnchanged(chain, addresses, end, verifier, job.ReviewFingerprint, evidenceRecord{check: job.EvidenceCheck, snapshot: job.EvidenceSnapshot})
+		return err
 	})
 	if err != nil {
 		if !errors.Is(err, errEvidenceFallback) {
@@ -351,6 +276,123 @@ func (s *Server) reportJobFastPath(key, chain string, addresses []string, end ti
 		}
 	}
 	return &job, true
+}
+
+// evidenceUnchanged returns the snapshot column to store when, in the
+// caller's snapshot, nothing the full check reads has changed since rec was
+// made. errEvidenceFallback asks for the full check.
+func (s *Server) evidenceUnchanged(chain string, addresses []string, end time.Time, verifier, fingerprint string, rec evidenceRecord) (string, error) {
+	nonce, checked, ok := strings.Cut(rec.snapshot, "|")
+	if !ok || nonce != evidenceNonce(rec.check) || checked == "" {
+		return "", errEvidenceFallback
+	}
+	var check evidenceCheck
+	if err := json.Unmarshal([]byte(rec.check), &check); err != nil {
+		return "", errEvidenceFallback
+	}
+	if check.Verifier != verifier || check.Fingerprint != fingerprint {
+		return "", errEvidenceFallback
+	}
+	// The gates read evidence dated before the period end. The same end,
+	// or two ends both after every dated piece of evidence, read the same.
+	sameEnd := end.Equal(check.End)
+	bothAfter := check.MaxTime.Before(check.End) && !end.Before(check.End)
+	if !sameEnd && !bothAfter {
+		return "", errEvidenceFallback
+	}
+	trust, err := readEvidenceTrust(s.db)
+	if err != nil {
+		return "", err
+	}
+	if !trust.ok() || trust.Meta != check.Meta {
+		return "", errEvidenceFallback
+	}
+	var pruneOK bool
+	if err := s.db.Raw("SELECT ?::xid8 <= pg_snapshot_xmin(?::pg_snapshot)", trust.PrunedBelow, checked).Row().Scan(&pruneOK); err != nil {
+		return "", err
+	}
+	if !pruneOK {
+		return "", errEvidenceFallback
+	}
+	var linked bool
+	if err := s.db.Raw(`SELECT EXISTS (SELECT 1 FROM report_evidence_link
+ WHERE (address IS NULL OR address IN ?) AND xid >= pg_snapshot_xmin(?::pg_snapshot) AND NOT pg_visible_in_snapshot(xid, ?::pg_snapshot))`,
+		addresses, checked, checked).Row().Scan(&linked); err != nil {
+		return "", err
+	}
+	if linked {
+		return "", errEvidenceFallback
+	}
+	const maxChangedBlocks = 500000
+	rows, err := s.db.Raw(`SELECT block_id FROM report_evidence_log
+ WHERE xid >= pg_snapshot_xmin(?::pg_snapshot) AND NOT pg_visible_in_snapshot(xid, ?::pg_snapshot)
+ GROUP BY block_id LIMIT ?`, checked, checked, maxChangedBlocks+1).Rows()
+	if err != nil {
+		return "", err
+	}
+	wallet := make(map[int64]struct{}, len(check.Blocks))
+	for _, b := range check.Blocks {
+		wallet[b] = struct{}{}
+	}
+	n := 0
+	hit := false
+	for rows.Next() {
+		var block *int64
+		if err := rows.Scan(&block); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		n++
+		if block == nil {
+			hit = true
+		} else if _, ok := wallet[*block]; ok {
+			hit = true
+		}
+	}
+	err = rows.Err()
+	_ = rows.Close()
+	if err != nil {
+		return "", err
+	}
+	if hit || n > maxChangedBlocks {
+		return "", errEvidenceFallback
+	}
+	h := sha256.New()
+	if err := s.writeBlockEventFingerprint(h, nil, chain, addresses); err != nil {
+		return "", err
+	}
+	if fmt.Sprintf("%x", h.Sum(nil)) != check.BlockRows {
+		return "", errEvidenceFallback
+	}
+	side, err := s.unjournaledDigest(chain, addresses)
+	if err != nil {
+		return "", err
+	}
+	if side != check.Side {
+		return "", errEvidenceFallback
+	}
+	return evidenceSnapshotValue(rec.check, trust.Snapshot), nil
+}
+
+// evidenceHolds reports whether nothing changed since the record a build read
+// its input with, and the record moved to now. False runs the full check.
+func (s *Server) evidenceHolds(chain string, addresses []string, end time.Time, fingerprint string, rec *evidenceRecord) (*evidenceRecord, bool) {
+	if rec == nil {
+		return nil, false
+	}
+	next := *rec
+	err := s.withReadSnapshotTimeout(evidenceRecheckTimeout, func(reader *Server) error {
+		var err error
+		next.snapshot, err = reader.evidenceUnchanged(chain, addresses, end, evidenceVerifier(chain, addresses), fingerprint, *rec)
+		return err
+	})
+	if err != nil {
+		if !errors.Is(err, errEvidenceFallback) {
+			log.Printf("report build fast check failed, running the full check: %v", err)
+		}
+		return nil, false
+	}
+	return &next, true
 }
 
 // StartEvidenceJournalPrune trims the evidence journal every interval. A

@@ -288,21 +288,23 @@ func (s *Server) buildReport(chain string, addresses []string, start, end time.T
 		return nil, err
 	}
 
-	var after string
-	var record *evidenceRecord
-	err = s.withReadSnapshotTimeout(reportJobReadSnapshotTimeout, func(reader *Server) error {
-		if err := reader.requireReportReady(chain, addresses, historyStart, end); err != nil {
+	record, unchanged := s.evidenceHolds(chain, addresses, end, input.Fingerprint, input.Evidence)
+	if !unchanged {
+		var after string
+		err = s.withReadSnapshotTimeout(reportJobReadSnapshotTimeout, func(reader *Server) error {
+			if err := reader.requireReportReady(chain, addresses, historyStart, end); err != nil {
+				return err
+			}
+			var err error
+			after, record, err = reader.reportEvidenceInSnapshot(chain, addresses, end)
 			return err
+		})
+		if err != nil {
+			return nil, err
 		}
-		var err error
-		after, record, err = reader.reportEvidenceInSnapshot(chain, addresses, end)
-		return err
-	})
-	if err != nil {
-		return nil, err
-	}
-	if after != input.Fingerprint {
-		return nil, errReportHistoryChanged
+		if after != input.Fingerprint {
+			return nil, errReportHistoryChanged
+		}
 	}
 	readinessJSON, _ := json.Marshal(readiness)
 	evidenceCheck, evidenceSnapshot := "", ""
