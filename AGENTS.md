@@ -3,6 +3,12 @@
 Fork of DefiantLabs `cosmos-indexer` (+ `probe`). The BryanLabs work lives on the
 **`tax-layer`** branch, which is what ships — `main` tracks upstream.
 
+Every release is built from the tip of `origin/tax-layer`. Merge a feature or
+security branch into it first, then run `scripts/release-check` before
+`pod-build`: it refuses when the checkout lacks a commit that is already live.
+A December 2026 security release built from a side branch dropped the
+month's other fixes from the live site; this check exists for that.
+
 ## What this is
 A Go app that indexes any Cosmos SDK chain into a generalized Transaction/Event
 Postgres schema, plus a BryanLabs **tax layer** on top. It is the backend for the

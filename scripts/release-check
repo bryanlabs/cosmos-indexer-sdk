@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Run before building a tax image. Refuses unless this checkout is clean, is the
+# tip of origin/tax-layer, and contains the commit of every live tax workload it
+# would replace, so a release cannot drop fixes that are already serving.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+bad=0
+fail() { echo "REFUSED: $*"; bad=1; }
+git fetch -q origin tax-layer
+[ -z "$(git status --porcelain)" ] || fail "uncommitted files"
+[ "$(git rev-parse HEAD)" = "$(git rev-parse origin/tax-layer)" ] || fail "HEAD is not the tip of origin/tax-layer"
+live() {
+  local image tag sha
+  image=$(kubectl --context bryanlabs -n apps get "$1" -o jsonpath="$2") || { fail "$1: cannot read the live image"; return; }
+  tag=${image#*:}; tag=${tag%@*}
+  sha=$(tr '-' '\n' <<<"$tag" | grep -E '^[0-9a-f]{7,40}$' | grep -vE '^20[0-9]{6}$' | head -1 || true)
+  [ -n "$sha" ] || { fail "$1: no commit in tag $tag"; return; }
+  if git merge-base --is-ancestor "$sha" HEAD 2>/dev/null; then echo "ok $1 $sha"; else fail "$1 runs $sha, which this checkout does not contain"; fi
+}
+pod='{.spec.template.spec.containers[0].image}'
+job='{.spec.jobTemplate.spec.template.spec.containers[0].image}'
+live deploy/cosmos-tax-sdk-api-auth-v1 "$pod"
+live deploy/cosmos-tax-sdk-indexer "$pod"
+live cronjob/cosmos-tax-sdk-balance-append "$job"
+live cronjob/cosmos-tax-sdk-slash-scan "$job"
+exit $bad
