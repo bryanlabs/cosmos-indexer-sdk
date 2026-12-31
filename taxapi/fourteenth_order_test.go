@@ -287,7 +287,15 @@ func TestFourteenthParserShapes(t *testing.T) {
 		rows := parsedRows(t, h, hub, []parsedTx{{hash: "I", seq: -1, msgs: []parsedMsg{{msg, log, 1}}}})
 		shapes = append(shapes, parsedShape{"IBC receive with a forward (" + f + ")", rows,
 			func(rows []Row) []int {
-				return []int{rowIndex(t, rows, func(r Row) bool { return r.Direction == "in" }), rowIndex(t, rows, func(r Row) bool { return r.Direction == apiOut })}
+				in := rowIndex(t, rows, func(r Row) bool { return r.Category == "ibc_in" })
+				out := rowIndex(t, rows, func(r Row) bool { return r.Category == "ibc_out" })
+				if f != "skip-recv-forward" {
+					return []int{in, out}
+				}
+				// The entry point pays the relay fee before it sends the rest on.
+				paid := rowIndex(t, rows, func(r Row) bool { return r.Category == apiTransfer && r.Direction == apiOut })
+				got := rowIndex(t, rows, func(r Row) bool { return r.Category == apiTransfer && r.Direction == "in" })
+				return []int{in, paid, got, out}
 			}})
 	}
 
