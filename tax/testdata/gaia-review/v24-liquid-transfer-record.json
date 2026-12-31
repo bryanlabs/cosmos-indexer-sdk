@@ -1,0 +1,60 @@
+{
+ "source": "cosmoshub-4 production index, accounts replaced by other valid addresses of the same length",
+ "message_type": "/gaia.liquid.v1beta1.MsgTransferTokenizeShareRecord",
+ "height": 26301953,
+ "code": 0,
+ "message_bytes": "CKjwBRItY29zbW9zMTNycDdmY3lweDhzZ2pycWZrZGcyaDN1ajJ4a3IyemY0NndzanNtGi1jb3Ntb3MxZnk1bWhwN2dwcmRmcW1jZ2t1ajN3M2RsY3N0Y3JnN2hrcGF0cTM=",
+ "events": [
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "action",
+     "value": "/gaia.liquid.v1beta1.MsgTransferTokenizeShareRecord"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos13rp7fcypx8sgjrqfkdg2h3uj2xkr2zf46wsjsm"
+    },
+    {
+     "key": "module",
+     "value": "liquid"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "transfer_tokenize_share_record",
+   "attributes": [
+    {
+     "key": "share_record_id",
+     "value": "96296"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos13rp7fcypx8sgjrqfkdg2h3uj2xkr2zf46wsjsm"
+    },
+    {
+     "key": "share_owner",
+     "value": "cosmos1fy5mhp7gprdfqmcgkuj3w3dlcstcrg7hkpatq3"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  }
+ ],
+ "rows": [
+  {
+   "category": "share_record",
+   "from": "cosmos13rp7fcypx8sgjrqfkdg2h3uj2xkr2zf46wsjsm",
+   "to": "cosmos1fy5mhp7gprdfqmcgkuj3w3dlcstcrg7hkpatq3",
+   "detail": "{\"share_record_id\":\"96296\"}"
+  }
+ ],
+ "modules": []
+}

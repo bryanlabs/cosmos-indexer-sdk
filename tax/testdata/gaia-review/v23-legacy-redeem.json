@@ -1,0 +1,570 @@
+{
+ "source": "cosmoshub-4 production index, accounts replaced by other valid addresses of the same length",
+ "message_type": "/cosmos.staking.v1beta1.MsgRedeemTokensForShares",
+ "height": 25007140,
+ "code": 0,
+ "message_bytes": "Ci1jb3Ntb3MxbHJxMDdqcHhxampodnN5NzBobjZ4cTg2NWt5bXp6ZmZ6a3owZnMSQgo6Y29zbW9zdmFsb3BlcjF0dGVsNHgybGZjcGs0N2NjdGE2bnkydGFzajBxMjkwajJucTUzei8xMjA0MRIENTAwMA==",
+ "events": [
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "action",
+     "value": "/cosmos.staking.v1beta1.MsgRedeemTokensForShares"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs"
+    },
+    {
+     "key": "module",
+     "value": "staking"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "spender",
+     "value": "cosmos1jv65s3grqf6v6jl3dp4t6c9t9rk99cd88lyufl"
+    },
+    {
+     "key": "amount",
+     "value": "58ibc/0872AF0D1B0F6F23BA67631F9A4AFF633F289EE7B390478D7BA4F064A5135162,1ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89,1ibc/715BD634CF4D914C3EE93B0F8A9D2514B743F6FE36BC80263D1BC5EE4B3C5D40,1574029570ibc/B011C1A0AD5E717F674BA59FD8E05B2F946E4FD41C9CB3311C95F7ED4B815620,306845106544ibc/B38AAA0F7A3EC4D7C8E12DFA33FF93205FE7A42738A4B0590E2FF15BC60A612B,1ibc/D41ECC8FEF1B7E9C4BCC58B1362588420853A9D0B898EDD513D9B79AFFA195C8,1072uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "receiver",
+     "value": "cosmos1e9cssu0k3s32ttchxzu0jaerwtxshfuffgczggm6wvzn0uwgdpmqeu3fyy"
+    },
+    {
+     "key": "amount",
+     "value": "58ibc/0872AF0D1B0F6F23BA67631F9A4AFF633F289EE7B390478D7BA4F064A5135162,1ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89,1ibc/715BD634CF4D914C3EE93B0F8A9D2514B743F6FE36BC80263D1BC5EE4B3C5D40,1574029570ibc/B011C1A0AD5E717F674BA59FD8E05B2F946E4FD41C9CB3311C95F7ED4B815620,306845106544ibc/B38AAA0F7A3EC4D7C8E12DFA33FF93205FE7A42738A4B0590E2FF15BC60A612B,1ibc/D41ECC8FEF1B7E9C4BCC58B1362588420853A9D0B898EDD513D9B79AFFA195C8,1072uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "recipient",
+     "value": "cosmos1e9cssu0k3s32ttchxzu0jaerwtxshfuffgczggm6wvzn0uwgdpmqeu3fyy"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1jv65s3grqf6v6jl3dp4t6c9t9rk99cd88lyufl"
+    },
+    {
+     "key": "amount",
+     "value": "58ibc/0872AF0D1B0F6F23BA67631F9A4AFF633F289EE7B390478D7BA4F064A5135162,1ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89,1ibc/715BD634CF4D914C3EE93B0F8A9D2514B743F6FE36BC80263D1BC5EE4B3C5D40,1574029570ibc/B011C1A0AD5E717F674BA59FD8E05B2F946E4FD41C9CB3311C95F7ED4B815620,306845106544ibc/B38AAA0F7A3EC4D7C8E12DFA33FF93205FE7A42738A4B0590E2FF15BC60A612B,1ibc/D41ECC8FEF1B7E9C4BCC58B1362588420853A9D0B898EDD513D9B79AFFA195C8,1072uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "sender",
+     "value": "cosmos1jv65s3grqf6v6jl3dp4t6c9t9rk99cd88lyufl"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "withdraw_rewards",
+   "attributes": [
+    {
+     "key": "amount",
+     "value": "58ibc/0872AF0D1B0F6F23BA67631F9A4AFF633F289EE7B390478D7BA4F064A5135162,1ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89,1ibc/715BD634CF4D914C3EE93B0F8A9D2514B743F6FE36BC80263D1BC5EE4B3C5D40,1574029570ibc/B011C1A0AD5E717F674BA59FD8E05B2F946E4FD41C9CB3311C95F7ED4B815620,306845106544ibc/B38AAA0F7A3EC4D7C8E12DFA33FF93205FE7A42738A4B0590E2FF15BC60A612B,1ibc/D41ECC8FEF1B7E9C4BCC58B1362588420853A9D0B898EDD513D9B79AFFA195C8,1072uatom"
+    },
+    {
+     "key": "validator",
+     "value": "cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z"
+    },
+    {
+     "key": "delegator",
+     "value": "cosmos1e9cssu0k3s32ttchxzu0jaerwtxshfuffgczggm6wvzn0uwgdpmqeu3fyy"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "spender",
+     "value": "cosmos1fl48vsnmsdzcv85q5d2q4z5ajdha8yu34mf0eh"
+    },
+    {
+     "key": "amount",
+     "value": "5000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "receiver",
+     "value": "cosmos1tygms3xhhs3yv487phx3dw4a95jn7t7lpm470r"
+    },
+    {
+     "key": "amount",
+     "value": "5000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "recipient",
+     "value": "cosmos1tygms3xhhs3yv487phx3dw4a95jn7t7lpm470r"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1fl48vsnmsdzcv85q5d2q4z5ajdha8yu34mf0eh"
+    },
+    {
+     "key": "amount",
+     "value": "5000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "sender",
+     "value": "cosmos1fl48vsnmsdzcv85q5d2q4z5ajdha8yu34mf0eh"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "spender",
+     "value": "cosmos1e9cssu0k3s32ttchxzu0jaerwtxshfuffgczggm6wvzn0uwgdpmqeu3fyy"
+    },
+    {
+     "key": "amount",
+     "value": "58ibc/0872AF0D1B0F6F23BA67631F9A4AFF633F289EE7B390478D7BA4F064A5135162,1ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89,1ibc/715BD634CF4D914C3EE93B0F8A9D2514B743F6FE36BC80263D1BC5EE4B3C5D40,1574029570ibc/B011C1A0AD5E717F674BA59FD8E05B2F946E4FD41C9CB3311C95F7ED4B815620,306845106544ibc/B38AAA0F7A3EC4D7C8E12DFA33FF93205FE7A42738A4B0590E2FF15BC60A612B,1ibc/D41ECC8FEF1B7E9C4BCC58B1362588420853A9D0B898EDD513D9B79AFFA195C8,1072uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "receiver",
+     "value": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs"
+    },
+    {
+     "key": "amount",
+     "value": "58ibc/0872AF0D1B0F6F23BA67631F9A4AFF633F289EE7B390478D7BA4F064A5135162,1ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89,1ibc/715BD634CF4D914C3EE93B0F8A9D2514B743F6FE36BC80263D1BC5EE4B3C5D40,1574029570ibc/B011C1A0AD5E717F674BA59FD8E05B2F946E4FD41C9CB3311C95F7ED4B815620,306845106544ibc/B38AAA0F7A3EC4D7C8E12DFA33FF93205FE7A42738A4B0590E2FF15BC60A612B,1ibc/D41ECC8FEF1B7E9C4BCC58B1362588420853A9D0B898EDD513D9B79AFFA195C8,1072uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "recipient",
+     "value": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1e9cssu0k3s32ttchxzu0jaerwtxshfuffgczggm6wvzn0uwgdpmqeu3fyy"
+    },
+    {
+     "key": "amount",
+     "value": "58ibc/0872AF0D1B0F6F23BA67631F9A4AFF633F289EE7B390478D7BA4F064A5135162,1ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89,1ibc/715BD634CF4D914C3EE93B0F8A9D2514B743F6FE36BC80263D1BC5EE4B3C5D40,1574029570ibc/B011C1A0AD5E717F674BA59FD8E05B2F946E4FD41C9CB3311C95F7ED4B815620,306845106544ibc/B38AAA0F7A3EC4D7C8E12DFA33FF93205FE7A42738A4B0590E2FF15BC60A612B,1ibc/D41ECC8FEF1B7E9C4BCC58B1362588420853A9D0B898EDD513D9B79AFFA195C8,1072uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "sender",
+     "value": "cosmos1e9cssu0k3s32ttchxzu0jaerwtxshfuffgczggm6wvzn0uwgdpmqeu3fyy"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "withdraw_tokenize_share_reward",
+   "attributes": [
+    {
+     "key": "withdraw_address",
+     "value": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs"
+    },
+    {
+     "key": "amount",
+     "value": "58ibc/0872AF0D1B0F6F23BA67631F9A4AFF633F289EE7B390478D7BA4F064A5135162,1ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89,1ibc/715BD634CF4D914C3EE93B0F8A9D2514B743F6FE36BC80263D1BC5EE4B3C5D40,1574029570ibc/B011C1A0AD5E717F674BA59FD8E05B2F946E4FD41C9CB3311C95F7ED4B815620,306845106544ibc/B38AAA0F7A3EC4D7C8E12DFA33FF93205FE7A42738A4B0590E2FF15BC60A612B,1ibc/D41ECC8FEF1B7E9C4BCC58B1362588420853A9D0B898EDD513D9B79AFFA195C8,1072uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "spender",
+     "value": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs"
+    },
+    {
+     "key": "amount",
+     "value": "5000cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z/12041"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "receiver",
+     "value": "cosmos1tygms3xhhs3yv487phx3dw4a95jn7t7lpm470r"
+    },
+    {
+     "key": "amount",
+     "value": "5000cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z/12041"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "recipient",
+     "value": "cosmos1tygms3xhhs3yv487phx3dw4a95jn7t7lpm470r"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs"
+    },
+    {
+     "key": "amount",
+     "value": "5000cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z/12041"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "sender",
+     "value": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "spender",
+     "value": "cosmos1tygms3xhhs3yv487phx3dw4a95jn7t7lpm470r"
+    },
+    {
+     "key": "amount",
+     "value": "5000cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z/12041"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "burn",
+   "attributes": [
+    {
+     "key": "burner",
+     "value": "cosmos1tygms3xhhs3yv487phx3dw4a95jn7t7lpm470r"
+    },
+    {
+     "key": "amount",
+     "value": "5000cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z/12041"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "spender",
+     "value": "cosmos1tygms3xhhs3yv487phx3dw4a95jn7t7lpm470r"
+    },
+    {
+     "key": "amount",
+     "value": "5000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "receiver",
+     "value": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs"
+    },
+    {
+     "key": "amount",
+     "value": "5000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "recipient",
+     "value": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1tygms3xhhs3yv487phx3dw4a95jn7t7lpm470r"
+    },
+    {
+     "key": "amount",
+     "value": "5000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "sender",
+     "value": "cosmos1tygms3xhhs3yv487phx3dw4a95jn7t7lpm470r"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "spender",
+     "value": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs"
+    },
+    {
+     "key": "amount",
+     "value": "5000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "receiver",
+     "value": "cosmos1fl48vsnmsdzcv85q5d2q4z5ajdha8yu34mf0eh"
+    },
+    {
+     "key": "amount",
+     "value": "5000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  },
+  {
+   "type": "redeem_shares",
+   "attributes": [
+    {
+     "key": "delegator",
+     "value": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs"
+    },
+    {
+     "key": "validator",
+     "value": "cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z"
+    },
+    {
+     "key": "amount",
+     "value": "5000cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z/12041"
+    },
+    {
+     "key": "msg_index",
+     "value": "0"
+    }
+   ]
+  }
+ ],
+ "rows": [
+  {
+   "category": "reward",
+   "to": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs",
+   "amount": "58",
+   "denom": "ibc/0872AF0D1B0F6F23BA67631F9A4AFF633F289EE7B390478D7BA4F064A5135162",
+   "trigger": "redeem",
+   "validator": "cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z"
+  },
+  {
+   "category": "reward",
+   "to": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs",
+   "amount": "1",
+   "denom": "ibc/6B8A3F5C2AD51CD6171FA41A7E8C35AD594AB69226438DB94450436EA57B3A89",
+   "trigger": "redeem",
+   "validator": "cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z"
+  },
+  {
+   "category": "reward",
+   "to": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs",
+   "amount": "1",
+   "denom": "ibc/715BD634CF4D914C3EE93B0F8A9D2514B743F6FE36BC80263D1BC5EE4B3C5D40",
+   "trigger": "redeem",
+   "validator": "cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z"
+  },
+  {
+   "category": "reward",
+   "to": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs",
+   "amount": "1574029570",
+   "denom": "ibc/B011C1A0AD5E717F674BA59FD8E05B2F946E4FD41C9CB3311C95F7ED4B815620",
+   "trigger": "redeem",
+   "validator": "cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z"
+  },
+  {
+   "category": "reward",
+   "to": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs",
+   "amount": "306845106544",
+   "denom": "ibc/B38AAA0F7A3EC4D7C8E12DFA33FF93205FE7A42738A4B0590E2FF15BC60A612B",
+   "trigger": "redeem",
+   "validator": "cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z"
+  },
+  {
+   "category": "reward",
+   "to": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs",
+   "amount": "1",
+   "denom": "ibc/D41ECC8FEF1B7E9C4BCC58B1362588420853A9D0B898EDD513D9B79AFFA195C8",
+   "trigger": "redeem",
+   "validator": "cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z"
+  },
+  {
+   "category": "reward",
+   "to": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs",
+   "amount": "1072",
+   "denom": "uatom",
+   "trigger": "redeem",
+   "validator": "cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z"
+  },
+  {
+   "category": "redeem_shares",
+   "from": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs",
+   "to": "cosmos1lrq07jpxqjjhvsy70hn6xq865kymzzffzkz0fs",
+   "amount": "5000",
+   "denom": "cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z/12041",
+   "validator": "cosmosvaloper1ttel4x2lfcpk47ccta6ny2tasj0q290j2nq53z",
+   "detail": "{\"redeemed_amount\":\"5000uatom\"}"
+  }
+ ],
+ "modules": [
+  "cosmos1e9cssu0k3s32ttchxzu0jaerwtxshfuffgczggm6wvzn0uwgdpmqeu3fyy",
+  "cosmos1fl48vsnmsdzcv85q5d2q4z5ajdha8yu34mf0eh",
+  "cosmos1jv65s3grqf6v6jl3dp4t6c9t9rk99cd88lyufl",
+  "cosmos1tygms3xhhs3yv487phx3dw4a95jn7t7lpm470r"
+ ]
+}

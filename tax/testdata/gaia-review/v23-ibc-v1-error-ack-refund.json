@@ -1,0 +1,228 @@
+{
+ "source": "cosmoshub-4 production index, accounts replaced by other valid addresses of the same length",
+ "message_type": "/ibc.core.channel.v1.MsgAcknowledgement",
+ "height": 25102335,
+ "code": 0,
+ "message_bytes": "CvcMCPvDjAISCHRyYW5zZmVyGgtjaGFubmVsLTE0MSIIdHJhbnNmZXIqCWNoYW5uZWwtMDK6DHsiZGVub20iOiJ1YXRvbSIsImFtb3VudCI6IjIwMDAwIiwic2VuZGVyIjoiY29zbW9zMXBwZDk5ZXZocTVxdm54NXlsejdqcTh0ZWgyNjBhbmZkczN1ZXNjIiwicmVjZWl2ZXIiOiJvc21vMTVmYXF5NGtyM3Y4dXVkbWNkNTZnajhyMG5zcWNjN2NqNzZrd3c4Z2hmM3RtdjhndmxndnFrOTdwNzUiLCJtZW1vIjoie1wid2FzbVwiOntcImNvbnRyYWN0XCI6XCJvc21vMTVmYXF5NGtyM3Y4dXVkbWNkNTZnajhyMG5zcWNjN2NqNzZrd3c4Z2hmM3RtdjhndmxndnFrOTdwNzVcIixcIm1zZ1wiOntcInN3YXBfYW5kX2FjdGlvblwiOntcInVzZXJfc3dhcFwiOntcInN3YXBfZXhhY3RfYXNzZXRfaW5cIjp7XCJzd2FwX3ZlbnVlX25hbWVcIjpcIm9zbW9zaXMtcG9vbG1hbmFnZXJcIixcIm9wZXJhdGlvbnNcIjpbe1wicG9vbFwiOlwiNjE3XCIsXCJkZW5vbV9pblwiOlwiaWJjLzI3Mzk0RkIwOTJEMkVDQ0Q1NjEyM0M3NEYzNkU0QzFGOTI2MDAxQ0VBREE5Q0E5N0VBNjIyQjI1RjQxRTVFQjJcIixcImRlbm9tX291dFwiOlwiaWJjLzdBMDhDNkYxMUVGMEY1OUVCODQxQjlGNzg4QTg3RUM5RjIzNjFDN0Q5NzAzMTU3RUMxM0Q5NDBEQzUzMDMxRkFcIn0se1wicG9vbFwiOlwiMTI3M1wiLFwiZGVub21faW5cIjpcImliYy83QTA4QzZGMTFFRjBGNTlFQjg0MUI5Rjc4OEE4N0VDOUYyMzYxQzdEOTcwMzE1N0VDMTNEOTQwREM1MzAzMUZBXCIsXCJkZW5vbV9vdXRcIjpcImliYy80OThBMDc1MUM3OThBMEQ5QTM4OUFBMzY5MTEyM0RBREE1N0RBQTRGRTE2NUQ1Qzc1ODk0NTA1Qjg3NkJBNkU0XCJ9LHtcInBvb2xcIjpcIjEyNDNcIixcImRlbm9tX2luXCI6XCJpYmMvNDk4QTA3NTFDNzk4QTBEOUEzODlBQTM2OTExMjNEQURBNTdEQUE0RkUxNjVENUM3NTg5NDUwNUI4NzZCQTZFNFwiLFwiZGVub21fb3V0XCI6XCJpYmMvQThDQTVFRTMyOEZBMTBDOTUxOURGNjA1N0RBMUY2OTY4MkQyOEY3RDBGNUNDQzdFQ0I3MkUzRENBMkQxNTdBNFwifV19fSxcIm1pbl9hc3NldFwiOntcIm5hdGl2ZVwiOntcImRlbm9tXCI6XCJpYmMvQThDQTVFRTMyOEZBMTBDOTUxOURGNjA1N0RBMUY2OTY4MkQyOEY3RDBGNUNDQzdFQ0I3MkUzRENBMkQxNTdBNFwiLFwiYW1vdW50XCI6XCIyNjUzNzVcIn19LFwidGltZW91dF90aW1lc3RhbXBcIjoxNzQzNTg0NzA4MTE2MTc1NDExLFwicG9zdF9zd2FwX2FjdGlvblwiOntcImliY190cmFuc2ZlclwiOntcImliY19pbmZvXCI6e1wic291cmNlX2NoYW5uZWxcIjpcImNoYW5uZWwtMzI2XCIsXCJyZWNlaXZlclwiOlwic3RyaWRlMXBwZDk5ZXZocTVxdm54NXlsejdqcTh0ZWgyNjBhbmZkbjZ1OXk1XCIsXCJtZW1vXCI6XCJcIixcInJlY292ZXJfYWRkcmVzc1wiOlwib3NtbzFwcGQ5OWV2aHE1cXZueDV5bHo3anE4dGVoMjYwYW5mZGMyMGZ4MlwifX19LFwiYWZmaWxpYXRlc1wiOlt7XCJiYXNpc19wb2ludHNfZmVlXCI6XCI2MFwiLFwiYWRkcmVzc1wiOlwib3NtbzFnZmNmajk0eTA1d2wzZjVkcW5sOHRra2RtY24zMHIwbnZwdnJ6elwifSx7XCJiYXNpc19wb2ludHNfZmVlXCI6XCIxNVwiLFwiYWRkcmVzc1wiOlwib3NtbzF5dDlwZ2E0bXpzNjc2NjdkamF5c2x0bHY5N21lZ3MwY2p2dGF2ZVwifV19fX19In06BwgBEKj/zw8SR3siZXJyb3IiOiJBQkNJIGNvZGU6IDY6IGVycm9yIGhhbmRsaW5nIHBhY2tldDogc2VlIGV2ZW50cyBmb3IgZGV0YWlscyJ9GoQNCtcKCtQKCjhhY2tzL3BvcnRzL3RyYW5zZmVyL2NoYW5uZWxzL2NoYW5uZWwtMC9zZXF1ZW5jZXMvNDM5OTYxMRIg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",
+ "events": [
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "action",
+     "value": "/ibc.core.channel.v1.MsgAcknowledgement"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1ujmqdnwdzcng67d2wm9jwc7vm3tf6742lmsyjg"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "acknowledge_packet",
+   "attributes": [
+    {
+     "key": "packet_timeout_height",
+     "value": "1-32767912"
+    },
+    {
+     "key": "packet_timeout_timestamp",
+     "value": "0"
+    },
+    {
+     "key": "packet_sequence",
+     "value": "4399611"
+    },
+    {
+     "key": "packet_src_port",
+     "value": "transfer"
+    },
+    {
+     "key": "packet_src_channel",
+     "value": "channel-141"
+    },
+    {
+     "key": "packet_dst_port",
+     "value": "transfer"
+    },
+    {
+     "key": "packet_dst_channel",
+     "value": "channel-0"
+    },
+    {
+     "key": "packet_channel_ordering",
+     "value": "ORDER_UNORDERED"
+    },
+    {
+     "key": "packet_connection",
+     "value": "connection-257"
+    },
+    {
+     "key": "connection_id",
+     "value": "connection-257"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "module",
+     "value": "ibc_channel"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "coin_spent",
+   "attributes": [
+    {
+     "key": "spender",
+     "value": "cosmos1x54ltnyg88k0ejmk8ytwrhd3ltm84xehrnlslf"
+    },
+    {
+     "key": "amount",
+     "value": "20000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "coin_received",
+   "attributes": [
+    {
+     "key": "receiver",
+     "value": "cosmos1ppd99evhq5qvnx5ylz7jq8teh260anfds3uesc"
+    },
+    {
+     "key": "amount",
+     "value": "20000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "transfer",
+   "attributes": [
+    {
+     "key": "recipient",
+     "value": "cosmos1ppd99evhq5qvnx5ylz7jq8teh260anfds3uesc"
+    },
+    {
+     "key": "sender",
+     "value": "cosmos1x54ltnyg88k0ejmk8ytwrhd3ltm84xehrnlslf"
+    },
+    {
+     "key": "amount",
+     "value": "20000uatom"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "sender",
+     "value": "cosmos1x54ltnyg88k0ejmk8ytwrhd3ltm84xehrnlslf"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "fungible_token_packet",
+   "attributes": [
+    {
+     "key": "sender",
+     "value": "cosmos1ppd99evhq5qvnx5ylz7jq8teh260anfds3uesc"
+    },
+    {
+     "key": "receiver",
+     "value": "osmo15faqy4kr3v8uudmcd56gj8r0nsqcc7cj76kww8ghf3tmv8gvlgvqk97p75"
+    },
+    {
+     "key": "denom",
+     "value": "uatom"
+    },
+    {
+     "key": "amount",
+     "value": "20000"
+    },
+    {
+     "key": "memo",
+     "value": "{\"wasm\":{\"contract\":\"osmo15faqy4kr3v8uudmcd56gj8r0nsqcc7cj76kww8ghf3tmv8gvlgvqk97p75\",\"msg\":{\"swap_and_action\":{\"user_swap\":{\"swap_exact_asset_in\":{\"swap_venue_name\":\"osmosis-poolmanager\",\"operations\":[{\"pool\":\"617\",\"denom_in\":\"ibc/27394FB092D2ECCD56123C74F36E4C1F926001CEADA9CA97EA622B25F41E5EB2\",\"denom_out\":\"ibc/7A08C6F11EF0F59EB841B9F788A87EC9F2361C7D9703157EC13D940DC53031FA\"},{\"pool\":\"1273\",\"denom_in\":\"ibc/7A08C6F11EF0F59EB841B9F788A87EC9F2361C7D9703157EC13D940DC53031FA\",\"denom_out\":\"ibc/498A0751C798A0D9A389AA3691123DADA57DAA4FE165D5C75894505B876BA6E4\"},{\"pool\":\"1243\",\"denom_in\":\"ibc/498A0751C798A0D9A389AA3691123DADA57DAA4FE165D5C75894505B876BA6E4\",\"denom_out\":\"ibc/A8CA5EE328FA10C9519DF6057DA1F69682D28F7D0F5CCC7ECB72E3DCA2D157A4\"}]}},\"min_asset\":{\"native\":{\"denom\":\"ibc/A8CA5EE328FA10C9519DF6057DA1F69682D28F7D0F5CCC7ECB72E3DCA2D157A4\",\"amount\":\"265375\"}},\"timeout_timestamp\":1743584708116175411,\"post_swap_action\":{\"ibc_transfer\":{\"ibc_info\":{\"source_channel\":\"channel-326\",\"receiver\":\"stride1ppd99evhq5qvnx5ylz7jq8teh260anfdn6u9y5\",\"memo\":\"\",\"recover_address\":\"osmo1ppd99evhq5qvnx5ylz7jq8teh260anfdc20fx2\"}}},\"affiliates\":[{\"basis_points_fee\":\"60\",\"address\":\"osmo1gfcfj94y05wl3f5dqnl8tkkdmcn30r0nvpvrzz\"},{\"basis_points_fee\":\"15\",\"address\":\"osmo1yt9pga4mzs67667djaysltlv97megs0cjvtave\"}]}}}}"
+    },
+    {
+     "key": "acknowledgement",
+     "value": "error:\"ABCI code: 6: error handling packet: see events for details\" "
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "message",
+   "attributes": [
+    {
+     "key": "module",
+     "value": "transfer"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  },
+  {
+   "type": "fungible_token_packet",
+   "attributes": [
+    {
+     "key": "error",
+     "value": "ABCI code: 6: error handling packet: see events for details"
+    },
+    {
+     "key": "msg_index",
+     "value": "1"
+    }
+   ]
+  }
+ ],
+ "rows": [
+  {
+   "category": "protocol_withdrawal",
+   "to": "cosmos1ppd99evhq5qvnx5ylz7jq8teh260anfds3uesc",
+   "amount": "20000",
+   "denom": "uatom",
+   "trigger": "ibc_error_ack_refund",
+   "detail": "{\"ibc_generation\":\"v1\",\"packet_dst_channel\":\"channel-0\",\"packet_dst_port\":\"transfer\",\"packet_sequence\":\"4399611\",\"packet_src_channel\":\"channel-141\",\"packet_src_port\":\"transfer\",\"principal_return\":\"true\"}"
+  }
+ ],
+ "modules": [
+  "cosmos1x54ltnyg88k0ejmk8ytwrhd3ltm84xehrnlslf"
+ ]
+}
