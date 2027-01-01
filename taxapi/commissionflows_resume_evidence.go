@@ -452,6 +452,18 @@ func (l *dbFlowLoader) probesOver(start, end time.Time) []flowSavedProbe {
 
 func (l *dbFlowLoader) sharedEvidence() bool { return !l.ownEvidence }
 
+// traceMemory returns a function that forgets everything traces after it
+// leave in the loader.
+func (l *dbFlowLoader) traceMemory() func() {
+	restore := l.evidenceSnapshot()
+	return func() {
+		restore()
+		l.mu.Lock()
+		l.bonds = nil
+		l.mu.Unlock()
+	}
+}
+
 func (l *dbFlowLoader) evidenceSnapshot() func() {
 	l.mu.Lock()
 	labels, wide, made, chans, targets, probes := cloneMap(l.labels), cloneMap(l.wide), cloneMap(l.made), cloneMap(l.chans), cloneMap(l.targets), cloneMap(l.probes)

@@ -1194,7 +1194,7 @@ func TestFlowAnswersSaveWaitsForTheIndex(t *testing.T) {
 
 	// A check or a store that fails names the validators it lost.
 	a = b.answers(answerDay(32))
-	a.reused["events"] = 1
+	a.used.Store(true)
 	a.since = func() (string, error) { return "", failing }
 	q = queue(a)
 	require.NoError(t, q.store(CommissionFlowRun{Validator: "v2"}, nil, CommissionFlowEvidence{}))
@@ -1343,4 +1343,140 @@ func TestFlowAnswersOptions(t *testing.T) {
 			require.ErrorContains(t, err, "answers", c.name)
 		}
 	}
+}
+
+// Two validators of one process share a wallet whose answer an earlier run
+// saved. A row written under the run drops both traces, not only the first.
+func TestFlowAnswersSecondValidatorWaitsToo(t *testing.T) {
+	x := depositLedger(4)
+	// Every opening is a stored row, so the second trace meets nothing of an
+	// earlier run but what the first one took from it.
+	for addr := range x.rows {
+		x.rewritten[addr] = flowHoldings{}
+	}
+	b := newAnswerLab(t, x, flowTestReceiver)
+	b.run(answerDay(30))
+	a := b.answers(answerDay(31))
+	var saved []string
+	resets := 0
+	q := &flowAnswerSave{a: a, every: time.Hour, reset: func() { resets++ }, save: func(run CommissionFlowRun, _ []CommissionFlow, _ CommissionFlowEvidence) error {
+		saved = append(saved, run.Validator)
+		return nil
+	}}
+	first := b.trace(a)
+	require.Positive(t, first.a.reused["events"])
+	require.NoError(t, q.store(CommissionFlowRun{Validator: "v1"}, nil, CommissionFlowEvidence{}))
+	x.send(flowAt(3, 700), "cosmos1dep0", flowTestExchange, 5)
+	second := b.trace(a)
+	require.NotEqual(t, flowTraceSummary(b.full(answerDay(31)).tr), flowTraceSummary(second.tr), "the second trace met the first one's saved answers")
+	require.Empty(t, second.a.reused)
+	require.NoError(t, q.store(CommissionFlowRun{Validator: "v2"}, nil, CommissionFlowEvidence{}))
+	require.Empty(t, saved)
+	_, err := q.flush()
+	require.NoError(t, err)
+	require.Empty(t, saved)
+	require.Equal(t, []string{"v1", "v2"}, q.redo)
+	require.Equal(t, 1, resets)
+	b.same(answerDay(31), b.trace(a))
+}
+
+// What a trace left in the loader goes when the answers behind it are refused.
+func TestFlowTraceMemoryIsForgotten(t *testing.T) {
+	l := &dbFlowLoader{mu: &sync.Mutex{}, facts: newFlowFactBook(), labels: map[string]AddressLabel{"cosmos1given": {Kind: labelExchange}}}
+	forget := l.traceMemory()
+	l.facts.note(newFlowFactKey("cosmos1a", flowTestStart, answerDay(1)), func(f *flowStopFacts) { f.Has = flowFactMemo })
+	l.labels["cosmos1found"] = AddressLabel{Kind: labelExchange}
+	l.targets = map[string]flowStop{"cosmos1a": {}}
+	l.slashed = map[[2]time.Time][]flowEvent{{flowTestStart, answerDay(1)}: nil}
+	l.bonds = map[string][]flowEvent{}
+	forget()
+	require.Empty(t, l.facts.over(flowTestStart, answerDay(1)))
+	require.Len(t, l.labels, 1)
+	require.Contains(t, l.labels, "cosmos1given")
+	require.Empty(t, l.targets)
+	require.Empty(t, l.slashed)
+	require.Nil(t, l.bonds)
+}
+
+// An opening that came from a stored balance row is not an answer once the
+// row is gone: the day is rebuilt.
+func TestFlowAnswersRemovedStoredOpening(t *testing.T) {
+	tried := 0
+	for _, addr := range []string{"cosmos1dep0", "cosmos1dep1", "cosmos1dep2", "cosmos1dep3"} {
+		if answerStoredRow(addr) {
+			continue
+		}
+		tried++
+		x := depositLedger(4)
+		b := newAnswerLab(t, x, flowTestReceiver)
+		x.rewritten[addr] = flowHoldings{Liquid: amt(33)}
+		first := b.run(answerDay(30))
+		delete(x.rewritten, addr)
+		second := b.run(answerDay(31))
+		require.NotEqual(t, first.tr.Wallets[addr].openingSHA, second.tr.Wallets[addr].openingSHA)
+		b.same(answerDay(31), second)
+		// What was rebuilt is an answer for the next run.
+		third := b.run(answerDay(32))
+		require.Positive(t, third.a.reused["openings"])
+		b.same(answerDay(32), third)
+	}
+	require.Positive(t, tried)
+}
+
+// Reading one wallet's block while another's is appended to the same file.
+func TestFlowAnswerFileReadWhileWriting(t *testing.T) {
+	w, err := newFlowAnswerWriter(filepath.Join(t.TempDir(), "day"))
+	require.NoError(t, err)
+	raw := encodeFlowAnswerEvents("cosmos1a", flowTestStart, []flowEvent{{Key: flowAt(1, 1), Amount: amt(5)}})
+	block, err := w.add("cosmos1a", flowAnswerBlock{Start: flowTestStart.Unix()}, raw)
+	require.NoError(t, err)
+	done := make(chan error, 1)
+	go func() {
+		for i := 0; i < 200; i++ {
+			if _, _, err := block.events("cosmos1a", flowTestStart); err != nil {
+				done <- err
+				return
+			}
+		}
+		done <- nil
+	}()
+	for i := 0; i < 200; i++ {
+		_, err := w.add("cosmos1b", flowAnswerBlock{Start: int64(i)}, raw)
+		require.NoError(t, err)
+	}
+	require.NoError(t, <-done)
+}
+
+// A read-ahead the trace no longer wants is finished before the trace ends,
+// so its reuse is not counted for the next one.
+func TestFlowAnswersReadAheadEndsWithItsTrace(t *testing.T) {
+	x := depositLedger(4)
+	b := newAnswerLab(t, x, flowTestReceiver)
+	b.run(answerDay(30))
+	b.verify = true
+	a := b.answers(answerDay(31))
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	x.during = func(kind, addr string) {
+		if kind == "events" && addr == "cosmos1dep0" {
+			once.Do(func() { close(entered); <-release })
+		}
+	}
+	l := &dbFlowLoader{s: &Server{native: DefaultNativeAsset, flowAnswers: a}, chain: apiMainnet, mu: &sync.Mutex{}, labels: map[string]AddressLabel{}, private: true, waits: &flowWaits{}, prefetchN: 2}
+	a.begin(l.s, flowTestValidator, 1)
+	l.pre = newFlowPrefetch(l, 2)
+	l.prefetch("cosmos1dep0", flowTestStart, answerDay(1), answerDay(31), true, false, flowAheadOrder{})
+	<-entered
+	closed := make(chan struct{})
+	go func() { l.closePrefetch(); close(closed) }()
+	select {
+	case <-closed:
+		t.Fatal("the trace ended with a read still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-closed
+	a.end(flowTestValidator, true)
+	a.begin(l.s, flowTestValidator, 1)
+	require.Empty(t, a.reused)
 }

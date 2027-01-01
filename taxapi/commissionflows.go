@@ -1976,7 +1976,7 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 		if err := a.open(reader, validators); err != nil {
 			return err
 		}
-		held = &flowAnswerSave{a: a, save: save, every: flowAnswerCheckEvery}
+		held = &flowAnswerSave{a: a, save: save, every: flowAnswerCheckEvery, reset: loader.traceMemory()}
 		save = held.store
 	}
 	workers, err = commissionTraceWorkers(loader.private, workers, len(validators))

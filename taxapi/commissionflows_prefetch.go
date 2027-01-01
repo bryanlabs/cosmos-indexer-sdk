@@ -337,6 +337,7 @@ type flowPrefetch struct {
 	jobs    map[string]*flowPrefetchJob
 	started bool
 	closed  bool
+	running sync.WaitGroup
 }
 
 func newFlowPrefetch(l *dbFlowLoader, slots int) *flowPrefetch {
@@ -373,6 +374,7 @@ func (l *dbFlowLoader) prefetch(addr string, start, day, end time.Time, follow, 
 	if !p.started {
 		p.started = true
 		for i := 0; i < p.slots; i++ {
+			p.running.Add(1)
 			go p.work()
 		}
 	}
@@ -403,7 +405,8 @@ func (l *dbFlowLoader) release(addr string) {
 }
 
 // closePrefetch stops the workers. A read already running finishes in the
-// background and is discarded.
+// background and is discarded; with saved answers it is waited for, since
+// what it reads is counted and kept for this trace.
 func (l *dbFlowLoader) closePrefetch() {
 	p := l.pre
 	if p == nil {
@@ -418,9 +421,13 @@ func (l *dbFlowLoader) closePrefetch() {
 	p.queue = nil
 	p.cond.Broadcast()
 	p.mu.Unlock()
+	if l.s.flowAnswers != nil {
+		p.running.Wait()
+	}
 }
 
 func (p *flowPrefetch) work() {
+	defer p.running.Done()
 	for {
 		p.mu.Lock()
 		for len(p.queue) == 0 && !p.closed {

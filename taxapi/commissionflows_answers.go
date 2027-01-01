@@ -232,6 +232,9 @@ type flowAnswers struct {
 
 	// off stops every use of saved answers for the rest of the process.
 	off atomic.Bool
+	// used is that this process has taken an earlier run's answer. It stays
+	// set: later traces can meet the same answer in this process's memory.
+	used atomic.Bool
 
 	mu     sync.Mutex
 	own    map[string]*flowAnswerRecord
@@ -572,6 +575,12 @@ func (a *flowAnswers) count(to map[string]int, kind string) {
 	a.mu.Unlock()
 }
 
+// reuse counts an earlier run's answer.
+func (a *flowAnswers) reuse(kind string) {
+	a.used.Store(true)
+	a.count(a.reused, kind)
+}
+
 // keep records part, answers about one address, as this process's own and in
 // the segment being written.
 func (a *flowAnswers) keep(part *flowAnswerRecord) {
@@ -646,7 +655,7 @@ func flowAnswerFact[T comparable](a *flowAnswers, kind string, bit uint8, addr s
 				return now, a.mismatched(kind)
 			}
 		}
-		a.count(a.reused, kind)
+		a.reuse(kind)
 		part := &flowAnswerRecord{Addr: addr}
 		part.copyFact(bit, rec)
 		a.keep(part)
@@ -776,7 +785,7 @@ func (a *flowAnswers) events(s *Server, chain, addr string, start, end time.Time
 					return nil, a.mismatched("events")
 				}
 			}
-			a.count(a.reused, "events")
+			a.reuse("events")
 			a.keepEvents(addr, *b, raw)
 			return out, nil
 		}
@@ -897,7 +906,7 @@ func (a *flowAnswers) opening(s *Server, chain, addr string, day time.Time, stri
 	now, looked := a.stored[k]
 	a.mu.Unlock()
 	saved := a.savedOpening(addr, day, strict)
-	if !looked && saved != nil {
+	if !looked {
 		if err := a.readStored(s, day, strict, []string{addr}); err != nil {
 			return flowHoldings{}, CommissionFlowHoldingSource{}, err
 		}
@@ -923,10 +932,13 @@ func (a *flowAnswers) opening(s *Server, chain, addr string, day time.Time, stri
 					return lh, ls, a.mismatched(kind)
 				}
 			}
-			a.count(a.reused, kind)
-			if kind == "openings" {
-				a.keep(&flowAnswerRecord{Addr: addr, Openings: []flowAnswerOpening{*saved}})
+			if kind != "openings" {
+				// Today's stored row, not an earlier run's answer.
+				a.count(a.read, kind)
+				return h, source, nil
 			}
+			a.reuse(kind)
+			a.keep(&flowAnswerRecord{Addr: addr, Openings: []flowAnswerOpening{*saved}})
 			return h, source, nil
 		}
 	}
@@ -940,8 +952,10 @@ func (a *flowAnswers) opening(s *Server, chain, addr string, day time.Time, stri
 	a.stored[k] = flowAnswerStored{data: raw, live: true}
 	a.mu.Unlock()
 	// Only an exact opening without stake is saved: a slash changes what a
-	// wallet holds staked without naming the wallet anywhere.
-	if source.Kind == "ledger_exact" && len(h.Staked) == 0 && len(h.Unbonding) == 0 {
+	// wallet holds staked without naming the wallet anywhere. And only one
+	// rebuilt with no stored row in force: a row's amount is the row's, and
+	// says nothing of the day once the row is gone.
+	if now.none && source.Kind == "ledger_exact" && len(h.Staked) == 0 && len(h.Unbonding) == 0 {
 		a.keep(&flowAnswerRecord{Addr: addr, Openings: []flowAnswerOpening{{Day: k.Day, Strict: strict, Data: raw}}})
 	}
 	return h, source, nil
@@ -1069,7 +1083,7 @@ func (a *flowAnswers) end(validator string, ok bool) {
 	})
 	a.seq++
 	h := flowAnswerHeader{Schema: flowAnswerSchema, Build: a.st.tag.Build, Rules: a.st.tag.Rules, Chain: a.chain, From: a.from, AsOf: a.asOf, Run: a.st.run, Seq: a.seq, Marks: a.st.marks, Slashes: a.slashes, Validator: flowValidatorRoot(validator)}
-	size := w.file.size
+	size := w.file.size.Load()
 	if err := w.seal(h); err != nil {
 		a.broken = true
 		w.discard()
@@ -1094,12 +1108,9 @@ func flowAnswerCounts(m map[string]int) string {
 	return strings.Join(keys, ", ")
 }
 
-// relied is whether the trace since begin used an earlier run's answer.
-func (a *flowAnswers) relied() bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return len(a.reused) > 0
-}
+// relied is whether a trace made now may rest on an earlier run's answer,
+// taken by it or by a trace before it in this process.
+func (a *flowAnswers) relied() bool { return a.used.Load() && !a.off.Load() }
 
 func (a *flowAnswers) failed() error {
 	a.mu.Lock()
@@ -1150,6 +1161,8 @@ type flowAnswerSave struct {
 	a     *flowAnswers
 	save  func(CommissionFlowRun, []CommissionFlow, CommissionFlowEvidence) error
 	every time.Duration
+	// reset clears what traces left in memory from answers now refused.
+	reset func()
 
 	mu    sync.Mutex
 	since time.Time
@@ -1210,6 +1223,9 @@ func (q *flowAnswerSave) flush() ([]string, error) {
 	q.held = nil
 	if reason != "" {
 		q.a.off.Store(true)
+		if q.reset != nil {
+			q.reset()
+		}
 		q.a.logf("commission answers: %s: %d traces are made again from the index", reason, len(held))
 		for _, h := range held {
 			q.redo = append(q.redo, h.run.Validator)

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync/atomic"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -132,12 +133,13 @@ var (
 
 // flowAnswerFile is an open segment.
 type flowAnswerFile struct {
-	f    *os.File
-	size int64
+	f *os.File
+	// size grows while this run reads earlier blocks of the file.
+	size atomic.Int64
 }
 
 func (f *flowAnswerFile) raw(b *flowAnswerBlock) ([]byte, error) {
-	if b.Off < 0 || b.Len <= 0 || b.Off+b.Len > f.size {
+	if b.Off < 0 || b.Len <= 0 || b.Off+b.Len > f.size.Load() {
 		return nil, errFlowAnswerDamaged
 	}
 	buf := make([]byte, b.Len)
@@ -195,13 +197,13 @@ func (w *flowAnswerWriter) record(addr string) *flowAnswerRecord {
 // add appends a compressed event block for addr. b carries its start and
 // flags.
 func (w *flowAnswerWriter) add(addr string, b flowAnswerBlock, raw []byte) (flowAnswerBlock, error) {
-	b.Off, b.Len, b.file = w.file.size, int64(len(raw)), w.file
+	b.Off, b.Len, b.file = w.file.size.Load(), int64(len(raw)), w.file
 	sum := sha256.Sum256(raw)
 	copy(b.Digest[:], sum[:16])
 	if _, err := w.file.f.WriteAt(raw, b.Off); err != nil {
 		return b, err
 	}
-	w.file.size += b.Len
+	w.file.size.Add(b.Len)
 	r := w.record(addr)
 	r.Events = append(r.Events, b)
 	return b, nil
@@ -229,7 +231,7 @@ func (w *flowAnswerWriter) seal(h flowAnswerHeader) error {
 	tail = binary.LittleEndian.AppendUint64(tail, uint64(len(header)))
 	is, hs := sha256.Sum256(index), sha256.Sum256(header)
 	tail = append(append(append(tail, is[:]...), hs[:]...), flowAnswerMagic...)
-	if _, err := w.file.f.WriteAt(tail, w.file.size); err != nil {
+	if _, err := w.file.f.WriteAt(tail, w.file.size.Load()); err != nil {
 		return err
 	}
 	if err := w.file.f.Sync(); err != nil {
@@ -285,7 +287,9 @@ func readFlowAnswerHeader(path string) (*flowAnswerFile, flowAnswerHeader, flowA
 	if err != nil || gob.NewDecoder(bytes.NewReader(raw)).Decode(&h) != nil {
 		return bad()
 	}
-	return &flowAnswerFile{f: f, size: t.indexOff}, h, t, nil
+	file := &flowAnswerFile{f: f}
+	file.size.Store(t.indexOff)
+	return file, h, t, nil
 }
 
 func flowAnswerPart(f io.ReaderAt, off, n int64, sum []byte) ([]byte, error) {
