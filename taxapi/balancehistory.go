@@ -1000,7 +1000,9 @@ ORDER BY height, event_id, attr_index`
 // validator is millions of rows and ran past the statement limit. Those
 // messages are read only when some event names the operator at all: every
 // event of every message naming a busy account that runs no validator took
-// over an hour.
+// over an hour. Each message is read once however often it names the wallet:
+// a batched payout names its sender in a thousand events, and pairing every
+// mention with every event is a million rows for one message.
 func (s *Server) ledgerQueries(rel string) (msgQuery, blockQuery, redelQuery string) {
 	msgQuery = `SELECT * FROM (` + datedBranches(`
 SELECT me.id AS event_id, me.message_id, b.height, b.time_stamp, 1 AS phase, t.type, k.key, a.value, a.index AS attr_index
@@ -1017,11 +1019,12 @@ AND b.chain_id IN @ids AND b.height > @lo AND b.height <= @hi {{OWN}}`, rel, `me
   SELECT a0.message_event_id FROM message_event_attributes a0
   WHERE left(a0.value, 100) = left(@addr, 100) AND a0.value = @addr
   UNION
-  SELECT me1.id FROM message_event_attributes a1
-  JOIN message_events me0 ON me0.id = a1.message_event_id
-  JOIN message_events me1 ON me1.message_id = me0.message_id
+  SELECT me1.id FROM (SELECT DISTINCT me0.message_id FROM message_event_attributes a1
+    JOIN message_events me0 ON me0.id = a1.message_event_id
+    WHERE left(a1.value, 100) = left(@addr, 100) AND a1.value = @addr) named
+  JOIN message_events me1 ON me1.message_id = named.message_id
   JOIN message_event_types t1 ON t1.id = me1.message_event_type_id
-  WHERE left(a1.value, 100) = left(@addr, 100) AND a1.value = @addr AND t1.type = 'create_validator'
+  WHERE t1.type = 'create_validator'
   AND EXISTS (SELECT 1 FROM message_event_attributes a2 WHERE a2.message_event_id = me1.id AND a2.value = @op)
   AND EXISTS (SELECT 1 FROM message_event_attributes a3 WHERE left(a3.value, 100) = left(@op, 100) AND a3.value = @op))`,
 		`(EXISTS (SELECT 1 FROM message_event_attributes a0 WHERE a0.message_event_id = me.id AND a0.value = @addr)
