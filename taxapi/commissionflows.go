@@ -1268,6 +1268,12 @@ WHERE me.message_id IN ? AND a1.value = ?`, chunk, addr).Scan(&part).Error; err 
 //     row only when the chain credited it (flowReturnCredits). Longer traces
 //     are vouchers on this chain, not native coin.
 func flowEventFromRow(e tax.TaxableEvent, addr, native string) (flowEvent, bool) {
+	// The trace burns slashed stake from the validator's slash (withSlashes).
+	// The report's slash_loss row is the same loss, so reading it too would
+	// take the coins twice.
+	if e.Category == apiSlashLoss {
+		return flowEvent{}, false
+	}
 	// The paying leg the report adds to a stream exit is the subscription
 	// lot, which the exit itself swaps here; reading it too would spend the
 	// coins twice.
