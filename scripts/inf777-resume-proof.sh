@@ -9,6 +9,12 @@
 #   inf777-resume-proof.sh compare   compare each resumed run with its full run
 #   inf777-resume-proof.sh ladder a|b|c  the same proof on priors it makes
 #                                    itself (see ladder), rung by rung
+#   ANSWERS=1 inf777-resume-proof.sh ladder a|b|c  the same ladder for INF-799:
+#                                    the incremental run reads the answers its
+#                                    prior run saved, and the full run starts
+#                                    beside it, without them. Set IMAGE
+#                                    to the build under test. VERIFY=1 also
+#                                    reads every reused answer from the index
 #   inf777-resume-proof.sh testdb    on a throwaway Postgres, show an in-place
 #                                    tax_failed_tx_fees rewrite refuses a resume
 #
@@ -50,6 +56,9 @@ SMALL=${SMALL:-4}
 PY_IMAGE=python:3.12-alpine@sha256:dbb1970cc04ce7d381c65efe8309c0c03d463e5b35c88f14d721796ad24cfbfd
 PG_IMAGE=postgres:16-alpine@sha256:16bc17c64a573ef34162af9298258d1aec548232985b33ed7b1eac33ba35c229
 OLD_DIGEST=sha256:9cd23655d606a2b1ec7cf53c55f8c9c1d910237663e01679fefa802a93a49868
+ANSWERS=${ANSWERS:-}
+VERIFY=${VERIFY:-}
+[ -z "$VERIFY" ] || [ -n "$ANSWERS" ] || { echo "inf777-proof: VERIFY needs ANSWERS=1" >&2; exit 1; }
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 MARK=${XDG_CACHE_HOME:-$HOME/.cache}/inf777-proof-dir
 PLAN=${XDG_CACHE_HOME:-$HOME/.cache}/inf777-proof-plan
@@ -190,9 +199,13 @@ LADDER_SH='set -eu
 umask 077
 src=/flows/state-daily-$SEL_DAY
 [ -d "$src" ] || { echo "no saved traces for $SEL_DAY"; exit 1; }
-w=$(find /repair -maxdepth 4 -name wallets.txt -path "*/$FEE_FIX/*" | head -1)
-[ -s "$w" ] || { echo "no wallets.txt under $FEE_FIX"; exit 1; }
+w=/dev/null
+if [ -z "$ANSWERS" ]; then
+  w=$(find /repair -maxdepth 4 -name wallets.txt -path "*/$FEE_FIX/*" | head -1)
+  [ -s "$w" ] || { echo "no wallets.txt under $FEE_FIX"; exit 1; }
+fi
 p=/flows/proof/inf777-ladder-$STAMP
+[ -z "$ANSWERS" ] || p=/flows/proof/inf799-answers-$STAMP
 mkdir -p /flows/proof
 chmod 700 /flows/proof
 mkdir "$p"
@@ -225,9 +238,11 @@ used=" $(echo "$big" | cut -d" " -f3) "
 picks=$p/picks
 : > "$picks"
 take() { echo "$1|$2|$3" >> "$picks"; used="$used$(echo "$3" | cut -d" " -f3) "; }
-fee=$(awk -v u="$used" "\$2 > 0 && index(u, \" \" \$3 \" \") == 0" "$cand" | head -1)
-[ -n "$fee" ] || { echo "no saved trace reached a wallet the fee correction named"; exit 1; }
-take b fee "$fee"
+if [ -z "$ANSWERS" ]; then
+  fee=$(awk -v u="$used" "\$2 > 0 && index(u, \" \" \$3 \" \") == 0" "$cand" | head -1)
+  [ -n "$fee" ] || { echo "no saved trace reached a wallet the fee correction named"; exit 1; }
+  take b fee "$fee"
+fi
 i=0
 while [ "$i" -lt "$SMALL" ]; do
   l=$(awk -v u="$used" "index(u, \" \" \$3 \" \") == 0" "$cand" | head -1)
@@ -276,6 +291,10 @@ if [ "$mode" = prior ]; then asof=$PRIOR_AS_OF state=$p/state-resume-$n keep=--c
 for d in "$state" "$p/dry-$mode-$n" "$p/inputs-$mode-$n"; do
   case $(stat -c %a "$d") in 700|2700) ;; *) echo "$d is not private"; exit 1 ;; esac
 done
+kept=--commission-state-dir=$state
+# The full run never touches the saved answers.
+if [ -n "$ANSWERS" ] && [ "$mode" != full ]; then kept=--commission-answers-dir=$state; fi
+if [ -n "$VERIFY" ] && [ "$mode" = resume ]; then keep=--commission-answers-verify; fi
 echo "GOMEMLIMIT=$GOMEMLIMIT"
 export GOMAXPROCS=$cpu PGAPPNAME=cosmos-tax-sdk-flows-proof-$mode-$n
 export PGOPTIONS="-c max_parallel_workers_per_gather=0 -c work_mem=32MB -c lock_timeout=1000 -c statement_timeout=900000 -c client_connection_check_interval=1000"
@@ -288,7 +307,7 @@ nice -n 15 /usr/local/bin/taxledger --commission-flows --chain=mainnet \
   --commission-private-profile-sha256=53da2904e3a6893e92745b1db9766b356da09042f52ec5384d0beb11a46aa913 \
   --commission-source-corrections=/flows/base/source-corrections.json \
   --commission-source-corrections-sha256=ade534f8e5f78bd9dc9c52945d0116059e36496d3a4394f09143a3670c659f6b \
-  --commission-daily-inputs-dir="$p/inputs-$mode-$n" --commission-state-dir="$state" \
+  --commission-daily-inputs-dir="$p/inputs-$mode-$n" "$kept" \
   --commission-dry-run-dir="$p/dry-$mode-$n" $keep \
   --commission-read-snapshot-timeout=900s --commission-archive-config=/archive/probe.toml \
   --commission-shared-history-mib=3072 --commission-workers=1 --commission-wallet-prefetch=$prefetch \
@@ -296,6 +315,7 @@ nice -n 15 /usr/local/bin/taxledger --commission-flows --chain=mainnet \
 [ "$mode" = prior ] || exit 0
 r=$(printf %s "$(cat "$p/v$n")" | sha256sum | cut -c1-24)
 f=$state/$r/$asof.state
+if [ -n "$ANSWERS" ]; then f=$(find "$state/$asof" -name "*.answers" -type f | head -1); fi
 [ -f "$f" ] || { echo "the prior run kept no trace (it did not pass)"; exit 1; }
 sha256sum "$f" | cut -c1-64 > "$p/prior$n"
 # The full run may still be running; its state directory must stay empty,
@@ -354,6 +374,10 @@ for n in [int(x) for x in os.environ.get("PICKS", "1 2 3").split()]:
     resumed = (bool(rres) and not rres.get("Refused") and rres.get("PriorAsOf") == os.environ["DAY"]
                and rres.get("PriorSHA256") == prior)
     full = not fres.get("PriorAsOf") and not fres.get("PriorSHA256")
+    if os.environ.get("ANSWERS"):
+        got = rres.get("Answers") or {}
+        resumed = os.environ["DAY"] in (got.get("Prior") or []) and bool(got.get("Reused"))
+        full = full and not fres.get("Answers")
     shown = json.dumps({k: x for k, x in rres.items() if k != "PriorSHA256"})
     print(f"pick {n} {role}: status={v['A']['Status']}/{v['B']['Status']}"
           f" bytes={v['A']['InputBytes']}/{v['B']['InputBytes']} masked_sha256={v['A']['SHA256'][:16]}/{v['B']['SHA256'][:16]}"
@@ -405,7 +429,7 @@ PY
 jobspec() {
 	jq --arg name "$1" --arg script "$RUN_SH" --arg proof "$2" --arg build "$3" \
 		--arg asof "$AS_OF" --arg pick "$4" --arg mode "$5" --argjson mem "$6" --arg cpu "$7" \
-		--arg image "$8" --arg prior "$9" '
+		--arg image "$8" --arg prior "$9" --arg answers "$ANSWERS" --arg verify "$VERIFY" '
 	  .spec.jobTemplate.spec as $j |
 	  {apiVersion: "batch/v1", kind: "Job",
 	   metadata: {name: $name, namespace: "apps",
@@ -417,7 +441,7 @@ jobspec() {
 	     .template.spec.containers[0].args = [] |
 	     .template.spec.containers[0].env = ([.template.spec.containers[0].env[] | select(.name != "JOB_NAME" and .name != "INDEX_OFFSET" and .name != "GOMEMLIMIT")] +
 	       [{name: "PROOF", value: $proof}, {name: "BUILD", value: $build}, {name: "AS_OF", value: $asof},
-	        {name: "RUN_PICK", value: $pick}, {name: "RUN_MODE", value: $mode}, {name: "PRIOR_AS_OF", value: $prior}, {name: "GOMEMLIMIT", value: "\($mem * 1024 * 8 / 10 | floor)MiB"}]) |
+	        {name: "RUN_PICK", value: $pick}, {name: "RUN_MODE", value: $mode}, {name: "PRIOR_AS_OF", value: $prior}, {name: "ANSWERS", value: $answers}, {name: "VERIFY", value: $verify}, {name: "GOMEMLIMIT", value: "\($mem * 1024 * 8 / 10 | floor)MiB"}]) |
 	     .template.spec.containers[0].resources = {requests: {cpu: "500m", memory: "\($mem)Gi"}, limits: {cpu: $cpu, memory: "\($mem)Gi"}} |
 	     .template.spec.volumes = [.template.spec.volumes[] | select(.name != "lists")] |
 	     .template.spec.containers[0].volumeMounts = [.template.spec.containers[0].volumeMounts[] | select(.name != "lists")])}'
@@ -564,7 +588,7 @@ compare() {
 	image=${IMAGE:-$(cronjob | jq -r '.spec.jobTemplate.spec.template.spec.containers[0].image')}
 	name=inf777-proof-compare-$(date -u +%H%M%S)
 	cronjob | jq --arg name "$name" --arg py "$PY_IMAGE" --arg image "$image" --arg mem "${COMPARE_MEM:-4Gi}" \
-		--arg day "${CMP_DAY:-$DAY}" --arg proof "$PROOF" --arg script "$COMPARE_PY" --arg picks "${PICKS:-1 2 3}" '
+		--arg day "${CMP_DAY:-$DAY}" --arg proof "$PROOF" --arg script "$COMPARE_PY" --arg picks "${PICKS:-1 2 3}" --arg answers "$ANSWERS" '
 	  .spec.jobTemplate.spec.template as $t |
 	  ($t.spec.containers[0]) as $c |
 	  {apiVersion: "v1", kind: "Pod",
@@ -577,7 +601,7 @@ compare() {
 	       volumeMounts: [{name: "tools", mountPath: "/tools"}]}] |
 	     .containers = [($c | .name = "proof" | .image = $py |
 	       .command = ["/bin/sh", "-c", "exec python3 -I -c \"$COMPARE_PY\""] | .args = [] |
-	       .env = [{name: "DAY", value: $day}, {name: "PROOF", value: $proof}, {name: "COMPARE_PY", value: $script}, {name: "PICKS", value: $picks}] |
+	       .env = [{name: "DAY", value: $day}, {name: "PROOF", value: $proof}, {name: "COMPARE_PY", value: $script}, {name: "PICKS", value: $picks}, {name: "ANSWERS", value: $answers}] |
 	       .resources = {requests: {cpu: "100m", memory: $mem}, limits: {cpu: "2", memory: $mem}} |
 	       .volumeMounts = ([.volumeMounts[] | select(.name == "flows") | .readOnly = true] + [{name: "tools", mountPath: "/tools", readOnly: true}]))])}' |
 		k create -f - >/dev/null # rule-exempt: INF-777 resume proof compare pod, deleted below when it succeeds
@@ -600,6 +624,7 @@ compare() {
 # a is SMALL small picks, b the fee pick and two medium ones, c the large
 # pick. Run the rungs in order and stop at the first that fails.
 LADDER=${XDG_CACHE_HOME:-$HOME/.cache}/inf777-ladder-plan
+[ -z "$ANSWERS" ] || LADDER=${XDG_CACHE_HOME:-$HOME/.cache}/inf799-answers-plan
 ladder() {
 	local rung=${1:-a} cj image build out prior stamp name n r role shard mem cpu picks="" jobs="" j st
 	PLAN=$LADDER
@@ -613,7 +638,7 @@ ladder() {
 		local vols='[{"name":"repair","persistentVolumeClaim":{"claimName":"cosmos-tax-sdk-repair-backup"}}]'
 		local mounts='[{"name":"repair","mountPath":"/repair","readOnly":true}]'
 		out=$(POD_MEM=${SELECT_MEM:-8Gi} runpod "inf777-ladder-select-$stamp" "$image" \
-			"STAMP=$stamp SHARDS=$SHARDS FEE_FIX=$FEE_FIX SEL_DAY=$SEL_DAY SMALL=$SMALL; $LADDER_SH" "$vols" "$mounts")
+			"STAMP=$stamp SHARDS=$SHARDS FEE_FIX=$FEE_FIX SEL_DAY=$SEL_DAY SMALL=$SMALL ANSWERS=$ANSWERS; $LADDER_SH" "$vols" "$mounts")
 		echo "$out"
 		PROOF=$(sed -n 's/^proof_dir //p' <<<"$out")
 		[ -n "$PROOF" ] || die "select printed no proof directory"
@@ -633,6 +658,7 @@ ladder() {
 	[ "$(sed -n 's/^image //p' "$LADDER")" = "$image" ] || die "the ladder runs $(sed -n 's/^image //p' "$LADDER"), not $image"
 	stamp=$(sed -n 's/^stamp //p' "$LADDER")
 	name=cosmos-tax-sdk-flows-ladder-$stamp
+	[ -z "$ANSWERS" ] || name=cosmos-tax-sdk-flows-answers-$stamp
 	grep -v '^run ' "$LADDER" > "$LADDER.tmp"
 	while read -r _ n r role shard _; do
 		[ "${r#rung=}" = "$rung" ] || continue
@@ -643,7 +669,9 @@ ladder() {
 		cpu=2
 		[ "$role" != large ] || cpu=4
 		echo "run $name-${n}p $n prior $mem $cpu -"
-		echo "run $name-${n}f $n full $mem $cpu -"
+		# A full run made beside the incremental one reads the same index.
+		[ -n "$ANSWERS" ] && echo "run $name-${n}f $n full $mem $cpu $name-${n}p" ||
+			echo "run $name-${n}f $n full $mem $cpu -"
 		echo "run $name-${n}r $n resume $mem $cpu $name-${n}p"
 		picks="$picks $n"
 		jobs="$jobs $name-${n}p $name-${n}f $name-${n}r"
@@ -697,5 +725,5 @@ launch) launch ;;
 compare) compare ;;
 ladder) ladder "${2:-a}" ;;
 testdb) testdb ;;
-*) sed -n '2,34p' "$0"; exit 2 ;;
+*) sed -n '2,40p' "$0"; exit 2 ;;
 esac
