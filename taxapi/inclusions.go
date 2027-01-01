@@ -153,6 +153,9 @@ func withParams(ms ...map[string]any) map[string]any {
 	return out
 }
 
+// datedBranchSeparator joins datedBranches' two branches.
+const datedBranchSeparator = "\nUNION ALL\n"
+
 // datedBranches dates the txes rows x a query reads at their effective
 // inclusion's block, as b. q is one SELECT with {{BLOCK}} where b is joined
 // and {{OWN}} at the end of its WHERE clause; {{P}}, where given, joins p,
@@ -182,7 +185,7 @@ func datedBranches(q, rel string, hit ...string) string {
 		"{{OWN}}", "",
 		"{{HIT}}", placedHit,
 	).Replace(q)
-	return own + "\nUNION ALL\n" + placed
+	return own + datedBranchSeparator + placed
 }
 
 // windowTxs is the relation (tx_id, height, time_stamp) of txes rows dated in

@@ -1004,7 +1004,7 @@ ORDER BY height, event_id, attr_index`
 // a batched payout names its sender in a thousand events, and pairing every
 // mention with every event is a million rows for one message.
 func (s *Server) ledgerQueries(rel string) (msgQuery, blockQuery, redelQuery string) {
-	msgQuery = `SELECT * FROM (` + datedBranches(`
+	ownBranch, _, _ := strings.Cut(datedBranches(`
 SELECT me.id AS event_id, me.message_id, b.height, b.time_stamp, 1 AS phase, t.type, k.key, a.value, a.index AS attr_index
 FROM message_events me
 JOIN message_event_types t ON t.id = me.message_event_type_id
@@ -1026,9 +1026,8 @@ AND b.chain_id IN @ids AND b.height > @lo AND b.height <= @hi {{OWN}}`, rel, `me
   JOIN message_event_types t1 ON t1.id = me1.message_event_type_id
   WHERE t1.type = 'create_validator'
   AND EXISTS (SELECT 1 FROM message_event_attributes a2 WHERE a2.message_event_id = me1.id AND a2.value = @op)
-  AND EXISTS (SELECT 1 FROM message_event_attributes a3 WHERE left(a3.value, 100) = left(@op, 100) AND a3.value = @op))`,
-		`(EXISTS (SELECT 1 FROM message_event_attributes a0 WHERE a0.message_event_id = me.id AND a0.value = @addr)
-  OR (t.type = 'create_validator' AND EXISTS (SELECT 1 FROM message_event_attributes a1 WHERE a1.message_event_id = me.id AND a1.value = @op)))`) + `) u
+  AND EXISTS (SELECT 1 FROM message_event_attributes a3 WHERE left(a3.value, 100) = left(@op, 100) AND a3.value = @op))`, ``), datedBranchSeparator)
+	msgQuery = `SELECT * FROM (` + ownBranch + datedBranchSeparator + placedMessageEvents(rel) + `) u
 ORDER BY height, event_id, attr_index`
 	blockQuery = `
 SELECT be.id AS event_id, b.height, b.time_stamp, CASE WHEN be.lifecycle_position = 0 THEN 0 ELSE 2 END AS phase, t.type, k.key, a.value
@@ -1062,6 +1061,30 @@ SELECT message_id FROM cand c WHERE ` + walletStakeMessage("c")
 		msgQuery, blockQuery, redelQuery = blockReadQueries(rel)
 	}
 	return msgQuery, blockQuery, redelQuery
+}
+
+// placedMessageEvents is ledgerQueries' message event read for the few
+// transactions an effective inclusion dates at another block. It starts from
+// those transactions and reads down to their events' attributes by id, one
+// at a time: left to choose, the planner scans the whole attribute table
+// under a commission run's work_mem, over 15 minutes for one wallet.
+func placedMessageEvents(rel string) string {
+	return `
+SELECT me.id AS event_id, me.message_id, v.height, v.time_stamp, 1 AS phase, t.type, k.key, a.value, a.index AS attr_index
+FROM (WITH moved AS MATERIALIZED (
+    SELECT p.tx_id, b.height, b.time_stamp FROM ` + rel + ` p
+    JOIN LATERAL (SELECT x.block_id FROM txes x WHERE x.id = p.tx_id OFFSET 0) x ON p.block_id <> x.block_id
+    JOIN LATERAL (SELECT b.chain_id, b.height, b.time_stamp FROM blocks b WHERE b.id = p.block_id OFFSET 0) b ON true
+    WHERE b.chain_id IN @ids AND b.height > @lo AND b.height <= @hi
+  ) SELECT * FROM moved) v
+JOIN LATERAL (SELECT m.id FROM messages m WHERE m.tx_id = v.tx_id OFFSET 0) m ON true
+JOIN LATERAL (SELECT me.id, me.message_id, me.message_event_type_id FROM message_events me WHERE me.message_id = m.id OFFSET 0) me ON true
+JOIN message_event_types t ON t.id = me.message_event_type_id AND (t.type IN @types OR t.type = 'create_validator')
+JOIN LATERAL (SELECT bool_or(h.value = @addr) AS named, bool_or(h.value = @op) AS operated
+    FROM message_event_attributes h WHERE h.message_event_id = me.id) hit
+  ON hit.named OR (t.type = 'create_validator' AND hit.operated)
+JOIN LATERAL (SELECT a.value, a.index, a.message_event_attribute_key_id FROM message_event_attributes a WHERE a.message_event_id = me.id OFFSET 0) a ON true
+JOIN message_event_attribute_keys k ON k.id = a.message_event_attribute_key_id`
 }
 
 // unnamedStakingEvent is a subquery on the message msg's redelegate,
