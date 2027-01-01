@@ -7,9 +7,9 @@
 #   inf777-resume-proof.sh launch    create the six dry-run Jobs one at a time
 #                                    as the flows memory budget allows
 #   inf777-resume-proof.sh compare   compare each resumed run with its full run
-#   inf777-resume-proof.sh ladder a|b|c  the same proof on priors it makes
+#   inf777-resume-proof.sh ladder a|b|m|c|d  the same proof on priors it makes
 #                                    itself (see ladder), rung by rung
-#   ANSWERS=1 inf777-resume-proof.sh ladder a|b|c  the same ladder for INF-799:
+#   ANSWERS=1 inf777-resume-proof.sh ladder a|b|m|c|d  the same ladder for INF-799:
 #                                    the incremental run reads the answers its
 #                                    prior run saved, and the full run starts
 #                                    beside it, without them. Set IMAGE
@@ -193,7 +193,7 @@ echo "proof_dir $p"'
 
 # The pod side of ladder: rank every validator with a saved trace for SEL_DAY
 # (any recent day, used only to size the picks) and lay out a proof directory
-# for SMALL small picks, the fee pick, two medium picks and the large pick.
+# for SMALL small picks, the fee pick, four medium picks and two large ones.
 # No saved trace is copied: each pick's prior run makes its own.
 LADDER_SH='set -eu
 umask 077
@@ -249,12 +249,18 @@ while [ "$i" -lt "$SMALL" ]; do
   take a small "$l"
   i=$((i + 1))
 done
-for q in 50 75; do
+for q in 50 75 88 92; do
+  rung=b
+  [ "$q" -lt 80 ] || rung=m
   l=$(awk -v u="$used" "index(u, \" \" \$3 \" \") == 0" "$cand" | sed -n "$((total * q / 100))p")
   [ -n "$l" ] || l=$(awk -v u="$used" "index(u, \" \" \$3 \" \") == 0" "$cand" | tail -1)
-  take b medium "$l"
+  take $rung medium "$l"
 done
-take c large "$big"
+# The largest validator of the fourth list traces in about half the time of
+# the one above.
+l=$(awk -v v="$(head -1 "$SHARDS/s4.txt")" "\$4 == v" "$cand")
+[ -z "$l" ] || take c large "$l"
+take d large "$big"
 n=0
 while IFS="|" read -r rung role l; do
   n=$((n + 1))
@@ -616,13 +622,14 @@ compare() {
 	k -n "$NS" delete pod "$name" --wait=false >/dev/null
 }
 
-# ladder [a|b|c]: the resume proof with priors it makes itself, so it needs
+# ladder [a|b|m|c|d]: the resume proof with priors it makes itself, so it needs
 # no daily run. The first call picks every validator and lays out the proof
 # directory; each rung then runs, per pick, a dry run as of PRIOR (AS_OF - 1)
 # that keeps its trace, and beside it the full dry run to AS_OF; once the
 # prior has kept its trace, the resumed dry run to AS_OF; then compare. Rung
-# a is SMALL small picks, b the fee pick and two medium ones, c the large
-# pick. Run the rungs in order and stop at the first that fails.
+# a is SMALL small picks, b the fee pick and two medium ones, m two
+# larger medium ones, c and d the two large ones, the quicker one first. Run
+# the rungs in order and stop at the first that fails.
 LADDER=${XDG_CACHE_HOME:-$HOME/.cache}/inf777-ladder-plan
 [ -z "$ANSWERS" ] || LADDER=${XDG_CACHE_HOME:-$HOME/.cache}/inf799-answers-plan
 ladder() {
