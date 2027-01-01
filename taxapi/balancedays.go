@@ -91,6 +91,9 @@ SELECT (SELECT count(*) FROM (SELECT 1 FROM message_event_attributes WHERE left(
 // counted, up to limit+1, so activity after a trace's as-of date cannot move
 // a wallet across the cutoff.
 func (s *Server) walletRowsBefore(addr string, limit int, end time.Time) (int64, error) {
+	if s.flowAnswers != nil {
+		return s.flowAnswers.rows(s, addr, limit, end.UTC())
+	}
 	n, err := s.walletRows(addr, limit)
 	if err != nil || n <= int64(limit) {
 		return n, err

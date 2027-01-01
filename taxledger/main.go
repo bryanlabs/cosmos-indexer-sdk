@@ -225,9 +225,11 @@ func main() {
 	flowsHopPlan := flag.String("commission-hop-plan", "", "private versioned runs only: a file of '<hop limit> <validator>' lines, run hop limit by hop limit in file order in this process; --commission-output-version names each run with {hops}")
 	flowsDryRun := flag.String("commission-dry-run-dir", "", "read only: write each versioned trace's run, rows and evidence here as <validator>.json.gz instead of saving it")
 	flowsStateDir := flag.String("commission-state-dir", "", "private versioned runs only: keep each passing trace in this private directory and resume from the latest earlier one; with --commission-dry-run-dir it resumes and keeps nothing (results do not depend on it)")
+	flowsAnswersDir := flag.String("commission-answers-dir", "", "private versioned runs only, in place of --commission-state-dir: keep the index answers of each trace in this private directory, shared by every day and shard, and read the unchanged ones of earlier runs there instead of the index (results do not depend on it)")
+	flowsAnswersVerify := flag.Bool("commission-answers-verify", false, "with --commission-answers-dir: read every reused answer from the index too and fail a trace on the first difference")
 	flowsStateAccept := flag.String("commission-state-accept-builds", "", "comma-separated earlier builds whose saved traces this build may resume (their rules must match this build's)")
-	flowsDryRunKeep := flag.Bool("commission-dry-run-keep-state", false, "with --commission-dry-run-dir and --commission-state-dir: keep each passing trace's state in the state directory as a stored run would, to make a resume proof's prior trace; still writes nothing to the database")
-	flowsDaily := flag.String("commission-daily-inputs-dir", "", "daily generation: derive the --commission-as-of profile and source corrections from the served base files into this private directory and name the version from them (needs --commission-state-dir, no --commission-output-version)")
+	flowsDryRunKeep := flag.Bool("commission-dry-run-keep-state", false, "with --commission-dry-run-dir and --commission-state-dir or --commission-answers-dir: keep each passing trace's state in the state directory as a stored run would, to make a resume proof's prior trace; still writes nothing to the database")
+	flowsDaily := flag.String("commission-daily-inputs-dir", "", "daily generation: derive the --commission-as-of profile and source corrections from the served base files into this private directory and name the version from them (needs --commission-state-dir or --commission-answers-dir, no --commission-output-version)")
 	flowsReadTimeout := flag.Duration("commission-read-snapshot-timeout", 0, "opt-in private versioned read snapshot deadline (0 keeps 30s; does not change public API reads)")
 	failedTo := flag.Int64("failed-fees-to", 0, "record failed-tx fee outcomes from -floor below this height, then stop")
 	failedWrite := flag.Bool("failed-fees-write", false, "write the outcomes -failed-fees-to settles; without it the run only counts them")
@@ -247,7 +249,7 @@ func main() {
 	flag.Parse()
 	var daily *taxapi.CommissionDailyInputs
 	if *flowsDaily != "" {
-		if !*flows || *flowsVersion != "" || *flowsStateDir == "" || *flowsHopPlan != "" || *flowsLabels != "" || *flowsMaxHops != 10 {
+		if !*flows || *flowsVersion != "" || (*flowsStateDir == "" && *flowsAnswersDir == "") || *flowsHopPlan != "" || *flowsLabels != "" || *flowsMaxHops != 10 {
 			log.Fatal("a daily generation names its own version, keeps its trace state and traces 10 hops with the served rules")
 		}
 		asOf, err := time.Parse(time.DateOnly, *flowsAsOf)
@@ -491,11 +493,11 @@ func main() {
 				log.Fatal(err)
 			}
 		}
-		if *flowsDryRunKeep && (*flowsDryRun == "" || *flowsStateDir == "") {
-			log.Fatal("--commission-dry-run-keep-state needs --commission-dry-run-dir and --commission-state-dir")
+		if *flowsDryRunKeep && (*flowsDryRun == "" || (*flowsStateDir == "" && *flowsAnswersDir == "")) {
+			log.Fatal("--commission-dry-run-keep-state needs --commission-dry-run-dir and --commission-state-dir or --commission-answers-dir")
 		}
-		state := commissionState{dir: *flowsStateDir, keep: *flowsDryRunKeep}
-		if *flowsStateDir != "" && profile == nil {
+		state := commissionState{dir: *flowsStateDir, answers: *flowsAnswersDir, verify: *flowsAnswersVerify, keep: *flowsDryRunKeep}
+		if (*flowsStateDir != "" || *flowsAnswersDir != "") && profile == nil {
 			log.Fatal("commission trace state requires private versioned commission collection")
 		}
 		for _, b := range strings.Split(*flowsStateAccept, ",") {
@@ -1049,7 +1051,7 @@ func commissionFlows(db *gorm.DB, chain, fromText, only string, except map[strin
 			return nil
 		}
 	}
-	if err := srv.BuildCommissionFlows(chain, node, from, validators, workers, log.Printf, taxapi.CommissionFlowBuildOptions{Version: version, Build: build, AsOf: asOf, ArchiveRPC: archiveRPC, ReadSnapshotTimeout: readTimeout, WalletPrefetch: prefetch, PrivateProfile: profile, SourceCorrections: corrections, Labels: labels, MaxHops: maxHops, SharedHistory: shared, DryRunDir: dryRun, StateDir: state.dir, StateAcceptBuilds: state.accept, DryRunKeepState: state.keep, Archive: archive}); err != nil {
+	if err := srv.BuildCommissionFlows(chain, node, from, validators, workers, log.Printf, taxapi.CommissionFlowBuildOptions{Version: version, Build: build, AsOf: asOf, ArchiveRPC: archiveRPC, ReadSnapshotTimeout: readTimeout, WalletPrefetch: prefetch, PrivateProfile: profile, SourceCorrections: corrections, Labels: labels, MaxHops: maxHops, SharedHistory: shared, DryRunDir: dryRun, StateDir: state.dir, AnswersDir: state.answers, AnswersVerify: state.verify, StateAcceptBuilds: state.accept, DryRunKeepState: state.keep, Archive: archive}); err != nil {
 		return err
 	}
 	return nil
@@ -1106,9 +1108,13 @@ func commissionValidatorsOutside(all []string, except map[string]bool) []string 
 // commissionState is where passing traces are kept for the next run, and
 // the earlier builds whose kept traces this one may resume.
 type commissionState struct {
-	dir    string
-	accept []string
-	keep   bool
+	dir string
+	// answers is where index answers are kept instead, and verify checks
+	// each reused one.
+	answers string
+	verify  bool
+	accept  []string
+	keep    bool
 }
 
 // commissionHopRun is one versioned run of a hop plan.

@@ -274,6 +274,9 @@ func depositMemo(memo string) bool {
 // category is wrapped so the planner walks idx_tax_from for this one sender
 // instead of intersecting it with the large category index.
 func (s *Server) fanoutReceivers(addr string, start, end time.Time, limit int) (int, error) {
+	if s.flowAnswers != nil {
+		return s.flowAnswers.fanout(s, addr, start, end, limit)
+	}
 	if s.flowShared != nil {
 		n, err := s.sharedCount(flowSharedKey{kind: flowSharedFanout, addr: addr, start: start, end: end, n: limit}, func() (int64, error) {
 			n, err := s.readFanoutReceivers(addr, start, end, limit)
@@ -304,6 +307,9 @@ SELECT count(*) FROM (
 // each sum runs once, and the swept sum's filters are wrapped so it reads
 // the sender's rows instead of intersecting them with addr's.
 func (s *Server) sweepDepositSenders(addr string, start, end time.Time) (examined, deposits int, err error) {
+	if s.flowAnswers != nil {
+		return s.flowAnswers.sweep(s, addr, start, end)
+	}
 	if s.flowShared != nil {
 		n, err := s.sharedCount(flowSharedKey{kind: flowSharedSweep, addr: addr, start: start, end: end}, func() (int64, error) {
 			examined, deposits, err := s.readSweepDepositSenders(addr, start, end)
@@ -350,6 +356,9 @@ SELECT (SELECT count(*) FROM senders) AS examined,
 // hotSenders counts the distinct wallets that sent addr the native coin in
 // [start, end), as sweepDepositSenders selects them, stopping at limit.
 func (s *Server) hotSenders(addr string, start, end time.Time, limit int) (int, error) {
+	if s.flowAnswers != nil {
+		return s.flowAnswers.hotSenders(s, addr, start, end, limit)
+	}
 	if s.flowShared != nil {
 		n, err := s.sharedCount(flowSharedKey{kind: flowSharedHotSenders, addr: addr, start: start, end: end, n: limit}, func() (int64, error) {
 			n, err := s.readHotSenders(addr, start, end, limit)
@@ -375,6 +384,9 @@ SELECT count(*) FROM (
 // staked is whether addr appears on any staking row before end.
 func (s *Server) staked(addr string, end time.Time) (bool, error) {
 	end = end.UTC()
+	if s.flowAnswers != nil {
+		return s.flowAnswers.staked(s, addr, end)
+	}
 	if s.flowShared != nil {
 		n, err := s.sharedCount(flowSharedKey{kind: flowSharedStaking, addr: addr, end: end}, func() (int64, error) {
 			ok, err := s.readStaked(addr, end)
@@ -399,6 +411,13 @@ func (s *Server) readStaked(addr string, end time.Time) (bool, error) {
 // soleReceiver is the one wallet addr sent the native coin to in
 // [start, end), or "" when it sent to none or to more than one.
 func (s *Server) soleReceiver(addr string, start, end time.Time) (string, error) {
+	if s.flowAnswers != nil {
+		return s.flowAnswers.receiver(s, addr, start, end)
+	}
+	return s.readSoleReceiver(addr, start, end)
+}
+
+func (s *Server) readSoleReceiver(addr string, start, end time.Time) (string, error) {
 	var to []string
 	err := s.db.Raw(`
 SELECT DISTINCT to_addr FROM taxable_events
@@ -419,6 +438,13 @@ LIMIT 2`, addr, apiTransfer, s.native.Denom, addr, start, end, tax.TriggerWithdr
 // With nothing held at start, at most 0.1% of anything it received, the
 // commission included, can still be there at end, under FIFO or pro rata.
 func (s *Server) passesThrough(addr, to string, start, end time.Time) (bool, error) {
+	if s.flowAnswers != nil {
+		return s.flowAnswers.pass(s, addr, to, start, end)
+	}
+	return s.readPassesThrough(addr, to, start, end)
+}
+
+func (s *Server) readPassesThrough(addr, to string, start, end time.Time) (bool, error) {
 	var ok bool
 	err := s.db.Raw(`
 WITH p AS (
@@ -444,6 +470,9 @@ SELECT fresh AND sole AND received > 0 AND swept >= received * CAST(@forward AS 
 // does not depend on read order, query plan or anything after the as-of date.
 func (s *Server) memoDepositSenders(addr string, end time.Time) (int, error) {
 	end = end.UTC()
+	if s.flowAnswers != nil {
+		return s.flowAnswers.memo(s, addr, end)
+	}
 	if s.flowShared != nil {
 		n, err := s.sharedCount(flowSharedKey{kind: flowSharedMemo, addr: addr, end: end}, func() (int64, error) {
 			n, err := s.readMemoDepositSenders(addr, end)
@@ -621,6 +650,9 @@ func (l *dbFlowLoader) holdingsWith(addr string, day time.Time, db *flowHoldingR
 }
 
 func (s *Server) flowHoldingsAt(chain, addr string, day time.Time, strict bool) (flowHoldings, CommissionFlowHoldingSource, error) {
+	if s.flowAnswers != nil {
+		return s.flowAnswers.opening(s, chain, addr, day, strict)
+	}
 	if s.flowShared != nil {
 		return s.sharedFlowHoldingsAt(chain, addr, day, strict)
 	}
@@ -725,6 +757,9 @@ func (l *dbFlowLoader) flowHoldingsAt(addr string, day time.Time) (flowHoldings,
 // flowEvents is addr's native coin movements in [start,end), as the report
 // sees them: classified events, block events and fees.
 func (s *Server) flowEvents(chain, addr string, start, end time.Time) ([]flowEvent, error) {
+	if s.flowAnswers != nil {
+		return s.flowAnswers.events(s, chain, addr, start, end)
+	}
 	if s.flowShared != nil {
 		return s.sharedFlowEvents(chain, addr, start, end)
 	}
@@ -1885,6 +1920,20 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 			return err
 		}
 	}
+	if len(options) == 1 && options[0].AnswersDir != "" {
+		o := options[0]
+		marks, err := newFlowStateStore(reader, chain, o.AnswersDir, o.Build, commissionStateRules(o, from), o.StateAcceptBuilds, asOf)
+		if err != nil {
+			return err
+		}
+		if reader.flowAnswers, err = newFlowAnswers(marks, chain, o.AnswersDir, from, asOf, logf); err != nil {
+			return err
+		}
+		reader.flowAnswers.verify = o.AnswersVerify
+		// A dry run uses saved answers but keeps none unless it is asked to
+		// make a proof's prior ones on its own private directory.
+		reader.flowAnswers.readOnly = o.DryRunDir != "" && !o.DryRunKeepState
+	}
 	for _, l := range labels {
 		if l.Source == flowHotHeuristic || l.Source == flowDepositHeuristic {
 			continue
@@ -1915,15 +1964,35 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 	if loader.state != nil {
 		loader.state.setLabels(loader.labels)
 	}
+	var held *flowAnswerSave
+	if a := reader.flowAnswers; a != nil {
+		a.st.setLabels(loader.labels)
+		if err := a.open(reader, validators); err != nil {
+			return err
+		}
+		held = &flowAnswerSave{a: a, save: save, every: flowAnswerCheckEvery}
+		save = held.store
+	}
 	workers, err = commissionTraceWorkers(loader.private, workers, len(validators))
 	if err != nil {
 		return err
 	}
 	jobs := make(chan string)
 	var wg sync.WaitGroup
-	var failed int
+	failed := map[string]bool{}
 	var failMu sync.Mutex
 	var down error
+	storeHeld := func() {
+		lost, err := held.flush()
+		if err != nil {
+			logf("commission flows: %v", err)
+		}
+		failMu.Lock()
+		for _, v := range lost {
+			failed[v] = true
+		}
+		failMu.Unlock()
+	}
 	for i := 0; i < workers; i++ {
 		wg.Add(1)
 		go func() {
@@ -1941,7 +2010,7 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 					exists, err := s.reuseCommissionFlowVersion(options[0], chain, v, from)
 					if err != nil {
 						failMu.Lock()
-						failed++
+						failed[v] = true
 						failMu.Unlock()
 						logf("commission flows: immutable output cannot be reused: %v", err)
 						continue
@@ -1955,7 +2024,7 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 				run, err := reader.traceCommissionSaved(chain, loader, v, from, asOf, save)
 				if err != nil {
 					failMu.Lock()
-					failed++
+					failed[v] = true
 					var gone *flowSourceDownError
 					if errors.As(err, &gone) && down == nil {
 						down = err
@@ -1965,6 +2034,9 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 					continue
 				}
 				logf("commission flows: %s %s: %d wallets, drift %s, %s", v, run.Status, run.Wallets, run.DriftBase, time.Since(started).Round(time.Second))
+				if held != nil && held.due() {
+					storeHeld()
+				}
 			}
 		}()
 	}
@@ -1973,6 +2045,27 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 	}
 	close(jobs)
 	wg.Wait()
+	if held != nil {
+		storeHeld()
+		for _, v := range held.redo {
+			if down != nil {
+				break
+			}
+			started := time.Now()
+			run, err := reader.traceCommissionSaved(chain, loader, v, from, asOf, save)
+			if err != nil {
+				failed[v] = true
+				var gone *flowSourceDownError
+				if errors.As(err, &gone) {
+					down = err
+				}
+				logf("commission flows: %s again: %v", v, err)
+				continue
+			}
+			delete(failed, v)
+			logf("commission flows: %s again %s: %d wallets, drift %s, %s", v, run.Status, run.Wallets, run.DriftBase, time.Since(started).Round(time.Second))
+		}
+	}
 	var progressErr error
 	if progressSink != nil {
 		if err := progressSink.close(); err != nil {
@@ -1982,8 +2075,8 @@ func (s *Server) BuildCommissionFlows(chain string, node *ledgerNode, from time.
 	if down != nil {
 		return errors.Join(down, progressErr)
 	}
-	if failed > 0 {
-		return errors.Join(fmt.Errorf("%d of %d validators failed", failed, len(validators)), progressErr)
+	if len(failed) > 0 {
+		return errors.Join(fmt.Errorf("%d of %d validators failed", len(failed), len(validators)), progressErr)
 	}
 	return progressErr
 }
@@ -2001,7 +2094,14 @@ const (
 // from the validator's power at the infraction, not its exact tokens.
 var flowDriftTolerance = decimal.NewFromInt(1000000)
 
-func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, validator string, from, asOf time.Time, save func(CommissionFlowRun, []CommissionFlow, CommissionFlowEvidence) error) (CommissionFlowRun, error) {
+func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, validator string, from, asOf time.Time, save func(CommissionFlowRun, []CommissionFlow, CommissionFlowEvidence) error) (_ CommissionFlowRun, traceErr error) {
+	if a := s.flowAnswers; a != nil {
+		a.begin(s, validator, loader.prefetchN)
+		defer func() {
+			var gone *flowSourceDownError
+			a.end(validator, !errors.As(traceErr, &gone))
+		}()
+	}
 	if s.commissionPrivateProfile != nil || s.commissionSourceCorrections != nil {
 		s, loader = s.privateProjectionTrace(loader)
 	}
@@ -2181,7 +2281,7 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	// A run that keeps its trace for the next day is served on release
 	// acceptance alone, so it checks here the one rule that needs the index:
 	// the commission it traced each month is exactly what was withdrawn.
-	if loader.state != nil {
+	if loader.state != nil || s.flowAnswers != nil {
 		if err := s.commissionMatchesWithdrawals(validator, from, asOf, tr.Commission); err != nil {
 			return fail(err)
 		}
@@ -2218,8 +2318,14 @@ func (s *Server) traceCommissionSaved(chain string, loader *dbFlowLoader, valida
 	for _, k := range keys {
 		rows = append(rows, CommissionFlow{Chain: chain, Validator: validator, Rule: flowRuleNames[k.Rule], Month: k.Month, Class: k.Class, Detail: k.Detail, ViaUnbonding: k.ViaUnbonding, AmountBase: tr.Fates[k].String()})
 	}
+	if err := loader.answerReceipts(tr.order, asOf); err != nil {
+		return fail(err)
+	}
 	evidence := loader.evidence()
 	evidence.Wallets = walletEvidence
+	if s.flowAnswers != nil {
+		evidence.Resume = &CommissionFlowResumeEvidence{Answers: s.flowAnswers.evidence()}
+	}
 	if loader.private {
 		evidence.MaxHops = loader.maxHops
 		evidence.LabelFile = loader.labelFile

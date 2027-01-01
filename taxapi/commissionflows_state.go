@@ -133,6 +133,8 @@ type CommissionFlowResumeEvidence struct {
 	// with no rows in the new days whose rules read one that has some.
 	DependentRechecked int
 	StateSHA256        string `json:",omitempty"`
+	// Answers is what a run that saves index answers took from them.
+	Answers *CommissionFlowAnswersEvidence `json:",omitempty"`
 }
 
 func newFlowStateStore(s *Server, chain, dir, build string, rules string, accept []string, asOf time.Time) (*flowStateStore, error) {

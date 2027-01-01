@@ -184,6 +184,10 @@ type Server struct {
 	// traces of one process.
 	flowShared *CommissionSharedHistory
 
+	// flowAnswers, when set, serves commission trace index reads from what
+	// earlier runs read, where that is proven unchanged.
+	flowAnswers *flowAnswers
+
 	// poolPayoutTreatment is how reports treat the Gaia v11 pool payout.
 	poolPayoutTreatment tax.PoolPayoutTreatment
 }

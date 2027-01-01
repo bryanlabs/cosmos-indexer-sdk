@@ -89,6 +89,14 @@ type CommissionFlowBuildOptions struct {
 	// StateAcceptBuilds are earlier builds whose saved traces this build may
 	// resume: builds whose rules are the same as this one's.
 	StateAcceptBuilds []string
+	// AnswersDir, when set, keeps the index answers each trace read on this
+	// private directory, one folder per as-of, and reads the unchanged ones
+	// of the newest earlier runs there instead of the index. Every trace is
+	// still made from From. Results do not depend on it.
+	AnswersDir string
+	// AnswersVerify reads every reused answer from the index too and fails
+	// the trace on the first difference.
+	AnswersVerify bool
 	// Archive tunes how archive requests are sent. Results do not depend on
 	// it.
 	Archive CommissionArchiveOptions
@@ -111,8 +119,14 @@ func (o CommissionFlowBuildOptions) validate() error {
 	if o.ReadSnapshotTimeout < 0 {
 		return fmt.Errorf("commission read snapshot timeout must not be negative")
 	}
-	if o.DryRunKeepState && (o.DryRunDir == "" || o.StateDir == "") {
-		return fmt.Errorf("keeping a dry run's trace state needs a dry-run directory and a state directory")
+	if o.DryRunKeepState && (o.DryRunDir == "" || (o.StateDir == "" && o.AnswersDir == "")) {
+		return fmt.Errorf("keeping a dry run's trace state needs a dry-run directory and a state or answers directory")
+	}
+	if o.AnswersDir != "" && (o.StateDir != "" || o.PrivateProfile == nil) {
+		return fmt.Errorf("saved commission answers require a private profile and no trace state directory")
+	}
+	if o.AnswersVerify && o.AnswersDir == "" {
+		return fmt.Errorf("verifying saved commission answers needs their directory")
 	}
 	if o.WalletPrefetch < 0 || o.WalletPrefetch > maxCommissionWalletPrefetch {
 		return fmt.Errorf("commission wallet prefetch must be 0 to %d", maxCommissionWalletPrefetch)
@@ -150,9 +164,9 @@ func (o CommissionFlowBuildOptions) validate() error {
 	// name to measure a run exactly as the daily job makes it.
 	if strings.HasPrefix(o.Version, flowDailyPrefix) {
 		day, ok := dailyVersionDay(o.Version)
-		if !ok || !day.Equal(o.AsOf) || o.StateDir == "" || o.Labels != nil || o.MaxHops != flowDailyHops ||
+		if !ok || !day.Equal(o.AsOf) || (o.StateDir == "" && o.AnswersDir == "") || o.Labels != nil || o.MaxHops != flowDailyHops ||
 			o.PrivateProfile == nil || !o.PrivateProfile.daily || o.SourceCorrections == nil || !o.SourceCorrections.daily {
-			return fmt.Errorf("a daily commission generation is written only from derived daily inputs with its trace kept")
+			return fmt.Errorf("a daily commission generation is written only from derived daily inputs with its trace or answers kept")
 		}
 	}
 	if o.MaxHops < 0 || o.MaxHops > flowMaxHopsCeiling {
