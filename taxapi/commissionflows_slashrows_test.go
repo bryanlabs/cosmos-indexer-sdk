@@ -26,3 +26,30 @@ func TestCommissionFlowsLeaveOutReportSlashLosses(t *testing.T) {
 	require.Len(t, got, 1)
 	require.Equal(t, apiTransfer, got[0].Category)
 }
+
+// The flows' read of a wallet does not look for its slashes at all, so it
+// skips a lookup for every slash not fully scanned; a report still has them.
+func TestFlowReadsLeaveSlashRowsOutPostgres(t *testing.T) {
+	s, start, _, end := newDaysLedger(t)
+	before, err := s.sharedReader().readFlowEvents(apiMainnet, evWallet, start, end)
+	require.NoError(t, err)
+	require.NoError(t, SlashLossesMigrate(s.db))
+	val, at := flowPGValoper(72), start.AddDate(0, 0, 40)
+	require.NoError(t, s.db.Create(&SlashScan{Chain: apiMainnet, Height: 190, Validator: val, BlockTime: at, Reason: "missing_signature", Burned: "100uatom", Status: slashExact, Revision: slashScanRevision, ScannedAt: at}).Error)
+	require.NoError(t, s.db.Create(&SlashLoss{Chain: apiMainnet, Height: 190, Validator: val, Address: evWallet, BlockTime: at, Bonded: "1000", Unbonding: "0", Redelegation: "0", Status: slashExact}).Error)
+	slashRows := func(storedPayers bool) (n int) {
+		input, err := s.sharedReader().readWalletInput(apiMainnet, []string{evWallet}, start, end, false, nil, 0, storedPayers)
+		require.NoError(t, err)
+		for _, e := range input.Wallets[0].Events {
+			if e.Category == apiSlashLoss {
+				n++
+			}
+		}
+		return n
+	}
+	require.Equal(t, 1, slashRows(false))
+	require.Zero(t, slashRows(true))
+	after, err := s.sharedReader().readFlowEvents(apiMainnet, evWallet, start, end)
+	require.NoError(t, err)
+	require.Equal(t, encodeFlowAnswerEvents(evWallet, start, before), encodeFlowAnswerEvents(evWallet, start, after))
+}

@@ -44,8 +44,8 @@ type blockEventAttrRow struct {
 // adds addr's slash losses in the span after them (slashrows.go).
 func (s *Server) blockEventRows(chain, addr string, start, end time.Time) ([]tax.TaxableEvent, error) {
 	rows, err := s.blockLifecycleRows(chain, addr, start, end)
-	if err != nil {
-		return nil, err
+	if err != nil || s.slashRowsOff {
+		return rows, err
 	}
 	slashes, err := s.slashEventRows(chain, addr, start, end)
 	if err != nil {

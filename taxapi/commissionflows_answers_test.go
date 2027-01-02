@@ -37,8 +37,6 @@ type answerSlash struct {
 	at     flowKey
 	val    string
 	digest string
-	open   bool
-	losers []string
 }
 
 // answerIndex is a constructed index: every answer is worked out from the
@@ -323,21 +321,9 @@ func (x *answerIndex) events(_, addr string, start, end time.Time) ([]flowEvent,
 	return x.list(addr, start, end), nil
 }
 
+// list leaves slashes out, as the flows' own read of a wallet does.
 func (x *answerIndex) list(addr string, start, end time.Time) []flowEvent {
 	out := append([]flowEvent(nil), x.in(addr, start, end)...)
-	for _, s := range x.slashes {
-		for _, a := range s.losers {
-			if a == addr && !s.at.Time.Before(start) && s.at.Time.Before(end) {
-				status := slashExact
-				if s.open {
-					status = slashIncomplete
-				}
-				k := s.at
-				k.Sub = slashSubIndexBase
-				out = append(out, flowEvent{Key: k, Category: apiSlashLoss, Dir: apiOut, Amount: amt(1), From: addr, Validator: s.val, Detail: fmt.Sprintf(`{"status":%q}`, status)})
-			}
-		}
-	}
 	sortFlowEvents(out)
 	return out
 }
@@ -434,39 +420,10 @@ func (x *answerIndex) slashMarks(_ string, asOf time.Time) ([]flowSlashMark, err
 	var out []flowSlashMark
 	for _, s := range x.slashes {
 		if s.at.Time.Before(asOf) {
-			out = append(out, flowSlashMark{Digest: s.digest, Time: s.at.Time, Open: s.open})
+			out = append(out, flowSlashMark{Digest: s.digest, Time: s.at.Time})
 		}
 	}
 	return out, nil
-}
-
-func (x *answerIndex) slashLosers(_ string, from, to time.Time) (map[string]bool, error) {
-	defer x.called("losers", "")()
-	out := map[string]bool{}
-	for _, s := range x.slashes {
-		// An unsettled scan names no losses: a wallet's own rows decide
-		// whether it is exposed.
-		if !s.open && !s.at.Time.Before(from) && s.at.Time.Before(to) {
-			for _, a := range s.losers {
-				out[a] = true
-			}
-		}
-	}
-	return out, nil
-}
-
-func (x *answerIndex) openSlash(_, addr string, from, to time.Time) (bool, error) {
-	defer x.called("open", addr)()
-	for _, s := range x.slashes {
-		if s.open && !s.at.Time.Before(from) && s.at.Time.Before(to) {
-			for _, a := range s.losers {
-				if a == addr {
-					return true, nil
-				}
-			}
-		}
-	}
-	return false, nil
 }
 
 // answerReads is the index as flowIndexReads: rows is a field there.
@@ -1009,55 +966,35 @@ func TestFlowAnswersOtherBuildOrRulesAreNotUsed(t *testing.T) {
 	require.Empty(t, runs)
 }
 
-// Slashes name no wallet in any row of their own, so each way one can change
-// a saved answer is checked on its own.
+// The trace burns slashed stake from the validator's slash and no saved list
+// holds one, so a slash scanned since costs no list; one that changed refuses
+// the run.
 func TestFlowAnswersSlashes(t *testing.T) {
 	staked := func() (*answerIndex, *answerLab) {
 		x := depositLedger(4)
 		x.openings["cosmos1dep2"] = flowHoldings{Staked: map[string]decimal.Decimal{flowTestOther: amt(500)}}
 		x.delegate(flowAt(5, 0), "cosmos1dep1", flowTestOther, 40)
-		x.slashes = append(x.slashes, answerSlash{at: flowAt(6, 0), val: flowTestOther, digest: "one", losers: []string{"cosmos1dep1"}})
+		x.slashes = append(x.slashes, answerSlash{at: flowAt(6, 0), val: flowTestOther, digest: "one"})
 		return x, newAnswerLab(t, x, flowTestReceiver)
 	}
-	t.Run("in the new day", func(t *testing.T) {
-		x, b := staked()
-		b.run(answerDay(30))
-		x.slashes = append(x.slashes, answerSlash{at: flowAt(30, 7), val: flowTestOther, digest: "two", losers: []string{"cosmos1dep1"}})
-		second := b.run(answerDay(31))
-		require.Equal(t, 1, second.a.read["events"])
-		b.same(answerDay(31), second)
-	})
-	t.Run("an old one scanned late", func(t *testing.T) {
-		x, b := staked()
-		b.run(answerDay(30))
-		x.slashes = append(x.slashes, answerSlash{at: flowAt(2, 0), val: flowTestOther, digest: "late", losers: []string{"cosmos1dep1", "cosmos1dep2"}})
-		second := b.run(answerDay(31))
-		require.Equal(t, 2, second.a.read["events"])
-		b.same(answerDay(31), second)
-	})
+	for name, at := range map[string]flowKey{"in the new day": flowAt(30, 7), "an old one scanned late": flowAt(2, 0)} {
+		t.Run(name, func(t *testing.T) {
+			x, b := staked()
+			b.run(answerDay(30))
+			x.slashes = append(x.slashes, answerSlash{at: at, val: flowTestOther, digest: "two"})
+			second := b.run(answerDay(31))
+			require.NotZero(t, second.a.reused["events"])
+			require.Zero(t, second.a.read["events"])
+			b.same(answerDay(31), second)
+		})
+	}
 	t.Run("one scanned again", func(t *testing.T) {
 		x, b := staked()
 		b.run(answerDay(30))
-		x.slashes[0].digest, x.slashes[0].losers = "again", []string{"cosmos1dep2"}
+		x.slashes[0].digest = "again"
 		second := b.run(answerDay(31))
 		require.Empty(t, second.a.reused)
 		b.same(answerDay(31), second)
-	})
-	t.Run("an unsettled one", func(t *testing.T) {
-		x, b := staked()
-		x.slashes[0].open = true
-		b.run(answerDay(30))
-		second := b.run(answerDay(31))
-		require.Equal(t, 1, second.a.read["events"])
-		b.same(answerDay(31), second)
-		x.slashes = append(x.slashes, answerSlash{at: flowAt(31, 7), val: flowTestOther, digest: "open", open: true, losers: []string{"cosmos1dep3"}})
-		third := b.run(answerDay(32))
-		require.Equal(t, 2, third.a.read["events"])
-		b.same(answerDay(32), third)
-		// The same scan, and the wallet is no longer taken as exposed to it.
-		x.slashes[0].losers = nil
-		fourth := b.run(answerDay(33))
-		b.same(answerDay(33), fourth)
 	})
 }
 
@@ -1138,13 +1075,6 @@ func answerLedger(seed int64, days int) (*answerIndex, []string) {
 	x := newAnswerIndex()
 	x.busy = 150
 	x.load(l)
-	for i := range x.slashes {
-		for w := 0; w < 7; w++ {
-			if rng.Intn(3) == 0 {
-				x.slashes[i].losers = append(x.slashes[i].losers, fmt.Sprintf("cosmos1w%d", w))
-			}
-		}
-	}
 	hot := []string{"cosmos1hot0", "cosmos1hot1"}
 	from := append([]string{"cosmos1w0", "cosmos1w1", "cosmos1w2"}, group...)
 	for d := 0; d < days; d++ {
@@ -1204,7 +1134,7 @@ func TestFlowAnswersRandomLedgersEqualFullTraces(t *testing.T) {
 			case 0:
 				whole.send(flowAt(rng.Intn(15), 900+day), "cosmos1w1", fmt.Sprintf("cosmos1dep%d", rng.Intn(14)), 3)
 			case 1:
-				whole.slashes = append(whole.slashes, answerSlash{at: flowAt(rng.Intn(day), 40), val: flowTestOther, digest: fmt.Sprintf("late%d", day), losers: []string{"cosmos1w1", "cosmos1w4"}})
+				whole.slashes = append(whole.slashes, answerSlash{at: flowAt(rng.Intn(day), 40), val: flowTestOther, digest: fmt.Sprintf("late%d", day)})
 			case 2:
 				whole.rewritten[fmt.Sprintf("cosmos1w%d", rng.Intn(7))] = flowHoldings{Liquid: amt(int64(rng.Intn(90)))}
 			case 3:

@@ -160,7 +160,11 @@ type Server struct {
 	feeMovesOff bool
 	// nftCoinsOff reads every NFT trade at its stored price, for the
 	// commission flows, which read its coins themselves.
-	nftCoinsOff    bool
+	nftCoinsOff bool
+	// slashRowsOff leaves the slash_loss rows out of a wallet's reads, for
+	// the commission flows, which burn slashed stake themselves. Deciding
+	// them takes a stored balance day for every slash not fully scanned.
+	slashRowsOff   bool
 	feeMovePreview []FeePayerMove
 	// feeMovesSeen, shared with the readers made from s, records that
 	// tax_fee_payer_moves exists, so its presence is checked only until then.

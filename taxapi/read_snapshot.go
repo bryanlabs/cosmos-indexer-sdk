@@ -150,7 +150,7 @@ func (s *Server) readWalletInput(chain string, addresses []string, start, end ti
 	err = s.withReadSnapshotTimeout(timeout, func(reader *Server) error {
 		var err error
 		if storedPayers {
-			reader.feeMovesOff, reader.nftCoinsOff = true, true
+			reader.feeMovesOff, reader.nftCoinsOff, reader.slashRowsOff = true, true, true
 		} else {
 			reader.rowBudget = s.newReportRowBudget()
 		}

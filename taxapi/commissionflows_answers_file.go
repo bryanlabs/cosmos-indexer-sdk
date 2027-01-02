@@ -57,9 +57,6 @@ type flowAnswerHeader struct {
 type flowSlashMark struct {
 	Digest string
 	Time   time.Time
-	// Open is whether the scan names no losses for some wallets, so a
-	// wallet's own rows decide whether it is touched.
-	Open bool
 }
 
 // flowAnswerBlock is where one wallet window's events are.
@@ -68,10 +65,9 @@ type flowAnswerBlock struct {
 	Off    int64
 	Len    int64
 	Digest [16]byte
-	// Staked is whether any event names a validator, and OpenSlash whether
-	// one is a slash whose loss could not be settled.
-	Staked, OpenSlash bool
-	file              *flowAnswerFile
+	// Staked is whether any event names a validator.
+	Staked bool
+	file   *flowAnswerFile
 }
 
 // flowAnswerOpening is one encoded holdings read at the end of a day.

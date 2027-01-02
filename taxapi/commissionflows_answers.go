@@ -79,11 +79,6 @@ type flowIndexReads interface {
 	// address they do not serve, why.
 	stored(chain string, addrs []string, day time.Time, strict bool) ([]*flowHoldingRead, []string, error)
 	slashMarks(chain string, asOf time.Time) ([]flowSlashMark, error)
-	// slashLosers is every address with a loss row in [from, to).
-	slashLosers(chain string, from, to time.Time) (map[string]bool, error)
-	// openSlash is whether addr has a loss that could not be settled in
-	// [from, to).
-	openSlash(chain, addr string, from, to time.Time) (bool, error)
 	// newDays is which rows each address has in [from, to), and newEvents
 	// one address's events there. ok is false when they may depend on or
 	// change an earlier row, or when a saved list would leave something out.
@@ -138,11 +133,9 @@ func (r flowServerReads) slashMarks(chain string, asOf time.Time) ([]flowSlashMa
 	}
 	var rows []struct {
 		BlockTime time.Time
-		Status    string
-		Revision  int
 		Digest    string
 	}
-	if err := r.s.db.Raw(`SELECT s.block_time, s.status, s.revision,
+	if err := r.s.db.Raw(`SELECT s.block_time,
   md5(jsonb_build_array(s.height, s.validator, extract(epoch FROM s.block_time), s.reason, s.infraction, s.burned, s.status, s.detail, s.revision)::text) || coalesce(l.digest, '') AS digest
 FROM tax_slash_scans s LEFT JOIN (
   SELECT height, validator, md5(string_agg(jsonb_build_array(address, extract(epoch FROM block_time), bonded, unbonding, redelegation, status, reason)::text, ',' ORDER BY address)) AS digest
@@ -152,34 +145,9 @@ WHERE s.chain = @chain AND s.block_time < @asof`, map[string]any{"chain": chainP
 	}
 	out := make([]flowSlashMark, 0, len(rows))
 	for _, s := range rows {
-		out = append(out, flowSlashMark{Digest: s.Digest, Time: s.BlockTime.UTC(), Open: s.Status != slashExact || s.Revision != slashScanRevision})
+		out = append(out, flowSlashMark{Digest: s.Digest, Time: s.BlockTime.UTC()})
 	}
 	return out, nil
-}
-
-func (r flowServerReads) slashLosers(chain string, from, to time.Time) (map[string]bool, error) {
-	var addrs []string
-	if err := r.s.db.Raw(`SELECT DISTINCT address FROM tax_slash_losses WHERE chain = ? AND block_time >= ? AND block_time < ?`, chainParam(chain), from, to).Scan(&addrs).Error; err != nil {
-		return nil, fmt.Errorf("commission slash losses: %w", err)
-	}
-	out := make(map[string]bool, len(addrs))
-	for _, a := range addrs {
-		out[a] = true
-	}
-	return out, nil
-}
-
-func (r flowServerReads) openSlash(chain, addr string, from, to time.Time) (bool, error) {
-	rows, err := r.s.slashEventRows(chain, addr, from, to)
-	if err != nil {
-		return false, err
-	}
-	for _, e := range rows {
-		if detailValue(e.Detail, "status") != slashExact {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 func (r flowServerReads) newDays(chain string, from, to time.Time) (*flowNewDays, error) {
@@ -212,7 +180,6 @@ type flowAnswerSource struct {
 	openings map[string][]flowAnswerOpeningKey
 	active   func(string) bool
 	written  map[string]bool
-	losers   map[string]bool
 	// days is what the chain did from the as-of on, read when first needed.
 	daysMu sync.Mutex
 	days   *flowNewDays
@@ -268,10 +235,8 @@ type flowAnswers struct {
 
 	sources []*flowAnswerSource
 	refused []string
-	// slashes are this run's own slash marks, and openFrom the first of
-	// them that leaves some wallet's loss undecided.
-	slashes  []flowSlashMark
-	openFrom time.Time
+	// slashes are this run's own slash marks.
+	slashes []flowSlashMark
 
 	// off stops every use of saved answers for the rest of the process.
 	off atomic.Bool
@@ -348,11 +313,6 @@ func (a *flowAnswers) open(s *Server, validators []string) error {
 	var err error
 	if a.slashes, err = ix.slashMarks(a.chain, a.asOf); err != nil {
 		return err
-	}
-	for _, m := range a.slashes {
-		if m.Open && (a.openFrom.IsZero() || m.Time.Before(a.openFrom)) {
-			a.openFrom = m.Time
-		}
 	}
 	if !a.readOnly {
 		a.sweepAbandoned()
@@ -539,25 +499,15 @@ func (a *flowAnswers) changed(ix flowIndexReads, src *flowAnswerSource) (string,
 	if err != nil || why != "" {
 		return why, err
 	}
-	missing, added := flowSlashesChanged(src.h.Slashes, a.slashes)
-	if missing {
+	// A slash scanned since is no reason to read a list again: no list holds
+	// one, and the trace burns slashed stake from the slash itself.
+	if missing, _ := flowSlashesChanged(src.h.Slashes, a.slashes); missing {
 		return "a settled slash before the saved as-of changed", nil
 	}
 	if src.active, err = a.st.activeIn(prior, flowAnswerForever); err != nil {
 		return "", err
 	}
 	src.written = a.st.journalActive(marks, a.from, prior)
-	if len(added) > 0 {
-		first := added[0].Time
-		for _, m := range added {
-			if m.Time.Before(first) {
-				first = m.Time
-			}
-		}
-		if src.losers, err = ix.slashLosers(a.chain, first, a.asOf); err != nil {
-			return "", err
-		}
-	}
 	return "", nil
 }
 
@@ -859,7 +809,6 @@ func flowAnswerBlockOf(start time.Time, events []flowEvent) flowAnswerBlock {
 	for i := range events {
 		e := &events[i]
 		b.Staked = b.Staked || e.Validator != "" || e.SrcValidator != ""
-		b.OpenSlash = b.OpenSlash || (e.Category == apiSlashLoss && detailValue(e.Detail, "status") != slashExact)
 	}
 	return b
 }
@@ -883,21 +832,8 @@ func (a *flowAnswers) savedEvents(s *Server, addr string, start time.Time) (out 
 			continue
 		}
 		b := rec.block(start)
-		if b == nil || b.OpenSlash || src.touched(addr, true) || src.losers[addr] {
+		if b == nil || src.touched(addr, true) {
 			continue
-		}
-		if !a.openFrom.IsZero() {
-			from := a.openFrom
-			if start.After(from) {
-				from = start
-			}
-			open, err := flowRead(func() (bool, error) { return a.index(s).openSlash(a.chain, addr, from, a.asOf) })
-			if err != nil {
-				return nil, nil, nil, false, err
-			}
-			if open {
-				return nil, nil, nil, false, nil
-			}
 		}
 		out, raw, err := b.events(addr, start)
 		if err != nil {
