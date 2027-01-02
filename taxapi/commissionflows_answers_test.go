@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DefiantLabs/cosmos-indexer/tax"
 	"github.com/shopspring/decimal"
 	"github.com/stretchr/testify/require"
 )
@@ -53,6 +54,8 @@ type answerIndex struct {
 	// stamps are the writes so far: when each new row is dated, by write.
 	stamps []time.Time
 	calls  map[string]int
+	// refunds are the wallets with a refund in the new days.
+	refunds map[string]bool
 	// busy is how many rows make a busy wallet.
 	busy int
 	// during runs after each read, for a write made while a run goes on.
@@ -191,7 +194,8 @@ func (x *answerIndex) memo(addr string, end time.Time) (int, error) {
 			from[e.From] = true
 		}
 	}
-	return len(from) * answerMemoScale, nil
+	// The real count stops at the number the rule needs.
+	return min(flowMemoMinSenders, len(from)*answerMemoScale), nil
 }
 
 func (x *answerIndex) scaled(n int) int64 {
@@ -207,12 +211,12 @@ func (x *answerIndex) rowCount(addr string, limit int, end time.Time) (int64, er
 	if n := x.scaled(len(x.rows[addr])); n <= int64(limit) {
 		return n, nil
 	}
-	return x.scaled(len(x.in(addr, time.Time{}, end))), nil
+	return min(int64(limit)+1, x.scaled(len(x.in(addr, time.Time{}, end)))), nil
 }
 
-func (x *answerIndex) rowsBefore(addr string, _ int, end time.Time) (int64, error) {
+func (x *answerIndex) rowsBefore(addr string, limit int, end time.Time) (int64, error) {
 	defer x.called("rows", addr)()
-	return x.scaled(len(x.in(addr, time.Time{}, end))), nil
+	return min(int64(limit)+1, x.scaled(len(x.in(addr, time.Time{}, end)))), nil
 }
 
 func (x *answerIndex) senders(addr string, start, end time.Time) map[string]bool {
@@ -301,8 +305,25 @@ func (x *answerIndex) sweep(addr string, start, end time.Time) (int, int, error)
 	return len(from) * answerSweepScale, deposits * answerSweepScale, nil
 }
 
+func (x *answerIndex) newDays(_ string, from, to time.Time) (*flowNewDays, error) {
+	defer x.called("new_days", "")()
+	return &flowNewDays{start: from, end: to, refunds: x.refunds}, nil
+}
+
+func (x *answerIndex) newEvents(_, addr string, n *flowNewDays) ([]flowEvent, bool, error) {
+	if n.refunds[addr] {
+		return nil, false, nil
+	}
+	defer x.called("new_events", addr)()
+	return x.list(addr, n.start, n.end), true, nil
+}
+
 func (x *answerIndex) events(_, addr string, start, end time.Time) ([]flowEvent, error) {
 	defer x.called("events", addr)()
+	return x.list(addr, start, end), nil
+}
+
+func (x *answerIndex) list(addr string, start, end time.Time) []flowEvent {
 	out := append([]flowEvent(nil), x.in(addr, start, end)...)
 	for _, s := range x.slashes {
 		for _, a := range s.losers {
@@ -318,7 +339,7 @@ func (x *answerIndex) events(_, addr string, start, end time.Time) ([]flowEvent,
 		}
 	}
 	sortFlowEvents(out)
-	return out, nil
+	return out
 }
 
 // held works out addr's holdings at the end of day from its rows. A slash
@@ -643,10 +664,12 @@ func TestFlowAnswersNoChangeReadsOnlyTheNewDay(t *testing.T) {
 	calls := cloneMap(x.calls)
 	b.same(answerDay(61), second)
 	require.Greater(t, len(second.tr.order), 10)
-	require.LessOrEqual(t, calls["events"], 2, "only the touched wallets are read")
+	require.Zero(t, calls["events"], "no wallet's whole history is read again")
+	require.LessOrEqual(t, calls["new_events"], 2, "only the touched wallets are read, for the new day")
+	require.Equal(t, 1, calls["new_days"])
 	require.LessOrEqual(t, calls["fanout"], 2)
 	require.LessOrEqual(t, calls["memo"], 2)
-	require.Equal(t, len(second.tr.order)-calls["events"], second.a.reused["events"])
+	require.Equal(t, len(second.tr.order), second.a.reused["events"])
 	t.Logf("wallets %d, reads %v", len(second.tr.order), calls)
 }
 
@@ -716,7 +739,8 @@ func TestFlowAnswersRowsAtAndAfterTheBoundary(t *testing.T) {
 	x.send(flowAt(30, 0), "cosmos1dep0", flowTestExchange, 3)
 	x.send(flowAt(40, 0), "cosmos1dep1", flowTestExchange, 3)
 	second := b.run(answerDay(31))
-	require.Equal(t, 2, second.a.read["events"])
+	require.Zero(t, second.a.read["events"])
+	require.Equal(t, 2, second.a.reused["events_new_days"])
 	b.same(answerDay(31), second)
 }
 
@@ -736,6 +760,116 @@ func TestFlowAnswersBackfilledBlockIsReadInFull(t *testing.T) {
 	require.Positive(t, third.a.reused["events"])
 	require.Zero(t, third.a.read["events"])
 	b.same(answerDay(32), third)
+}
+
+// A wallet with an IBC refund in the new days is read in full: the refund
+// may rewrite a send from before the saved as-of.
+func TestFlowAnswersNewRefundIsReadInFull(t *testing.T) {
+	x := depositLedger(4)
+	b := newAnswerLab(t, x, flowTestReceiver)
+	b.run(answerDay(30))
+	x.send(flowAt(30, 1), "cosmos1dep0", flowTestExchange, 3)
+	x.send(flowAt(30, 2), "cosmos1dep1", flowTestExchange, 3)
+	x.refunds = map[string]bool{"cosmos1dep0": true}
+	second := b.run(answerDay(31))
+	require.Equal(t, 1, second.a.read["events"])
+	require.Equal(t, 1, second.a.reused["events_new_days"])
+	b.same(answerDay(31), second)
+}
+
+// A saved send whose refund came after the saved as-of is read again, for an
+// idle wallet too: the refund may be gone.
+func TestFlowAnswersRefundedSendIsReadInFull(t *testing.T) {
+	for name, active := range map[string]bool{"idle": false, "active": true} {
+		t.Run(name, func(t *testing.T) {
+			x := depositLedger(4)
+			sent := flowEvent{Key: flowAt(29, 1), Category: string(tax.CategoryProtocolDeposit), Dir: apiOut, Amount: amt(3), From: "cosmos1dep0", Trigger: ibcRefundedSend}
+			x.put("cosmos1dep0", sent)
+			b := newAnswerLab(t, x, flowTestReceiver)
+			b.run(answerDay(30))
+			if active {
+				x.send(flowAt(30, 1), "cosmos1dep0", flowTestExchange, 3)
+			}
+			for i, e := range x.rows["cosmos1dep0"] {
+				if e.Trigger == ibcRefundedSend {
+					x.rows["cosmos1dep0"][i].Category, x.rows["cosmos1dep0"][i].Trigger = string(tax.CategoryIBCOut), ""
+				}
+			}
+			second := b.run(answerDay(31))
+			require.Equal(t, 1, second.a.read["events"])
+			b.same(answerDay(31), second)
+		})
+	}
+}
+
+// The list kept for the next run is the whole one, new days included.
+func TestFlowAnswersNewDaysAreKept(t *testing.T) {
+	x := depositLedger(4)
+	b := newAnswerLab(t, x, flowTestReceiver)
+	b.run(answerDay(30))
+	for d := 30; d < 34; d++ {
+		x.commission(flowAt(d, 0), flowTestReceiver, 100)
+		x.send(flowAt(d, 1), flowTestReceiver, "cosmos1dep0", int64(60+d))
+		x.send(flowAt(d, 2), "cosmos1dep0", "cosmos1hot", int64(50+d))
+		got := b.run(answerDay(d + 1))
+		require.Zero(t, got.a.read["events"])
+		require.Positive(t, got.a.reused["events_new_days"])
+		b.same(answerDay(d+1), got)
+	}
+}
+
+// A count already at the limit it is read to cannot be changed by new rows,
+// so an active wallet's is used again. One below it is read, and so is one
+// of a wallet the journal names.
+func TestFlowAnswersSettledCounts(t *testing.T) {
+	const addr = "cosmos1busy"
+	for name, c := range map[string]struct {
+		rec  flowAnswerRecord
+		call func(a *flowAnswers) error
+		kind string
+		low  func(r *flowAnswerRecord)
+	}{
+		"rows": {flowAnswerRecord{Have: flowAnswerRows, Rows: 51, RowsLimit: 50}, func(a *flowAnswers) error {
+			_, err := a.rows(nil, addr, 50, a.asOf)
+			return err
+		}, "rows", func(r *flowAnswerRecord) { r.Rows = 50 }},
+		"senders": {flowAnswerRecord{Have: flowAnswerHot, Hot: 5, HotLimit: 5}, func(a *flowAnswers) error {
+			_, err := a.hotSenders(nil, addr, a.from, a.asOf, 5)
+			return err
+		}, "senders", func(r *flowAnswerRecord) { r.Hot = 4 }},
+		"fanout": {flowAnswerRecord{Have: flowAnswerFanout, Fanout: 7, FanoutLimit: 6}, func(a *flowAnswers) error {
+			_, err := a.fanout(nil, addr, a.from, a.asOf, 6)
+			return err
+		}, "fanout", func(r *flowAnswerRecord) { r.Fanout = 6 }},
+		"memo": {flowAnswerRecord{Have: flowAnswerMemo, Memo: flowMemoMinSenders}, func(a *flowAnswers) error {
+			_, err := a.memo(nil, addr, a.asOf)
+			return err
+		}, "memo", func(r *flowAnswerRecord) { r.Memo = flowMemoMinSenders - 1 }},
+		"staked": {flowAnswerRecord{Have: flowAnswerStaked, Staked: true}, func(a *flowAnswers) error {
+			_, err := a.staked(nil, addr, a.asOf)
+			return err
+		}, "staked", func(r *flowAnswerRecord) { r.Staked = false }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ask := func(rec flowAnswerRecord, written bool) *flowAnswers {
+				b := newAnswerLab(t, newAnswerIndex(), flowTestReceiver)
+				a := b.answers(answerDay(31))
+				a.sources = []*flowAnswerSource{{
+					h: flowAnswerHeader{AsOf: answerDay(30)}, recs: map[string]*flowAnswerRecord{addr: &rec},
+					active: func(string) bool { return true }, written: map[string]bool{addr: written},
+				}}
+				require.NoError(t, c.call(a))
+				return a
+			}
+			a := ask(c.rec, false)
+			require.Equal(t, 1, a.reused[c.kind])
+			require.Zero(t, a.read[c.kind])
+			require.Equal(t, 1, ask(c.rec, true).read[c.kind], "the journal names the wallet")
+			low := c.rec
+			c.low(&low)
+			require.Equal(t, 1, ask(low, false).read[c.kind], "new rows may change it")
+		})
+	}
 }
 
 // A change the journal saw names only its wallets, and only they are read.
@@ -984,7 +1118,8 @@ func TestFlowAnswersDepthTen(t *testing.T) {
 			require.NotContains(t, first.tr.Wallets, hop(11))
 			x.send(flowAt(30, 0), hop(change), flowTestExchange, 5)
 			second := b.run(answerDay(31))
-			require.Equal(t, 1, second.a.read["events"])
+			require.Zero(t, second.a.read["events"])
+			require.Equal(t, 1, second.a.reused["events_new_days"])
 			b.same(answerDay(31), second)
 			// A short cut makes the last wallets reachable one hop sooner.
 			x.send(flowAt(31, 0), flowTestReceiver, hop(change), 6)

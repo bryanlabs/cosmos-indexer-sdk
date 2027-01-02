@@ -866,12 +866,21 @@ func (s *Server) flowRewardPayouts(chain, addr string, start, end time.Time) (ma
 	if err != nil {
 		return nil, err
 	}
-	var rows []flowTransferAttr
-	if err := s.db.Raw(`
-WITH r AS MATERIALIZED (
+	args := map[string]any{"addr": addr, "ids": ids, "start": start, "end": end}
+	paying := `
   SELECT DISTINCT r.message_event_id FROM message_event_attributes r
   JOIN message_event_attribute_keys kr ON kr.id = r.message_event_attribute_key_id AND kr.key = 'recipient'
-  WHERE left(r.value, 100) = left(@addr, 100) AND r.value = @addr),
+  WHERE left(r.value, 100) = left(@addr, 100) AND r.value = @addr`
+	if s.flowNew.covers(start, end) {
+		if len(s.flowNew.paid[addr]) == 0 {
+			return map[uint]flowRewardPayout{}, nil
+		}
+		args["events"] = flowIDs(s.flowNew.paid[addr])
+		paying = `SELECT unnest(CAST(@events AS bigint[])) AS message_event_id`
+	}
+	var rows []flowTransferAttr
+	if err := s.db.Raw(`
+WITH r AS MATERIALIZED (`+paying+`),
 ev AS MATERIALIZED (
   SELECT me.id, me.message_id, b.height, b.time_stamp FROM r
   JOIN message_events me ON me.id = r.message_event_id
@@ -884,8 +893,7 @@ SELECT ev.id AS event_id, ev.message_id, ev.height, ev.time_stamp, a.index, k.ke
 FROM ev
 JOIN message_event_attributes a ON a.message_event_id = ev.id
 JOIN message_event_attribute_keys k ON k.id = a.message_event_attribute_key_id
-ORDER BY ev.id, a.index`,
-		map[string]any{"addr": addr, "ids": ids, "start": start, "end": end}).
+ORDER BY ev.id, a.index`, args).
 		Scan(&rows).Error; err != nil {
 		return nil, fmt.Errorf("reward payouts: %w", err)
 	}

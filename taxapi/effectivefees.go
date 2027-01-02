@@ -39,9 +39,18 @@ func (s *Server) effectiveWalletFees(chain, addr string, start, end time.Time) (
 	moves, mp := s.feeMovesRel()
 	args := withParams(mp, map[string]any{"payer": payer.ID, "has_payer": payerResult.RowsAffected > 0, "addr": addr, "ids": ids, "start": start, "end": end})
 	bounds := ""
+	known := s.feeMovesOff && s.flowNew.covers(start, end)
+	if known {
+		txs := s.flowNew.fees[addr]
+		if len(txs) == 0 {
+			return nil, nil
+		}
+		args["txs"] = flowIDs(txs)
+		bounds = " AND f.tx_id = ANY(CAST(@txs AS bigint[]))"
+	}
 	// Keep timestamps authoritative and add only proven whole-UTC-day bounds.
 	// Multiple chain aliases or incomplete boundaries retain the time-only path.
-	if len(ids) == 1 && start.Equal(start.Truncate(24*time.Hour)) && end.Equal(end.Truncate(24*time.Hour)) {
+	if !known && len(ids) == 1 && start.Equal(start.Truncate(24*time.Hour)) && end.Equal(end.Truncate(24*time.Hour)) {
 		lo, e := s.dayEndBlock(ids, start.AddDate(0, 0, -1))
 		if e != nil && !feeBoundaryUnavailable(e) {
 			return nil, e

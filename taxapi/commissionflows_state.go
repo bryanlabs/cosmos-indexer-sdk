@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DefiantLabs/cosmos-indexer/tax"
 	"github.com/shopspring/decimal"
 	"gorm.io/gorm"
 )
@@ -390,9 +391,48 @@ UNION SELECT a.value FROM blocks b
 		map[string]any{"ids": ids, "start": start, "end": end, "minlen": evidenceAddressMinLen, "maxlen": evidenceAddressMaxLen, "shape": flowAttributeAddressSQL}).Scan(&addrs).Error; err != nil {
 		return nil, fmt.Errorf("commission active addresses: %w", err)
 	}
-	out := make(map[string]bool, len(addrs))
-	for _, a := range addrs {
+	depositors, err := s.endedProposalDepositors(chain, ids, start, end)
+	if err != nil {
+		return nil, fmt.Errorf("commission active depositors: %w", err)
+	}
+	out := make(map[string]bool, len(addrs)+len(depositors))
+	for _, a := range append(addrs, depositors...) {
 		out[a] = true
+	}
+	return out, nil
+}
+
+// endedProposalDepositors is every address that deposited on a proposal that
+// ended in [start, end). A deposit the chain burned is booked to its
+// depositor from the deposit row, and the block that burned it names only
+// the proposal.
+func (s *Server) endedProposalDepositors(chain string, ids []int64, start, end time.Time) ([]string, error) {
+	var ended []string
+	if err := s.db.Raw(`
+SELECT DISTINCT a.value FROM blocks b
+  JOIN block_events be ON be.block_id = b.id
+  JOIN block_event_types t ON t.id = be.block_event_type_id AND t.type IN ('active_proposal', 'inactive_proposal')
+  JOIN block_event_attributes a ON a.block_event_id = be.id
+  JOIN block_event_attribute_keys k ON k.id = a.block_event_attribute_key_id AND k.key = 'proposal_id'
+  WHERE b.chain_id IN @ids AND b.time_stamp >= @start AND b.time_stamp < @end`,
+		map[string]any{"ids": ids, "start": start, "end": end}).Scan(&ended).Error; err != nil || len(ended) == 0 {
+		return nil, err
+	}
+	over := make(map[string]bool, len(ended))
+	for _, id := range ended {
+		over[id] = true
+	}
+	var rows []tax.TaxableEvent
+	if err := s.scopedTaxEvents(chain).Select("taxable_events.*").
+		Where("taxable_events.category = ? AND taxable_events.timestamp < ?", string(tax.CategoryGovDeposit), end).
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, r := range rows {
+		if id := govDepositProposal(r.Detail); id != "" && over[id] {
+			out = append(out, r.FromAddr)
+		}
 	}
 	return out, nil
 }

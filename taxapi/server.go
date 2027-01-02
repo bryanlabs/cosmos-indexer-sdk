@@ -165,6 +165,9 @@ type Server struct {
 	// feeMovesSeen, shared with the readers made from s, records that
 	// tax_fee_payer_moves exists, so its presence is checked only until then.
 	feeMovesSeen *atomic.Bool
+	// flowNew, when set, is which rows each wallet has in the one period it
+	// covers, so a read of that period begins with them.
+	flowNew *flowNewDays
 	// blockReads, set only on a repair run's own Server, reads a wallet's
 	// events from the blocks of a window a few blocks wide instead of from
 	// the wallet's attribute index, which module accounts fill with millions
@@ -620,7 +623,11 @@ func (s *Server) loadWalletRows(chain, addr string, start, end time.Time, refund
 		// PostgreSQL can build a bitmap over the entire multi-year time index
 		// and intersect it with the wallet, exhausting the snapshot deadline.
 		events = make([]tax.TaxableEvent, 0)
-		if err := s.db.Raw(privateWalletTaxEventsSQL, addr, addr, start, end, chainIDs(chain)).Scan(&events).Error; err != nil {
+		query, args := privateWalletTaxEventsSQL, []any{addr, addr, start, end, chainIDs(chain)}
+		if s.flowNew.covers(start, end) {
+			query, args = privateWalletNewEventsSQL, append([]any{flowIDs(s.flowNew.tax[addr])}, args...)
+		}
+		if err := s.db.Raw(query, args...).Scan(&events).Error; err != nil {
 			return walletRows{}, err
 		}
 	} else if err := s.scopedTaxEvents(chain).Select("taxable_events.*").

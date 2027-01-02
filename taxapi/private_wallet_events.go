@@ -6,7 +6,15 @@ package taxapi
 // trusting denormalized event heights. The final joins preserve event multiplicity.
 const privateWalletTaxEventsSQL = `WITH address_events AS MATERIALIZED (
  SELECT * FROM taxable_events WHERE from_addr = ? OR to_addr = ?
-), period_events AS MATERIALIZED (
+)` + privateWalletPeriodSQL
+
+// privateWalletNewEventsSQL is privateWalletTaxEventsSQL for rows already
+// known by id.
+const privateWalletNewEventsSQL = `WITH address_events AS MATERIALIZED (
+ SELECT * FROM taxable_events WHERE id = ANY(CAST(? AS bigint[])) AND (from_addr = ? OR to_addr = ?)
+)` + privateWalletPeriodSQL
+
+const privateWalletPeriodSQL = `, period_events AS MATERIALIZED (
  SELECT * FROM address_events WHERE timestamp >= ? AND timestamp < ?
 ), selected_message_ids AS MATERIALIZED (
  SELECT DISTINCT message_id AS id FROM period_events WHERE message_id IS NOT NULL ORDER BY message_id

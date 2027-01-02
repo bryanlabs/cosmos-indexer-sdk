@@ -288,13 +288,20 @@ func (s *Server) walletGovDeposits(chain, addr string, end time.Time) ([]tax.Gov
 	}
 	out := make([]tax.GovDeposit, 0, len(rows))
 	for _, r := range rows {
-		var detail struct {
-			ProposalID string `json:"proposal_id"`
+		if id := govDepositProposal(r.Detail); id != "" {
+			out = append(out, tax.GovDeposit{ProposalID: id, Amount: r.Amount, Denom: r.Denom})
 		}
-		if json.Unmarshal([]byte(r.Detail), &detail) != nil || detail.ProposalID == "" {
-			continue
-		}
-		out = append(out, tax.GovDeposit{ProposalID: detail.ProposalID, Amount: r.Amount, Denom: r.Denom})
 	}
 	return out, nil
+}
+
+// govDepositProposal is the proposal a deposit row's detail names, or "".
+func govDepositProposal(detail string) string {
+	var d struct {
+		ProposalID string `json:"proposal_id"`
+	}
+	if json.Unmarshal([]byte(detail), &d) != nil {
+		return ""
+	}
+	return d.ProposalID
 }

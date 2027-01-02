@@ -26,10 +26,15 @@ import (
 //   - the history before its as-of is unchanged by the same checks a resumed
 //     trace makes (flowStateStore.historyChanged), and every slash it saw is
 //     unchanged;
+//   - its address is named by no change the journal saw, and, for events, by
+//     no newly settled slash;
 //   - its address is named by no row, fee, signer or event attribute at or
-//     after that as-of, by no change the journal saw, and, for events, by no
-//     newly settled slash;
+//     after that as-of, or new rows cannot change the answer: a count already
+//     at the limit it is read to, or a wallet that has staked before;
 //   - it is for exactly the window asked for.
+//
+// An event list of an address with new rows is used again up to its as-of,
+// and only the new days are read (flowNewDays).
 //
 // Everything else is read from the index: the sweep rule's senders (their own
 // rows decide it), self-bonds, slashes, channels and closings always are. An
@@ -79,6 +84,11 @@ type flowIndexReads interface {
 	// openSlash is whether addr has a loss that could not be settled in
 	// [from, to).
 	openSlash(chain, addr string, from, to time.Time) (bool, error)
+	// newDays is which rows each address has in [from, to), and newEvents
+	// one address's events there. ok is false when they may depend on or
+	// change an earlier row, or when a saved list would leave something out.
+	newDays(chain string, from, to time.Time) (*flowNewDays, error)
+	newEvents(chain, addr string, n *flowNewDays) (out []flowEvent, ok bool, err error)
 }
 
 // flowServerReads reads the index through a reader that has no answers.
@@ -172,6 +182,18 @@ func (r flowServerReads) openSlash(chain, addr string, from, to time.Time) (bool
 	return false, nil
 }
 
+func (r flowServerReads) newDays(chain string, from, to time.Time) (*flowNewDays, error) {
+	return r.s.readFlowNewDays(chain, from, to)
+}
+
+func (r flowServerReads) newEvents(chain, addr string, n *flowNewDays) ([]flowEvent, bool, error) {
+	if n.refunds[addr] {
+		return nil, false, nil
+	}
+	out, err := r.s.newDaysEvents(chain, addr, n)
+	return out, err == nil && r.quiet(false), err
+}
+
 // CommissionFlowAnswersEvidence says what a trace took from earlier runs.
 type CommissionFlowAnswersEvidence struct {
 	// Prior is the as-of of each earlier run read from, Refused why others
@@ -191,9 +213,30 @@ type flowAnswerSource struct {
 	active   func(string) bool
 	written  map[string]bool
 	losers   map[string]bool
+	// days is what the chain did from the as-of on, read when first needed.
+	daysMu sync.Mutex
+	days   *flowNewDays
 }
 
-func (src *flowAnswerSource) touched(addr string) bool { return src.active(addr) || src.written[addr] }
+// touched reports whether new rows or a change to old ones may have changed
+// an answer about addr. settled is that new rows alone cannot.
+func (src *flowAnswerSource) touched(addr string, settled bool) bool {
+	return src.written[addr] || (!settled && src.active(addr))
+}
+
+// newDays is what the chain did from src's as-of to end.
+func (src *flowAnswerSource) newDays(ix flowIndexReads, chain string, end time.Time) (*flowNewDays, error) {
+	src.daysMu.Lock()
+	defer src.daysMu.Unlock()
+	if src.days == nil {
+		n, err := flowRead(func() (*flowNewDays, error) { return ix.newDays(chain, src.h.AsOf, end) })
+		if err != nil {
+			return nil, err
+		}
+		src.days = n
+	}
+	return src.days, nil
+}
 
 // flowAnswerStored is what today's stored balance rows say of one opening.
 type flowAnswerStored struct {
@@ -619,11 +662,12 @@ func (a *flowAnswers) writer() *flowAnswerWriter {
 }
 
 // fact answers one stop-rule question about addr over this run's window: from
-// this process, from an earlier run when addr is untouched since, or from the
+// this process, from an earlier run when addr is untouched since or rows
+// added since cannot change the answer (settled, when set), or from the
 // index. same says whether a record answers the same question, get and set
 // move the answer, and before, when set, is what a verified answer must equal
 // when rows after the as-of moved live's.
-func flowAnswerFact[T comparable](a *flowAnswers, kind string, bit uint8, addr string, start, end time.Time, windowed bool, same func(*flowAnswerRecord) bool, get func(*flowAnswerRecord) T, set func(*flowAnswerRecord, T), live func() (T, error), before func() (T, error)) (T, error) {
+func flowAnswerFact[T comparable](a *flowAnswers, kind string, bit uint8, addr string, start, end time.Time, windowed bool, same, settled func(*flowAnswerRecord) bool, get func(*flowAnswerRecord) T, set func(*flowAnswerRecord, T), live func() (T, error), before func() (T, error)) (T, error) {
 	if a.off.Load() || !end.Equal(a.asOf) || (windowed && !start.Equal(a.from)) {
 		a.count(a.read, kind)
 		return live()
@@ -637,7 +681,7 @@ func flowAnswerFact[T comparable](a *flowAnswers, kind string, bit uint8, addr s
 	a.mu.Unlock()
 	for _, src := range a.sources {
 		rec := src.recs[addr]
-		if rec == nil || rec.Have&bit == 0 || !same(rec) || src.touched(addr) {
+		if rec == nil || rec.Have&bit == 0 || !same(rec) || src.touched(addr, settled != nil && settled(rec)) {
 			continue
 		}
 		v := get(rec)
@@ -676,6 +720,7 @@ func flowAnswerAny(*flowAnswerRecord) bool { return true }
 
 func (a *flowAnswers) memo(s *Server, addr string, end time.Time) (int, error) {
 	return flowAnswerFact(a, "memo", flowAnswerMemo, addr, a.from, end, false, flowAnswerAny,
+		func(r *flowAnswerRecord) bool { return r.Memo >= flowMemoMinSenders },
 		func(r *flowAnswerRecord) int { return r.Memo }, func(r *flowAnswerRecord, v int) { r.Memo = v },
 		func() (int, error) { return a.index(s).memo(addr, end) }, nil)
 }
@@ -683,6 +728,7 @@ func (a *flowAnswers) memo(s *Server, addr string, end time.Time) (int, error) {
 func (a *flowAnswers) rows(s *Server, addr string, limit int, end time.Time) (int64, error) {
 	return flowAnswerFact(a, "rows", flowAnswerRows, addr, a.from, end, false,
 		func(r *flowAnswerRecord) bool { return r.RowsLimit == limit },
+		func(r *flowAnswerRecord) bool { return r.Rows > int64(limit) },
 		func(r *flowAnswerRecord) int64 { return r.Rows }, func(r *flowAnswerRecord, v int64) { r.Rows, r.RowsLimit = v, limit },
 		func() (int64, error) { return a.index(s).rows(addr, limit, end) },
 		func() (int64, error) { return a.index(s).rowsBefore(addr, limit, end) })
@@ -691,6 +737,7 @@ func (a *flowAnswers) rows(s *Server, addr string, limit int, end time.Time) (in
 func (a *flowAnswers) hotSenders(s *Server, addr string, start, end time.Time, limit int) (int, error) {
 	return flowAnswerFact(a, "senders", flowAnswerHot, addr, start, end, true,
 		func(r *flowAnswerRecord) bool { return r.HotLimit == limit },
+		func(r *flowAnswerRecord) bool { return r.Hot >= limit },
 		func(r *flowAnswerRecord) int { return r.Hot }, func(r *flowAnswerRecord, v int) { r.Hot, r.HotLimit = v, limit },
 		func() (int, error) { return a.index(s).hotSenders(addr, start, end, limit) }, nil)
 }
@@ -698,25 +745,27 @@ func (a *flowAnswers) hotSenders(s *Server, addr string, start, end time.Time, l
 func (a *flowAnswers) fanout(s *Server, addr string, start, end time.Time, limit int) (int, error) {
 	return flowAnswerFact(a, "fanout", flowAnswerFanout, addr, start, end, true,
 		func(r *flowAnswerRecord) bool { return r.FanoutLimit == limit },
+		func(r *flowAnswerRecord) bool { return r.Fanout > limit },
 		func(r *flowAnswerRecord) int { return r.Fanout }, func(r *flowAnswerRecord, v int) { r.Fanout, r.FanoutLimit = v, limit },
 		func() (int, error) { return a.index(s).fanout(addr, start, end, limit) }, nil)
 }
 
 func (a *flowAnswers) staked(s *Server, addr string, end time.Time) (bool, error) {
 	return flowAnswerFact(a, "staked", flowAnswerStaked, addr, a.from, end, false, flowAnswerAny,
+		func(r *flowAnswerRecord) bool { return r.Staked },
 		func(r *flowAnswerRecord) bool { return r.Staked }, func(r *flowAnswerRecord, v bool) { r.Staked = v },
 		func() (bool, error) { return a.index(s).staked(addr, end) }, nil)
 }
 
 func (a *flowAnswers) receiver(s *Server, addr string, start, end time.Time) (string, error) {
-	return flowAnswerFact(a, "receiver", flowAnswerReceiver, addr, start, end, true, flowAnswerAny,
+	return flowAnswerFact(a, "receiver", flowAnswerReceiver, addr, start, end, true, flowAnswerAny, nil,
 		func(r *flowAnswerRecord) string { return r.Receiver }, func(r *flowAnswerRecord, v string) { r.Receiver = v },
 		func() (string, error) { return a.index(s).receiver(addr, start, end) }, nil)
 }
 
 func (a *flowAnswers) pass(s *Server, addr, to string, start, end time.Time) (bool, error) {
 	return flowAnswerFact(a, "pass", flowAnswerPass, addr, start, end, true,
-		func(r *flowAnswerRecord) bool { return r.PassTo == to },
+		func(r *flowAnswerRecord) bool { return r.PassTo == to }, nil,
 		func(r *flowAnswerRecord) bool { return r.Pass }, func(r *flowAnswerRecord, v bool) { r.Pass, r.PassTo = v, to },
 		func() (bool, error) { return a.index(s).pass(addr, to, start, end) }, nil)
 }
@@ -771,7 +820,7 @@ func (a *flowAnswers) events(s *Server, chain, addr string, start, end time.Time
 				return out, nil
 			}
 		}
-		out, raw, b, err := a.savedEvents(s, addr, start)
+		out, raw, b, added, err := a.savedEvents(s, addr, start)
 		if err != nil {
 			return nil, err
 		}
@@ -786,6 +835,9 @@ func (a *flowAnswers) events(s *Server, chain, addr string, start, end time.Time
 				}
 			}
 			a.reuse("events")
+			if added {
+				a.count(a.reused, "events_new_days")
+			}
 			a.keepEvents(addr, *b, raw)
 			return out, nil
 		}
@@ -796,15 +848,20 @@ func (a *flowAnswers) events(s *Server, chain, addr string, start, end time.Time
 		return nil, err
 	}
 	if usable && quiet && !a.readOnly {
-		b := flowAnswerBlock{Start: start.Unix()}
-		for i := range out {
-			e := &out[i]
-			b.Staked = b.Staked || e.Validator != "" || e.SrcValidator != ""
-			b.OpenSlash = b.OpenSlash || (e.Category == apiSlashLoss && detailValue(e.Detail, "status") != slashExact)
-		}
-		a.keepEvents(addr, b, encodeFlowAnswerEvents(addr, start, out))
+		a.keepEvents(addr, flowAnswerBlockOf(start, out), encodeFlowAnswerEvents(addr, start, out))
 	}
 	return out, nil
+}
+
+// flowAnswerBlockOf is what is known of a list of events without reading it.
+func flowAnswerBlockOf(start time.Time, events []flowEvent) flowAnswerBlock {
+	b := flowAnswerBlock{Start: start.Unix()}
+	for i := range events {
+		e := &events[i]
+		b.Staked = b.Staked || e.Validator != "" || e.SrcValidator != ""
+		b.OpenSlash = b.OpenSlash || (e.Category == apiSlashLoss && detailValue(e.Detail, "status") != slashExact)
+	}
+	return b
 }
 
 func (b *flowAnswerBlock) events(addr string, start time.Time) ([]flowEvent, []byte, error) {
@@ -817,15 +874,16 @@ func (b *flowAnswerBlock) events(addr string, start time.Time) ([]flowEvent, []b
 }
 
 // savedEvents is addr's events from start as an earlier run read them, when
-// nothing has touched them since.
-func (a *flowAnswers) savedEvents(s *Server, addr string, start time.Time) ([]flowEvent, []byte, *flowAnswerBlock, error) {
+// nothing has touched those since. added is that the events of the days since
+// were read and follow them.
+func (a *flowAnswers) savedEvents(s *Server, addr string, start time.Time) (out []flowEvent, raw []byte, b *flowAnswerBlock, added bool, err error) {
 	for _, src := range a.sources {
 		rec := src.recs[addr]
 		if rec == nil {
 			continue
 		}
 		b := rec.block(start)
-		if b == nil || b.OpenSlash || src.touched(addr) || src.losers[addr] {
+		if b == nil || b.OpenSlash || src.touched(addr, true) || src.losers[addr] {
 			continue
 		}
 		if !a.openFrom.IsZero() {
@@ -835,10 +893,10 @@ func (a *flowAnswers) savedEvents(s *Server, addr string, start time.Time) ([]fl
 			}
 			open, err := flowRead(func() (bool, error) { return a.index(s).openSlash(a.chain, addr, from, a.asOf) })
 			if err != nil {
-				return nil, nil, nil, err
+				return nil, nil, nil, false, err
 			}
 			if open {
-				return nil, nil, nil, nil
+				return nil, nil, nil, false, nil
 			}
 		}
 		out, raw, err := b.events(addr, start)
@@ -846,9 +904,31 @@ func (a *flowAnswers) savedEvents(s *Server, addr string, start time.Time) ([]fl
 			a.count(a.reused, "damaged")
 			continue
 		}
-		return out, raw, b, nil
+		if flowRefundOutside(out) {
+			return nil, nil, nil, false, nil
+		}
+		if !src.active(addr) {
+			return out, raw, b, false, nil
+		}
+		ix := a.index(s)
+		days, err := src.newDays(ix, a.chain, a.asOf)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		tail, ok, err := ix.newEvents(a.chain, addr, days)
+		if err != nil {
+			return nil, nil, nil, false, err
+		}
+		if !ok {
+			return nil, nil, nil, false, nil
+		}
+		// The tail's receipts are for its own window and say that nothing
+		// applied; answerReceipts writes the one for the whole window.
+		out = append(out, tail...)
+		whole := flowAnswerBlockOf(start, out)
+		return out, encodeFlowAnswerEvents(addr, start, out), &whole, true, nil
 	}
-	return nil, nil, nil, nil
+	return nil, nil, nil, false, nil
 }
 
 // keepEvents writes one compressed event block and keeps where it is.
@@ -971,7 +1051,7 @@ func (a *flowAnswers) savedOpening(addr string, day time.Time, strict bool) *flo
 			continue
 		}
 		o, b := rec.opening(day.Unix(), strict), rec.block(day.AddDate(0, 0, 1))
-		if o != nil && b != nil && !b.Staked && !src.touched(addr) {
+		if o != nil && b != nil && !b.Staked && !src.touched(addr, false) {
 			return o
 		}
 	}
