@@ -23,7 +23,10 @@ import (
 // only what 762a031 has, so the same file runs there: with COMPAT762_WRITE
 // set to a path it writes the digest of every random history instead of
 // checking, and testdata/compat762a031.txt was written that way by
-// 762a031's own code (git archive 762a031, this file copied in). Each
+// 762a031's own code (git archive 762a031, this file copied in). Nine
+// histories were then written again: they sell on 2025-03-01 what was bought
+// on 2024-03-01, which 762a031 called long-term. Exactly one year is
+// short-term, and that one word is all that differs in them. Each
 // wallet's text holds its rows in replay order with their order marks, its
 // lines, its positions, its preview CSV and its readiness count of rows
 // whose order is unconfirmed. With
